@@ -3,6 +3,7 @@ using P = LocalFirstAiGateway.Scheduling.InferencePriority;
 
 await PriorityAndFifo();
 await Aging();
+await PrivacyAging();
 await CapacityAndCancellation();
 await ConcurrentCancellation();
 Console.WriteLine("All scheduler regression tests passed.");
@@ -54,6 +55,19 @@ static async Task Aging()
     active.Dispose();
     using var o = await Get(older); o.Dispose();
     using var n = await Get(newer);
+}
+static async Task PrivacyAging()
+{
+    var clock = new TestClock();
+    var s = new InferenceScheduler(4, TimeSpan.FromSeconds(30), clock);
+    using var active = await Get(s.AcquireAsync("first", P.Normal, default));
+    var pending = s.AcquireAsync("private", P.Background, default, "private", false, 180);
+    clock.Advance(TimeSpan.FromSeconds(61));
+    var item = s.Snapshot().Waiting.Single();
+    Check(item.EffectivePriority == "interactive" && !item.AllowCloud && item.RemainingLocalWaitSeconds == 119, "privacy must survive aging");
+    active.Dispose();
+    using var lease = await Get(pending);
+    Check(s.Snapshot().ActiveRequest?.AllowCloud == false, "privacy must survive dispatch");
 }
 static async Task CapacityAndCancellation()
 {

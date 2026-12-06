@@ -1,0 +1,187 @@
+"""Mock local and cloud providers; no API costs, GPU or real Wake-on-LAN target."""
+import concurrent.futures
+import http.server
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+from http_regression import until
+
+ready = threading.Event()
+warm_started = threading.Event()
+allow_warm = threading.Event()
+hold_started = threading.Event()
+allow_hold = threading.Event()
+cloud_calls = []
+local_calls = []
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def reply(self, body, status=200):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def body(self):
+        return json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+
+
+class Local(Handler):
+    def do_GET(self):
+        if self.path == '/api/ps':
+            self.reply({'models': [{'name': 'fake:latest'}] if ready.is_set() else []})
+        elif self.path == '/api/tags':
+            self.reply({'models': [{'name': 'fake:latest', 'model': 'fake:latest'}]})
+        elif self.path == '/v1/models':
+            self.reply({'data': [{'id': 'fake:latest'}]})
+        else:
+            self.reply({'version': 'mock'})
+
+    def do_POST(self):
+        body = self.body()
+        if self.path == '/api/show':
+            assert body['model'] == 'fake:latest', body
+            self.reply({'capabilities': ['completion', 'tools']})
+            return
+        if self.path == '/api/generate' and body.get('prompt') == '':
+            local_calls.append(('warm', body['model']))
+            warm_started.set()
+            if not allow_warm.wait(20):
+                self.reply({'error': 'warm blocked'}, 500)
+                return
+            ready.set()
+            self.reply({'done': True, 'model': body['model']})
+            return
+        assert body['model'] == 'fake:latest', body
+        local_calls.append(('infer', body))
+        if body.get('prompt') == 'hold':
+            hold_started.set()
+            allow_hold.wait(20)
+        self.reply({'done': True, 'model': body['model'], 'response': 'local', 'message': {'role': 'assistant', 'content': 'local'}})
+
+
+class Cloud(Handler):
+    def do_POST(self):
+        body = self.body()
+        assert self.headers['Authorization'] == 'Bearer mock-only'
+        assert body['model'] == 'mock-cloud'
+        cloud_calls.append(body)
+        self.reply({'choices': [{'message': {'role': 'assistant', 'content': 'cloud'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 3, 'completion_tokens': 1}})
+
+
+def main():
+    exe = pathlib.Path(sys.argv[1]).resolve()
+    local = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Local)
+    cloud = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Cloud)
+    for server in (local, cloud):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        url = f'http://127.0.0.1:{sock.getsockname()[1]}'
+
+    def call(path, body=None, headers=None):
+        req = urllib.request.Request(url + path, data=None if body is None else json.dumps(body).encode(),
+                                     headers={'Content-Type': 'application/json', **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=25) as response:
+                return response.status, json.loads(response.read()), response.headers
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read()), error.headers
+
+    def infer(alias, prompt='test', headers=None):
+        return call('/api/generate', {'model': alias, 'prompt': prompt, 'stream': False}, headers)
+
+    def queue():
+        return call('/gateway/queue')[1]
+
+    with tempfile.TemporaryDirectory() as temp:
+        env = dict(os.environ, ASPNETCORE_ENVIRONMENT='Production', Urls=url,
+                   Gateway__Upstream=f'http://127.0.0.1:{local.server_port}/', Gateway__Mac='02:00:00:00:00:01',
+                   Gateway__Broadcast='127.0.0.1', Gateway__CacheDirectory=temp, Gateway__PriorityAgingSeconds='1',
+                   Routing__LocalModel='fake:latest', Routing__CloudEnabled='true', Routing__CloudModel='mock-cloud',
+                   Routing__CloudApiKey='mock-only', Routing__CloudEndpoint=f'http://127.0.0.1:{cloud.server_port}/v1/chat/completions',
+                   Routing__Profiles__private__LocalWaitSeconds='2', Routing__Profiles__balanced__LocalWaitSeconds='1')
+        with open(pathlib.Path(temp) / 'gateway.log', 'w+') as log:
+            process = subprocess.Popen([str(exe)], cwd=exe.parent, env=env, stdout=log, stderr=subprocess.STDOUT)
+            try:
+                until(lambda: call('/health')[0] == 200)
+                profiles = call('/gateway/profiles')[1]
+                assert len(profiles) == 5
+                assert all(not p['allowCloud'] for p in profiles if p['profile'].startswith('private'))
+                tags = call('/api/tags')[1]['models']
+                assert 'gateway-private:latest' in [m['name'] for m in tags]
+                assert call('/api/show', {'model': 'gateway-private:latest'})[0] == 200
+                assert not warm_started.is_set(), 'metadata woke local provider'
+                # Immediate cold fallback must finish before the blocked preload finishes.
+                code, result, headers = infer('gateway-instant:latest')
+                assert code == 200 and result['response'] == 'cloud' and headers['X-Gateway-Route'] == 'cloud'
+                assert warm_started.wait(5) and not ready.is_set()
+                assert queue()['warmupStage'] == 'loading_model'
+                assert len(cloud_calls) == 1
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    p = pool.submit(infer, 'gateway-private:latest', 'PRIVATE', {'X-Gateway-Priority': 'interactive'})
+                    until(lambda: queue()['activeRequest'] is not None)
+                    assert queue()['activeRequest']['allowCloud'] is False
+                    assert p.result(timeout=6)[0] == 503
+                assert len(cloud_calls) == 1, 'private timeout leaked to cloud'
+                assert infer('gateway-instant:latest', 'PRIVATE', {'X-Gateway-Privacy': 'local-only'})[0] == 503
+                assert len(cloud_calls) == 1
+                assert infer('gateway-balanced:latest')[1]['response'] == 'cloud'
+                assert len(cloud_calls) == 2
+                # Unsupported native fields must not leave the LAN.
+                assert call('/api/chat', {'model':'gateway-instant:latest','messages':[{'role':'user','content':'private image','images':['abc']}], 'stream':False})[0] == 503
+                assert len(cloud_calls) == 2
+                assert sum(x[0] == 'warm' for x in local_calls) == 1
+                allow_warm.set()
+                until(lambda: queue()['localModelReady'] and not queue()['active'])
+                assert infer('gateway-instant:latest')[1]['response'] == 'local'
+                assert infer('gateway-private:latest')[1]['response'] == 'local'
+                assert infer('fake:latest')[1]['response'] == 'local'
+                assert len(cloud_calls) == 2
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    hold = pool.submit(infer, 'fake:latest', 'hold')
+                    assert hold_started.wait(5)
+                    assert infer('gateway-instant:latest')[1]['response'] == 'cloud'
+                    assert len(cloud_calls) == 3
+                    allow_hold.set()
+                    assert hold.result(timeout=5)[0] == 200
+                until(lambda: not queue()['active'])
+                assert not any('PRIVATE' in json.dumps(c) for c in cloud_calls)
+                print('Hybrid regression tests passed.')
+            except BaseException:
+                log.seek(0)
+                print(log.read(), file=sys.stderr)
+                raise
+            finally:
+                allow_warm.set()
+                allow_hold.set()
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                for server in (local, cloud):
+                    server.shutdown()
+                    server.server_close()
+
+
+if __name__ == '__main__':
+    main()

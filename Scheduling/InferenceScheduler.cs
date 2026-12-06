@@ -4,7 +4,7 @@ public enum InferencePriority { Background = 0, Normal = 1, Interactive = 2 }
 
 public sealed record RequestSnapshot(Guid Id, string Endpoint, string Priority,
     string EffectivePriority, string Stage, DateTimeOffset EnqueuedAt,
-    DateTimeOffset? StartedAt, double WaitSeconds);
+    DateTimeOffset? StartedAt, double WaitSeconds, string Profile, bool AllowCloud, double? RemainingLocalWaitSeconds);
 public sealed record QueueSnapshot(int Queue, bool Active, int QueueLimit,
     RequestSnapshot? ActiveRequest, IReadOnlyList<RequestSnapshot> Waiting);
 
@@ -27,10 +27,11 @@ public sealed class InferenceScheduler
         clock = timeProvider ?? TimeProvider.System;
     }
 
-    public async Task<Lease?> AcquireAsync(string endpoint, InferencePriority priority, CancellationToken ct)
+    public async Task<Lease?> AcquireAsync(string endpoint, InferencePriority priority, CancellationToken ct,
+        string profile = "local", bool allowCloud = false, int? localWaitSeconds = null, Guid? id = null)
     {
         ct.ThrowIfCancellationRequested();
-        var entry = new Entry(endpoint, priority, ct, clock);
+        var entry = new Entry(endpoint, priority, ct, clock, profile, allowCloud, localWaitSeconds, id);
         lock (gate)
         {
             ct.ThrowIfCancellationRequested();
@@ -123,11 +124,16 @@ public sealed class InferenceScheduler
     private RequestSnapshot Describe(Entry e, long now) => new(e.Id, e.Endpoint,
         e.Priority.ToString().ToLowerInvariant(), Effective(e, now).ToString().ToLowerInvariant(),
         e.Stage, e.EnqueuedAt, e.StartedAt,
-        Math.Round(clock.GetElapsedTime(e.Timestamp, e.StartTimestamp ?? now).TotalSeconds, 3));
+        Math.Round(clock.GetElapsedTime(e.Timestamp, e.StartTimestamp ?? now).TotalSeconds, 3),
+        e.Profile, e.AllowCloud, e.LocalWaitSeconds is int budget && e.Stage != "forwarding"
+            ? Math.Max(0, Math.Round(budget - clock.GetElapsedTime(e.Timestamp, now).TotalSeconds, 3)) : null);
 
-    internal sealed class Entry(string endpoint, InferencePriority priority, CancellationToken token, TimeProvider clock)
+    internal sealed class Entry(string endpoint, InferencePriority priority, CancellationToken token, TimeProvider clock, string profile, bool allowCloud, int? localWaitSeconds, Guid? id)
     {
-        public Guid Id { get; } = Guid.NewGuid();
+        public Guid Id { get; } = id ?? Guid.NewGuid();
+        public string Profile { get; } = profile;
+        public bool AllowCloud { get; } = allowCloud;
+        public int? LocalWaitSeconds { get; } = localWaitSeconds;
         public string Endpoint { get; } = endpoint;
         public InferencePriority Priority { get; } = priority;
         public CancellationToken Token { get; } = token;
