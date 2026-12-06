@@ -6,6 +6,7 @@ import pathlib
 import sys
 import types
 import unittest
+import uuid
 from aiohttp import web, ClientSession
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -33,11 +34,13 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.busy = False
         self.redirect = False
         self.leaked = False
+        self.actions = []
         self.app = web.Application()
         self.app.router.add_route("*", "/gateway/manage/settings", self.manage)
         self.app.router.add_get("/gateway/queue", self.queue)
         self.app.router.add_get("/gateway/status", self.status)
         self.app.router.add_get("/redirect", self.redirect_target)
+        self.app.router.add_post("/gateway/manage/{action:.*}", self.action)
         self.runner = web.AppRunner(self.app)
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -64,6 +67,11 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             self.doc["settings"] = self.last["settings"]
         return web.json_response(self.doc)
 
+    async def action(self, request):
+        self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
+        self.actions.append(request.match_info["action"])
+        return web.json_response({"ok": True})
+
     async def queue(self, request):
         self.assertNotIn("Authorization", request.headers)
         return web.json_response({"queue": 1, "queueLimit": 16, "active": True, "localModelReady": True,
@@ -76,7 +84,10 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             "healthy": True, "currency": "USD", "dailyBudgetReached": False, "today": {
                 "local": {"attempts": 2}, "cloud": {"knownCostUsd": 0.02, "unknownCost": 1, "prompt": "secret prompt"},
                 "models": [{"provider": "p", "model": "a", "usage": {"knownCostUsd": 0.02}, "apiKey": "hidden"}],
-                "fallbackReasons": {"model_not_ready": 1}}, "month": {"cloud": {"knownCostUsd": 0.02}}}})
+                "fallbackReasons": {"model_not_ready": 1}}, "month": {"cloud": {"knownCostUsd": 0.02}}},
+            "pricing": {"enabled": True, "sources": [{"source": "litellm", "lastSuccess": "2026-12-01T00:00:00Z", "secret": "hidden"}],
+                        "models": [{"provider": "p", "model": "a", "quote": {"input": 1, "output": 2, "source": "litellm", "stale": False, "secret": "hidden"}}]},
+            "deployment": {"maintenanceActive": True, "installedVersion": "v0.8.0", "secret": "hidden"}})
 
     async def redirect_target(self, request):
         self.leaked = True
@@ -124,6 +135,27 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("prompt", usage["today"]["cloud"])
         self.assertNotIn("apiKey", usage["today"]["models"][0])
         self.assertFalse(usage["dailyBudgetReached"])
+
+    async def test_management_actions(self):
+        request_id = str(uuid.uuid4())
+        await self.client.queue_action(request_id, "interactive")
+        await self.client.queue_action(request_id, "cancel")
+        await self.client.manage_action("clear_queue")
+        await self.client.manage_action("refresh_prices")
+        await self.client.manage_action("check_update")
+        self.assertEqual(self.actions, [f"queue/{request_id}/priority/interactive", f"queue/{request_id}/cancel", "queue/clear", "pricing/refresh", "deployment/check"])
+        for call in (lambda: self.client.queue_action("../settings", "cancel"), lambda: self.client.queue_action(request_id, "local-only"), lambda: self.client.manage_action("../settings")):
+            with self.assertRaisesRegex(GatewayError, "invalid_value"):
+                await call()
+        self.assertEqual(len(self.actions), 5)
+
+    async def test_pricing_and_deployment_metadata(self):
+        status = await self.client.status()
+        self.assertEqual(status["pricing"]["models"][0]["quote"]["input"], 1)
+        self.assertEqual(status["pricing"]["sources"][0]["source"], "litellm")
+        self.assertTrue(status["deployment"]["maintenanceActive"])
+        self.assertEqual(status["deployment"]["installedVersion"], "v0.8.0")
+        self.assertNotIn("secret", repr(status))
 
     async def test_no_redirect(self):
         self.redirect = True

@@ -1,4 +1,5 @@
 using LocalFirstAiGateway.Statistics;
+using LocalFirstAiGateway.Pricing;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
@@ -41,6 +42,10 @@ var settings = store.Current.Settings;
 var scheduler = new InferenceScheduler(settings.QueueLimit, TimeSpan.FromSeconds(settings.PriorityAgingSeconds));
 var defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
 var admission = new object();
+var operations = new Operations();
+var installedVersionFile = Path.Combine(AppContext.BaseDirectory,".release-version");
+var installedVersion = File.Exists(installedVersionFile) ? File.ReadAllText(installedVersionFile).Trim() : null;
+var updaterStatusPath = builder.Configuration["Management:UpdaterStatusFile"] ?? "/var/lib/local-first-ai-gateway-updater-public/status.json";
 var admitted = 0;
 var inferenceAdmitted = 0;
 var agentToken = builder.Configuration["PowerAgent:Token"];
@@ -54,10 +59,13 @@ using var wakeLock = new SemaphoreSlim(1);
 var app = builder.Build();
 var log = app.Logger;
 var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".usage.json", log);
+var pricing = new PriceCatalog(builder.Configuration["Management:PricingFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".pricing.json",client,log);
+RuntimeSettings CurrentSettings() { lock(admission) return settings; }
+var pricingPoll = pricing.RunAsync(CurrentSettings,app.Lifetime.ApplicationStopping);
 using var localGate = new SemaphoreSlim(1);
 var pollLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
 var router = new HybridRouter(settings, client, upstream, localGate,
-    ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, WaitForPowerTransition);
+    ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition);
 var readinessPoll = router.PollAsync();
 var inference = new HashSet<string>(StringComparer.Ordinal) {
     "/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
@@ -114,10 +122,15 @@ app.Use(async (ctx, next) => {
     // Hold a logical admission lease for all proxy requests. Config commits are allowed only
     // when no work (including independent warmup) can observe partially replaced settings.
     var isWork = HttpMethods.IsPost(ctx.Request.Method) && inference.Contains(ctx.Request.Path.Value ?? "");
+    bool blocked;
     lock (admission) {
+        blocked = isWork && operations.Blocked;
+        if (!blocked) {
         admitted++;
         if (isWork) { inferenceAdmitted++; power.ObserveWork(true); }
+        }
     }
+    if (blocked) { await Error(ctx,503,"Gateway is draining or in maintenance mode."); return; }
     try { await next(ctx); }
     finally { lock (admission) {
         admitted--;
@@ -140,12 +153,12 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
     if (submitted is null) return Results.BadRequest(new { error="Settings document required." });
     lock (admission) {
         if (submitted.Revision != store.Current.Revision) return Results.Conflict(new { error="Configuration revision changed; reload settings." });
-        if (power.Pending || admitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active) return Results.Conflict(new { error="Gateway busy; retry when idle." });
+        if (operations.DeploymentActive || power.Pending || admitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active) return Results.Conflict(new { error="Gateway busy; retry when idle." });
         SettingsDocument updated;
         try { updated = store.Prepare(submitted); }
         catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
         var nextLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
-        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, WaitForPowerTransition);
+        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition);
         var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds));
         try { store.Commit(updated); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
@@ -157,6 +170,32 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
         return Results.Json(store.Public());
     }
 });
+// Waiting requests only: active local/cloud work is never interrupted by these controls.
+app.MapPost("/gateway/manage/queue/{id:guid}/cancel", (Guid id) => {
+    lock(admission) return scheduler.Cancel(id) ? Results.Json(new {cancelled=true}) : Results.Conflict(new {error="Request is no longer waiting."});
+});
+app.MapPost("/gateway/manage/queue/{id:guid}/priority/{priority}", (Guid id,string priority) => {
+    if(!TryPriority(priority,out var p)) return Results.BadRequest(new {error="Invalid priority."});
+    lock(admission) return scheduler.Reprioritize(id,p) ? Results.Json(new {updated=true}) : Results.Conflict(new {error="Request is no longer waiting."});
+});
+app.MapPost("/gateway/manage/queue/clear", () => { lock(admission) return Results.Json(new {cancelled=scheduler.ClearWaiting()}); });
+app.MapPost("/gateway/manage/maintenance/start", () => { lock(admission) { operations.StartMaintenance(settings.MaintenanceLeaseSeconds); return Results.Json(operations.Status(installedVersion,updaterStatusPath)); } });
+app.MapPost("/gateway/manage/maintenance/stop", () => { lock(admission) { operations.StopMaintenance(); return Results.Json(operations.Status(installedVersion,updaterStatusPath)); } });
+app.MapGet("/gateway/manage/deployment", () => { lock(admission) return Results.Json(operations.Status(installedVersion,updaterStatusPath)); });
+app.MapPost("/gateway/manage/deployment/check", () => { lock(admission) { operations.RequestCheck(); return Results.Json(new {requested=true}); } });
+app.MapPost("/gateway/manage/deployment/poll", () => { lock(admission) return Results.Json(new {check=operations.ClaimCheck(settings)}); });
+app.MapPost("/gateway/manage/deployment/prepare", () => {
+    lock(admission) {
+        var id=operations.BeginDeployment(settings.MaintenanceLeaseSeconds,PowerBusy() || power.Pending);
+        return id is Guid lease ? Results.Json(new {leaseId=lease}) : Results.Conflict(new {error="Gateway busy or deployment already reserved."});
+    }
+});
+app.MapPost("/gateway/manage/deployment/release/{id:guid}", (Guid id) => { lock(admission) return Results.Json(new {released=operations.EndDeployment(id)}); });
+app.MapGet("/gateway/manage/pricing", () => Results.Json(pricing.Status(CurrentSettings())));
+app.MapPost("/gateway/manage/pricing/refresh", (Func<HttpContext,Task<IResult>>)(async ctx => {
+    await pricing.RefreshAsync(CurrentSettings(),true,ctx.RequestAborted);
+    return Results.Json(pricing.Status(CurrentSettings()));
+}));
 app.MapPost("/gateway/agent/heartbeat",
     (Func<HttpContext, Task<IResult>>)(ctx => AgentEndpoint(ctx, false)));
 
@@ -167,11 +206,12 @@ app.MapGet("/health", () => Results.Json(new { status = "ok", service = "local-f
 app.MapGet("/gateway/status", async (CancellationToken ct) => {
     var reachable = await Probe(ct);
     var snapshot = scheduler.Snapshot();
-    object powerStatus; bool powerPending; lock (admission) { powerStatus = power.Status(settings); powerPending = power.Pending; }
+    object powerStatus, deploymentStatus; bool powerPending, workActive; RuntimeSettings observed;
+    lock (admission) { observed=settings; powerStatus = power.Status(settings); powerPending = power.Pending; workActive=PowerBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); }
     return Results.Json(new { ollamaReachable = reachable, queue = snapshot.Queue,
-        active = snapshot.Active || router.Warming || router.CloudActive > 0 || powerPending,
+        active = workActive || powerPending,
         localModelReady = router.Ready, warmupStage = router.WarmupStage,
-        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, power = powerStatus, usage = usage.Snapshot(settings) });
+        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed), deployment=deploymentStatus });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {
@@ -369,6 +409,9 @@ app.MapFallback("{**path}", async ctx => {
         }
         ct.ThrowIfCancellationRequested();
         await router.CloudAsync(ctx, input!, alias!, profile, id, reason, ct);
+    } catch (QueueCancelledException) {
+        // Explicit cancellation is never interpreted as a cloud-eligible timeout.
+        if (!ct.IsCancellationRequested && !ctx.Response.HasStarted) await Error(ctx,409,"Request cancelled by gateway administrator.");
     } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
         // Client disconnected. Disposing upstream response/request cancels proxy work.
     } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or SocketException) {
@@ -379,6 +422,7 @@ app.MapFallback("{**path}", async ctx => {
 });
 await app.RunAsync();
 await readinessPoll;
+await pricingPoll;
 pollLifetime.Dispose();
 
 // All calls to PowerBusy are made under the admission lock, including the final power authorization.

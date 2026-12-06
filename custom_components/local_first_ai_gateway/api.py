@@ -2,6 +2,7 @@
 from copy import deepcopy
 from urllib.parse import urlsplit
 import asyncio
+import uuid
 import aiohttp
 
 
@@ -83,6 +84,23 @@ class GatewayApi:
         return public_document(await self.request("/gateway/manage/settings", method="PUT",
                                                   data={"revision": revision, "settings": settings}))
 
+    async def manage_action(self, action):
+        paths = {"refresh_prices": "pricing/refresh", "maintenance_start": "maintenance/start",
+                 "maintenance_stop": "maintenance/stop", "check_update": "deployment/check", "clear_queue": "queue/clear"}
+        if action not in paths:
+            raise GatewayError("invalid_value")
+        return await self.request("/gateway/manage/" + paths[action], method="POST", timeout=50 if action == "refresh_prices" else 10)
+
+    async def queue_action(self, request_id, operation):
+        try:
+            request_id = str(uuid.UUID(request_id))
+        except (ValueError, TypeError, AttributeError):
+            raise GatewayError("invalid_value") from None
+        if operation not in ("cancel", "background", "normal", "interactive"):
+            raise GatewayError("invalid_value")
+        path = "cancel" if operation == "cancel" else "priority/" + operation
+        return await self.request(f"/gateway/manage/queue/{request_id}/{path}", method="POST")
+
     async def queue(self):
         doc = await self.request("/gateway/queue")
         if not isinstance(doc, dict) or type(doc.get("queue")) is not int or not isinstance(doc.get("waiting"), list):
@@ -124,4 +142,13 @@ class GatewayApi:
                     "models": [{"provider": m["provider"], "model": m["model"], "usage": safe_total(m.get("usage"))}
                         for m in models if isinstance(m, dict) and isinstance(m.get("provider"), str) and isinstance(m.get("model"), str)] if isinstance(models, list) else [],
                     "fallbackReasons": {k: v for k, v in value.get("fallbackReasons", {}).items() if isinstance(v, int)} if isinstance(value.get("fallbackReasons"), dict) else {}}
-        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled")} | {"power": safe_power, "usage": safe_usage}
+        def fields(value, names):
+            return {k: value[k] for k in names if k in value and isinstance(value[k], (str, int, float, bool, type(None)))} if isinstance(value, dict) else {}
+        pricing = doc.get("pricing")
+        safe_pricing = {}
+        if isinstance(pricing, dict):
+            safe_pricing = fields(pricing, ("enabled",))
+            safe_pricing["sources"] = [fields(v, ("source", "lastSuccess", "lastAttempt", "error")) for v in pricing.get("sources", []) if isinstance(v, dict)] if isinstance(pricing.get("sources"), list) else []
+            safe_pricing["models"] = [fields(v, ("provider", "model")) | {"quote": fields(v.get("quote"), ("input", "output", "source", "fetchedAt", "stale"))} for v in pricing.get("models", []) if isinstance(v, dict)] if isinstance(pricing.get("models"), list) else []
+        deployment = fields(doc.get("deployment"), ("maintenanceActive", "maintenanceRemainingSeconds", "deploymentActive", "deploymentRemainingSeconds", "installedVersion", "availableVersion", "failedVersion", "updateState", "lastCheckUtc", "checkRequested"))
+        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled")} | {"power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment}

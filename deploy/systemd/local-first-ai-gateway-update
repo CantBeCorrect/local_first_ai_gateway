@@ -13,6 +13,26 @@ exec 9>"$state/lock"
 flock -n 9 || exit 0
 stage=''
 work=''
+lease=''
+public=/var/lib/local-first-ai-gateway-updater-public
+install -d -m 0755 -o root -g root "$public"
+available=''
+checked=''
+result='skipped'
+# Read the token only from the root-owned config; pass it to curl over stdin, never argv.
+manage() {
+  local method=$1 path=$2
+  jq -er '"Authorization: Bearer " + (.Management.Token | select(type=="string" and length>=32))' "$app/appsettings.Production.json" |
+    curl -fsS --max-time 10 -H @- -X "$method" "${GATEWAY_URL%/}/gateway/manage/$path"
+}
+write_status() {
+  local status_tmp failed
+  failed=$(cat "$state/failed-version" 2>/dev/null || true)
+  status_tmp=$(mktemp "$public/.status.XXXXXX")
+  jq -n --arg available "$available" --arg checked "$checked" --arg result "$result" --arg failed "$failed" '{availableVersion:($available|select(length>0)//null),lastCheckUtc:($checked|select(length>0)//null),state:$result,failedVersion:($failed|select(length>0)//null)}' > "$status_tmp"
+  chmod 0644 "$status_tmp"
+  mv -f -- "$status_tmp" "$public/status.json"
+}
 healthy() {
   systemctl is-active --quiet "$service" &&
     curl -fsS --max-time 3 "${GATEWAY_URL%/}/health" | jq -e '.status == "ok"' >/dev/null
@@ -50,6 +70,11 @@ finish() {
   if [[ -f "$state/pending" ]]; then
     rollback || { echo 'Rollback failed; manual intervention required.' >&2; rc=1; }
   fi
+  if [[ -n "$lease" ]]; then manage POST "deployment/release/$lease" >/dev/null 2>&1 || true; fi
+  if [[ -n "$checked" ]]; then
+    if (( rc != 0 )); then result=failed; fi
+    write_status || true
+  fi
   [[ -z "$stage" ]] || rm -rf -- "$stage"
   [[ -z "$work" ]] || rm -rf -- "$work"
   exit "$rc"
@@ -64,23 +89,31 @@ fi
 [[ -d "$app" && ! -L "$app" && -f "$app/appsettings.Production.json" ]] || {
   echo 'Missing application directory or production configuration. Run bootstrap first.' >&2; exit 1;
 }
+# Poll the authenticated scheduler, which honors the HA automatic-update setting and manual check.
+# Fail closed on incompatible/unavailable gateway; the original updater can be restored if downgrading.
+if ! decision=$(manage POST deployment/poll); then echo 'Managed update API unavailable; deferring.' >&2; exit 0; fi
+if ! jq -e '.check == true' <<< "$decision" >/dev/null; then exit 0; fi
+checked=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+result=checking
+write_status
 work=$(mktemp -d "$state/download.XXXXXX")
 api="https://api.github.com/repos/$REPOSITORY/releases/latest"
 http=$(curl -sS --retry 2 --max-time 30 -H 'Accept: application/vnd.github+json' -o "$work/release.json" -w '%{http_code}' "$api")
-if [[ "$http" == 404 ]]; then echo 'No stable release available (or repository inaccessible).'; exit 0; fi
+if [[ "$http" == 404 ]]; then result=failed; echo 'No stable release available (or repository inaccessible).'; exit 0; fi
 [[ "$http" == 200 ]] || { echo "GitHub API HTTP $http" >&2; exit 1; }
 tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' "$work/release.json")
 [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Unsupported release tag: $tag" >&2; exit 1; }
+available=$tag
 current=$(cat "$app/.release-version" 2>/dev/null || true)
-if [[ "$current" == "$tag" ]]; then exit 0; fi
+if [[ "$current" == "$tag" ]]; then result=up_to_date; exit 0; fi
 if [[ -n "$current" ]]; then
   [[ "$current" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
-  [[ $(printf '%s\n' "$current" "$tag" | sort -V | tail -n 1) == "$tag" ]] || { echo 'Refusing automatic downgrade.'; exit 0; }
+  [[ $(printf '%s\n' "$current" "$tag" | sort -V | tail -n 1) == "$tag" ]] || { result=skipped; echo 'Refusing automatic downgrade.'; exit 0; }
 fi
 if [[ $(cat "$state/failed-version" 2>/dev/null || true) == "$tag" ]]; then
-  echo "Skipping previously failed release $tag"; exit 0
+  result=failed; echo "Skipping previously failed release $tag"; exit 0
 fi
-if ! healthy || ! idle; then echo 'Gateway unavailable or busy; deferring update.'; exit 0; fi
+if ! healthy || ! idle; then result=deferred; echo 'Gateway unavailable or busy; deferring update.'; exit 0; fi
 base="https://github.com/$REPOSITORY/releases/download/$tag"
 for name in "$asset" "$asset.sha256"; do
   jq -e --arg name "$name" 'any(.assets[]; .name == $name)' "$work/release.json" >/dev/null
@@ -109,12 +142,18 @@ PY
 chown -R root:root "$stage"
 chmod -R u+rwX,go+rX,go-w "$stage"
 chmod 0755 "$stage" "$stage/LocalFirstAiGateway"
-# Recheck immediately before the cutover. This is best effort until a drain API exists.
-if ! healthy || ! idle; then echo 'Gateway became busy; deferring update.'; exit 0; fi
+# Stage first, then acquire a bounded admission reservation immediately before stopping.
+# The broker atomically rejects this reservation if inference/warmup/power work is active.
+if ! healthy; then result=deferred; exit 0; fi
 install -m 0640 -o root -g local-first-ai-gateway "$app/appsettings.Production.json" "$stage/appsettings.Production.json"
 printf '%s\n' "$tag" > "$stage/.release-version"
 chmod 0644 "$stage/.release-version"
 # Keep a single previous installation. The current directory remains intact until cutover.
+# Acquire immediately before creating the pending marker and stopping the service.
+if ! reservation=$(manage POST deployment/prepare); then result=deferred; echo 'Gateway busy; deferring update.'; exit 0; fi
+lease=$(jq -er '.leaseId | select(type=="string" and test("^[0-9a-fA-F-]{36}$"))' <<< "$reservation")
+result=installing
+write_status
 rm -rf -- "$previous"
 printf '%s\n' "$tag" > "$state/pending.tmp"
 mv -- "$state/pending.tmp" "$state/pending"
@@ -126,4 +165,6 @@ systemctl start "$service"
 wait_healthy || { echo 'New version failed health check.' >&2; exit 1; }
 rm -f "$state/pending"
 rm -f "$state/failed-version"
+lease=
+result=installed
 echo "Installed $tag; previous installation retained in $previous"

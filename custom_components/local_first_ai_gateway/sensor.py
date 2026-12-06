@@ -4,7 +4,7 @@ from .const import PROFILE_NAMES
 
 class GatewaySensor(GatewayEntity, SensorEntity):
     # Queue changes can be frequent; never write request lists to recorder history.
-    _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons"})
+    _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons", "sources"})
 
     def __init__(self, entry, source, key, name, getter, attributes=None, unit=None):
         super().__init__(getattr(entry.runtime_data, source), entry, key, name)
@@ -56,6 +56,14 @@ async def async_setup_entry(hass, entry, async_add_entities):
         for key, suffix, unit in (("knownCostUsd", "known_cost_usd", "USD"), ("unknownCost", "unknown_cost", None), ("inputTokens", "input_tokens", None), ("outputTokens", "output_tokens", None)):
             stats.append(GatewaySensor(entry, "status", f"cloud_{period}_{suffix}", f"Cloud {period} {suffix.replace('_', ' ')}", usage_value(period, "cloud", key), usage_attributes if period == "today" and key == "knownCostUsd" else None, unit))
     async_add_entities(stats + [
+        GatewaySensor(entry, "status", "pricing_unknown_models", "Pricing unknown models", lambda d: sum(m.get("quote", {}).get("input") is None or m.get("quote", {}).get("output") is None for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, lambda d: {"models": d.get("pricing", {}).get("models", []), "sources": d.get("pricing", {}).get("sources", [])}),
+        GatewaySensor(entry, "status", "pricing_stale_models", "Pricing stale models", lambda d: sum(m.get("quote", {}).get("stale") is True for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None),
+        GatewaySensor(entry, "status", "installed_version", "Installed version", lambda d: d.get("deployment", {}).get("installedVersion")),
+        GatewaySensor(entry, "status", "available_version", "Available version", lambda d: d.get("deployment", {}).get("availableVersion")),
+        GatewaySensor(entry, "status", "failed_version", "Failed version", lambda d: d.get("deployment", {}).get("failedVersion")),
+        GatewaySensor(entry, "status", "update_state", "Update state", lambda d: d.get("deployment", {}).get("updateState")),
+        GatewaySensor(entry, "status", "last_update_check", "Last update check", lambda d: d.get("deployment", {}).get("lastCheckUtc")),
+        GatewaySensor(entry, "status", "maintenance_remaining_seconds", "Maintenance remaining seconds", lambda d: d.get("deployment", {}).get("maintenanceRemainingSeconds"), unit="s"),
         GatewaySensor(entry, "queue", "queue", "Queue", lambda d: d["queue"], queue_attributes),
         GatewaySensor(entry, "queue", "queue_capacity", "Queue capacity", lambda d: d["queueLimit"]),
         GatewaySensor(entry, "queue", "cloud_active", "Cloud active", lambda d: d["cloudActive"]),

@@ -213,3 +213,76 @@ cards:
   - sensor.local_first_ai_gateway_cloud_month_unknown_cost
   - sensor.local_first_ai_gateway_cloud_month_input_tokens
   - sensor.local_first_ai_gateway_cloud_month_output_tokens
+
+- type: entities
+  title: Automatic model pricing
+  show_header_toggle: false
+  entities:
+  - switch.local_first_ai_gateway_automatic_pricing_enabled
+  - number.local_first_ai_gateway_pricing_refresh_hours
+  - number.local_first_ai_gateway_pricing_max_age_hours
+  - sensor.local_first_ai_gateway_pricing_unknown_models
+  - sensor.local_first_ai_gateway_pricing_stale_models
+  - button.local_first_ai_gateway_refresh_prices
+- type: markdown
+  title: Effective model prices (USD per million tokens)
+  content: |-
+    {% set entity = 'sensor.local_first_ai_gateway_pricing_unknown_models' %}
+    {% for m in state_attr(entity, 'models') or [] %}
+    - {{ m.provider | e }}/{{ m.model | e }}: {% if m.quote.input is not none and m.quote.output is not none %}${{ m.quote.input }} / ${{ m.quote.output }}{% else %}Unknown{% endif %} · {{ m.quote.source | e }}{% if m.quote.stale %} · stale{% endif %}
+    {% else %}
+    No pricing data available.
+    {% endfor %}
+    {% for s in state_attr(entity, 'sources') or [] %}
+    - {{ s.source | e }}: last successful refresh {{ s.lastSuccess or 'never' }}{% if s.error %} · refresh failed{% endif %}
+    {% endfor %}
+- type: entities
+  title: Deployment and maintenance
+  show_header_toggle: false
+  entities:
+  - sensor.local_first_ai_gateway_installed_version
+  - sensor.local_first_ai_gateway_available_version
+  - sensor.local_first_ai_gateway_failed_version
+  - sensor.local_first_ai_gateway_update_state
+  - sensor.local_first_ai_gateway_last_update_check
+  - binary_sensor.local_first_ai_gateway_update_check_requested
+  - switch.local_first_ai_gateway_automatic_updates_enabled
+  - number.local_first_ai_gateway_update_check_interval_seconds
+  - binary_sensor.local_first_ai_gateway_maintenance_active
+  - binary_sensor.local_first_ai_gateway_deployment_active
+  - sensor.local_first_ai_gateway_maintenance_remaining_seconds
+  - number.local_first_ai_gateway_maintenance_lease_seconds
+- type: button
+  entity: button.local_first_ai_gateway_check_update
+  name: Check and install eligible update
+  tap_action:
+    action: perform-action
+    perform_action: button.press
+    target:
+      entity_id: button.local_first_ai_gateway_check_update
+    confirmation:
+      text: Check for a release and install it automatically when idle?
+- type: button
+  entity: button.local_first_ai_gateway_maintenance_start
+  name: Drain for maintenance
+  tap_action:
+    action: perform-action
+    perform_action: button.press
+    target:
+      entity_id: button.local_first_ai_gateway_maintenance_start
+    confirmation:
+      text: Temporarily reject new inference requests while existing requests finish?
+- type: button
+  entity: button.local_first_ai_gateway_maintenance_stop
+  name: Resume inference
+  tap_action:
+    action: perform-action
+    perform_action: button.press
+    target:
+      entity_id: button.local_first_ai_gateway_maintenance_stop
+- type: button
+  name: Manage waiting requests (cancel / priority / clear)
+  icon: mdi:format-list-bulleted
+  tap_action:
+    action: navigate
+    navigation_path: /config/integrations

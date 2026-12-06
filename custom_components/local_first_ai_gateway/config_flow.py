@@ -104,7 +104,42 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
         return self.async_create_entry(title="", data=dict(self.config_entry.options))
 
     async def async_step_init(self, user_input=None):
-        return self.async_show_menu(step_id="init", menu_options=["polling", "add_provider", "edit_provider", "delete_provider", "add_model", "edit_model", "delete_model", "profile_order"])
+        return self.async_show_menu(step_id="init", menu_options=["polling", "add_provider", "edit_provider", "delete_provider", "add_model", "edit_model", "delete_model", "profile_order", "queue_control", "clear_queue"])
+
+    async def async_step_queue_control(self, user_input=None):
+        runtime = self.config_entry.runtime_data
+        if user_input is not None:
+            if not user_input["confirm"]:
+                return self.async_abort(reason="cancelled")
+            try:
+                await runtime.queue.api.queue_action(user_input["request"], user_input["operation"])
+                await runtime.queue.async_request_refresh()
+                return self.async_abort(reason="queue_action_success")
+            except GatewayError as exc:
+                return self.async_abort(reason=exc.code)
+        try:
+            doc = await runtime.queue.api.queue()
+        except GatewayError as exc:
+            return self.async_abort(reason=exc.code)
+        ids = [r["id"] for r in doc["waiting"] if isinstance(r.get("id"), str)]
+        if not ids:
+            return self.async_abort(reason="queue_empty")
+        return self.async_show_form(step_id="queue_control", data_schema=vol.Schema({
+            vol.Required("request"): vol.In(ids), vol.Required("operation"): vol.In(["cancel", "background", "normal", "interactive"]),
+            vol.Required("confirm", default=False): bool}))
+
+    async def async_step_clear_queue(self, user_input=None):
+        if user_input is not None:
+            if not user_input["confirm"]:
+                return self.async_abort(reason="cancelled")
+            try:
+                runtime = self.config_entry.runtime_data
+                await runtime.queue.api.manage_action("clear_queue")
+                await runtime.queue.async_request_refresh()
+                return self.async_abort(reason="queue_action_success")
+            except GatewayError as exc:
+                return self.async_abort(reason=exc.code)
+        return self.async_show_form(step_id="clear_queue", data_schema=vol.Schema({vol.Required("confirm", default=False): bool}))
 
     async def async_step_polling(self, user_input=None):
         if user_input is not None:

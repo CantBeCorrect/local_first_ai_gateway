@@ -7,6 +7,7 @@ using System.Text.Json.Nodes;
 using LocalFirstAiGateway.Scheduling;
 using LocalFirstAiGateway.Management;
 using LocalFirstAiGateway.Statistics;
+using LocalFirstAiGateway.Pricing;
 
 namespace LocalFirstAiGateway.Routing;
 
@@ -15,6 +16,7 @@ public sealed class HybridRouter
 {
     private readonly RuntimeSettings cfg;
     private readonly UsageLedger usage;
+    private readonly PriceCatalog pricing;
     private readonly HttpClient client;
     private readonly Uri upstream;
     private readonly CancellationToken stopping;
@@ -47,9 +49,9 @@ public sealed class HybridRouter
     public IReadOnlyDictionary<string, RoutingProfile> Profiles => profiles;
 
     public HybridRouter(RuntimeSettings cfg, HttpClient client, Uri upstream, SemaphoreSlim localGate,
-        Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log, UsageLedger usage, Func<CancellationToken,Task>? beforeWarmup = null)
+        Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log, UsageLedger usage, PriceCatalog pricing, Func<CancellationToken,Task>? beforeWarmup = null)
     {
-        this.usage = usage; this.cfg = cfg; this.client = client; this.upstream = upstream; this.localGate = localGate;
+        this.usage = usage; this.pricing = pricing; this.cfg = cfg; this.client = client; this.upstream = upstream; this.localGate = localGate;
         this.wake = wake; this.stopping = stopping; this.log = log;
         this.beforeWarmup = beforeWarmup ?? (_ => Task.CompletedTask);
         LocalModel = cfg.LocalModel;
@@ -144,7 +146,7 @@ public sealed class HybridRouter
         var path = ctx.Request.Path.Value!;
         var order = cfg.Profiles[policy.Name].ModelOrder;
         var candidates = cfg.Providers.Where(p => p.Enabled && !string.IsNullOrEmpty(p.ApiKey))
-            .SelectMany(p => p.Models.Where(m => m.Enabled).Select(m => (Provider:p, Model:m)))
+            .SelectMany(p => p.Models.Where(m => m.Enabled).Select(m => (Provider:p, Model:pricing.Effective(cfg,p,m))))
             .Where(x => order.Length == 0 || order.Contains(x.Provider.Id + "/" + x.Model.Id, StringComparer.Ordinal))
             .OrderBy(x => order.Length == 0 ? 0 : Array.IndexOf(order, x.Provider.Id + "/" + x.Model.Id)).ToArray();
         // Stable sorting preserves configured order for ties. Never expand the allowlist.

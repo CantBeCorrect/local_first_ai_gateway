@@ -20,6 +20,8 @@ jobs:
         run: dotnet run --project tests/UsageTests/UsageTests.csproj -c Release
       - name: Power coordinator regression tests
         run: dotnet run --project tests/PowerTests/PowerTests.csproj -c Release
+      - name: Pricing and operations regression tests
+        run: dotnet run --project tests/OperationsTests/OperationsTests.csproj -c Release
       - name: Build and publish
         run: |
           dotnet build LocalFirstAiGateway.csproj -c Release
@@ -34,6 +36,8 @@ jobs:
         run: python3 tests/usage_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Power agent HTTP regression tests
         run: python3 tests/power_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
+      - name: Operations HTTP regression tests
+        run: python3 tests/operations_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Smoke test published application
         shell: bash
         run: |

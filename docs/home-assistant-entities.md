@@ -93,3 +93,31 @@ Totals: 40 runtime setting entities and 23 telemetry entities (63 overall). Defa
 All prefix `local_first_ai_gateway_`; existing IDs preserved. Numbers: `cloud_daily_budget_cents`, `cloud_monthly_budget_cents` (US cents; 0 = unlimited), `usage_retention_days`, `cost_input_weight`. Selects: `instant_selection_strategy`, `balanced_selection_strategy`, `background_selection_strategy`. Provider and model budgets and model prices are managed in integration options rather than scalar entities (provider/model counts are dynamic).
 
 For both `today` and `month` (UTC), sensors `local_<period>_attempts`, `local_<period>_successes`, `local_<period>_failures`, `local_<period>_average_latency_seconds`, corresponding `cloud_<period>_*` sensors, and `cloud_<period>_known_cost_usd`, `cloud_<period>_unknown_cost`, `cloud_<period>_input_tokens`, `cloud_<period>_output_tokens`. `sensor.local_first_ai_gateway_cloud_today_known_cost_usd` has non-recorded `models` and `fallback_reasons` attributes. Binary sensors: `usage_ledger_healthy`, `cloud_daily_budget_reached`, `cloud_monthly_budget_reached` (the latter two also indicate unresolved charge/storage blocks when applicable). A known-cost value is an estimate, not the total bill. Missing usage displays unknown rather than zero.
+
+## v0.8 additions (default entity IDs)
+
+| Default entity ID | Purpose / range |
+|---|---|
+| `switch.local_first_ai_gateway_automatic_pricing_enabled` | Automatic catalogue pricing |
+| `number.local_first_ai_gateway_pricing_refresh_hours` | 1–168 h |
+| `number.local_first_ai_gateway_pricing_max_age_hours` | 1–720 h, at least refresh interval |
+| `number.local_first_ai_gateway_maintenance_lease_seconds` | 30–3600 s |
+| `switch.local_first_ai_gateway_automatic_updates_enabled` | Enable managed updater checks |
+| `number.local_first_ai_gateway_update_check_interval_seconds` | 60–86400 s |
+| `sensor.local_first_ai_gateway_pricing_unknown_models` | Unknown/incomplete price count; `models` and `sources` attributes include effective prices, source and timestamps |
+| `sensor.local_first_ai_gateway_pricing_stale_models` | Expired cached price count |
+| `sensor.local_first_ai_gateway_installed_version` | Installed gateway release |
+| `sensor.local_first_ai_gateway_available_version` | Latest version observed by updater |
+| `sensor.local_first_ai_gateway_failed_version` | Suppressed failed release |
+| `sensor.local_first_ai_gateway_update_state` | Last updater state |
+| `sensor.local_first_ai_gateway_last_update_check` | UTC timestamp of last check |
+| `sensor.local_first_ai_gateway_maintenance_remaining_seconds` | Remaining manual maintenance lease |
+| `binary_sensor.local_first_ai_gateway_maintenance_active` | Manual maintenance drain active |
+| `binary_sensor.local_first_ai_gateway_deployment_active` | Deployment admission reservation |
+| `binary_sensor.local_first_ai_gateway_update_check_requested` | Manual check queued |
+| `button.local_first_ai_gateway_refresh_prices` | Refresh eligible public catalogues |
+| `button.local_first_ai_gateway_maintenance_start` | Start bounded maintenance drain |
+| `button.local_first_ai_gateway_maintenance_stop` | End manual drain |
+| `button.local_first_ai_gateway_check_update` | Request check and eligible installation |
+
+Totals: 53 scalar configuration entities, 61 telemetry entities, four buttons (118 total, before actual registry naming). Queue mutations use confirmed integration options forms instead of per-request entities. The native integration is HACS-updatable. Update controls require the one-time managed updater script replacement; HA cannot restart the LXC service itself.

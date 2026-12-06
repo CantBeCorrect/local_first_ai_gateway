@@ -35,6 +35,12 @@ public sealed record RuntimeSettings
     public int CloudMonthlyBudgetCents { get; init; }
     public int UsageRetentionDays { get; init; } = 90;
     public int CostInputWeight { get; init; } = 4;
+    public bool AutomaticPricingEnabled { get; init; } = true;
+    public int PricingRefreshHours { get; init; } = 24;
+    public int PricingMaxAgeHours { get; init; } = 168;
+    public int MaintenanceLeaseSeconds { get; init; } = 300;
+    public bool AutomaticUpdatesEnabled { get; init; } = true;
+    public int UpdateCheckIntervalSeconds { get; init; } = 60;
     public bool PowerManagementEnabled { get; init; } = true;
     public string PowerRestorePolicy { get; init; } = "never";
     public int PowerIdleSeconds { get; init; } = 300;
@@ -85,6 +91,9 @@ public sealed record RuntimeSettings
         if(s.PowerRestorePolicy is not ("never" or "restore_sleep_only" or "restore_previous")) throw new SettingsException("Invalid power restoration policy.");
         Range(s.CloudDailyBudgetCents,0,10000000,nameof(s.CloudDailyBudgetCents)); Range(s.CloudMonthlyBudgetCents,0,10000000,nameof(s.CloudMonthlyBudgetCents));
         Range(s.UsageRetentionDays,32,366,nameof(s.UsageRetentionDays)); Range(s.CostInputWeight,1,100,nameof(s.CostInputWeight));
+        Range(s.PricingRefreshHours,1,168,nameof(s.PricingRefreshHours)); Range(s.PricingMaxAgeHours,1,720,nameof(s.PricingMaxAgeHours));
+        if(s.PricingMaxAgeHours < s.PricingRefreshHours) throw new SettingsException("Maximum price age must be at least the refresh interval.");
+        Range(s.MaintenanceLeaseSeconds,30,3600,nameof(s.MaintenanceLeaseSeconds)); Range(s.UpdateCheckIntervalSeconds,60,86400,nameof(s.UpdateCheckIntervalSeconds));
         if(s.LocalModel is null || (s.LocalModel.Length>0 && (!Text(s.LocalModel,256) || s.LocalModel.StartsWith("gateway-",StringComparison.OrdinalIgnoreCase)))) throw new SettingsException("Invalid local model.");
         if(s.Providers is null || s.Providers.Length>32) throw new SettingsException("Invalid provider list (maximum 32).");
         var ids = new HashSet<string>(StringComparer.Ordinal); var models = new HashSet<string>(StringComparer.Ordinal); var enabled = false;

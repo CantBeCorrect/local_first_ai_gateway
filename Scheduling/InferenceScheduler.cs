@@ -1,5 +1,7 @@
 namespace LocalFirstAiGateway.Scheduling;
 
+public sealed class QueueCancelledException : Exception { }
+
 public enum InferencePriority { Background = 0, Normal = 1, Interactive = 2 }
 
 public sealed record RequestSnapshot(Guid Id, string Endpoint, string Priority,
@@ -65,6 +67,29 @@ public sealed class InferenceScheduler
             return new QueueSnapshot(waiting.Count, active is not null, limit,
                 active is null ? null : Describe(active, now),
                 Ordered(now).Select(e => Describe(e, now)).ToArray());
+        }
+    }
+
+    // A management cancellation is distinct from a wait-budget timeout. It must never fall back to cloud.
+    public bool Cancel(Guid id) {
+        lock(gate) {
+            var entry=waiting.FirstOrDefault(e=>e.Id==id);
+            if(entry is null) return false;
+            waiting.Remove(entry); entry.Completion.TrySetException(new QueueCancelledException()); return true;
+        }
+    }
+    public int ClearWaiting() {
+        lock(gate) {
+            var count=waiting.Count;
+            foreach(var entry in waiting) entry.Completion.TrySetException(new QueueCancelledException());
+            waiting.Clear(); return count;
+        }
+    }
+    public bool Reprioritize(Guid id,InferencePriority priority) {
+        lock(gate) {
+            var entry=waiting.FirstOrDefault(e=>e.Id==id);
+            if(entry is null) return false;
+            entry.Priority=priority; return true;
         }
     }
 
@@ -135,7 +160,7 @@ public sealed class InferenceScheduler
         public bool AllowCloud { get; } = allowCloud;
         public int? LocalWaitSeconds { get; } = localWaitSeconds;
         public string Endpoint { get; } = endpoint;
-        public InferencePriority Priority { get; } = priority;
+        public InferencePriority Priority { get; set; } = priority;
         public CancellationToken Token { get; } = token;
         public long Timestamp { get; } = clock.GetTimestamp();
         public DateTimeOffset EnqueuedAt { get; } = clock.GetUtcNow();

@@ -1,4 +1,4 @@
-"""One declarative list for all editable fields supported by broker v0.6."""
+"""One declarative list for all editable fields supported by broker v0.8."""
 from dataclasses import dataclass
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
@@ -45,6 +45,12 @@ SETTINGS = [
     number("cloud_monthly_budget_cents", "Cloud monthly budget cents", "cloudMonthlyBudgetCents", 0, 10000000, None),
     number("usage_retention_days", "Usage retention days", "usageRetentionDays", 32, 366, "d"),
     number("cost_input_weight", "Cost input weight", "costInputWeight", 1, 100, None),
+    Setting("automatic_pricing_enabled", "Automatic pricing enabled", ("automaticPricingEnabled",), "switch"),
+    number("pricing_refresh_hours", "Pricing refresh hours", "pricingRefreshHours", 1, 168, "h"),
+    number("pricing_max_age_hours", "Pricing max age hours", "pricingMaxAgeHours", 1, 720, "h"),
+    number("maintenance_lease_seconds", "Maintenance lease seconds", "maintenanceLeaseSeconds", 30, 3600),
+    Setting("automatic_updates_enabled", "Automatic updates enabled", ("automaticUpdatesEnabled",), "switch"),
+    number("update_check_interval_seconds", "Update check interval seconds", "updateCheckIntervalSeconds", 60, 86400),
     number("cloud_concurrency", "Cloud concurrency", "cloudConcurrency", 1, 64, None),
     Setting("power_management_enabled", "Power management enabled", ("powerManagementEnabled",), "switch"),
     Setting("power_restore_policy", "Power restore policy", ("powerRestorePolicy",), "select", choices=("never", "restore_sleep_only", "restore_previous")),

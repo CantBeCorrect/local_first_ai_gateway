@@ -83,7 +83,9 @@
           "add_model": "Add model",
           "edit_model": "Edit model",
           "delete_model": "Remove model",
-          "profile_order": "Edit profile cloud model order"
+          "profile_order": "Edit profile cloud model order",
+          "queue_control": "Cancel or reprioritize a waiting request",
+          "clear_queue": "Clear waiting requests"
         }
       },
       "polling": {
@@ -135,8 +137,8 @@
           "max_completion_tokens": "Maximum completion tokens (blank = default)",
           "daily_budget_cents": "Daily budget (US cents; 0 = unlimited)",
           "monthly_budget_cents": "Monthly budget (US cents; 0 = unlimited)",
-          "input_usd_per_million": "Input price USD per million tokens (blank = unknown)",
-          "output_usd_per_million": "Output price USD per million tokens (blank = unknown)"
+          "input_usd_per_million": "Manual input price USD per million (leave both prices blank for automatic pricing)",
+          "output_usd_per_million": "Manual output price USD per million (leave both prices blank for automatic pricing)"
         }
       },
       "confirm_delete": {
@@ -157,6 +159,22 @@
         "description": "Profile: {profile}. Enter one provider/model ID per line, in preference order. Empty means ALL eligible enabled models. Available IDs: {models}",
         "data": {
           "model_order": "Ordered provider/model IDs"
+        }
+      },
+      "queue_control": {
+        "title": "Waiting request control",
+        "description": "Choose a request ID from the live queue. Cancel stops the request without cloud fallback. Priority changes do not change privacy permission. Active requests cannot be changed.",
+        "data": {
+          "request": "Request ID",
+          "operation": "Cancel or set priority",
+          "confirm": "Confirm this action"
+        }
+      },
+      "clear_queue": {
+        "title": "Clear waiting queue",
+        "description": "Cancel all currently waiting local requests. Active requests and cloud requests will continue.",
+        "data": {
+          "confirm": "Confirm cancellation of all waiting requests"
         }
       }
     },
@@ -202,9 +220,11 @@
       "no_providers": "Add a provider first.",
       "no_models": "Add a model to this provider first.",
       "no_cloud_profiles": "No profile allows cloud processing.",
-      "cancelled": "Removal cancelled.",
+      "cancelled": "Action cancelled.",
       "reauth_successful": "Authentication updated.",
-      "reconfigure_successful": "Connection updated."
+      "reconfigure_successful": "Connection updated.",
+      "queue_action_success": "Queue action completed.",
+      "queue_empty": "There are no waiting requests."
     }
   }
 }
