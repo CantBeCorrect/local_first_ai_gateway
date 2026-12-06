@@ -1,3 +1,4 @@
+using LocalFirstAiGateway.Deferred;
 using LocalFirstAiGateway.Statistics;
 using LocalFirstAiGateway.Pricing;
 using System.Net;
@@ -59,6 +60,7 @@ using var wakeLock = new SemaphoreSlim(1);
 var app = builder.Build();
 var log = app.Logger;
 var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".usage.json", log);
+var deferred = new DeferredStore(builder.Configuration["Management:DeferredFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".deferred.json", log);
 var pricing = new PriceCatalog(builder.Configuration["Management:PricingFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".pricing.json",client,log);
 RuntimeSettings CurrentSettings() { lock(admission) return settings; }
 var pricingPoll = pricing.RunAsync(CurrentSettings,app.Lifetime.ApplicationStopping);
@@ -196,6 +198,42 @@ app.MapPost("/gateway/manage/pricing/refresh", (Func<HttpContext,Task<IResult>>)
     await pricing.RefreshAsync(CurrentSettings(),true,ctx.RequestAborted);
     return Results.Json(pricing.Status(CurrentSettings()));
 }));
+// Deferred payloads/results are accessible only to authenticated management clients.
+app.MapGet("/gateway/manage/deferred", () => { lock(admission) return Results.Json(deferred.Status(settings)); });
+app.MapPost("/gateway/manage/deferred", (Func<HttpContext,Task<IResult>>)(async ctx => {
+    if (!ctx.Request.HasJsonContentType()) return Results.Json(new {error="JSON submission required."},statusCode:415);
+    var size=ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
+    if(size is { IsReadOnly:false }) size.MaxRequestBodySize=65536;
+    if(ctx.Request.ContentLength is >65536) return Results.Json(new {error="Submission too large."},statusCode:413);
+    DeferredSubmission? submission;
+    try { submission=await ctx.Request.ReadFromJsonAsync<DeferredSubmission>(SettingsStore.Json,ctx.RequestAborted); }
+    catch(JsonException) { return Results.BadRequest(new {error="Invalid submission."}); }
+    catch(BadHttpRequestException ex) { return Results.Json(new {error="Invalid submission."},statusCode:ex.StatusCode); }
+    if(submission is null) return Results.BadRequest(new {error="Submission required."});
+    lock(admission) {
+        if(operations.Blocked) return Results.Conflict(new {error="Gateway in maintenance."});
+        try { return Results.Json(DeferredStore.Public(deferred.Submit(settings,submission))); }
+        catch(SettingsException ex) { return Results.BadRequest(new {error=ex.Message}); }
+    }
+}));
+app.MapGet("/gateway/manage/deferred/{id:guid}", (Guid id) => {
+    lock(admission) {
+        var j=deferred.Find(id);
+        return j is null ? Results.NotFound(new {error="Job not found."}) : Results.Json(new {job=DeferredStore.Public(j),result=j.Result});
+    }
+});
+app.MapPost("/gateway/manage/deferred/{id:guid}/cancel", (Guid id) => {
+    lock(admission) {
+        try { return deferred.Cancel(id) ? Results.Json(new {cancelled=true}) : Results.Conflict(new {error="Job no longer waiting."}); }
+        catch(SettingsException ex) { return Results.Conflict(new {error=ex.Message}); }
+    }
+});
+app.MapDelete("/gateway/manage/deferred/{id:guid}", (Guid id) => {
+    lock(admission) {
+        try { return deferred.Delete(id) ? Results.Json(new {deleted=true}) : Results.Conflict(new {error="Only terminal jobs can be deleted."}); }
+        catch(SettingsException ex) { return Results.Conflict(new {error=ex.Message}); }
+    }
+});
 app.MapPost("/gateway/agent/heartbeat",
     (Func<HttpContext, Task<IResult>>)(ctx => AgentEndpoint(ctx, false)));
 
@@ -206,12 +244,12 @@ app.MapGet("/health", () => Results.Json(new { status = "ok", service = "local-f
 app.MapGet("/gateway/status", async (CancellationToken ct) => {
     var reachable = await Probe(ct);
     var snapshot = scheduler.Snapshot();
-    object powerStatus, deploymentStatus; bool powerPending, workActive; RuntimeSettings observed;
-    lock (admission) { observed=settings; powerStatus = power.Status(settings); powerPending = power.Pending; workActive=PowerBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); }
+    object powerStatus, deploymentStatus, deferredStatus; bool powerPending, workActive; RuntimeSettings observed;
+    lock (admission) { observed=settings; powerStatus = power.Status(settings); powerPending = power.Pending; workActive=PowerBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); deferredStatus=deferred.Status(settings); }
     return Results.Json(new { ollamaReachable = reachable, queue = snapshot.Queue,
         active = workActive || powerPending,
         localModelReady = router.Ready, warmupStage = router.WarmupStage,
-        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed), deployment=deploymentStatus });
+        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed), deployment=deploymentStatus, deferred=deferredStatus });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {
@@ -420,13 +458,83 @@ app.MapFallback("{**path}", async ctx => {
         else ctx.Abort();
     }
 });
+var deferredPoll=DeferredLoopAsync(app.Lifetime.ApplicationStopping);
 await app.RunAsync();
+await deferredPoll;
 await readinessPoll;
 await pricingPoll;
 pollLifetime.Dispose();
 
 // All calls to PowerBusy are made under the admission lock, including the final power authorization.
 bool PowerBusy() => inferenceAdmitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active;
+// Deferred jobs never use cloud adapters. Reserve the same scheduler/local slot and admission lease
+// atomically, only between foreground requests. No preemption of an already-dispatched inference.
+async Task DeferredLoopAsync(CancellationToken stopping) {
+    try {
+        while (!stopping.IsCancellationRequested) {
+            await Task.Delay(TimeSpan.FromSeconds(CurrentSettings().DeferredPollSeconds),stopping);
+            DeferredJob? job=null; InferenceScheduler.Lease? lease=null; RuntimeSettings? cfg=null;
+            lock(admission) {
+                try {
+                    deferred.Sweep(settings);
+                    if(!deferred.Healthy || !settings.DeferredEnabled || !settings.InferenceEnabled || operations.Blocked || power.Pending || PowerBusy()) continue;
+                    var candidate=deferred.Candidate();
+                    if(candidate is null) continue;
+                    if(candidate.Model!=settings.LocalModel) { deferred.Finish(candidate,"failed",null,"local_model_changed"); continue; }
+                    if(!router.Ready) {
+                        if(settings.DeferredWakeAtDeadline && settings.WakeEnabled && candidate.ExpiresAt>candidate.Deadline && DateTimeOffset.UtcNow>=candidate.Deadline)
+                            _=router.StartWarmup();
+                        continue;
+                    }
+                    if(!localGate.Wait(0)) continue;
+                    try {
+                        job=deferred.Start(candidate);
+                        // PowerBusy was false and admission is locked: the scheduler is empty.
+                        lease=scheduler.AcquireAsync("/api/generate",InferencePriority.Background,CancellationToken.None,"deferred",false,null,job.Id).GetAwaiter().GetResult()
+                            ?? throw new InvalidOperationException("Unable to reserve deferred inference slot.");
+                        cfg=settings; admitted++; inferenceAdmitted++; power.ObserveWork(true);
+                    } catch { lease?.Dispose(); localGate.Release(); throw; }
+                } catch(SettingsException) { continue; } // Store marks itself unhealthy and stops execution.
+            }
+            if(job is null || lease is null || cfg is null) continue;
+            string state="failed", error="local_inference_failed"; string? result=null;
+            var started=System.Diagnostics.Stopwatch.GetTimestamp(); bool dispatched=false;
+            try {
+                lease.SetStage("forwarding");
+                using var timeout=CancellationTokenSource.CreateLinkedTokenSource(stopping);
+                timeout.CancelAfter(TimeSpan.FromSeconds(cfg.DeferredExecutionTimeoutSeconds));
+                var ct=timeout.Token;
+                using var req=new HttpRequestMessage(HttpMethod.Post,new Uri(upstream,"api/generate")) {
+                    Content=new StringContent(JsonSerializer.Serialize(new { model=job.Model, prompt=job.Prompt, system=job.System ?? "", stream=false, keep_alive=$"{cfg.KeepAliveSeconds}s", options=new {num_predict=cfg.DeferredMaxOutputTokens} }),Encoding.UTF8,"application/json")
+                };
+                dispatched=true;
+                using var response=await client.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,ct);
+                if(response.IsSuccessStatusCode) {
+                    using var buffer=new MemoryStream(); await using var stream=await response.Content.ReadAsStreamAsync(ct);
+                    var bytes=new byte[8192]; int n;
+                    while((n=await stream.ReadAsync(bytes.AsMemory(),ct))!=0) {
+                        if(buffer.Length+n>DeferredStore.MaxResultBytes) throw new IOException("Deferred response too large.");
+                        buffer.Write(bytes,0,n);
+                    }
+                    var doc=JsonNode.Parse(buffer.ToArray());
+                    if(doc?["done"]?.GetValue<bool>()==true && doc["response"] is JsonValue text && text.TryGetValue<string>(out var answer) && answer is not null && Encoding.UTF8.GetByteCount(answer)<=65536) {
+                        result=answer; state="completed"; error="";
+                    } else error="invalid_local_response";
+                }
+            } catch(OperationCanceledException) { error=stopping.IsCancellationRequested ? "restart" : "execution_timeout"; if(stopping.IsCancellationRequested) state="interrupted"; }
+              catch(Exception ex) when(ex is HttpRequestException or IOException or JsonException or InvalidOperationException) { log.LogWarning("Deferred inference failed ({Type})",ex.GetType().Name); }
+            finally {
+                try { if(dispatched) usage.Local(cfg,state=="completed",System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds); }
+                finally {
+                    lock(admission) {
+                        try { deferred.Finish(job,state,result,error.Length==0?null:error); } catch(SettingsException) { }
+                        finally { lease.Dispose(); localGate.Release(); admitted--; inferenceAdmitted--; power.ObserveWork(PowerBusy()); }
+                    }
+                }
+            }
+        }
+    } catch(OperationCanceledException) when(stopping.IsCancellationRequested) { }
+}
 async Task WaitForPowerTransition(CancellationToken ct) {
     while (true) {
         double seconds; lock (admission) seconds = power.PendingSeconds;

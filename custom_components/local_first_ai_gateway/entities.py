@@ -1,4 +1,4 @@
-"""One declarative list for all editable fields supported by broker v0.8."""
+"""One declarative list for all editable fields supported by broker v0.9."""
 from dataclasses import dataclass
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
@@ -23,6 +23,15 @@ def number(key, name, field, minimum, maximum, unit="s"):
 
 
 SETTINGS = [
+    Setting("deferred_enabled", "Deferred enabled", ("deferredEnabled",), "switch"),
+    Setting("deferred_wake_at_deadline", "Deferred wake at deadline", ("deferredWakeAtDeadline",), "switch"),
+    number("deferred_capacity", "Deferred capacity", "deferredCapacity", 1, 128, None),
+    number("deferred_default_wait_seconds", "Deferred default wait seconds", "deferredDefaultWaitSeconds", 1, 604800),
+    number("deferred_deadline_grace_seconds", "Deferred deadline grace seconds", "deferredDeadlineGraceSeconds", 1, 3600),
+    number("deferred_poll_seconds", "Deferred poll seconds", "deferredPollSeconds", 1, 60),
+    number("deferred_execution_timeout_seconds", "Deferred execution timeout seconds", "deferredExecutionTimeoutSeconds", 1, 1800),
+    number("deferred_retention_hours", "Deferred retention hours", "deferredRetentionHours", 1, 720, "h"),
+    number("deferred_max_output_tokens", "Deferred max output tokens", "deferredMaxOutputTokens", 1, 32768, None),
     number("queue_limit", "Queue limit", "queueLimit", 0, 1024, None),
     number("priority_aging_seconds", "Priority aging seconds", "priorityAgingSeconds", 1, 3600),
     Setting("default_priority", "Default priority", ("defaultPriority",), "select", choices=PRIORITIES),

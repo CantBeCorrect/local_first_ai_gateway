@@ -1,0 +1,78 @@
+submit_deferred:
+  name: Submit deferred local job
+  description: Store a local-only text generation job and return its ID immediately. Prompts are persisted on the gateway; avoid sensitive data in HA automation traces.
+  fields:
+    prompt:
+      required: true
+      selector:
+        text:
+          multiline: true
+    system:
+      selector:
+        text:
+          multiline: true
+    wait_seconds:
+      description: Waiting budget before expiration or optional wake grace. Blank uses gateway default.
+      selector:
+        number:
+          min: 1
+          max: 604800
+          mode: box
+          unit_of_measurement: s
+    delay_seconds:
+      description: Earliest execution delay, shorter than the waiting budget.
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 604799
+          mode: box
+          unit_of_measurement: s
+    job_id:
+      description: Optional caller-provided UUID to avoid duplicate submission on retry. Query an existing ID instead of resubmitting.
+      selector:
+        text:
+    config_entry_id:
+      description: Required only when multiple gateways are configured.
+      selector:
+        text:
+list_deferred:
+  name: List deferred jobs
+  description: Return metadata only, without prompts or results.
+  fields:
+    config_entry_id:
+      selector:
+        text:
+get_deferred_result:
+  name: Get deferred job result
+  description: Return job metadata and its completed response text, if available. Result may be present in automation traces.
+  fields:
+    job_id:
+      required: true
+      selector:
+        text:
+    config_entry_id:
+      selector:
+        text:
+cancel_deferred:
+  name: Cancel waiting deferred job
+  description: Permanently cancel a waiting job. Running jobs are not interrupted.
+  fields:
+    job_id:
+      required: true
+      selector:
+        text:
+    config_entry_id:
+      selector:
+        text:
+delete_deferred:
+  name: Delete terminal deferred job
+  description: Delete a completed, failed, cancelled, expired or interrupted job and its retained result.
+  fields:
+    job_id:
+      required: true
+      selector:
+        text:
+    config_entry_id:
+      selector:
+        text:

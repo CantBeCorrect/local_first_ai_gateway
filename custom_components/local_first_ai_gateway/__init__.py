@@ -17,6 +17,12 @@ class RuntimeData:
     status: GatewayCoordinator
 
 
+async def async_setup(hass, config):
+    from .services import register_services
+    register_services(hass)
+    return True
+
+
 async def async_setup_entry(hass, entry):
     api = GatewayApi(async_get_clientsession(hass), entry.data[CONF_URL], entry.data[CONF_TOKEN])
     runtime = RuntimeData(

@@ -86,3 +86,21 @@ The Maintenance start/stop buttons control bounded admission draining; the timeo
 3. Test an innocuous prompt while local is ready; monitor queue and response. With desktop asleep or model unloaded, verify an instant alias uses cloud while initiating an independent local warm-up. Test a subsequent request after readiness; it should use local. A single in-progress cloud response never migrates mid-generation.
 4. Verify a private alias never invokes a cloud provider, even on timeout. Check budget/pricing and usage counters; unknown costs are not free. Test local tool calls and structured AI Task output separately; actual provider compatibility and HA client timeouts must be measured.
 5. Keep automatic Windows restoration disabled until locked/pre-login inference and safe restoration have been tested. Record actual HA entity IDs for the mandatory final YAML package and dashboard merge.
+
+## v0.9 deferred local jobs
+
+Update through HACS and restart HA. Enable `switch.local_first_ai_gateway_deferred_enabled` only after deciding that locally persisted deferred prompts/results are acceptable (not encrypted; the gateway stores them mode 0600, and HA traces/backups can also contain submitted or retrieved text). Optionally enable `switch.local_first_ai_gateway_deferred_wake_at_deadline`. Configure the wait budget, grace, capacity, polling, retention, output token limit and execution timeout on the native number entities. The deferred queue and store health are in the dashboard preview. A waiting job never wakes the PC early; foreground requests are served first. A running job cannot be preempted. Only the new explicit actions submit deferred work; the official Ollama integration and existing AI Tasks remain synchronous.
+
+In Developer Tools → Actions select `local_first_ai_gateway.submit_deferred`, enter a prompt, optional system instruction, wait and delay, and run it. The response includes the job ID immediately. Use `local_first_ai_gateway.get_deferred_result` with that ID; its response has `job.state` and `result`. `result` is null until a successful completion. `local_first_ai_gateway.list_deferred` lists metadata only; `cancel_deferred` cancels waiting jobs; `delete_deferred` deletes terminal records. Actions return response data (use `response_variable` in automations). If more than one gateway entry is loaded, provide its `config_entry_id`. Explicit user calls require administrator status; trusted HA automations may call without a user ID.
+
+Example submission action for an automation (YAML, not a complete automation):
+
+```yaml
+- action: local_first_ai_gateway.submit_deferred
+  data:
+    prompt: "Summarize the following non-urgent information: ..."
+    wait_seconds: 3600
+  response_variable: deferred_submission
+```
+
+A separate automation can check metadata and retrieve a terminal result using the job ID, rather than holding an HA action open for an hour. Persist IDs only if needed; avoid putting prompts/results in helpers, sensor state, notifications, or recorder history. There is no automatic delivery of a result into an existing AI Task or conversation. All job data is accessible to the gateway management credential; protect network and backups. Cancel only waiting jobs. In case of gateway crash during execution, state `interrupted` is terminal; explicitly submit a new job if appropriate. Ordinary synchronous inference and the Windows agent need no changes.

@@ -4,7 +4,7 @@ from .const import PROFILE_NAMES
 
 class GatewaySensor(GatewayEntity, SensorEntity):
     # Queue changes can be frequent; never write request lists to recorder history.
-    _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons", "sources"})
+    _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons", "sources", "jobs"})
 
     def __init__(self, entry, source, key, name, getter, attributes=None, unit=None):
         super().__init__(getattr(entry.runtime_data, source), entry, key, name)
@@ -55,6 +55,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
                 stats.append(GatewaySensor(entry, "status", f"{route}_{period}_{suffix}", f"{route.capitalize()} {period} {suffix.replace('_', ' ')}", usage_value(period, route, key), unit=unit))
         for key, suffix, unit in (("knownCostUsd", "known_cost_usd", "USD"), ("unknownCost", "unknown_cost", None), ("inputTokens", "input_tokens", None), ("outputTokens", "output_tokens", None)):
             stats.append(GatewaySensor(entry, "status", f"cloud_{period}_{suffix}", f"Cloud {period} {suffix.replace('_', ' ')}", usage_value(period, "cloud", key), usage_attributes if period == "today" and key == "knownCostUsd" else None, unit))
+    for key, name in (("waiting", "Waiting"), ("running", "Running"), ("completed", "Completed"), ("terminal", "Terminal")):
+        stats.append(GatewaySensor(entry, "status", f"deferred_{key}", f"Deferred {name.lower()}",
+            lambda d, key=key: d.get("deferred", {}).get(key),
+            (lambda d: {"jobs": d.get("deferred", {}).get("jobs", [])}) if key == "waiting" else None))
     async_add_entities(stats + [
         GatewaySensor(entry, "status", "pricing_unknown_models", "Pricing unknown models", lambda d: sum(m.get("quote", {}).get("input") is None or m.get("quote", {}).get("output") is None for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, lambda d: {"models": d.get("pricing", {}).get("models", []), "sources": d.get("pricing", {}).get("sources", [])}),
         GatewaySensor(entry, "status", "pricing_stale_models", "Pricing stale models", lambda d: sum(m.get("quote", {}).get("stale") is True for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None),

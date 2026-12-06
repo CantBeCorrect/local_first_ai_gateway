@@ -121,3 +121,26 @@ For both `today` and `month` (UTC), sensors `local_<period>_attempts`, `local_<p
 | `button.local_first_ai_gateway_check_update` | Request check and eligible installation |
 
 Totals: 53 scalar configuration entities, 61 telemetry entities, four buttons (118 total, before actual registry naming). Queue mutations use confirmed integration options forms instead of per-request entities. The native integration is HACS-updatable. Update controls require the one-time managed updater script replacement; HA cannot restart the LXC service itself.
+
+## v0.9 deferred-job additions
+
+Prefix all suffixes below with `local_first_ai_gateway_`; actual entity registry IDs may differ.
+
+| Domain | Suffix | Purpose |
+|---|---|---|
+| switch | deferred_enabled | Enable durable local jobs (default off) |
+| switch | deferred_wake_at_deadline | Permit wake/warmup at deadline (default off) |
+| number | deferred_capacity | Total stored jobs, including retained results |
+| number | deferred_default_wait_seconds | Default waiting budget |
+| number | deferred_deadline_grace_seconds | Extra time for deadline warmup |
+| number | deferred_poll_seconds | Worker polling interval |
+| number | deferred_execution_timeout_seconds | Maximum inference duration |
+| number | deferred_retention_hours | Terminal record/result retention |
+| number | deferred_max_output_tokens | Maximum requested output tokens |
+| binary_sensor | deferred_store_healthy | Durable store usable |
+| sensor | deferred_waiting | Waiting count; `jobs` metadata attribute (not recorded) |
+| sensor | deferred_running | Running count |
+| sensor | deferred_completed | Retained completed count |
+| sensor | deferred_terminal | All retained terminal count |
+
+v0.9 totals: 62 editable scalar entities, 66 telemetry entities and four buttons (132 total). Five new integration actions (not entities): `submit_deferred`, `list_deferred`, `get_deferred_result`, `cancel_deferred`, `delete_deferred`. Prompts and result contents are not entity attributes; only explicit authenticated action responses contain result text.

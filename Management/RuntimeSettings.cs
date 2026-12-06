@@ -49,6 +49,15 @@ public sealed record RuntimeSettings
     public int PowerLeaseSeconds { get; init; } = 30;
     public int PowerWakeClaimSeconds { get; init; } = 300;
     public int PowerTransitionSeconds { get; init; } = 30;
+    public bool DeferredEnabled { get; init; } = false;
+    public bool DeferredWakeAtDeadline { get; init; } = false;
+    public int DeferredCapacity { get; init; } = 32;
+    public int DeferredDefaultWaitSeconds { get; init; } = 3600;
+    public int DeferredDeadlineGraceSeconds { get; init; } = 300;
+    public int DeferredPollSeconds { get; init; } = 2;
+    public int DeferredExecutionTimeoutSeconds { get; init; } = 300;
+    public int DeferredRetentionHours { get; init; } = 24;
+    public int DeferredMaxOutputTokens { get; init; } = 2048;
     public Dictionary<string, ProfileSettings> Profiles { get; init; } = Defaults();
     public CloudProvider[] Providers { get; init; } = [];
     public static Dictionary<string, ProfileSettings> Defaults() => new(StringComparer.Ordinal) {
@@ -94,6 +103,10 @@ public sealed record RuntimeSettings
         Range(s.PricingRefreshHours,1,168,nameof(s.PricingRefreshHours)); Range(s.PricingMaxAgeHours,1,720,nameof(s.PricingMaxAgeHours));
         if(s.PricingMaxAgeHours < s.PricingRefreshHours) throw new SettingsException("Maximum price age must be at least the refresh interval.");
         Range(s.MaintenanceLeaseSeconds,30,3600,nameof(s.MaintenanceLeaseSeconds)); Range(s.UpdateCheckIntervalSeconds,60,86400,nameof(s.UpdateCheckIntervalSeconds));
+        Range(s.DeferredCapacity,1,128,nameof(s.DeferredCapacity)); Range(s.DeferredDefaultWaitSeconds,1,604800,nameof(s.DeferredDefaultWaitSeconds));
+        Range(s.DeferredDeadlineGraceSeconds,1,3600,nameof(s.DeferredDeadlineGraceSeconds)); Range(s.DeferredPollSeconds,1,60,nameof(s.DeferredPollSeconds));
+        Range(s.DeferredExecutionTimeoutSeconds,1,1800,nameof(s.DeferredExecutionTimeoutSeconds)); Range(s.DeferredRetentionHours,1,720,nameof(s.DeferredRetentionHours));
+        Range(s.DeferredMaxOutputTokens,1,32768,nameof(s.DeferredMaxOutputTokens));
         if(s.LocalModel is null || (s.LocalModel.Length>0 && (!Text(s.LocalModel,256) || s.LocalModel.StartsWith("gateway-",StringComparison.OrdinalIgnoreCase)))) throw new SettingsException("Invalid local model.");
         if(s.Providers is null || s.Providers.Length>32) throw new SettingsException("Invalid provider list (maximum 32).");
         var ids = new HashSet<string>(StringComparer.Ordinal); var models = new HashSet<string>(StringComparer.Ordinal); var enabled = false;

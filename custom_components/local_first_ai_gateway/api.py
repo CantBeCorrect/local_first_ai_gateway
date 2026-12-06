@@ -101,6 +101,57 @@ class GatewayApi:
         path = "cancel" if operation == "cancel" else "priority/" + operation
         return await self.request(f"/gateway/manage/queue/{request_id}/{path}", method="POST")
 
+    @staticmethod
+    def deferred_metadata(value):
+        if not isinstance(value, dict):
+            raise GatewayError("invalid_response")
+        keys = ("id", "model", "state", "createdAt", "notBefore", "deadline", "expiresAt", "startedAt", "finishedAt", "error", "privacy")
+        return {k: value[k] for k in keys if k in value and isinstance(value[k], (str, type(None)))}
+
+    @classmethod
+    def deferred_summary(cls, value):
+        if not isinstance(value, dict):
+            return {}
+        keys = ("healthy", "enabled", "capacity", "waiting", "running", "completed", "terminal")
+        safe = {k: value[k] for k in keys if k in value and isinstance(value[k], (bool, int))}
+        safe["jobs"] = [cls.deferred_metadata(v) for v in value.get("jobs", []) if isinstance(v, dict)] if isinstance(value.get("jobs"), list) else []
+        return safe
+
+    @staticmethod
+    def deferred_id(value):
+        try:
+            return str(uuid.UUID(value))
+        except (ValueError, TypeError, AttributeError):
+            raise GatewayError("invalid_value") from None
+
+    async def deferred_submit(self, prompt, system=None, wait_seconds=None, delay_seconds=0, job_id=None):
+        data = {"prompt": prompt, "system": system, "waitSeconds": wait_seconds, "delaySeconds": delay_seconds,
+                "id": self.deferred_id(job_id) if job_id is not None else str(uuid.uuid4())}
+        return self.deferred_metadata(await self.request("/gateway/manage/deferred", method="POST", data=data))
+
+    async def deferred_list(self):
+        return self.deferred_summary(await self.request("/gateway/manage/deferred"))
+
+    async def deferred_result(self, job_id):
+        doc = await self.request("/gateway/manage/deferred/" + self.deferred_id(job_id))
+        if not isinstance(doc, dict) or not isinstance(doc.get("job"), dict) or not isinstance(doc.get("result"), (str, type(None))):
+            raise GatewayError("invalid_response")
+        return {"job": self.deferred_metadata(doc["job"]), "result": doc.get("result")}
+
+    async def deferred_mutate(self, job_id, action):
+        path = "/gateway/manage/deferred/" + self.deferred_id(job_id)
+        if action == "cancel":
+            result = await self.request(path + "/cancel", method="POST")
+            key = "cancelled"
+        elif action == "delete":
+            result = await self.request(path, method="DELETE")
+            key = "deleted"
+        else:
+            raise GatewayError("invalid_value")
+        if not isinstance(result, dict) or result.get(key) is not True:
+            raise GatewayError("invalid_response")
+        return {key: True}
+
     async def queue(self):
         doc = await self.request("/gateway/queue")
         if not isinstance(doc, dict) or type(doc.get("queue")) is not int or not isinstance(doc.get("waiting"), list):
@@ -151,4 +202,4 @@ class GatewayApi:
             safe_pricing["sources"] = [fields(v, ("source", "lastSuccess", "lastAttempt", "error")) for v in pricing.get("sources", []) if isinstance(v, dict)] if isinstance(pricing.get("sources"), list) else []
             safe_pricing["models"] = [fields(v, ("provider", "model")) | {"quote": fields(v.get("quote"), ("input", "output", "source", "fetchedAt", "stale"))} for v in pricing.get("models", []) if isinstance(v, dict)] if isinstance(pricing.get("models"), list) else []
         deployment = fields(doc.get("deployment"), ("maintenanceActive", "maintenanceRemainingSeconds", "deploymentActive", "deploymentRemainingSeconds", "installedVersion", "availableVersion", "failedVersion", "updateState", "lastCheckUtc", "checkRequested"))
-        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled")} | {"power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment}
+        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled")} | {"power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred"))}

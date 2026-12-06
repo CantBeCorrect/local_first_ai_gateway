@@ -286,3 +286,30 @@ cards:
   tap_action:
     action: navigate
     navigation_path: /config/integrations
+- type: entities
+  title: Deferred local jobs
+  show_header_toggle: false
+  entities:
+  - switch.local_first_ai_gateway_deferred_enabled
+  - switch.local_first_ai_gateway_deferred_wake_at_deadline
+  - number.local_first_ai_gateway_deferred_capacity
+  - number.local_first_ai_gateway_deferred_default_wait_seconds
+  - number.local_first_ai_gateway_deferred_deadline_grace_seconds
+  - number.local_first_ai_gateway_deferred_poll_seconds
+  - number.local_first_ai_gateway_deferred_execution_timeout_seconds
+  - number.local_first_ai_gateway_deferred_retention_hours
+  - number.local_first_ai_gateway_deferred_max_output_tokens
+  - binary_sensor.local_first_ai_gateway_deferred_store_healthy
+  - sensor.local_first_ai_gateway_deferred_waiting
+  - sensor.local_first_ai_gateway_deferred_running
+  - sensor.local_first_ai_gateway_deferred_completed
+  - sensor.local_first_ai_gateway_deferred_terminal
+- type: markdown
+  title: Deferred job queue (local only)
+  content: |-
+    {% for j in state_attr('sensor.local_first_ai_gateway_deferred_waiting', 'jobs') or [] %}
+    - `{{ j.id | e }}` · **{{ j.state | e }}** · {{ j.model | e }} · deadline {{ j.deadline | e }}{% if j.error %} · {{ j.error | e }}{% endif %}
+    {% else %}
+    No deferred jobs.
+    {% endfor %}
+    Submit, retrieve, cancel or delete using the integration's actions in Developer Tools. Results and prompts are never displayed here.

@@ -40,6 +40,9 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.app.router.add_get("/gateway/queue", self.queue)
         self.app.router.add_get("/gateway/status", self.status)
         self.app.router.add_get("/redirect", self.redirect_target)
+        self.app.router.add_route("*", "/gateway/manage/deferred", self.deferred)
+        self.app.router.add_route("*", "/gateway/manage/deferred/{job_id}", self.deferred)
+        self.app.router.add_post("/gateway/manage/deferred/{job_id}/cancel", self.deferred)
         self.app.router.add_post("/gateway/manage/{action:.*}", self.action)
         self.runner = web.AppRunner(self.app)
         await self.runner.setup()
@@ -67,6 +70,20 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             self.doc["settings"] = self.last["settings"]
         return web.json_response(self.doc)
 
+    async def deferred(self, request):
+        self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
+        job_id = request.match_info.get("job_id")
+        if job_id is None and request.method == "POST":
+            self.last = await request.json()
+            return web.json_response({"id": self.last["id"], "state": "waiting", "privacy": "local-only", "prompt": "never retain"})
+        if job_id is None:
+            return web.json_response({"waiting": 1, "jobs": [{"id": "test", "state": "waiting", "result": "secret result"}]})
+        if request.method == "DELETE":
+            return web.json_response({"deleted": True})
+        if request.path.endswith("/cancel"):
+            return web.json_response({"cancelled": True})
+        return web.json_response({"job": {"id": job_id, "state": "completed", "prompt": "secret prompt"}, "result": "private answer"})
+
     async def action(self, request):
         self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
         self.actions.append(request.match_info["action"])
@@ -87,7 +104,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 "fallbackReasons": {"model_not_ready": 1}}, "month": {"cloud": {"knownCostUsd": 0.02}}},
             "pricing": {"enabled": True, "sources": [{"source": "litellm", "lastSuccess": "2026-12-01T00:00:00Z", "secret": "hidden"}],
                         "models": [{"provider": "p", "model": "a", "quote": {"input": 1, "output": 2, "source": "litellm", "stale": False, "secret": "hidden"}}]},
-            "deployment": {"maintenanceActive": True, "installedVersion": "v0.8.0", "secret": "hidden"}})
+            "deployment": {"maintenanceActive": True, "installedVersion": "v0.8.0", "secret": "hidden"},
+            "deferred": {"waiting": 1, "healthy": True, "jobs": [{"id": "test", "state": "waiting", "prompt": "hidden", "result": "hidden"}]}})
 
     async def redirect_target(self, request):
         self.leaked = True
@@ -156,6 +174,23 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(status["deployment"]["maintenanceActive"])
         self.assertEqual(status["deployment"]["installedVersion"], "v0.8.0")
         self.assertNotIn("secret", repr(status))
+
+    async def test_deferred_jobs(self):
+        job_id = str(uuid.uuid4())
+        submitted = await self.client.deferred_submit("private prompt", "system", 60, 3, job_id)
+        self.assertEqual(submitted["id"], job_id)
+        self.assertNotIn("prompt", submitted)
+        self.assertEqual(self.last["waitSeconds"], 60)
+        self.assertEqual(self.last["delaySeconds"], 3)
+        self.assertNotIn("result", (await self.client.deferred_list())["jobs"][0])
+        self.assertNotIn("prompt", (await self.client.status())["deferred"]["jobs"][0])
+        doc = await self.client.deferred_result(job_id)
+        self.assertEqual(doc["result"], "private answer")
+        self.assertNotIn("prompt", doc["job"])
+        self.assertEqual(await self.client.deferred_mutate(job_id, "cancel"), {"cancelled": True})
+        self.assertEqual(await self.client.deferred_mutate(job_id, "delete"), {"deleted": True})
+        with self.assertRaisesRegex(GatewayError, "invalid_value"):
+            await self.client.deferred_result("../settings")
 
     async def test_no_redirect(self):
         self.redirect = True
