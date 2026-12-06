@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using LocalFirstAiGateway.Scheduling;
 using LocalFirstAiGateway.Management;
+using LocalFirstAiGateway.Statistics;
 
 namespace LocalFirstAiGateway.Routing;
 
@@ -13,6 +14,7 @@ public sealed record RoutingProfile(string Name, InferencePriority Priority, int
 public sealed class HybridRouter
 {
     private readonly RuntimeSettings cfg;
+    private readonly UsageLedger usage;
     private readonly HttpClient client;
     private readonly Uri upstream;
     private readonly CancellationToken stopping;
@@ -45,9 +47,9 @@ public sealed class HybridRouter
     public IReadOnlyDictionary<string, RoutingProfile> Profiles => profiles;
 
     public HybridRouter(RuntimeSettings cfg, HttpClient client, Uri upstream, SemaphoreSlim localGate,
-        Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log, Func<CancellationToken,Task>? beforeWarmup = null)
+        Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log, UsageLedger usage, Func<CancellationToken,Task>? beforeWarmup = null)
     {
-        this.cfg = cfg; this.client = client; this.upstream = upstream; this.localGate = localGate;
+        this.usage = usage; this.cfg = cfg; this.client = client; this.upstream = upstream; this.localGate = localGate;
         this.wake = wake; this.stopping = stopping; this.log = log;
         this.beforeWarmup = beforeWarmup ?? (_ => Task.CompletedTask);
         LocalModel = cfg.LocalModel;
@@ -145,11 +147,17 @@ public sealed class HybridRouter
             .SelectMany(p => p.Models.Where(m => m.Enabled).Select(m => (Provider:p, Model:m)))
             .Where(x => order.Length == 0 || order.Contains(x.Provider.Id + "/" + x.Model.Id, StringComparer.Ordinal))
             .OrderBy(x => order.Length == 0 ? 0 : Array.IndexOf(order, x.Provider.Id + "/" + x.Model.Id)).ToArray();
+        // Stable sorting preserves configured order for ties. Never expand the allowlist.
+        candidates = cfg.Profiles[policy.Name].SelectionStrategy switch {
+            "cheapest" => candidates.OrderBy(x => x.Model.InputUsdPerMillion is decimal i && x.Model.OutputUsdPerMillion is decimal o ? i * cfg.CostInputWeight + o : decimal.MaxValue).ToArray(),
+            "fastest" => candidates.OrderBy(x => usage.Latency(x.Provider.Id, x.Model.Id)).ToArray(),
+            _ => candidates
+        };
         if (!await cloudSlots.WaitAsync(0, ct)) { await Error(ctx, 429, "Cloud concurrency limit reached."); return; }
         try {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping);
             timeout.CancelAfter(TimeSpan.FromSeconds(cloudTimeout));
-            bool compatible = false;
+            bool compatible = false, budgetBlocked = false;
             foreach (var (provider,model) in candidates) {
                 timeout.Token.ThrowIfCancellationRequested();
                 JsonObject payload;
@@ -167,33 +175,70 @@ public sealed class HybridRouter
                 compatible = true;
                 var slot = providerSlots[provider.Id];
                 if (!await slot.WaitAsync(0, timeout.Token)) continue;
+                if (!usage.TryBegin(cfg, provider, model, reason, out var ticket)) { budgetBlocked = true; slot.Release(); continue; }
+                bool success = false, rejected = false;
+                long? inputTokens = null, outputTokens = null;
+                var started = Stopwatch.GetTimestamp();
                 cloudRequests[id] = new { id, profile = policy.Name, privacy = "cloud_allowed", stage = "cloud", reason, provider = provider.Id, model = model.Id, startedAt = DateTimeOffset.UtcNow };
                 try {
                     using var request = new HttpRequestMessage(HttpMethod.Post, provider.Endpoint) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") };
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", provider.ApiKey);
                     using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
                     // Only explicit rate-limit rejection permits retry. Never replay after ambiguous failure or response start.
-                    if ((int)response.StatusCode == 429) continue;
+                    if ((int)response.StatusCode == 429) { rejected = true; continue; }
                     if (!response.IsSuccessStatusCode) { await Error(ctx, 502, $"Cloud provider returned HTTP {(int)response.StatusCode}."); return; }
                     ctx.Response.Headers["X-Gateway-Route"] = "cloud";
                     ctx.Response.Headers["X-Gateway-Provider"] = provider.Id;
                     ctx.Response.Headers["X-Gateway-Cloud-Model"] = model.Id;
                     if (path == "/v1/chat/completions") {
                         ctx.Response.ContentType = response.Content.Headers.ContentType?.ToString() ?? "application/json";
-                        await response.Content.CopyToAsync(ctx.Response.Body, timeout.Token); return;
+                        (inputTokens, outputTokens) = await CopyWithUsage(response, ctx, timeout.Token);
+                        success = true; return;
                     }
                     var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+                    (inputTokens, outputTokens) = UsageLedger.ReadUsage(json);
                     var result = NativeResponse(path, alias, json!);
                     bool stream = input["stream"]?.GetValue<bool>() ?? true;
                     ctx.Response.ContentType = stream ? "application/x-ndjson" : "application/json";
-                    await ctx.Response.WriteAsync(result.ToJsonString() + (stream ? "\n" : ""), timeout.Token); return;
-                } finally { cloudRequests.TryRemove(id, out _); slot.Release(); }
+                    await ctx.Response.WriteAsync(result.ToJsonString() + (stream ? "\n" : ""), timeout.Token); success = true; return;
+                } finally {
+                    try { usage.Finish(cfg, ticket!, model, success, rejected, inputTokens, outputTokens, Stopwatch.GetElapsedTime(started).TotalSeconds); }
+                    finally { cloudRequests.TryRemove(id, out _); slot.Release(); }
+                }
             }
-            await Error(ctx, compatible ? 429 : 503, compatible ? "Eligible cloud providers busy or rate limited." : "No compatible cloud model; nothing sent to the cloud.");
+            await Error(ctx, compatible ? 429 : 503, budgetBlocked ? "Eligible cloud models blocked by budget or unknown usage/pricing." : compatible ? "Eligible cloud providers busy or rate limited." : "No compatible cloud model; nothing sent to the cloud.");
         } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or JsonException or InvalidOperationException) {
             if (!ct.IsCancellationRequested && !ctx.Response.HasStarted) { ctx.Response.Clear(); await Error(ctx, 502, "Cloud inference failed."); }
             else if (ctx.Response.HasStarted) ctx.Abort();
         } finally { cloudSlots.Release(); }
+    }
+    // Forward exact upstream bytes; capture only a bounded transient prefix for usage accounting.
+    private static async Task<(long? Input,long? Output)> CopyWithUsage(HttpResponseMessage response, HttpContext ctx, CancellationToken ct)
+    {
+        const int cap = 4 * 1024 * 1024;
+        using var sample = new MemoryStream(); bool overflow = false;
+        await using var source = await response.Content.ReadAsStreamAsync(ct);
+        var buffer = new byte[16384]; int read;
+        while ((read = await source.ReadAsync(buffer.AsMemory(),ct)) != 0) {
+            if (!overflow && sample.Length + read <= cap) sample.Write(buffer,0,read); else overflow = true;
+            await ctx.Response.Body.WriteAsync(buffer.AsMemory(0,read),ct);
+            await ctx.Response.Body.FlushAsync(ct);
+        }
+        if (overflow) return (null,null);
+        try {
+            if (response.Content.Headers.ContentType?.MediaType == "text/event-stream") {
+                (long? Input,long? Output) result = (null,null);
+                using var reader = new StringReader(Encoding.UTF8.GetString(sample.ToArray()));
+                while (reader.ReadLine() is string line) {
+                    if (!line.StartsWith("data:",StringComparison.Ordinal)) continue;
+                    var data = line[5..].Trim(); if (data.Length == 0 || data == "[DONE]") continue;
+                    var found = UsageLedger.ReadUsage(JsonNode.Parse(data));
+                    if (found.Input is not null) result = found;
+                }
+                return result;
+            }
+            return UsageLedger.ReadUsage(JsonNode.Parse(sample.ToArray()));
+        } catch (JsonException) { return (null,null); }
     }
     private static bool Compatible(JsonObject payload, CloudModel model)
     {

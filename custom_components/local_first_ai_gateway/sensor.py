@@ -4,10 +4,11 @@ from .const import PROFILE_NAMES
 
 class GatewaySensor(GatewayEntity, SensorEntity):
     # Queue changes can be frequent; never write request lists to recorder history.
-    _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles"})
+    _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons"})
 
-    def __init__(self, entry, source, key, name, getter, attributes=None):
+    def __init__(self, entry, source, key, name, getter, attributes=None, unit=None):
         super().__init__(getattr(entry.runtime_data, source), entry, key, name)
+        self._attr_native_unit_of_measurement = unit
         self.getter = getter
         self.attribute_getter = attributes
 
@@ -29,15 +30,32 @@ def provider_attributes(doc):
     # Explicit public fields only, never raw config or credentials.
     keys = set(doc["configuredKeys"])
     providers = [{"id": p["id"], "enabled": p["enabled"], "key_configured": p["id"] in keys,
-                  "concurrency": p["concurrency"], "models": [{"id": m["id"], "model": m["model"], "enabled": m["enabled"]} for m in p["models"]]}
+                  "concurrency": p["concurrency"], "daily_budget_cents": p.get("dailyBudgetCents"), "monthly_budget_cents": p.get("monthlyBudgetCents"), "models": [{"id": m["id"], "model": m["model"], "enabled": m["enabled"],
+                      "input_usd_per_million": m.get("inputUsdPerMillion"), "output_usd_per_million": m.get("outputUsdPerMillion"), "daily_budget_cents": m.get("dailyBudgetCents"), "monthly_budget_cents": m.get("monthlyBudgetCents")} for m in p["models"]]}
                  for p in doc["settings"]["providers"]]
     profiles = {name: {"priority": p["priority"], "local_wait_seconds": p["localWaitSeconds"],
-                       "allow_cloud": p["allowCloud"], "model_order": p["modelOrder"]}
+                       "allow_cloud": p["allowCloud"], "model_order": p["modelOrder"], "selection_strategy": p.get("selectionStrategy")}
                 for name, p in doc["settings"]["profiles"].items() if name in PROFILE_NAMES}
     return {"providers": providers, "profiles": profiles}
 
+def usage_value(period, route, key):
+    return lambda d: d.get("usage", {}).get(period, {}).get(route, {}).get(key)
+
+
+def usage_attributes(d):
+    today = d.get("usage", {}).get("today", {})
+    return {"models": today.get("models", []), "fallback_reasons": today.get("fallbackReasons", {})}
+
+
 async def async_setup_entry(hass, entry, async_add_entities):
-    async_add_entities([
+    stats = []
+    for period in ("today", "month"):
+        for route in ("local", "cloud"):
+            for key, suffix, unit in (("attempts", "attempts", None), ("successes", "successes", None), ("failures", "failures", None), ("averageLatencySeconds", "average_latency_seconds", "s")):
+                stats.append(GatewaySensor(entry, "status", f"{route}_{period}_{suffix}", f"{route.capitalize()} {period} {suffix.replace('_', ' ')}", usage_value(period, route, key), unit=unit))
+        for key, suffix, unit in (("knownCostUsd", "known_cost_usd", "USD"), ("unknownCost", "unknown_cost", None), ("inputTokens", "input_tokens", None), ("outputTokens", "output_tokens", None)):
+            stats.append(GatewaySensor(entry, "status", f"cloud_{period}_{suffix}", f"Cloud {period} {suffix.replace('_', ' ')}", usage_value(period, "cloud", key), usage_attributes if period == "today" and key == "knownCostUsd" else None, unit))
+    async_add_entities(stats + [
         GatewaySensor(entry, "queue", "queue", "Queue", lambda d: d["queue"], queue_attributes),
         GatewaySensor(entry, "queue", "queue_capacity", "Queue capacity", lambda d: d["queueLimit"]),
         GatewaySensor(entry, "queue", "cloud_active", "Cloud active", lambda d: d["cloudActive"]),

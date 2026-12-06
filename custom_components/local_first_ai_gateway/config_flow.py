@@ -178,7 +178,7 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
                 if action != "replace" and key:
                     raise GatewayError("invalid_key")
                 replacement = {"id": provider_id, "endpoint": user_input["endpoint"].strip(), "enabled": user_input["enabled"],
-                               "concurrency": user_input["concurrency"], "apiKey": key if action == "replace" else "" if action == "clear" else None}
+                               "concurrency": user_input["concurrency"], "dailyBudgetCents": user_input["daily_budget_cents"], "monthlyBudgetCents": user_input["monthly_budget_cents"], "apiKey": key if action == "replace" else "" if action == "clear" else None}
                 def change(settings):
                     if self.provider_id:
                         provider_by_id(settings, provider_id).update(replacement)
@@ -193,6 +193,8 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
         fields.update({vol.Required("endpoint", default=old["endpoint"]): str,
                        vol.Required("enabled", default=old["enabled"]): bool,
                        vol.Required("concurrency", default=old["concurrency"]): vol.All(vol.Coerce(int), vol.Range(min=1, max=64)),
+                       vol.Required("daily_budget_cents", default=old.get("dailyBudgetCents", 0)): vol.All(vol.Coerce(int), vol.Range(min=0, max=10000000)),
+                       vol.Required("monthly_budget_cents", default=old.get("monthlyBudgetCents", 0)): vol.All(vol.Coerce(int), vol.Range(min=0, max=10000000)),
                        vol.Required("key_action", default="keep"): vol.In(["keep", "replace", "clear"]),
                        vol.Optional("api_key"): PASSWORD})
         return self.async_show_form(step_id="provider_form", data_schema=vol.Schema(fields), errors=errors,
@@ -224,10 +226,19 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
                     raise ValueError
                 if maximum is not None and not 1 <= maximum <= 1000000:
                     raise ValueError
+                prices = []
+                for name in ("input_usd_per_million", "output_usd_per_million"):
+                    raw = user_input.get(name, "").strip()
+                    price = float(raw) if raw else None
+                    if price is not None and (not math.isfinite(price) or not 0 <= price <= 1000000):
+                        raise ValueError
+                    prices.append(price)
                 effort = user_input["reasoning_effort"]
                 replacement = {"id": model_id, "model": user_input["model"].strip(), "enabled": user_input["enabled"],
                                "supportsTools": user_input["supports_tools"], "supportsJson": user_input["supports_json"], "supportsStreaming": user_input["supports_streaming"],
-                               "reasoningEffort": None if effort == "provider_default" else effort, "temperature": temperature, "maxCompletionTokens": maximum}
+                               "reasoningEffort": None if effort == "provider_default" else effort, "temperature": temperature, "maxCompletionTokens": maximum,
+                               "inputUsdPerMillion": prices[0], "outputUsdPerMillion": prices[1],
+                               "dailyBudgetCents": user_input["daily_budget_cents"], "monthlyBudgetCents": user_input["monthly_budget_cents"]}
                 def change(settings):
                     if self.model_id:
                         model_by_id(settings, self.provider_id, model_id).update(replacement)
@@ -248,7 +259,11 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
                        vol.Required("supports_streaming", default=old["supportsStreaming"]): bool,
                        vol.Required("reasoning_effort", default=old["reasoningEffort"] or "provider_default"): vol.In(["provider_default", "none", "minimal", "low", "medium", "high", "xhigh"]),
                        vol.Optional("temperature", default="" if old["temperature"] is None else str(old["temperature"])): str,
-                       vol.Optional("max_completion_tokens", default="" if old["maxCompletionTokens"] is None else str(old["maxCompletionTokens"])): str})
+                       vol.Optional("max_completion_tokens", default="" if old["maxCompletionTokens"] is None else str(old["maxCompletionTokens"])): str,
+                       vol.Optional("input_usd_per_million", default="" if old.get("inputUsdPerMillion") is None else str(old["inputUsdPerMillion"])): str,
+                       vol.Optional("output_usd_per_million", default="" if old.get("outputUsdPerMillion") is None else str(old["outputUsdPerMillion"])): str,
+                       vol.Required("daily_budget_cents", default=old.get("dailyBudgetCents", 0)): vol.All(vol.Coerce(int), vol.Range(min=0, max=10000000)),
+                       vol.Required("monthly_budget_cents", default=old.get("monthlyBudgetCents", 0)): vol.All(vol.Coerce(int), vol.Range(min=0, max=10000000))})
         return self.async_show_form(step_id="model_form", data_schema=vol.Schema(fields), errors=errors,
                                     description_placeholders={"provider": self.provider_id, "model": self.model_id or "New"})
 

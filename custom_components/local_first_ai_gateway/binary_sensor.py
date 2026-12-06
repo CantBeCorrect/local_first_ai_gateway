@@ -24,6 +24,9 @@ class GatewayConnectivity(GatewayBinarySensor):
 
 async def async_setup_entry(hass, entry, async_add_entities):
     async_add_entities([
+        GatewayBinarySensor(entry, "status", "usage_ledger_healthy", "Usage ledger healthy", lambda d: d.get("usage", {}).get("healthy")),
+        GatewayBinarySensor(entry, "status", "cloud_daily_budget_reached", "Cloud daily budget reached", lambda d: d.get("usage", {}).get("dailyBudgetReached")),
+        GatewayBinarySensor(entry, "status", "cloud_monthly_budget_reached", "Cloud monthly budget reached", lambda d: d.get("usage", {}).get("monthlyBudgetReached")),
         GatewayConnectivity(entry, "queue", "connected", "Connected", lambda d: True, BinarySensorDeviceClass.CONNECTIVITY),
         GatewayBinarySensor(entry, "status", "ollama_reachable", "Ollama reachable", lambda d: d["ollamaReachable"], BinarySensorDeviceClass.CONNECTIVITY),
         GatewayBinarySensor(entry, "queue", "local_model_ready", "Local model ready", lambda d: d["localModelReady"]),

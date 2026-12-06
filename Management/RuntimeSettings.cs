@@ -4,11 +4,12 @@ using LocalFirstAiGateway.Scheduling;
 
 namespace LocalFirstAiGateway.Management;
 
-public sealed record ProfileSettings(string Priority, int LocalWaitSeconds, bool AllowCloud, string[] ModelOrder);
+public sealed record ProfileSettings(string Priority, int LocalWaitSeconds, bool AllowCloud, string[] ModelOrder, string SelectionStrategy = "ordered");
 public sealed record CloudModel(string Id, string Model, bool Enabled = true, bool SupportsTools = true,
     bool SupportsJson = true, bool SupportsStreaming = true, string? ReasoningEffort = null,
-    double? Temperature = null, int? MaxCompletionTokens = null);
-public sealed record CloudProvider(string Id, string Endpoint, string? ApiKey, bool Enabled, int Concurrency, CloudModel[] Models);
+    double? Temperature = null, int? MaxCompletionTokens = null, decimal? InputUsdPerMillion = null, decimal? OutputUsdPerMillion = null,
+    int DailyBudgetCents = 0, int MonthlyBudgetCents = 0);
+public sealed record CloudProvider(string Id, string Endpoint, string? ApiKey, bool Enabled, int Concurrency, CloudModel[] Models, int DailyBudgetCents = 0, int MonthlyBudgetCents = 0);
 public sealed record RuntimeSettings
 {
     public int QueueLimit { get; init; } = 16;
@@ -30,6 +31,10 @@ public sealed record RuntimeSettings
     public int ReadinessPollSeconds { get; init; } = 2;
     public int CloudTimeoutSeconds { get; init; } = 90;
     public int CloudConcurrency { get; init; } = 4;
+    public int CloudDailyBudgetCents { get; init; }
+    public int CloudMonthlyBudgetCents { get; init; }
+    public int UsageRetentionDays { get; init; } = 90;
+    public int CostInputWeight { get; init; } = 4;
     public bool PowerManagementEnabled { get; init; } = true;
     public string PowerRestorePolicy { get; init; } = "never";
     public int PowerIdleSeconds { get; init; } = 300;
@@ -78,6 +83,8 @@ public sealed record RuntimeSettings
         Range(s.PowerWakeClaimSeconds,30,1800,nameof(s.PowerWakeClaimSeconds)); Range(s.PowerTransitionSeconds,10,120,nameof(s.PowerTransitionSeconds));
         if(s.PowerLeaseSeconds < 3*s.PowerAgentPollSeconds + 5) throw new SettingsException("Power lease must be at least three agent polling intervals plus five seconds.");
         if(s.PowerRestorePolicy is not ("never" or "restore_sleep_only" or "restore_previous")) throw new SettingsException("Invalid power restoration policy.");
+        Range(s.CloudDailyBudgetCents,0,10000000,nameof(s.CloudDailyBudgetCents)); Range(s.CloudMonthlyBudgetCents,0,10000000,nameof(s.CloudMonthlyBudgetCents));
+        Range(s.UsageRetentionDays,32,366,nameof(s.UsageRetentionDays)); Range(s.CostInputWeight,1,100,nameof(s.CostInputWeight));
         if(s.LocalModel is null || (s.LocalModel.Length>0 && (!Text(s.LocalModel,256) || s.LocalModel.StartsWith("gateway-",StringComparison.OrdinalIgnoreCase)))) throw new SettingsException("Invalid local model.");
         if(s.Providers is null || s.Providers.Length>32) throw new SettingsException("Invalid provider list (maximum 32).");
         var ids = new HashSet<string>(StringComparer.Ordinal); var models = new HashSet<string>(StringComparer.Ordinal); var enabled = false;
@@ -87,12 +94,15 @@ public sealed record RuntimeSettings
             if(p.ApiKey is not null && (p.ApiKey.Length>8192 || p.ApiKey.Any(char.IsWhiteSpace) || p.ApiKey.Any(char.IsControl))) throw new SettingsException("Invalid provider key.");
             if(s.CloudEnabled && p.Enabled && string.IsNullOrWhiteSpace(p.ApiKey)) throw new SettingsException("Enabled providers require a key when cloud routing is enabled.");
             Range(p.Concurrency,1,64,"Provider concurrency");
+            Range(p.DailyBudgetCents,0,10000000,"Provider daily budget"); Range(p.MonthlyBudgetCents,0,10000000,"Provider monthly budget");
             if(p.Models is null || p.Models.Length>128) throw new SettingsException("Invalid model list (maximum 128 per provider).");
             foreach(var m in p.Models) {
                 if(m is null || !Id(m.Id) || !models.Add(p.Id+"/"+m.Id) || !Text(m.Model,256)) throw new SettingsException("Invalid or duplicate model.");
                 if(m.ReasoningEffort is not null && m.ReasoningEffort is not ("none" or "minimal" or "low" or "medium" or "high" or "xhigh")) throw new SettingsException("Invalid reasoning effort.");
                 if(m.Temperature is double t && (!double.IsFinite(t) || t<0 || t>2)) throw new SettingsException("Temperature must be 0–2.");
                 if(m.MaxCompletionTokens is int max) Range(max,1,1000000,"Max completion tokens");
+                if(m.InputUsdPerMillion is < 0 or > 1000000 || m.OutputUsdPerMillion is < 0 or > 1000000) throw new SettingsException("Model price must be 0–1000000 USD per million tokens, or null.");
+                Range(m.DailyBudgetCents,0,10000000,"Model daily budget"); Range(m.MonthlyBudgetCents,0,10000000,"Model monthly budget");
                 enabled |= p.Enabled && m.Enabled;
             }
         }
@@ -100,6 +110,7 @@ public sealed record RuntimeSettings
         if(s.Profiles is null || !s.Profiles.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(Defaults().Keys)) throw new SettingsException("Exactly the five routing profiles are required.");
         foreach(var (name,p) in s.Profiles) {
             if(p is null) throw new SettingsException("Invalid profile.");
+            if(p.SelectionStrategy is not ("ordered" or "cheapest" or "fastest")) throw new SettingsException("Invalid model selection strategy.");
             _ = Priority(p.Priority); Range(p.LocalWaitSeconds,0,1800,"Local wait budget");
             if(name.StartsWith("private",StringComparison.Ordinal) && (p.AllowCloud || p.LocalWaitSeconds==0)) throw new SettingsException("Private profiles must prohibit cloud and have a positive wait budget.");
             if(p.ModelOrder is null || p.ModelOrder.Length>4096 || p.ModelOrder.Distinct(StringComparer.Ordinal).Count()!=p.ModelOrder.Length || p.ModelOrder.Any(x=>x is null || !models.Contains(x))) throw new SettingsException("Profile model order contains invalid or duplicate model IDs.");

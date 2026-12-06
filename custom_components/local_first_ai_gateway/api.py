@@ -105,4 +105,23 @@ class GatewayApi:
         fields = ("agentConfigured", "agentOnline", "agentLastSeenSeconds", "previousState", "wakeClaimed",
                   "safeToRestore", "inhibitionActive", "agentOllamaReachable", "transitionPending", "lastAction", "idleSeconds")
         safe_power = {k: power[k] for k in fields if k in power and isinstance(power[k], (str, int, float, bool, type(None)))} if isinstance(power, dict) else {}
-        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled")} | {"power": safe_power}
+        # Only known aggregate fields; never retain arbitrary response bodies.
+        usage = doc.get("usage")
+        safe_usage = {}
+        if isinstance(usage, dict):
+            for k in ("healthy", "currency", "utcDate", "utcMonth", "dailyBudgetReached", "monthlyBudgetReached"):
+                if isinstance(usage.get(k), (str, bool)):
+                    safe_usage[k] = usage[k]
+            totals = ("attempts", "successes", "failures", "unknownCost", "inputTokens", "outputTokens", "knownCostUsd", "averageLatencySeconds")
+            def safe_total(value):
+                return {k: value[k] for k in totals if k in value and isinstance(value[k], (int, float, type(None)))} if isinstance(value, dict) else {}
+            for period in ("today", "month"):
+                value = usage.get(period)
+                if not isinstance(value, dict):
+                    continue
+                models = value.get("models", [])
+                safe_usage[period] = {"local": safe_total(value.get("local")), "cloud": safe_total(value.get("cloud")),
+                    "models": [{"provider": m["provider"], "model": m["model"], "usage": safe_total(m.get("usage"))}
+                        for m in models if isinstance(m, dict) and isinstance(m.get("provider"), str) and isinstance(m.get("model"), str)] if isinstance(models, list) else [],
+                    "fallbackReasons": {k: v for k, v in value.get("fallbackReasons", {}).items() if isinstance(v, int)} if isinstance(value.get("fallbackReasons"), dict) else {}}
+        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled")} | {"power": safe_power, "usage": safe_usage}

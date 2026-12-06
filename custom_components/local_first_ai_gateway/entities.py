@@ -41,6 +41,10 @@ SETTINGS = [
     number("warmup_cooldown_seconds", "Warmup cooldown seconds", "warmupCooldownSeconds", 0, 3600),
     number("readiness_poll_seconds", "Readiness poll seconds", "readinessPollSeconds", 1, 60),
     number("cloud_timeout_seconds", "Cloud timeout seconds", "cloudTimeoutSeconds", 1, 600),
+    number("cloud_daily_budget_cents", "Cloud daily budget cents", "cloudDailyBudgetCents", 0, 10000000, None),
+    number("cloud_monthly_budget_cents", "Cloud monthly budget cents", "cloudMonthlyBudgetCents", 0, 10000000, None),
+    number("usage_retention_days", "Usage retention days", "usageRetentionDays", 32, 366, "d"),
+    number("cost_input_weight", "Cost input weight", "costInputWeight", 1, 100, None),
     number("cloud_concurrency", "Cloud concurrency", "cloudConcurrency", 1, 64, None),
     Setting("power_management_enabled", "Power management enabled", ("powerManagementEnabled",), "switch"),
     Setting("power_restore_policy", "Power restore policy", ("powerRestorePolicy",), "select", choices=("never", "restore_sleep_only", "restore_previous")),
@@ -60,6 +64,7 @@ for profile in PROFILE_NAMES:
     ])
     if not profile.startswith("private"):
         SETTINGS.append(Setting(f"{key}_allow_cloud", f"{name} allow cloud", ("profiles", profile, "allowCloud"), "switch"))
+        SETTINGS.append(Setting(f"{key}_selection_strategy", f"{name} selection strategy", ("profiles", profile, "selectionStrategy"), "select", choices=("ordered", "cheapest", "fastest")))
 
 
 class GatewayEntity(CoordinatorEntity):

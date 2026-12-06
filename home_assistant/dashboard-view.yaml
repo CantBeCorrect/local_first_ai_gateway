@@ -170,3 +170,46 @@ cards:
   - number.local_first_ai_gateway_power_lease_seconds
   - number.local_first_ai_gateway_power_wake_claim_seconds
   - number.local_first_ai_gateway_power_transition_seconds
+
+- type: entities
+  title: Cloud spending and model selection
+  show_header_toggle: false
+  entities:
+  - number.local_first_ai_gateway_cloud_daily_budget_cents
+  - number.local_first_ai_gateway_cloud_monthly_budget_cents
+  - number.local_first_ai_gateway_usage_retention_days
+  - number.local_first_ai_gateway_cost_input_weight
+  - select.local_first_ai_gateway_instant_selection_strategy
+  - select.local_first_ai_gateway_balanced_selection_strategy
+  - select.local_first_ai_gateway_background_selection_strategy
+- type: entities
+  title: Usage and estimated cost (UTC)
+  show_header_toggle: false
+  entities:
+  - binary_sensor.local_first_ai_gateway_usage_ledger_healthy
+  - binary_sensor.local_first_ai_gateway_cloud_daily_budget_reached
+  - binary_sensor.local_first_ai_gateway_cloud_monthly_budget_reached
+  - sensor.local_first_ai_gateway_local_today_attempts
+  - sensor.local_first_ai_gateway_local_today_successes
+  - sensor.local_first_ai_gateway_local_today_failures
+  - sensor.local_first_ai_gateway_local_today_average_latency_seconds
+  - sensor.local_first_ai_gateway_cloud_today_attempts
+  - sensor.local_first_ai_gateway_cloud_today_successes
+  - sensor.local_first_ai_gateway_cloud_today_failures
+  - sensor.local_first_ai_gateway_cloud_today_average_latency_seconds
+  - sensor.local_first_ai_gateway_cloud_today_known_cost_usd
+  - sensor.local_first_ai_gateway_cloud_today_unknown_cost
+  - sensor.local_first_ai_gateway_cloud_today_input_tokens
+  - sensor.local_first_ai_gateway_cloud_today_output_tokens
+  - sensor.local_first_ai_gateway_local_month_attempts
+  - sensor.local_first_ai_gateway_local_month_successes
+  - sensor.local_first_ai_gateway_local_month_failures
+  - sensor.local_first_ai_gateway_local_month_average_latency_seconds
+  - sensor.local_first_ai_gateway_cloud_month_attempts
+  - sensor.local_first_ai_gateway_cloud_month_successes
+  - sensor.local_first_ai_gateway_cloud_month_failures
+  - sensor.local_first_ai_gateway_cloud_month_average_latency_seconds
+  - sensor.local_first_ai_gateway_cloud_month_known_cost_usd
+  - sensor.local_first_ai_gateway_cloud_month_unknown_cost
+  - sensor.local_first_ai_gateway_cloud_month_input_tokens
+  - sensor.local_first_ai_gateway_cloud_month_output_tokens

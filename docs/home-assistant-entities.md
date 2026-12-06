@@ -87,3 +87,9 @@ All provider/model fields (ID at creation, enabled, HTTPS endpoint, concurrency,
 | `sensor.local_first_ai_gateway_power_observed_idle_seconds` | Observed idle seconds | Read only |
 
 Totals: 40 runtime setting entities and 23 telemetry entities (63 overall). Default IDs may differ due to existing registry names.
+
+## v0.7 additions (default entity IDs)
+
+All prefix `local_first_ai_gateway_`; existing IDs preserved. Numbers: `cloud_daily_budget_cents`, `cloud_monthly_budget_cents` (US cents; 0 = unlimited), `usage_retention_days`, `cost_input_weight`. Selects: `instant_selection_strategy`, `balanced_selection_strategy`, `background_selection_strategy`. Provider and model budgets and model prices are managed in integration options rather than scalar entities (provider/model counts are dynamic).
+
+For both `today` and `month` (UTC), sensors `local_<period>_attempts`, `local_<period>_successes`, `local_<period>_failures`, `local_<period>_average_latency_seconds`, corresponding `cloud_<period>_*` sensors, and `cloud_<period>_known_cost_usd`, `cloud_<period>_unknown_cost`, `cloud_<period>_input_tokens`, `cloud_<period>_output_tokens`. `sensor.local_first_ai_gateway_cloud_today_known_cost_usd` has non-recorded `models` and `fallback_reasons` attributes. Binary sensors: `usage_ledger_healthy`, `cloud_daily_budget_reached`, `cloud_monthly_budget_reached` (the latter two also indicate unresolved charge/storage blocks when applicable). A known-cost value is an estimate, not the total bill. Missing usage displays unknown rather than zero.

@@ -1,3 +1,4 @@
+using LocalFirstAiGateway.Statistics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
@@ -52,10 +53,11 @@ var tokenHash = string.IsNullOrEmpty(managementToken) ? null : SHA256.HashData(E
 using var wakeLock = new SemaphoreSlim(1);
 var app = builder.Build();
 var log = app.Logger;
+var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".usage.json", log);
 using var localGate = new SemaphoreSlim(1);
 var pollLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
 var router = new HybridRouter(settings, client, upstream, localGate,
-    ct => EnsureAwake(ct, null), pollLifetime.Token, log, WaitForPowerTransition);
+    ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, WaitForPowerTransition);
 var readinessPoll = router.PollAsync();
 var inference = new HashSet<string>(StringComparer.Ordinal) {
     "/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
@@ -143,7 +145,7 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
         try { updated = store.Prepare(submitted); }
         catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
         var nextLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
-        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, WaitForPowerTransition);
+        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, WaitForPowerTransition);
         var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds));
         try { store.Commit(updated); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
@@ -169,7 +171,7 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
     return Results.Json(new { ollamaReachable = reachable, queue = snapshot.Queue,
         active = snapshot.Active || router.Warming || router.CloudActive > 0 || powerPending,
         localModelReady = router.Ready, warmupStage = router.WarmupStage,
-        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, power = powerStatus });
+        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, power = powerStatus, usage = usage.Snapshot(settings) });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {
@@ -179,6 +181,7 @@ app.MapGet("/gateway/queue", (HttpContext ctx) => {
         snap.QueueLimit, snap.ActiveRequest, snap.Waiting, cloudActive = router.CloudActive,
         cloudRequests = router.CloudRequests, localModelReady = router.Ready, warmupStage = router.WarmupStage });
 });
+app.MapGet("/gateway/statistics", () => Results.Json(usage.Snapshot(settings)));
 app.MapGet("/gateway/profiles", () => Results.Json(router.Profiles.Select(p => new {
     model = p.Key, profile = p.Value.Name, priority = p.Value.Priority.ToString().ToLowerInvariant(),
     localWaitSeconds = p.Value.LocalWaitSeconds, allowCloud = p.Value.AllowCloud,
@@ -300,7 +303,7 @@ app.MapFallback("{**path}", async ctx => {
             try {
                 if (!await EnsureAwake(ct, lease)) { await Error(ctx, 503, "Ollama did not become available within the wake timeout."); return; }
                 lease.SetStage("forwarding");
-                await Forward(ctx, body, ct);
+                await ForwardLocal(ctx, body, ct);
             } finally { localGate.Release(); }
             return;
         }
@@ -359,7 +362,7 @@ app.MapFallback("{**path}", async ctx => {
                     lease!.SetStage("forwarding");
                     ctx.Response.Headers["X-Gateway-Route"] = "local";
                     // Do not replay an inference POST in the cloud after dispatch (even on failure).
-                    await Forward(ctx, localBody, ct);
+                    await ForwardLocal(ctx, localBody, ct);
                     return;
                 }
             } finally { if (held) localGate.Release(); lease?.Dispose(); }
@@ -452,6 +455,11 @@ HttpRequestMessage MakeRequest(HttpContext ctx, byte[]? body) {
     }
     if (ctx.Request.Headers.TryGetValue("Accept", out var accept)) request.Headers.TryAddWithoutValidation("Accept", accept.ToArray());
     return request;
+}
+async Task ForwardLocal(HttpContext ctx, byte[]? body, CancellationToken ct) {
+    var started = System.Diagnostics.Stopwatch.GetTimestamp(); bool success = false;
+    try { await Forward(ctx, body, ct); success = ctx.Response.StatusCode is >= 200 and < 300; }
+    finally { usage.Local(settings, success, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds); }
 }
 async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct) {
     using var request = MakeRequest(ctx, body);

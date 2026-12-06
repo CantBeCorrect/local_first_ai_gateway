@@ -109,7 +109,9 @@
           "enabled": "Enabled",
           "concurrency": "Concurrency limit",
           "key_action": "Credential operation",
-          "api_key": "New API key (write-only)"
+          "api_key": "New API key (write-only)",
+          "daily_budget_cents": "Daily budget (US cents; 0 = unlimited)",
+          "monthly_budget_cents": "Monthly budget (US cents; 0 = unlimited)"
         }
       },
       "choose_model": {
@@ -130,7 +132,11 @@
           "supports_streaming": "Supports streaming",
           "reasoning_effort": "Reasoning effort",
           "temperature": "Temperature (blank = default)",
-          "max_completion_tokens": "Maximum completion tokens (blank = default)"
+          "max_completion_tokens": "Maximum completion tokens (blank = default)",
+          "daily_budget_cents": "Daily budget (US cents; 0 = unlimited)",
+          "monthly_budget_cents": "Monthly budget (US cents; 0 = unlimited)",
+          "input_usd_per_million": "Input price USD per million tokens (blank = unknown)",
+          "output_usd_per_million": "Output price USD per million tokens (blank = unknown)"
         }
       },
       "confirm_delete": {

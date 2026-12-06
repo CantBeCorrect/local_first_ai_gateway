@@ -72,7 +72,11 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def status(self, request):
         self.assertNotIn("Authorization", request.headers)
-        return web.json_response({"ollamaReachable": False, "cloudEnabled": True})
+        return web.json_response({"ollamaReachable": False, "cloudEnabled": True, "usage": {
+            "healthy": True, "currency": "USD", "dailyBudgetReached": False, "today": {
+                "local": {"attempts": 2}, "cloud": {"knownCostUsd": 0.02, "unknownCost": 1, "prompt": "secret prompt"},
+                "models": [{"provider": "p", "model": "a", "usage": {"knownCostUsd": 0.02}, "apiKey": "hidden"}],
+                "fallbackReasons": {"model_not_ready": 1}}, "month": {"cloud": {"knownCostUsd": 0.02}}}})
 
     async def redirect_target(self, request):
         self.leaked = True
@@ -112,6 +116,14 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("prompt", queue["waiting"][0])
         self.assertIs(queue["waiting"][0]["allowCloud"], False)
         self.assertFalse((await self.client.status())["ollamaReachable"])
+
+    async def test_usage_metadata(self):
+        usage = (await self.client.status())["usage"]
+        self.assertEqual(usage["today"]["cloud"]["knownCostUsd"], 0.02)
+        self.assertEqual(usage["today"]["cloud"]["unknownCost"], 1)
+        self.assertNotIn("prompt", usage["today"]["cloud"])
+        self.assertNotIn("apiKey", usage["today"]["models"][0])
+        self.assertFalse(usage["dailyBudgetReached"])
 
     async def test_no_redirect(self):
         self.redirect = True
