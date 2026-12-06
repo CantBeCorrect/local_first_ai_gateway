@@ -1,4 +1,4 @@
-# Preview view: merge under views: in existing dashboard; not a replacement.
+# v1.0 standalone gateway view: merge under views: in existing dashboard; not a replacement.
 # Default entity IDs assumed; check registry and adjust if needed.
 title: AI Gateway
 path: ai-gateway
@@ -313,3 +313,17 @@ cards:
     No deferred jobs.
     {% endfor %}
     Submit, retrieve, cancel or delete using the integration's actions in Developer Tools. Results and prompts are never displayed here.
+- type: markdown
+  title: Inference integration tests
+  content: >-
+    Install the optional YAML package for two on-demand tests. Run them in Developer
+    Tools → Actions with an explicit gateway-backed Ollama AI Task or conversation
+    agent. Start with device tools disabled. The tests use non-sensitive sample data;
+    cloud-eligible profiles can incur charges. See the installation guide for the
+    cold-start, warm-up, local handover and private-routing test sequence.
+- type: button
+  name: Run integration tests in Developer Tools
+  icon: mdi:check-circle-outline
+  tap_action:
+    action: navigate
+    navigation_path: /developer-tools/action

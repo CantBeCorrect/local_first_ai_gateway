@@ -1,6 +1,6 @@
-# Home Assistant management integration — v0.5.0
+# Home Assistant management integration — cumulative guide through v1.0.0
 
-The custom integration manages Local First AI Gateway; the official Ollama integration continues to handle actual AI Task and conversation requests. The gateway must already be running v0.4.0 or newer with its management token configured. No Proxmox application changes are required for these Home Assistant features. The v0.5 release uses the same broker API as v0.4.
+The custom integration manages Local First AI Gateway; the official Ollama integration continues to handle actual AI Task and conversation requests. The gateway must already be running v0.4.0 or newer with its management token configured. Use matching broker and HACS releases for the latest controls. Earlier version-specific notes below describe their historical scope; the v1.0 acceptance guide is the current installation/test procedure.
 
 ## Install
 
@@ -15,7 +15,7 @@ Reconfigure or reauthenticate from the integration menu if the token or endpoint
 
 ## Settings and monitoring
 
-The gateway is the source of truth. No YAML-defined settings helpers are needed at this stage. All 32 native control entities and 12 telemetry entities are created automatically; see [the entity inventory](home-assistant-entities.md). Every scalar field in the v0.4 `RuntimeSettings` contract and every mutable profile priority/wait/cloud field is covered. Private profile cloud permissions are not editable, and positive waits are enforced. Infrastructure settings (listener, upstream, WOL MAC/broadcast, ACL, token, state/cache paths) remain installation configuration; local concurrency remains fixed at one. HA polling defaults to 5 seconds for the queue and 15 seconds each for settings and reachability, separately editable via Configure. Reachability is Ollama reachability, not verified desktop power state.
+The gateway is the source of truth. No YAML-defined settings helpers are needed at this stage. In v0.5, 32 native control entities and 12 telemetry entities were created automatically; the v1.0 integration has 132 native entities, including 62 editable settings; see [the entity inventory](home-assistant-entities.md). Every scalar field in the v0.4 `RuntimeSettings` contract and every mutable profile priority/wait/cloud field is covered. Private profile cloud permissions are not editable, and positive waits are enforced. Infrastructure settings (listener, upstream, WOL MAC/broadcast, ACL, token, state/cache paths) remain installation configuration; local concurrency remains fixed at one. HA polling defaults to 5 seconds for the queue and 15 seconds each for settings and reachability, separately editable via Configure. Reachability is Ollama reachability, not verified desktop power state.
 
 Writes fetch a fresh revision, preserve existing credentials via `apiKey: null`, and send the full validated settings document. A change rejected by the broker (including busy or revision conflicts) is surfaced as an error; no optimistic success or silent retries. Wait until local/cloud inference and warm-up finish, then retry. An external edit made while a provider/model form is open causes a revision conflict: reopen that form. Polls do not wake the desktop; the reachability poll can briefly cause a busy conflict in v0.4. Cloud routing may need to be disabled first when removing or disabling the last enabled cloud model. The current broker supports a configured local Ollama model and OpenAI-compatible cloud endpoints, not native vendor APIs or automatic discovery.
 
@@ -104,3 +104,7 @@ Example submission action for an automation (YAML, not a complete automation):
 ```
 
 A separate automation can check metadata and retrieve a terminal result using the job ID, rather than holding an HA action open for an hour. Persist IDs only if needed; avoid putting prompts/results in helpers, sensor state, notifications, or recorder history. There is no automatic delivery of a result into an existing AI Task or conversation. All job data is accessible to the gateway management credential; protect network and backups. Cancel only waiting jobs. In case of gateway crash during execution, state `interrupted` is terminal; explicitly submit a new job if appropriate. Ordinary synchronous inference and the Windows agent need no changes.
+
+## v1.0 delivery and acceptance
+
+See [the v1.0 acceptance guide](home-assistant-acceptance.md) for the installable consolidated package, full-dashboard merge utility, preflight, exact AI Task/agent setup and test matrix. The package adds two explicit test scripts; all settings remain native and no YAML or secrets are required for normal inference. The public release deliberately does not contain any user's personalized dashboard. The personalized merged dashboard is delivered separately, or regenerate it from your current export. No changes to the Windows agent or installed v0.8 updater are required by v1.0.

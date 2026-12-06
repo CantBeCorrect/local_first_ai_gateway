@@ -1,4 +1,4 @@
-"""One declarative list for all editable fields supported by broker v0.9."""
+"""One declarative list for all editable fields supported by broker v1.0."""
 from dataclasses import dataclass
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory

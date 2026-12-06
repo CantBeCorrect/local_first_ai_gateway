@@ -31,4 +31,9 @@ assert manifest["config_flow"] and re.fullmatch(r"\d+\.\d+\.\d+", manifest["vers
 view = yaml.safe_load((ROOT / "home_assistant/dashboard-view.yaml").read_text())
 ids = {i for card in view["cards"] if card["type"] == "entities" for i in card["entities"]}
 assert all(f"{s.kind}.local_first_ai_gateway_{s.key}" in ids for s in settings)
-print("Home Assistant class imports, schema and dashboard coverage passed.")
+# Validate packaged scripts with the actual Home Assistant script schema.
+from homeassistant.components.script.config import SCRIPT_ENTITY_SCHEMA
+package = yaml.safe_load((ROOT / "home_assistant/packages/local_first_ai_gateway.yaml").read_text())
+for script in package["script"].values():
+    SCRIPT_ENTITY_SCHEMA(script)
+print("Home Assistant class imports, script schema and dashboard coverage passed.")

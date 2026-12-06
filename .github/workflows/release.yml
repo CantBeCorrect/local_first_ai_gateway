@@ -73,7 +73,7 @@ jobs:
           tar -czf local-first-ai-gateway-linux-x64.tar.gz -C "$RUNNER_TEMP/gateway-publish" .
           sha256sum local-first-ai-gateway-linux-x64.tar.gz > local-first-ai-gateway-linux-x64.tar.gz.sha256
           cd "$GITHUB_WORKSPACE"
-          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md -x "*/__pycache__/*" "*.pyc"
+          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md docs/home-assistant-acceptance.md tools/merge_dashboard.py tools/gateway_preflight.py -x "*/__pycache__/*" "*.pyc"
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/')
         with:
@@ -88,6 +88,7 @@ jobs:
         run: |
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/test_client.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/ha_smoke.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/test_delivery.py
   windows_agent:
     runs-on: windows-latest
     steps:

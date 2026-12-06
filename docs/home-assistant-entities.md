@@ -1,4 +1,4 @@
-# v0.5.0 Home Assistant entity inventory
+# v1.0.0 Home Assistant entity inventory (cumulative)
 
 These are default entity IDs for one device named `Local First AI Gateway`. Home Assistant may append a suffix or honor existing renames; verify actual IDs in the device entity registry. Unique IDs are entry ID plus stable field key. All settings are broker-owned and persisted through the management API.
 
@@ -144,3 +144,172 @@ Prefix all suffixes below with `local_first_ai_gateway_`; actual entity registry
 | sensor | deferred_terminal | All retained terminal count |
 
 v0.9 totals: 62 editable scalar entities, 66 telemetry entities and four buttons (132 total). Five new integration actions (not entities): `submit_deferred`, `list_deferred`, `get_deferred_result`, `cancel_deferred`, `delete_deferred`. Prompts and result contents are not entity attributes; only explicit authenticated action responses contain result text.
+
+## v1.0 YAML-owned scripts (optional installation)
+
+The consolidated package `home_assistant/packages/local_first_ai_gateway.yaml` adds only these two manually invoked scripts. Native entity count remains 132 (62 settings, 66 telemetry, four buttons). No helpers duplicate broker state.
+
+| Default entity ID | Purpose |
+|---|---|
+| `script.local_first_ai_gateway_ai_task_test` | Explicitly selected Ollama AI Task, structured non-sensitive sample data |
+| `script.local_first_ai_gateway_conversation_test` | Explicitly selected Ollama conversation agent, non-sensitive text test |
+
+Actual AI Task and conversation entity IDs come from official Ollama subentries created on the target HA instance. See acceptance guide; do not assume the suggested names are existing entity IDs.
+
+## Complete default native entity ID index (v1.0)
+
+All 132 default IDs below are represented in the generic gateway dashboard. The actual registry can differ if you have renamed entities or installed more than one gateway.
+
+### binary_sensor (18)
+
+- `binary_sensor.local_first_ai_gateway_active`
+- `binary_sensor.local_first_ai_gateway_agent_configured`
+- `binary_sensor.local_first_ai_gateway_agent_ollama_reachable`
+- `binary_sensor.local_first_ai_gateway_agent_online`
+- `binary_sensor.local_first_ai_gateway_cloud_daily_budget_reached`
+- `binary_sensor.local_first_ai_gateway_cloud_monthly_budget_reached`
+- `binary_sensor.local_first_ai_gateway_connected`
+- `binary_sensor.local_first_ai_gateway_deferred_store_healthy`
+- `binary_sensor.local_first_ai_gateway_deployment_active`
+- `binary_sensor.local_first_ai_gateway_inhibition_active`
+- `binary_sensor.local_first_ai_gateway_local_model_ready`
+- `binary_sensor.local_first_ai_gateway_maintenance_active`
+- `binary_sensor.local_first_ai_gateway_ollama_reachable`
+- `binary_sensor.local_first_ai_gateway_power_transition_pending`
+- `binary_sensor.local_first_ai_gateway_safe_to_restore`
+- `binary_sensor.local_first_ai_gateway_update_check_requested`
+- `binary_sensor.local_first_ai_gateway_usage_ledger_healthy`
+- `binary_sensor.local_first_ai_gateway_wake_claimed`
+
+### button (4)
+
+- `button.local_first_ai_gateway_check_update`
+- `button.local_first_ai_gateway_maintenance_start`
+- `button.local_first_ai_gateway_maintenance_stop`
+- `button.local_first_ai_gateway_refresh_prices`
+
+### number (40)
+
+- `number.local_first_ai_gateway_background_local_wait_seconds`
+- `number.local_first_ai_gateway_balanced_local_wait_seconds`
+- `number.local_first_ai_gateway_cloud_concurrency`
+- `number.local_first_ai_gateway_cloud_daily_budget_cents`
+- `number.local_first_ai_gateway_cloud_monthly_budget_cents`
+- `number.local_first_ai_gateway_cloud_timeout_seconds`
+- `number.local_first_ai_gateway_cost_input_weight`
+- `number.local_first_ai_gateway_deferred_capacity`
+- `number.local_first_ai_gateway_deferred_deadline_grace_seconds`
+- `number.local_first_ai_gateway_deferred_default_wait_seconds`
+- `number.local_first_ai_gateway_deferred_execution_timeout_seconds`
+- `number.local_first_ai_gateway_deferred_max_output_tokens`
+- `number.local_first_ai_gateway_deferred_poll_seconds`
+- `number.local_first_ai_gateway_deferred_retention_hours`
+- `number.local_first_ai_gateway_instant_local_wait_seconds`
+- `number.local_first_ai_gateway_keep_alive_seconds`
+- `number.local_first_ai_gateway_maintenance_lease_seconds`
+- `number.local_first_ai_gateway_metadata_cache_seconds`
+- `number.local_first_ai_gateway_metadata_timeout_seconds`
+- `number.local_first_ai_gateway_power_agent_poll_seconds`
+- `number.local_first_ai_gateway_power_idle_seconds`
+- `number.local_first_ai_gateway_power_lease_seconds`
+- `number.local_first_ai_gateway_power_minimum_awake_seconds`
+- `number.local_first_ai_gateway_power_transition_seconds`
+- `number.local_first_ai_gateway_power_wake_claim_seconds`
+- `number.local_first_ai_gateway_pricing_max_age_hours`
+- `number.local_first_ai_gateway_pricing_refresh_hours`
+- `number.local_first_ai_gateway_priority_aging_seconds`
+- `number.local_first_ai_gateway_private_interactive_local_wait_seconds`
+- `number.local_first_ai_gateway_private_local_wait_seconds`
+- `number.local_first_ai_gateway_probe_timeout_seconds`
+- `number.local_first_ai_gateway_queue_limit`
+- `number.local_first_ai_gateway_readiness_poll_seconds`
+- `number.local_first_ai_gateway_update_check_interval_seconds`
+- `number.local_first_ai_gateway_usage_retention_days`
+- `number.local_first_ai_gateway_wake_poll_seconds`
+- `number.local_first_ai_gateway_wake_retry_seconds`
+- `number.local_first_ai_gateway_wake_timeout_seconds`
+- `number.local_first_ai_gateway_warmup_cooldown_seconds`
+- `number.local_first_ai_gateway_warmup_timeout_seconds`
+
+### select (10)
+
+- `select.local_first_ai_gateway_background_priority`
+- `select.local_first_ai_gateway_background_selection_strategy`
+- `select.local_first_ai_gateway_balanced_priority`
+- `select.local_first_ai_gateway_balanced_selection_strategy`
+- `select.local_first_ai_gateway_default_priority`
+- `select.local_first_ai_gateway_instant_priority`
+- `select.local_first_ai_gateway_instant_selection_strategy`
+- `select.local_first_ai_gateway_power_restore_policy`
+- `select.local_first_ai_gateway_private_interactive_priority`
+- `select.local_first_ai_gateway_private_priority`
+
+### sensor (48)
+
+- `sensor.local_first_ai_gateway_agent_last_seen_seconds`
+- `sensor.local_first_ai_gateway_available_version`
+- `sensor.local_first_ai_gateway_cloud_active`
+- `sensor.local_first_ai_gateway_cloud_models`
+- `sensor.local_first_ai_gateway_cloud_month_attempts`
+- `sensor.local_first_ai_gateway_cloud_month_average_latency_seconds`
+- `sensor.local_first_ai_gateway_cloud_month_failures`
+- `sensor.local_first_ai_gateway_cloud_month_input_tokens`
+- `sensor.local_first_ai_gateway_cloud_month_known_cost_usd`
+- `sensor.local_first_ai_gateway_cloud_month_output_tokens`
+- `sensor.local_first_ai_gateway_cloud_month_successes`
+- `sensor.local_first_ai_gateway_cloud_month_unknown_cost`
+- `sensor.local_first_ai_gateway_cloud_today_attempts`
+- `sensor.local_first_ai_gateway_cloud_today_average_latency_seconds`
+- `sensor.local_first_ai_gateway_cloud_today_failures`
+- `sensor.local_first_ai_gateway_cloud_today_input_tokens`
+- `sensor.local_first_ai_gateway_cloud_today_known_cost_usd`
+- `sensor.local_first_ai_gateway_cloud_today_output_tokens`
+- `sensor.local_first_ai_gateway_cloud_today_successes`
+- `sensor.local_first_ai_gateway_cloud_today_unknown_cost`
+- `sensor.local_first_ai_gateway_configuration_revision`
+- `sensor.local_first_ai_gateway_deferred_completed`
+- `sensor.local_first_ai_gateway_deferred_running`
+- `sensor.local_first_ai_gateway_deferred_terminal`
+- `sensor.local_first_ai_gateway_deferred_waiting`
+- `sensor.local_first_ai_gateway_execution_route`
+- `sensor.local_first_ai_gateway_failed_version`
+- `sensor.local_first_ai_gateway_installed_version`
+- `sensor.local_first_ai_gateway_last_update_check`
+- `sensor.local_first_ai_gateway_local_month_attempts`
+- `sensor.local_first_ai_gateway_local_month_average_latency_seconds`
+- `sensor.local_first_ai_gateway_local_month_failures`
+- `sensor.local_first_ai_gateway_local_month_successes`
+- `sensor.local_first_ai_gateway_local_today_attempts`
+- `sensor.local_first_ai_gateway_local_today_average_latency_seconds`
+- `sensor.local_first_ai_gateway_local_today_failures`
+- `sensor.local_first_ai_gateway_local_today_successes`
+- `sensor.local_first_ai_gateway_maintenance_remaining_seconds`
+- `sensor.local_first_ai_gateway_power_last_action`
+- `sensor.local_first_ai_gateway_power_observed_idle_seconds`
+- `sensor.local_first_ai_gateway_power_previous_state`
+- `sensor.local_first_ai_gateway_pricing_stale_models`
+- `sensor.local_first_ai_gateway_pricing_unknown_models`
+- `sensor.local_first_ai_gateway_providers`
+- `sensor.local_first_ai_gateway_queue`
+- `sensor.local_first_ai_gateway_queue_capacity`
+- `sensor.local_first_ai_gateway_update_state`
+- `sensor.local_first_ai_gateway_warmup_stage`
+
+### switch (11)
+
+- `switch.local_first_ai_gateway_automatic_pricing_enabled`
+- `switch.local_first_ai_gateway_automatic_updates_enabled`
+- `switch.local_first_ai_gateway_background_allow_cloud`
+- `switch.local_first_ai_gateway_balanced_allow_cloud`
+- `switch.local_first_ai_gateway_cloud_enabled`
+- `switch.local_first_ai_gateway_deferred_enabled`
+- `switch.local_first_ai_gateway_deferred_wake_at_deadline`
+- `switch.local_first_ai_gateway_inference_enabled`
+- `switch.local_first_ai_gateway_instant_allow_cloud`
+- `switch.local_first_ai_gateway_power_management_enabled`
+- `switch.local_first_ai_gateway_wake_enabled`
+
+### text (1)
+
+- `text.local_first_ai_gateway_local_model`
+

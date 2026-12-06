@@ -296,6 +296,18 @@ app.MapFallback("{**path}", async ctx => {
                         var model = metadata[field]?.GetValue<string>();
                         if (router.Resolve(model) is not null) {
                             metadataAlias = model; metadata[field] = router.LocalModel;
+                        }
+                        // HA/Ollama clients vary in property order, legacy name vs model,
+                        // and whether verbose=false is explicit. Share cache entries for
+                        // equivalent modern show requests, not for unknown parameters.
+                        if (!string.IsNullOrWhiteSpace(model) &&
+                            !(metadata.ContainsKey("model") && metadata.ContainsKey("name")) &&
+                            metadata.All(p => p.Key is "model" or "name" or "verbose") &&
+                            (!metadata.ContainsKey("verbose") || metadata["verbose"] is JsonValue verbose && verbose.TryGetValue<bool>(out _))) {
+                            var canonical = new JsonObject { ["model"] = metadataAlias is null ? model : router.LocalModel };
+                            if (metadata["verbose"]?.GetValue<bool>() == true) canonical["verbose"] = true;
+                            body = JsonSerializer.SerializeToUtf8Bytes(canonical);
+                        } else if (metadataAlias is not null) {
                             body = JsonSerializer.SerializeToUtf8Bytes(metadata);
                         }
                     }

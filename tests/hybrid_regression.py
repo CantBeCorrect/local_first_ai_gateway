@@ -20,6 +20,7 @@ warm_started = threading.Event()
 allow_warm = threading.Event()
 hold_started = threading.Event()
 allow_hold = threading.Event()
+show_unavailable = threading.Event()
 cloud_calls = []
 local_calls = []
 
@@ -57,6 +58,9 @@ class Local(Handler):
     def do_POST(self):
         body = self.body()
         if self.path == '/api/show':
+            if show_unavailable.is_set():
+                self.close_connection = True
+                return
             assert body['model'] == 'fake:latest', body
             self.reply({'capabilities': ['completion', 'tools']})
             return
@@ -83,7 +87,15 @@ class Cloud(Handler):
         assert self.headers['Authorization'] == 'Bearer mock-only'
         assert body['model'] == 'mock-cloud'
         cloud_calls.append(body)
-        self.reply({'choices': [{'message': {'role': 'assistant', 'content': 'cloud'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 3, 'completion_tokens': 1}})
+        message = {'role': 'assistant', 'content': 'cloud'}
+        reason = 'stop'
+        if body.get('response_format'):
+            message['content'] = json.dumps({'status': 'GATEWAY_OK'})
+        elif body.get('tools') and not any(m['role'] == 'tool' for m in body['messages']):
+            message['content'] = None
+            message['tool_calls'] = [{'id':'mock-call','type':'function','function':{'name':'read_test','arguments':'{}'}}]
+            reason = 'tool_calls'
+        self.reply({'choices': [{'message': message, 'finish_reason': reason}], 'usage': {'prompt_tokens': 3, 'completion_tokens': 1}})
 
 
 def main():
@@ -115,6 +127,7 @@ def main():
         env = dict(os.environ, ASPNETCORE_ENVIRONMENT='Production', Urls=url,
                    Gateway__Upstream=f'http://127.0.0.1:{local.server_port}/', Gateway__Mac='02:00:00:00:00:01',
                    Gateway__Broadcast='127.0.0.1', Gateway__CacheDirectory=temp, Gateway__PriorityAgingSeconds='1',
+                   Gateway__MetadataCacheSeconds='0', Gateway__MetadataTimeoutSeconds='1',
                    Routing__LocalModel='fake:latest', Routing__CloudEnabled='true', Routing__CloudModel='mock-cloud',
                    Routing__CloudApiKey='mock-only', Routing__CloudEndpoint=f'http://127.0.0.1:{cloud.server_port}/v1/chat/completions',
                    Routing__Profiles__private__LocalWaitSeconds='2', Routing__Profiles__balanced__LocalWaitSeconds='1')
@@ -128,6 +141,15 @@ def main():
                 tags = call('/api/tags')[1]['models']
                 assert 'gateway-private:latest' in [m['name'] for m in tags]
                 assert call('/api/show', {'model': 'gateway-private:latest'})[0] == 200
+                # The same show metadata must be reused for clients that use name,
+                # explicit false, different field order or another alias.
+                show_unavailable.set()
+                try:
+                    code, doc, headers = call('/api/show', {'verbose': False, 'name': 'gateway-instant:latest'})
+                    assert code == 200 and 'tools' in doc['capabilities'] and headers['X-Gateway-Cache'] == 'STALE'
+                    assert call('/api/show', {'model': 'gateway-instant:latest', 'verbose': True})[0] == 503
+                finally:
+                    show_unavailable.clear()
                 assert not warm_started.is_set(), 'metadata woke local provider'
                 # Immediate cold fallback must finish before the blocked preload finishes.
                 code, result, headers = infer('gateway-instant:latest')
@@ -160,6 +182,28 @@ def main():
                     assert hold_started.wait(5)
                     assert infer('gateway-instant:latest')[1]['response'] == 'cloud'
                     assert len(cloud_calls) == 3
+                    # HA's Ollama adapter requests native chat streaming, context options,
+                    # structured output, and a multi-turn tool loop. The fallback emits
+                    # a complete one-line NDJSON response (not true token streaming).
+                    messages = [{'role':'system','content':'Test only'}, {'role':'user','content':'Return status'}]
+                    common = {'model':'gateway-instant:latest', 'messages':messages, 'stream':True,
+                              'keep_alive':'60s','options':{'num_ctx':4096},'think':False}
+                    schema = {'type':'object','properties':{'status':{'type':'string'}},'required':['status']}
+                    code, reply, headers = call('/api/chat', common | {'format':schema})
+                    assert code == 200 and headers['X-Gateway-Route'] == 'cloud'
+                    assert headers.get_content_type() == 'application/x-ndjson' and reply['done']
+                    assert json.loads(reply['message']['content']) == {'status':'GATEWAY_OK'}
+                    assert cloud_calls[-1]['response_format']['json_schema']['schema'] == schema
+                    tools = [{'type':'function','function':{'name':'read_test','description':'Synthetic tool','parameters':{'type':'object','properties':{}}}}]
+                    code, reply, headers = call('/api/chat', common | {'tools':tools})
+                    assert code == 200 and headers['X-Gateway-Route'] == 'cloud'
+                    calls = reply['message']['tool_calls']
+                    assert calls[0]['function'] == {'name':'read_test','arguments':{}}
+                    history = messages + [reply['message'], {'role':'tool','content':'synthetic result'}]
+                    code, reply, headers = call('/api/chat', common | {'messages':history,'tools':tools})
+                    assert code == 200 and reply['message']['content'] == 'cloud'
+                    sent = cloud_calls[-1]['messages']
+                    assert sent[-1]['tool_call_id'] == sent[-2]['tool_calls'][0]['id']
                     allow_hold.set()
                     assert hold.result(timeout=5)[0] == 200
                 until(lambda: not queue()['active'])

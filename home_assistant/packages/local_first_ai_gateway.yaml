@@ -1,0 +1,79 @@
+# Complete YAML-owned gateway package. Native settings/telemetry are provided by HACS.
+# No credentials, duplicate native entities, automatic inference or device actions.
+# Install as /config/packages/local_first_ai_gateway.yaml.
+script:
+  local_first_ai_gateway_ai_task_test:
+    alias: AI Gateway - test structured AI Task
+    description: Run a harmless structured-output test against an explicitly selected AI Task.
+    mode: single
+    fields:
+      ai_task_entity:
+        name: AI Task
+        description: Select the intended gateway-backed AI Task. Use a private profile for local-only tests.
+        required: true
+        selector:
+          entity:
+            filter:
+              - domain: ai_task
+                integration: ollama
+    sequence:
+      - if:
+          - condition: template
+            value_template: "{{ ai_task_entity is not defined or ai_task_entity not in integration_entities('ollama') or not ai_task_entity.startswith('ai_task.') }}"
+        then:
+          - stop: Select an actual Ollama AI Task entity first.
+            error: true
+      - action: ai_task.generate_data
+        data:
+          entity_id: "{{ ai_task_entity }}"
+          task_name: gateway_connection_test
+          instructions: Return the text GATEWAY_OK in the status field. Do not include any other text.
+          structure:
+            status:
+              description: Expected synthetic success marker
+              required: true
+              selector:
+                text:
+        response_variable: result
+      - if:
+          - condition: template
+            value_template: "{{ result.data.status | default('') != 'GATEWAY_OK' }}"
+        then:
+          - stop: AI Task did not return the expected structured test response.
+            error: true
+      - stop: Structured AI Task test passed.
+        response_variable: result
+  local_first_ai_gateway_conversation_test:
+    alias: AI Gateway - test conversation
+    description: Run a harmless text test against an explicitly selected Ollama conversation agent. Start with device tools disabled.
+    mode: single
+    fields:
+      conversation_entity:
+        name: Conversation agent
+        description: Select the gateway-backed Ollama agent, preferably with tools disabled for initial testing.
+        required: true
+        selector:
+          entity:
+            filter:
+              - domain: conversation
+                integration: ollama
+    sequence:
+      - if:
+          - condition: template
+            value_template: "{{ conversation_entity is not defined or conversation_entity not in integration_entities('ollama') or not conversation_entity.startswith('conversation.') }}"
+        then:
+          - stop: Select an actual Ollama conversation agent first.
+            error: true
+      - action: conversation.process
+        data:
+          agent_id: "{{ conversation_entity }}"
+          text: Reply with the text GATEWAY_OK. Do not use any tools or control any devices.
+        response_variable: result
+      - if:
+          - condition: template
+            value_template: "{{ 'GATEWAY_OK' not in (result.response.speech.plain.speech | default('')) }}"
+        then:
+          - stop: Conversation test did not return the expected text. Inspect the trace.
+            error: true
+      - stop: Conversation test passed.
+        response_variable: result
