@@ -3,7 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
-using System.Threading.RateLimiting;
+using LocalFirstAiGateway.Scheduling;
 using Microsoft.AspNetCore.Http.Features;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -31,10 +31,11 @@ using var client = new HttpClient(new SocketsHttpHandler {
     ConnectTimeout = TimeSpan.FromSeconds(2), PooledConnectionIdleTimeout = TimeSpan.FromSeconds(15),
     AllowAutoRedirect = false, UseProxy = false, UseCookies = false
 }) { Timeout = Timeout.InfiniteTimeSpan };
-using var limiter = new ConcurrencyLimiter(new ConcurrencyLimiterOptions {
-    PermitLimit = 1, QueueLimit = config.GetValue("QueueLimit", 16),
-    QueueProcessingOrder = QueueProcessingOrder.OldestFirst
-});
+var scheduler = new InferenceScheduler(config.GetValue("QueueLimit", 16),
+    TimeSpan.FromSeconds(config.GetValue("PriorityAgingSeconds", 30)));
+var defaultPriorityText = config["DefaultPriority"] ?? "normal";
+if (!TryPriority(defaultPriorityText, out var defaultPriority))
+    throw new InvalidOperationException("Gateway:DefaultPriority must be background, normal or interactive.");
 using var wakeLock = new SemaphoreSlim(1);
 var app = builder.Build();
 var log = app.Logger;
@@ -63,10 +64,16 @@ app.Use(async (ctx, next) => {
 });
 app.MapGet("/", () => Results.Text("Ollama is running"));
 app.MapGet("/health", () => Results.Json(new { status = "ok", service = "local-first-ai-gateway" }));
-app.MapGet("/gateway/status", async (CancellationToken ct) => Results.Json(new {
-    ollamaReachable = await Probe(ct), queue = limiter.GetStatistics()?.CurrentQueuedCount,
-    active = limiter.GetStatistics()?.CurrentAvailablePermits == 0
-}));
+app.MapGet("/gateway/status", async (CancellationToken ct) => {
+    var reachable = await Probe(ct);
+    var snapshot = scheduler.Snapshot();
+    return Results.Json(new { ollamaReachable = reachable, queue = snapshot.Queue, active = snapshot.Active });
+});
+// Metadata only; do not expose prompts, model request bodies or client addresses.
+app.MapGet("/gateway/queue", (HttpContext ctx) => {
+    ctx.Response.Headers.CacheControl = "no-store";
+    return Results.Json(scheduler.Snapshot());
+});
 app.MapFallback("{**path}", async ctx => {
     var path = ctx.Request.Path.Value ?? "";
     var method = ctx.Request.Method;
@@ -131,9 +138,17 @@ app.MapFallback("{**path}", async ctx => {
             fast.CancelAfter(TimeSpan.FromSeconds(3));
             await Forward(ctx, null, fast.Token); return;
         }
-        using var lease = await limiter.AcquireAsync(1, ct);
-        if (!lease.IsAcquired) { await Error(ctx, 429, "Inference queue is full."); return; }
-        if (!await EnsureAwake(ct)) { await Error(ctx, 503, "Ollama did not become available within the wake timeout."); return; }
+        var priority = defaultPriority;
+        if (ctx.Request.Headers.TryGetValue("X-Gateway-Priority", out var requestedPriority)
+            && (requestedPriority.Count != 1 || !TryPriority(requestedPriority.ToString(), out priority))) {
+            await Error(ctx, 400, "X-Gateway-Priority must be background, normal or interactive."); return;
+        }
+        using var lease = await scheduler.AcquireAsync(path, priority, ct);
+        if (lease is null) { await Error(ctx, 429, "Inference queue is full."); return; }
+        ctx.Response.Headers["X-Gateway-Request-Id"] = lease.Id.ToString();
+        ct.ThrowIfCancellationRequested();
+        if (!await EnsureAwake(ct, lease)) { await Error(ctx, 503, "Ollama did not become available within the wake timeout."); return; }
+        lease.SetStage("forwarding");
         await Forward(ctx, null, ct);
     } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
         // Client disconnected. Disposing upstream response/request cancels proxy work.
@@ -153,8 +168,9 @@ async Task<bool> Probe(CancellationToken ct) {
         return response.IsSuccessStatusCode;
     } catch (Exception ex) when (!ct.IsCancellationRequested && (ex is HttpRequestException or OperationCanceledException or IOException)) { return false; }
 }
-async Task<bool> EnsureAwake(CancellationToken ct) {
+async Task<bool> EnsureAwake(CancellationToken ct, InferenceScheduler.Lease lease) {
     if (await Probe(ct)) return true;
+    lease.SetStage("waiting_for_upstream");
     await wakeLock.WaitAsync(ct);
     try {
         if (await Probe(ct)) return true;
@@ -222,4 +238,13 @@ static async Task Cached(HttpContext ctx, string file, string state, Cancellatio
 static Task Error(HttpContext ctx, int status, string message) {
     ctx.Response.StatusCode = status;
     return ctx.Response.WriteAsJsonAsync(new { error = message }, ctx.RequestAborted);
+}
+
+static bool TryPriority(string value, out InferencePriority priority) {
+    switch (value.Trim().ToLowerInvariant()) {
+        case "background": priority = InferencePriority.Background; return true;
+        case "normal": priority = InferencePriority.Normal; return true;
+        case "interactive": priority = InferencePriority.Interactive; return true;
+        default: priority = default; return false;
+    }
 }
