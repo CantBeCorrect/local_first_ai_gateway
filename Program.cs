@@ -155,8 +155,11 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
         return Results.Json(store.Public());
     }
 });
-app.MapPost("/gateway/agent/heartbeat", async (HttpContext ctx) => await AgentEndpoint(ctx, false));
-app.MapPost("/gateway/agent/restore", async (HttpContext ctx) => await AgentEndpoint(ctx, true));
+app.MapPost("/gateway/agent/heartbeat",
+    (Func<HttpContext, Task<IResult>>)(ctx => AgentEndpoint(ctx, false)));
+
+app.MapPost("/gateway/agent/restore",
+    (Func<HttpContext, Task<IResult>>)(ctx => AgentEndpoint(ctx, true)));
 app.MapGet("/", () => Results.Text("Ollama is running"));
 app.MapGet("/health", () => Results.Json(new { status = "ok", service = "local-first-ai-gateway" }));
 app.MapGet("/gateway/status", async (CancellationToken ct) => {
