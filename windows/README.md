@@ -1,0 +1,87 @@
+# Windows desktop agent (v0.6.0)
+
+The Windows release contains `agent/LocalFirstAiGateway.Agent.exe` and its self-contained .NET runtime, `install-agent.ps1`, `uninstall-agent.ps1` and this document. It does **not** contain Ollama binaries or models. Windows x64 only. No desktop login or auto-login is required for the services to start. GPU inference in Windows session 0 must be verified with the actual GPU driver and Ollama version; service startup alone is not proof that the GPU is usable.
+
+## Design and safety
+
+Two services are installed:
+
+- `LocalFirstAiGatewayAgent` (LocalSystem): outbound authenticated heartbeats, Windows power/session events, expiring idle-sleep inhibition on a dedicated thread, and final authorization of an optional sleep/shutdown. No inbound listener; the agent credential cannot change gateway configuration.
+- `LocalFirstAiGatewayOllama` (virtual service account `NT SERVICE\LocalFirstAiGatewayOllama`): supervises a trusted, copied Ollama installation, starting `ollama serve` before login. It can read its binaries/config and write its own logs and the explicitly selected model directory. It cannot read the agent token. It never kills an unrelated Ollama process. `OLLAMA_NO_CLOUD=1` is set for the managed Ollama process; use an Ollama version supporting this documented option. The gateway still uses its separately configured cloud providers for permitted profiles.
+
+The broker issues a short-lived wake intent when the agent appears offline and it actually attempts Wake-on-LAN. The agent reports an observed resume or clean-shutdown/boot transition. A wake intent is not proof that the gateway caused the wake; timing correlation is best-effort. The first heartbeat consumes an intent; an unknown or older transition cannot claim it. Gateway restart clears wake ownership. Windows session lock/unlock/logon/connect events are used conservatively: logged-in sessions not known to be locked prevent auto-sleep; any logged-in session prevents auto-shutdown. A user interaction or uncertain session query revokes restoration for that transition. Manual/unknown starts stay on under normal Windows power settings. Clean-shutdown markers may not distinguish all restart/hibernate/Fast Startup cases; missing events, unknown states and service restarts can prevent automatic restoration. No forced shutdown (`/f`) or forced logoff. OS policy, hardware and drivers may refuse sleep/shutdown. Explicit user power actions can override sleep inhibition. Inhibition is best-effort, renewed by heartbeat during inference and independent warm-up; if communication fails it expires. No automatic power action without fresh authenticated broker authorization and a final local safety check. A brief transition guard blocks local dispatch, while eligible instant requests can use cloud and start a shared warm-up after the guard. This is not a guarantee against a user interacting at the exact moment Windows accepts a power action. **Automatic restoration defaults to `never`.** Enable sleep restoration first, test locked and unlocked cases, then opt into shutdown restoration only if desired.
+
+All clients needing inference during automatic restoration must use the gateway. Direct requests bypass its queue, so the broker cannot know they are active. Restrict access to the Ollama port to the gateway and avoid direct inference if restoration is enabled. The installer adds a narrow inbound Windows Firewall allow rule for the gateway's IP and copied `ollama.exe`, but does not remove existing broader rules. Review those rules; do not expose Ollama or the management/agent endpoints to the public internet. Use trusted isolated LAN/HTTPS for agent authentication.
+
+## Enable the broker endpoint (existing Proxmox installation)
+
+Install the v0.6.0 gateway first. In the LXC as root, while the gateway is idle:
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  cfg=/opt/local-first-ai-gateway/appsettings.Production.json
+  if jq -e '(.PowerAgent.Token // "") | length >= 32' "$cfg" >/dev/null; then
+    echo 'Agent token already configured.'; exit 0
+  fi
+  cp "$cfg" "/root/gateway-config-before-agent-$(date +%Y%m%d-%H%M%S).json"
+  tmp=$(mktemp "${cfg}.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32))' |
+    jq --rawfile token /dev/stdin '.PowerAgent = ((.PowerAgent // {}) + {Token: $token})' "$cfg" > "$tmp"
+  chown root:local-first-ai-gateway "$tmp"; chmod 640 "$tmp"; mv "$tmp" "$cfg"
+  systemctl restart local-first-ai-gateway
+)
+```
+
+Retrieve the agent token locally (do not share it in chat or commit it):
+
+```bash
+jq -r '.PowerAgent.Token' /opt/local-first-ai-gateway/appsettings.Production.json
+```
+
+The token is separate from the Home Assistant management token. Configure it only on the Windows agent. No other change to the running provider registry is required. Runtime settings state is preserved; new fields get safe defaults. Once new settings have been persisted, downgrading to a pre-v0.6 version with strict JSON parsing requires restoring its pre-upgrade runtime-settings backup or removing only the newly added power settings offline. Back up the entire gateway state directory before upgrading. Keep secrets in restricted files, not Git.
+
+## Install on the desktop
+
+1. Download the Windows release ZIP and its `.sha256` from GitHub Releases. Verify SHA-256 using `Get-FileHash -Algorithm SHA256 <zip>`; compare with the published checksum. Extract to a temporary directory. The Linux updater still pulls only Linux assets; Windows service updates are manual.
+2. Exit the Ollama tray app and disable its Windows Startup entry (Task Manager → Startup apps). Stop any old scheduled task or service starting Ollama; ensure port 11434 is free. Do not remove existing models. Verify your existing Ollama executable and model directory before proceeding. A default Ollama Windows install is commonly under `$env:LOCALAPPDATA\Programs\Ollama` and models under `$env:USERPROFILE\.ollama\models`; if custom, use the actual paths. The selected model directory is reused, not duplicated. The installer grants the Ollama service account modify access to that directory, without changing your user's existing permissions. It copies trusted Ollama binaries to an administrator-owned location. Do not use a directory containing untrusted executables or reparse points.
+3. Run elevated PowerShell from the extracted Windows release directory. Replace the example addresses with your actual gateway and desktop addresses:
+
+```powershell
+.\install-agent.ps1 `
+  -GatewayUrl 'http://192.168.1.10:11434' `
+  -GatewayIp '192.168.1.10' `
+  -ListenAddress '192.168.1.100' `
+  -OllamaDirectory "$env:LOCALAPPDATA\Programs\Ollama" `
+  -ModelsDirectory "$env:USERPROFILE\.ollama\models"
+```
+
+If PowerShell blocks the script, inspect it and unblock that specific file after verifying the release. Enter the agent token at the secure prompt. No credentials in the command line. If installation fails, do not manually start the Ollama service until `Get-CimInstance Win32_Service` verifies the virtual account. Check the Windows service logs. This is a first-install script; it refuses to overwrite an existing installation. `uninstall-agent.ps1` stops/deletes the two services and their firewall allow rule, but deliberately retains the installed files, secrets, existing models and model-directory ACL. For a future binary upgrade, stop both services, verify the new release, replace only the protected `agent` binaries under Program Files, and restart both; retain the configuration. Ollama binaries are independent and require their own manual upgrades.
+
+## Verify before enabling restoration
+
+```powershell
+Get-Service LocalFirstAiGatewayAgent,LocalFirstAiGatewayOllama
+Get-CimInstance Win32_Service -Filter "Name='LocalFirstAiGatewayOllama'" | Select-Object Name,StartName,State
+Get-Content "$env:ProgramData\LocalFirstAiGatewayAgent\agent.log" -Tail 30 -ErrorAction SilentlyContinue
+Get-Content "$env:ProgramData\LocalFirstAiGatewayOllama\logs\service.log" -Tail 30 -ErrorAction SilentlyContinue
+```
+
+From the gateway, verify `/gateway/status` → `power.agentOnline`, `power.agentOllamaReachable`. Run a private inference via the gateway while the PC is locked; verify `ollama /api/ps` or `nvidia-smi` shows actual VRAM/GPU use. Then test a full shutdown/boot initiated by the gateway without unlocking Windows. Do not enable automatic restoration until headless inference and agent heartbeats are verified. Test that manually starting or unlocking the PC cancels automatic restoration. Test an automatically resumed, locked session with `restore_sleep_only`, then optionally `restore_previous`. If no ownership is claimed, inspect transition status and Windows power/session events; do not relax safety checks merely to force shutdown. Some Windows systems do not reliably support Wake-on-LAN from S5 or Modern Standby; the existing gateway fallback remains available.
+
+## Home Assistant controls (runtime)
+
+| Setting | Default | Range |
+|---|---|---|
+| `powerManagementEnabled` | true | bool (agent token still required) |
+| `powerRestorePolicy` | never | never / restore_sleep_only / restore_previous |
+| `powerIdleSeconds` | 300 | 10–7200 |
+| `powerMinimumAwakeSeconds` | 60 | 0–7200 |
+| `powerAgentPollSeconds` | 2 | 1–10 |
+| `powerLeaseSeconds` | 30 | 15–300; >= 3 * polling seconds + 5 |
+| `powerWakeClaimSeconds` | 300 | 30–1800 |
+| `powerTransitionSeconds` | 30 | 10–120 |
+
+The last-action field records broker authorization, not independently verified hardware completion. Offline is not equivalent to asleep or shut down. Local binary paths, bind address, service accounts and agent credential are protected installation parameters, not ordinary HA entities.

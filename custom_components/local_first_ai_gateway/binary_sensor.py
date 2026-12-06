@@ -28,4 +28,11 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewayBinarySensor(entry, "status", "ollama_reachable", "Ollama reachable", lambda d: d["ollamaReachable"], BinarySensorDeviceClass.CONNECTIVITY),
         GatewayBinarySensor(entry, "queue", "local_model_ready", "Local model ready", lambda d: d["localModelReady"]),
         GatewayBinarySensor(entry, "queue", "active", "Active", lambda d: d["active"]),
+        GatewayBinarySensor(entry, "status", "agent_configured", "Agent configured", lambda d: d.get("power", {}).get("agentConfigured")),
+        GatewayBinarySensor(entry, "status", "agent_online", "Agent online", lambda d: d.get("power", {}).get("agentOnline"), BinarySensorDeviceClass.CONNECTIVITY),
+        GatewayBinarySensor(entry, "status", "wake_claimed", "Wake claimed", lambda d: d.get("power", {}).get("wakeClaimed")),
+        GatewayBinarySensor(entry, "status", "safe_to_restore", "Safe to restore", lambda d: d.get("power", {}).get("safeToRestore")),
+        GatewayBinarySensor(entry, "status", "inhibition_active", "Inhibition active", lambda d: d.get("power", {}).get("inhibitionActive")),
+        GatewayBinarySensor(entry, "status", "agent_ollama_reachable", "Agent Ollama reachable", lambda d: d.get("power", {}).get("agentOllamaReachable"), BinarySensorDeviceClass.CONNECTIVITY),
+        GatewayBinarySensor(entry, "status", "power_transition_pending", "Power transition pending", lambda d: d.get("power", {}).get("transitionPending")),
     ])

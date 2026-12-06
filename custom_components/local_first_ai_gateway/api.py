@@ -101,4 +101,8 @@ class GatewayApi:
         doc = await self.request("/gateway/status", timeout=70)
         if not isinstance(doc, dict) or type(doc.get("ollamaReachable")) is not bool:
             raise GatewayError("invalid_response")
-        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled")}
+        power = doc.get("power")
+        fields = ("agentConfigured", "agentOnline", "agentLastSeenSeconds", "previousState", "wakeClaimed",
+                  "safeToRestore", "inhibitionActive", "agentOllamaReachable", "transitionPending", "lastAction", "idleSeconds")
+        safe_power = {k: power[k] for k in fields if k in power and isinstance(power[k], (str, int, float, bool, type(None)))} if isinstance(power, dict) else {}
+        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled")} | {"power": safe_power}

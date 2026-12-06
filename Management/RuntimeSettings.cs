@@ -30,6 +30,14 @@ public sealed record RuntimeSettings
     public int ReadinessPollSeconds { get; init; } = 2;
     public int CloudTimeoutSeconds { get; init; } = 90;
     public int CloudConcurrency { get; init; } = 4;
+    public bool PowerManagementEnabled { get; init; } = true;
+    public string PowerRestorePolicy { get; init; } = "never";
+    public int PowerIdleSeconds { get; init; } = 300;
+    public int PowerMinimumAwakeSeconds { get; init; } = 60;
+    public int PowerAgentPollSeconds { get; init; } = 2;
+    public int PowerLeaseSeconds { get; init; } = 30;
+    public int PowerWakeClaimSeconds { get; init; } = 300;
+    public int PowerTransitionSeconds { get; init; } = 30;
     public Dictionary<string, ProfileSettings> Profiles { get; init; } = Defaults();
     public CloudProvider[] Providers { get; init; } = [];
     public static Dictionary<string, ProfileSettings> Defaults() => new(StringComparer.Ordinal) {
@@ -65,6 +73,11 @@ public sealed record RuntimeSettings
         Range(s.WakeTimeoutSeconds,1,1800,nameof(s.WakeTimeoutSeconds)); Range(s.WakeRetrySeconds,1,120,nameof(s.WakeRetrySeconds)); Range(s.WakePollSeconds,1,60,nameof(s.WakePollSeconds));
         Range(s.KeepAliveSeconds,1,3600,nameof(s.KeepAliveSeconds)); Range(s.WarmupTimeoutSeconds,1,1800,nameof(s.WarmupTimeoutSeconds)); Range(s.WarmupCooldownSeconds,0,3600,nameof(s.WarmupCooldownSeconds));
         Range(s.ReadinessPollSeconds,1,60,nameof(s.ReadinessPollSeconds)); Range(s.CloudTimeoutSeconds,1,600,nameof(s.CloudTimeoutSeconds)); Range(s.CloudConcurrency,1,64,nameof(s.CloudConcurrency));
+        Range(s.PowerIdleSeconds,10,7200,nameof(s.PowerIdleSeconds)); Range(s.PowerMinimumAwakeSeconds,0,7200,nameof(s.PowerMinimumAwakeSeconds));
+        Range(s.PowerAgentPollSeconds,1,10,nameof(s.PowerAgentPollSeconds)); Range(s.PowerLeaseSeconds,15,300,nameof(s.PowerLeaseSeconds));
+        Range(s.PowerWakeClaimSeconds,30,1800,nameof(s.PowerWakeClaimSeconds)); Range(s.PowerTransitionSeconds,10,120,nameof(s.PowerTransitionSeconds));
+        if(s.PowerLeaseSeconds < 3*s.PowerAgentPollSeconds + 5) throw new SettingsException("Power lease must be at least three agent polling intervals plus five seconds.");
+        if(s.PowerRestorePolicy is not ("never" or "restore_sleep_only" or "restore_previous")) throw new SettingsException("Invalid power restoration policy.");
         if(s.LocalModel is null || (s.LocalModel.Length>0 && (!Text(s.LocalModel,256) || s.LocalModel.StartsWith("gateway-",StringComparison.OrdinalIgnoreCase)))) throw new SettingsException("Invalid local model.");
         if(s.Providers is null || s.Providers.Length>32) throw new SettingsException("Invalid provider list (maximum 32).");
         var ids = new HashSet<string>(StringComparer.Ordinal); var models = new HashSet<string>(StringComparer.Ordinal); var enabled = false;

@@ -146,3 +146,27 @@ cards:
   entities:
   - select.local_first_ai_gateway_private_interactive_priority
   - number.local_first_ai_gateway_private_interactive_local_wait_seconds
+
+- type: entities
+  title: Windows power management
+  show_header_toggle: false
+  entities:
+  - binary_sensor.local_first_ai_gateway_agent_configured
+  - binary_sensor.local_first_ai_gateway_agent_online
+  - binary_sensor.local_first_ai_gateway_wake_claimed
+  - binary_sensor.local_first_ai_gateway_safe_to_restore
+  - binary_sensor.local_first_ai_gateway_inhibition_active
+  - binary_sensor.local_first_ai_gateway_agent_ollama_reachable
+  - binary_sensor.local_first_ai_gateway_power_transition_pending
+  - sensor.local_first_ai_gateway_power_previous_state
+  - sensor.local_first_ai_gateway_power_last_action
+  - sensor.local_first_ai_gateway_agent_last_seen_seconds
+  - sensor.local_first_ai_gateway_power_observed_idle_seconds
+  - switch.local_first_ai_gateway_power_management_enabled
+  - select.local_first_ai_gateway_power_restore_policy
+  - number.local_first_ai_gateway_power_idle_seconds
+  - number.local_first_ai_gateway_power_minimum_awake_seconds
+  - number.local_first_ai_gateway_power_agent_poll_seconds
+  - number.local_first_ai_gateway_power_lease_seconds
+  - number.local_first_ai_gateway_power_wake_claim_seconds
+  - number.local_first_ai_gateway_power_transition_seconds

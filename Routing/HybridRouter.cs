@@ -19,6 +19,7 @@ public sealed class HybridRouter
     private readonly Func<CancellationToken, Task<bool>> wake;
     private readonly SemaphoreSlim localGate;
     private readonly ILogger log;
+    private readonly Func<CancellationToken,Task> beforeWarmup;
     private readonly object sync = new();
     private long probeSequence;
     private long appliedProbeSequence;
@@ -44,10 +45,11 @@ public sealed class HybridRouter
     public IReadOnlyDictionary<string, RoutingProfile> Profiles => profiles;
 
     public HybridRouter(RuntimeSettings cfg, HttpClient client, Uri upstream, SemaphoreSlim localGate,
-        Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log)
+        Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log, Func<CancellationToken,Task>? beforeWarmup = null)
     {
         this.cfg = cfg; this.client = client; this.upstream = upstream; this.localGate = localGate;
         this.wake = wake; this.stopping = stopping; this.log = log;
+        this.beforeWarmup = beforeWarmup ?? (_ => Task.CompletedTask);
         LocalModel = cfg.LocalModel;
         CloudEnabled = cfg.CloudEnabled;
         keepAlive = cfg.KeepAliveSeconds;
@@ -97,12 +99,12 @@ public sealed class HybridRouter
         }
         return ready;
     }
-    public Task<bool> StartWarmup()
+    public Task<bool> StartWarmup(bool force = false)
     {
         lock (sync) {
             if (warming is { IsCompleted: false }) return warming;
-            if (Ready) return Task.FromResult(true);
-            if (failedAt != 0 && Stopwatch.GetElapsedTime(failedAt) < TimeSpan.FromSeconds(cfg.WarmupCooldownSeconds)) return Task.FromResult(false);
+            if (!force && Ready) return Task.FromResult(true);
+            if (!force && failedAt != 0 && Stopwatch.GetElapsedTime(failedAt) < TimeSpan.FromSeconds(cfg.WarmupCooldownSeconds)) return Task.FromResult(false);
             warmupStage = "waiting_for_local_slot";
             // Lifetime is independent of the triggering client and cloud response.
             return warming = Task.Run(WarmAsync);
@@ -116,6 +118,7 @@ public sealed class HybridRouter
         var ct = timeout.Token;
         bool held = false;
         try {
+            await beforeWarmup(ct);
             await localGate.WaitAsync(ct); held = true;
             if (await CheckReady(ct)) { Stage("ready"); return true; }
             Stage("waking_desktop");

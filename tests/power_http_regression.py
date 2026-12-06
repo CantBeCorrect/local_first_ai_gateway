@@ -1,0 +1,85 @@
+"""Agent protocol authentication and a real gateway inference lease, without touching power hardware."""
+import concurrent.futures
+import http.server
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+import uuid
+from http_regression import until
+
+AGENT = 'agent-test-' + 'a' * 40
+ADMIN = 'admin-test-' + 'b' * 40
+started = threading.Event()
+finish = threading.Event()
+
+class Local(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_): pass
+    def reply(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length',str(len(data)))
+        self.end_headers(); self.wfile.write(data)
+    def do_GET(self): self.reply({'version':'fake','models':[]})
+    def do_POST(self):
+        self.rfile.read(int(self.headers['Content-Length']))
+        started.set()
+        if finish.wait(20): self.reply({'done':True,'response':'local'})
+
+
+def main():
+    exe = pathlib.Path(sys.argv[1]).resolve()
+    local = http.server.ThreadingHTTPServer(('127.0.0.1',0),Local)
+    threading.Thread(target=local.serve_forever,daemon=True).start()
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0)); url=f'http://127.0.0.1:{sock.getsockname()[1]}'
+    def call(path, body=None, token=None, method=None):
+        headers={'Content-Type':'application/json'}
+        if token is not None: headers['Authorization']='Bearer '+token
+        req=urllib.request.Request(url+path,data=None if body is None else json.dumps(body).encode(),headers=headers,method=method)
+        try:
+            with urllib.request.urlopen(req,timeout=25) as response: return response.status,json.loads(response.read())
+        except urllib.error.HTTPError as error: return error.code,json.loads(error.read())
+    report={'transitionId':str(uuid.uuid4()),'previousState':'shutdown','transitionAgeSeconds':1,'safeToRestore':True,'inhibitionActive':False,'ollamaReachable':True}
+    heartbeat='/gateway/agent/heartbeat'; restore='/gateway/agent/restore'
+    with tempfile.TemporaryDirectory() as temp:
+        env=dict(os.environ,ASPNETCORE_ENVIRONMENT='Production',Urls=url,Gateway__Upstream=f'http://127.0.0.1:{local.server_port}/',Gateway__Mac='02:00:00:00:00:01',Gateway__Broadcast='127.0.0.1',Gateway__CacheDirectory=temp,Management__Token=ADMIN,PowerAgent__Token=AGENT)
+        with open(pathlib.Path(temp)/'gateway.log','w+') as log:
+            proc=subprocess.Popen([str(exe)],cwd=exe.parent,env=env,stdout=log,stderr=subprocess.STDOUT)
+            try:
+                until(lambda: call('/health')[0]==200)
+                assert call(heartbeat,report)[0]==401
+                assert call(heartbeat,report,ADMIN)[0]==401
+                assert call('/gateway/manage/settings',token=AGENT)[0]==401
+                assert call(heartbeat,report|{'transitionAgeSeconds':-1},AGENT)[0]==400
+                status,doc=call(heartbeat,report,AGENT); assert status==200 and doc['keepAwake'] is False and doc['restoreAction']=='none'
+                assert call(restore,report,AGENT)==(200,{'action':'none'})
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    future=pool.submit(call,'/api/generate',{'model':'fake','prompt':'request','stream':False})
+                    try:
+                        assert started.wait(10)
+                        status,doc=call(heartbeat,report,AGENT); assert status==200 and doc['keepAwake'] is True
+                        assert call(restore,report,AGENT)==(200,{'action':'none'})
+                    finally: finish.set()
+                    assert future.result(timeout=10)[0]==200
+                until(lambda: call(heartbeat,report,AGENT)[1]['keepAwake'] is False)
+                status,doc=call('/gateway/status'); assert status==200 and doc['power']['agentOnline'] and not doc['power']['wakeClaimed']
+                assert AGENT not in json.dumps(doc) and ADMIN not in json.dumps(doc)
+                assert AGENT not in json.dumps(call('/gateway/manage/settings',token=ADMIN))
+                print('Power agent HTTP regression passed.')
+            finally:
+                finish.set(); proc.terminate()
+                try: proc.wait(timeout=5)
+                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                if proc.returncode not in (0,-15):
+                    log.seek(0); print(log.read())
+    local.shutdown();local.server_close()
+
+if __name__=='__main__': main()

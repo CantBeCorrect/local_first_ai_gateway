@@ -46,4 +46,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "settings", "configuration_revision", "Configuration revision", lambda d: d["revision"]),
         GatewaySensor(entry, "settings", "providers", "Providers", lambda d: len(d["settings"]["providers"]), provider_attributes),
         GatewaySensor(entry, "settings", "cloud_models", "Cloud models", lambda d: sum(len(p["models"]) for p in d["settings"]["providers"])),
+        GatewaySensor(entry, "status", "power_previous_state", "Power previous state", lambda d: d.get("power", {}).get("previousState")),
+        GatewaySensor(entry, "status", "power_last_action", "Power last action", lambda d: d.get("power", {}).get("lastAction")),
+        GatewaySensor(entry, "status", "agent_last_seen_seconds", "Agent last seen seconds", lambda d: d.get("power", {}).get("agentLastSeenSeconds")),
+        GatewaySensor(entry, "status", "power_observed_idle_seconds", "Power observed idle seconds", lambda d: d.get("power", {}).get("idleSeconds")),
     ])

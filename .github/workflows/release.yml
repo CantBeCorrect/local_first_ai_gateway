@@ -16,6 +16,8 @@ jobs:
           dotnet-version: '10.0.x'
       - name: Scheduler regression tests
         run: dotnet run --project tests/SchedulerTests/SchedulerTests.csproj -c Release
+      - name: Power coordinator regression tests
+        run: dotnet run --project tests/PowerTests/PowerTests.csproj -c Release
       - name: Build and publish
         run: |
           dotnet build LocalFirstAiGateway.csproj -c Release
@@ -26,6 +28,8 @@ jobs:
         run: python3 tests/hybrid_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Runtime management regression tests
         run: python3 tests/management_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
+      - name: Power agent HTTP regression tests
+        run: python3 tests/power_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Smoke test published application
         shell: bash
         run: |
@@ -74,9 +78,46 @@ jobs:
         run: |
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/test_client.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/ha_smoke.py
+  windows_agent:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build Windows service and validate scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'gateway-windows'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          dotnet publish windows/LocalFirstAiGateway.Agent/LocalFirstAiGateway.Agent.csproj -c Release -r win-x64 --self-contained true -o (Join-Path $root 'agent')
+          if ($LASTEXITCODE -ne 0) { throw 'Windows agent publish failed' }
+          foreach ($script in @('install-agent.ps1','uninstall-agent.ps1')) {
+            $tokens=$null; $errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD ('windows/'+$script)),[ref]$tokens,[ref]$errors) | Out-Null
+            if ($errors.Count -ne 0) { throw ($errors | Out-String) }
+            Copy-Item ('windows/'+$script) $root
+          }
+          Copy-Item windows/README.md $root
+          Copy-Item LICENSE $root
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $assets=Join-Path $env:RUNNER_TEMP 'windows-assets'
+            New-Item -ItemType Directory -Path $assets | Out-Null
+            $zip=Join-Path $assets 'local-first-ai-gateway-windows-x64.zip'
+            Compress-Archive -Path (Join-Path $root '*') -DestinationPath $zip
+            $hash=(Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+            Set-Content -Path ($zip+'.sha256') -Value "$hash  local-first-ai-gateway-windows-x64.zip" -Encoding ascii
+          }
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: gateway-windows-release
+          path: ${{ runner.temp }}/windows-assets/
+          if-no-files-found: error
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, home_assistant]
+    needs: [build, home_assistant, windows_agent]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -85,8 +126,12 @@ jobs:
         with:
           name: gateway-release
           path: assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: gateway-windows-release
+          path: assets
       - name: Create stable release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" assets/local-first-ai-gateway-linux-x64.tar.gz assets/local-first-ai-gateway-linux-x64.tar.gz.sha256 assets/local-first-ai-gateway-home-assistant.zip
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" assets/local-first-ai-gateway-linux-x64.tar.gz assets/local-first-ai-gateway-linux-x64.tar.gz.sha256 assets/local-first-ai-gateway-home-assistant.zip assets/local-first-ai-gateway-windows-x64.zip assets/local-first-ai-gateway-windows-x64.zip.sha256

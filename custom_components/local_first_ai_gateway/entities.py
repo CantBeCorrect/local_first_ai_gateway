@@ -1,4 +1,4 @@
-"""One declarative list for all editable fields supported by broker v0.4."""
+"""One declarative list for all editable fields supported by broker v0.6."""
 from dataclasses import dataclass
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
@@ -42,6 +42,14 @@ SETTINGS = [
     number("readiness_poll_seconds", "Readiness poll seconds", "readinessPollSeconds", 1, 60),
     number("cloud_timeout_seconds", "Cloud timeout seconds", "cloudTimeoutSeconds", 1, 600),
     number("cloud_concurrency", "Cloud concurrency", "cloudConcurrency", 1, 64, None),
+    Setting("power_management_enabled", "Power management enabled", ("powerManagementEnabled",), "switch"),
+    Setting("power_restore_policy", "Power restore policy", ("powerRestorePolicy",), "select", choices=("never", "restore_sleep_only", "restore_previous")),
+    number("power_idle_seconds", "Power idle seconds", "powerIdleSeconds", 10, 7200),
+    number("power_minimum_awake_seconds", "Power minimum awake seconds", "powerMinimumAwakeSeconds", 0, 7200),
+    number("power_agent_poll_seconds", "Power agent poll seconds", "powerAgentPollSeconds", 1, 10),
+    number("power_lease_seconds", "Power lease seconds", "powerLeaseSeconds", 15, 300),
+    number("power_wake_claim_seconds", "Power wake claim seconds", "powerWakeClaimSeconds", 30, 1800),
+    number("power_transition_seconds", "Power transition seconds", "powerTransitionSeconds", 10, 120),
 ]
 for profile in PROFILE_NAMES:
     key = profile.replace("-", "_")
@@ -73,10 +81,17 @@ class SettingEntity(GatewayEntity):
 
     @property
     def value(self):
-        value = self.coordinator.data["settings"]
+        value = (self.coordinator.data or {}).get("settings", {})
         for part in self.spec.path:
+            if not isinstance(value, dict) or part not in value:
+                return None
             value = value[part]
         return value
+
+    @property
+    def available(self):
+        # Allow HA and broker releases to be installed in either order.
+        return super().available and self.value is not None
 
     async def set_value(self, value):
         await self.coordinator.set_field(self.spec.path, value)

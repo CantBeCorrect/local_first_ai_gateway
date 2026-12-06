@@ -8,6 +8,7 @@ using System.Text.Json.Nodes;
 using LocalFirstAiGateway.Routing;
 using LocalFirstAiGateway.Management;
 using LocalFirstAiGateway.Scheduling;
+using LocalFirstAiGateway.Power;
 using Microsoft.AspNetCore.Http.Features;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -40,6 +41,11 @@ var scheduler = new InferenceScheduler(settings.QueueLimit, TimeSpan.FromSeconds
 var defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
 var admission = new object();
 var admitted = 0;
+var inferenceAdmitted = 0;
+var agentToken = builder.Configuration["PowerAgent:Token"];
+if (!string.IsNullOrEmpty(agentToken) && agentToken.Length < 32) throw new InvalidOperationException("Power agent token must contain at least 32 characters.");
+var agentHash = string.IsNullOrEmpty(agentToken) ? null : SHA256.HashData(Encoding.UTF8.GetBytes(agentToken));
+var power = new PowerCoordinator(agentHash is not null);
 var managementToken = builder.Configuration["Management:Token"];
 if (!string.IsNullOrEmpty(managementToken) && managementToken.Length < 32) throw new InvalidOperationException("Management token must contain at least 32 characters.");
 var tokenHash = string.IsNullOrEmpty(managementToken) ? null : SHA256.HashData(Encoding.UTF8.GetBytes(managementToken));
@@ -49,7 +55,7 @@ var log = app.Logger;
 using var localGate = new SemaphoreSlim(1);
 var pollLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
 var router = new HybridRouter(settings, client, upstream, localGate,
-    ct => EnsureAwake(ct, null), pollLifetime.Token, log);
+    ct => EnsureAwake(ct, null), pollLifetime.Token, log, WaitForPowerTransition);
 var readinessPoll = router.PollAsync();
 var inference = new HashSet<string>(StringComparer.Ordinal) {
     "/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
@@ -74,6 +80,21 @@ app.Use(async (ctx, next) => {
     }
     await next(ctx);
 });
+// A separate agent credential cannot change settings or access management endpoints.
+app.Use(async (ctx, next) => {
+    if (!ctx.Request.Path.StartsWithSegments("/gateway/agent")) { await next(ctx); return; }
+    ctx.Response.Headers.CacheControl = "no-store";
+    if (agentHash is null) { await Error(ctx, 503, "Power agent API disabled."); return; }
+    var auth = ctx.Request.Headers.Authorization; var value = auth.ToString();
+    if (auth.Count != 1 || !value.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ||
+        !CryptographicOperations.FixedTimeEquals(agentHash, SHA256.HashData(Encoding.UTF8.GetBytes(value[7..])))) {
+        await Error(ctx, 401, "Agent authentication required."); return;
+    }
+    var size = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
+    if (size is { IsReadOnly: false }) size.MaxRequestBodySize = 4096;
+    if (ctx.Request.ContentLength is >4096) { await Error(ctx, 413, "Agent report too large."); return; }
+    await next(ctx);
+});
 // Management is opt-in. Never expose the bearer token or API keys in responses.
 app.Use(async (ctx, next) => {
     if (ctx.Request.Path.StartsWithSegments("/gateway/manage")) {
@@ -87,11 +108,19 @@ app.Use(async (ctx, next) => {
         }
         await next(ctx); return;
     }
+    if (ctx.Request.Path.StartsWithSegments("/gateway/agent")) { await next(ctx); return; }
     // Hold a logical admission lease for all proxy requests. Config commits are allowed only
     // when no work (including independent warmup) can observe partially replaced settings.
-    lock (admission) admitted++;
+    var isWork = HttpMethods.IsPost(ctx.Request.Method) && inference.Contains(ctx.Request.Path.Value ?? "");
+    lock (admission) {
+        admitted++;
+        if (isWork) { inferenceAdmitted++; power.ObserveWork(true); }
+    }
     try { await next(ctx); }
-    finally { lock (admission) admitted--; }
+    finally { lock (admission) {
+        admitted--;
+        if (isWork) { inferenceAdmitted--; power.ObserveWork(PowerBusy()); }
+    } }
 });
 app.MapGet("/gateway/manage/settings", () => { lock (admission) return Results.Json(store.Public()); });
 app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
@@ -109,31 +138,35 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
     if (submitted is null) return Results.BadRequest(new { error="Settings document required." });
     lock (admission) {
         if (submitted.Revision != store.Current.Revision) return Results.Conflict(new { error="Configuration revision changed; reload settings." });
-        if (admitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active) return Results.Conflict(new { error="Gateway busy; retry when idle." });
+        if (power.Pending || admitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active) return Results.Conflict(new { error="Gateway busy; retry when idle." });
         SettingsDocument updated;
         try { updated = store.Prepare(submitted); }
         catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
         var nextLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
-        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log);
+        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, WaitForPowerTransition);
         var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds));
         try { store.Commit(updated); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
         var oldLifetime = pollLifetime; var oldPoll = readinessPoll;
+        if (!updated.Settings.PowerManagementEnabled) power.Disable();
         settings = updated.Settings; scheduler = nextScheduler; defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
         router = nextRouter; pollLifetime = nextLifetime; readinessPoll = router.PollAsync();
         oldLifetime.Cancel(); _ = oldPoll.ContinueWith(_ => oldLifetime.Dispose(), TaskScheduler.Default);
         return Results.Json(store.Public());
     }
 });
+app.MapPost("/gateway/agent/heartbeat", async (HttpContext ctx) => await AgentEndpoint(ctx, false));
+app.MapPost("/gateway/agent/restore", async (HttpContext ctx) => await AgentEndpoint(ctx, true));
 app.MapGet("/", () => Results.Text("Ollama is running"));
 app.MapGet("/health", () => Results.Json(new { status = "ok", service = "local-first-ai-gateway" }));
 app.MapGet("/gateway/status", async (CancellationToken ct) => {
     var reachable = await Probe(ct);
     var snapshot = scheduler.Snapshot();
+    object powerStatus; bool powerPending; lock (admission) { powerStatus = power.Status(settings); powerPending = power.Pending; }
     return Results.Json(new { ollamaReachable = reachable, queue = snapshot.Queue,
-        active = snapshot.Active || router.Warming || router.CloudActive > 0,
+        active = snapshot.Active || router.Warming || router.CloudActive > 0 || powerPending,
         localModelReady = router.Ready, warmupStage = router.WarmupStage,
-        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled });
+        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, power = powerStatus });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {
@@ -279,14 +312,16 @@ app.MapFallback("{**path}", async ctx => {
         var localBody = JsonSerializer.SerializeToUtf8Bytes(local);
         var reason = "local_wait_timeout";
         // A shared warm-up is deliberately independent of the client and the scheduler lease.
-        var warm = router.StartWarmup();
+        bool powerTransition; lock (admission) powerTransition = power.Pending;
+        var warm = router.StartWarmup(powerTransition);
         using (var budget = CancellationTokenSource.CreateLinkedTokenSource(ct)) {
             bool held = false;
             InferenceScheduler.Lease? lease = null;
             bool forward = false;
             try {
                 if (profile.LocalWaitSeconds == 0) {
-                    if (!router.Ready) reason = "model_not_ready";
+                    if (powerTransition) reason = "power_transition";
+                    else if (!router.Ready) reason = "model_not_ready";
                     else {
                         var pending = scheduler.AcquireAsync(path, priority, budget.Token, profile.Name, profile.AllowCloud, profile.LocalWaitSeconds, id);
                         if (!pending.IsCompleted) budget.Cancel();
@@ -340,6 +375,29 @@ await app.RunAsync();
 await readinessPoll;
 pollLifetime.Dispose();
 
+// All calls to PowerBusy are made under the admission lock, including the final power authorization.
+bool PowerBusy() => inferenceAdmitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active;
+async Task WaitForPowerTransition(CancellationToken ct) {
+    while (true) {
+        double seconds; lock (admission) seconds = power.PendingSeconds;
+        if (seconds <= 0) return;
+        await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(10, seconds*1000)), ct);
+    }
+}
+async Task<IResult> AgentEndpoint(HttpContext ctx, bool authorize) {
+    if (!ctx.Request.HasJsonContentType()) return Results.Json(new { error="JSON report required." },statusCode:415);
+    AgentReport? report;
+    try { report = await ctx.Request.ReadFromJsonAsync<AgentReport>(cancellationToken:ctx.RequestAborted); }
+    catch (JsonException) { return Results.BadRequest(new { error="Invalid agent report." }); }
+    catch (BadHttpRequestException ex) { return Results.Json(new { error="Invalid agent report." },statusCode:ex.StatusCode); }
+    if (report is null) return Results.BadRequest(new { error="Agent report required." });
+    lock (admission) {
+        try {
+            if (authorize) return Results.Json(new { action=power.Authorize(settings, report, PowerBusy()) });
+            return Results.Json(power.Heartbeat(settings, report, PowerBusy()));
+        } catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
+    }
+}
 async Task<bool> Probe(CancellationToken ct) {
     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
     timeout.CancelAfter(TimeSpan.FromSeconds(settings.ProbeTimeoutSeconds));
@@ -349,6 +407,7 @@ async Task<bool> Probe(CancellationToken ct) {
     } catch (Exception ex) when (!ct.IsCancellationRequested && (ex is HttpRequestException or OperationCanceledException or IOException)) { return false; }
 }
 async Task<bool> EnsureAwake(CancellationToken ct, InferenceScheduler.Lease? lease) {
+    await WaitForPowerTransition(ct);
     if (await Probe(ct)) return true;
     if (!settings.WakeEnabled) return false;
     lease?.SetStage("waiting_for_upstream");
@@ -367,6 +426,7 @@ async Task<bool> EnsureAwake(CancellationToken ct, InferenceScheduler.Lease? lea
                     Array.Fill(packet, (byte)0xff, 0, 6);
                     for (int i = 0; i < 16; i++) Buffer.BlockCopy(mac, 0, packet, 6 + i * 6, 6);
                     using var udp = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = true };
+                    lock (admission) power.NoteWake(settings);
                     await udp.SendAsync(packet.AsMemory(), new IPEndPoint(broadcast, 9), token);
                     log.LogInformation("Wake-on-LAN packet sent to {Broadcast}", broadcast);
                     nextWake = DateTimeOffset.UtcNow.AddSeconds(settings.WakeRetrySeconds);

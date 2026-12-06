@@ -61,3 +61,29 @@ Queue attributes: `active_request`, `waiting`, `cloud_requests`, `queue_limit`, 
 ## Configuration forms
 
 All provider/model fields (ID at creation, enabled, HTTPS endpoint, concurrency, credential replacement/clear, model name, capabilities, optional reasoning effort/temperature/token limit), profile ordered model selection, and HA polling intervals are editable through **Settings → Devices & services → Local First AI Gateway → Configure**. Private cloud permission is not editable. No unsupported queue mutation or power/update entities are created.
+
+## v0.6.0 additions
+
+| Default entity ID | Gateway setting / purpose | Range / options |
+|---|---|---|
+| `switch.local_first_ai_gateway_power_management_enabled` | Power management enabled | On/off |
+| `select.local_first_ai_gateway_power_restore_policy` | Restore policy | never / restore_sleep_only / restore_previous |
+| `number.local_first_ai_gateway_power_idle_seconds` | Idle timeout | 10–7200 s |
+| `number.local_first_ai_gateway_power_minimum_awake_seconds` | Minimum awake duration | 0–7200 s |
+| `number.local_first_ai_gateway_power_agent_poll_seconds` | Agent poll interval | 1–10 s |
+| `number.local_first_ai_gateway_power_lease_seconds` | Expiring sleep inhibition lease | 15–300 s; at least three polls + 5 s |
+| `number.local_first_ai_gateway_power_wake_claim_seconds` | Wake intent validity | 30–1800 s |
+| `number.local_first_ai_gateway_power_transition_seconds` | Transition guard | 10–120 s |
+| `binary_sensor.local_first_ai_gateway_agent_configured` | Agent token configured | Read only |
+| `binary_sensor.local_first_ai_gateway_agent_online` | Recent agent heartbeat | Read only |
+| `binary_sensor.local_first_ai_gateway_wake_claimed` | Correlated wake ownership | Read only |
+| `binary_sensor.local_first_ai_gateway_safe_to_restore` | Agent reports safe restoration state | Read only |
+| `binary_sensor.local_first_ai_gateway_inhibition_active` | Last reported sleep inhibition | Read only |
+| `binary_sensor.local_first_ai_gateway_agent_ollama_reachable` | Agent-side Ollama probe | Read only |
+| `binary_sensor.local_first_ai_gateway_power_transition_pending` | Power transition guard active | Read only |
+| `sensor.local_first_ai_gateway_power_previous_state` | Reported previous state (unknown/sleep/shutdown) | Read only |
+| `sensor.local_first_ai_gateway_power_last_action` | Last authorized action | Read only |
+| `sensor.local_first_ai_gateway_agent_last_seen_seconds` | Seconds since heartbeat | Read only |
+| `sensor.local_first_ai_gateway_power_observed_idle_seconds` | Observed idle seconds | Read only |
+
+Totals: 40 runtime setting entities and 23 telemetry entities (63 overall). Default IDs may differ due to existing registry names.

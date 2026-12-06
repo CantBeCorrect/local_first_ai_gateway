@@ -62,3 +62,7 @@ Remove any old temporary REST queue sensor only after verifying the native integ
 6. Stop gateway or interrupt networking temporarily; verify entity availability and recovery. Restore service before using automations.
 
 Local standalone HTTP client tests use a mock aiohttp server; the release workflow runs them plus import/schema/dashboard checks in the official HA stable container, in addition to the existing .NET regression suite. These checks do not replace a real Home Assistant installation test, and no integration UI test has yet been run on the user's actual instance. If a form error occurs, report the safe error message without the token or keys.
+
+## v0.6.0 Windows power agent
+
+Upgrade to broker and HA integration v0.6.0, then follow [the Windows agent guide](../windows/README.md). New settings and telemetry appear automatically, and the dashboard preview includes a Windows power management card. Keep restoration policy `never` until locked and pre-login GPU inference have been verified. The agent token is separate from the Home Assistant management token and is never configured through a normal HA entity. The old HA integration can continue controlling previous settings. The new integration marks unsupported settings unavailable if the broker is still on v0.5.0. See the [entity inventory](home-assistant-entities.md) for all new IDs.
