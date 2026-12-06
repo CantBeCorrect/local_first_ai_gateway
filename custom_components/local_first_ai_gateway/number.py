@@ -1,0 +1,24 @@
+from homeassistant.components.number import NumberEntity, NumberMode
+from .entities import SETTINGS, SettingEntity
+
+class GatewayNumber(SettingEntity, NumberEntity):
+    _attr_mode = NumberMode.BOX
+    _attr_native_step = 1
+    def __init__(self, entry, spec):
+        super().__init__(entry, spec)
+        self._attr_native_min_value = spec.minimum
+        self._attr_native_max_value = spec.maximum
+        self._attr_native_unit_of_measurement = spec.unit
+
+    @property
+    def native_value(self):
+        return self.value
+
+    async def async_set_native_value(self, value):
+        if not float(value).is_integer() or not self.spec.minimum <= value <= self.spec.maximum:
+            from homeassistant.exceptions import HomeAssistantError
+            raise HomeAssistantError("Enter an integer within the allowed range.")
+        await self.set_value(int(value))
+
+async def async_setup_entry(hass, entry, async_add_entities):
+    async_add_entities(GatewayNumber(entry, spec) for spec in SETTINGS if spec.kind == "number")

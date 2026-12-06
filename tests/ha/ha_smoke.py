@@ -1,0 +1,31 @@
+"""Import actual HA integration classes in official Home Assistant container."""
+import importlib
+import json
+import re
+from pathlib import Path
+import sys
+import yaml
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+PREFIX = "custom_components.local_first_ai_gateway"
+integration = importlib.import_module(PREFIX)
+flow = importlib.import_module(PREFIX + ".config_flow")
+settings = importlib.import_module(PREFIX + ".entities").SETTINGS
+from homeassistant.config_entries import OptionsFlow
+assert issubclass(flow.GatewayOptionsFlow, OptionsFlow)
+assert len(settings) == 32
+assert len({s.key for s in settings}) == len(settings)
+assert not any(s.key.startswith("private") and s.path[-1] == "allowCloud" for s in settings)
+# Ensure every scalar runtime setting is represented. Complex lists are handled by forms.
+source = (ROOT / "Management/RuntimeSettings.cs").read_text()
+scalar = set(re.findall(r"public (?:int|string|bool) (\w+) \{ get; init; \}", source))
+assert {n[0].lower() + n[1:] for n in scalar} == {s.path[0] for s in settings if len(s.path) == 1}
+for platform in integration.PLATFORMS:
+    module = importlib.import_module(PREFIX + "." + platform.value)
+    assert callable(module.async_setup_entry)
+manifest = json.loads((ROOT / "custom_components/local_first_ai_gateway/manifest.json").read_text())
+assert manifest["config_flow"] and re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
+view = yaml.safe_load((ROOT / "home_assistant/dashboard-view.yaml").read_text())
+ids = {i for card in view["cards"] if card["type"] == "entities" for i in card["entities"]}
+assert all(f"{s.kind}.local_first_ai_gateway_{s.key}" in ids for s in settings)
+print("Home Assistant class imports, schema and dashboard coverage passed.")

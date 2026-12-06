@@ -1,0 +1,64 @@
+# Home Assistant management integration — v0.5.0
+
+The custom integration manages Local First AI Gateway; the official Ollama integration continues to handle actual AI Task and conversation requests. The gateway must already be running v0.4.0 or newer with its management token configured. No Proxmox application changes are required for these Home Assistant features. The v0.5 release uses the same broker API as v0.4.
+
+## Install
+
+Choose **one** installation method:
+
+- HACS: add `https://github.com/CantBeCorrect/local_first_ai_gateway` as a custom repository, category **Integration**. Install Local First AI Gateway. HACS installation itself has not yet been verified on a live system; use the manual method if HACS rejects the repository.
+- Manual: obtain `local-first-ai-gateway-home-assistant.zip` from the tagged GitHub release. Copy the `custom_components/local_first_ai_gateway` folder into your Home Assistant `/config/custom_components/` directory. Only that folder is needed for integration setup; docs and the dashboard view are optional.
+
+Restart Home Assistant (not just reload YAML). In Settings → Devices & services → Add integration, select **Local First AI Gateway**. Enter the gateway's base URL (e.g. `http://192.168.1.50:11434`, without an API suffix) and the existing management token. The token can be read locally on your gateway container with `sudo jq -r '.Management.Token' /opt/local-first-ai-gateway/appsettings.Production.json`; do not share it in logs or chat. For an HTTP connection, use trusted isolated networking; HTTPS with certificate validation is preferable. The token is stored in HA's protected config-entry storage, and must be treated as sensitive in backups. Provider API keys are write-only through the options form and remain in the broker's configuration; they are not saved as HA options or entities. Do not expose the management API to the internet or share HA administrative access with untrusted users. HA users who have permission to control the configuration entities can modify broker settings.
+
+Reconfigure or reauthenticate from the integration menu if the token or endpoint changes. Multiple gateways are supported as separate config entries; the included dashboard assumes a single gateway with default entity names.
+
+## Settings and monitoring
+
+The gateway is the source of truth. No YAML-defined settings helpers are needed at this stage. All 32 native control entities and 12 telemetry entities are created automatically; see [the entity inventory](home-assistant-entities.md). Every scalar field in the v0.4 `RuntimeSettings` contract and every mutable profile priority/wait/cloud field is covered. Private profile cloud permissions are not editable, and positive waits are enforced. Infrastructure settings (listener, upstream, WOL MAC/broadcast, ACL, token, state/cache paths) remain installation configuration; local concurrency remains fixed at one. HA polling defaults to 5 seconds for the queue and 15 seconds each for settings and reachability, separately editable via Configure. Reachability is Ollama reachability, not verified desktop power state.
+
+Writes fetch a fresh revision, preserve existing credentials via `apiKey: null`, and send the full validated settings document. A change rejected by the broker (including busy or revision conflicts) is surfaced as an error; no optimistic success or silent retries. Wait until local/cloud inference and warm-up finish, then retry. An external edit made while a provider/model form is open causes a revision conflict: reopen that form. Polls do not wake the desktop; the reachability poll can briefly cause a busy conflict in v0.4. Cloud routing may need to be disabled first when removing or disabling the last enabled cloud model. The current broker supports a configured local Ollama model and OpenAI-compatible cloud endpoints, not native vendor APIs or automatic discovery.
+
+Queue metadata includes active local, waiting local and active cloud requests, IDs, original/effective priorities, captured privacy policy and remaining budget where available. Prompts, histories, credentials and client addresses are not included. The integration filters queue fields and excludes request arrays from recorder attributes. The queue is a monitoring view; cancel/reprioritize/pause and manual wake/preload actions need future authenticated broker endpoints.
+
+## Providers and models
+
+Open Settings → Devices & services → Local First AI Gateway → Configure. The configuration menu offers:
+
+- Add, edit or remove a provider: immutable identifier, endpoint, enabled state, concurrency and write-only key replacement/clear. When changing a provider's endpoint, the broker requires explicitly replacing or clearing its old key; do not silently reuse credentials at a new destination. A provider ID can be changed by adding a new provider and migrating model references, then deleting the old one.
+- Add, edit or remove models under each provider: immutable identifier, exact provider API model name, enabled state, capabilities (tools, structured JSON, streaming), optional reasoning effort, temperature and output-token limit. `provider_default` / blank leaves a parameter unset. Only declare capabilities the provider really supports.
+- Edit profile model order: choose a cloud-enabled profile, then enter existing `providerId/modelId` values, one per line in order. **An empty order means every eligible enabled model**, not no cloud. To prohibit cloud use, turn off that profile's cloud permission (private profiles are always prohibited). Disabling a non-private profile's cloud permission clears its model order because the broker requires local-only profiles to have an empty order; explicitly re-establish the order if you later re-enable cloud. Removing a model/provider referenced in a nonempty order is blocked until the references are explicitly removed; this avoids accidentally turning a restricted order into an unrestricted one.
+- Change the HA polling intervals.
+
+The migrated v0.3 provider typically has ID `legacy` and model `default`. Keep the original credentials by choosing **keep**. To add another provider without disturbing that one, create it disabled, add a model, set its credential and enable it; then update the desired profile's model order. The gateway rejects invalid dependent configurations.
+
+## AI Task and voice assistant
+
+Use the official Ollama integration with the same gateway URL. Add separate AI Task or conversation subentries for the intended models:
+
+| Alias | Purpose |
+|---|---|
+| `gateway-instant:latest` | Voice / interactive calls |
+| `gateway-balanced:latest` | Short local wait, cloud if necessary |
+| `gateway-background:latest` | Long local wait, cloud if permitted |
+| `gateway-private:latest` | Local-only nonurgent analysis |
+| `gateway-private-interactive:latest` | Higher priority local-only calls |
+
+Use the private aliases for sensitive household/calendar or finance tasks; their cloud prohibition is broker-enforced. Ordinary local model names also stay local at the gateway level. The official integration must discover model metadata: start the desktop and let the gateway cache it once if not yet populated. Use the actual AI Task entities HA creates; do not invent fixed entity IDs or duplicate them in YAML. For long local waits, HA's own client timeout must be long enough, otherwise the request is cancelled; the gateway cannot extend HA's timeout. The gateway's private guarantee does not protect against a misconfigured upstream that itself sends requests to a cloud backend.
+
+## Dashboard preview
+
+`home_assistant/dashboard-view.yaml` is a **single view**, not a full dashboard. It uses standard entities, markdown and button cards, no extra frontend dependency. For testing, add it as a new view under your existing dashboard's `views:` list in the raw editor (preserve the existing views). Alternatively create a separate temporary dashboard with a `views:` list containing this one view. Verify the default entity IDs against your registry; existing names or a second entry can create suffixes. The provider-management button opens the integrations page; use Configure on the gateway entry for the forms. The preview intentionally omits unsupported power/update/cost/queue mutation controls.
+
+Remove any old temporary REST queue sensor only after verifying the native integration. If HA packages are in use, do not add a YAML helper for each setting: doing so duplicates native entities. The final consolidated package and complete merge of the user's existing dashboard are still mandatory later; see [the delivery checklist](home-assistant-delivery-checklist.md). We will need the then-current dashboard YAML to preserve unrelated cards and templates.
+
+## Verification
+
+1. Verify the gateway reports v0.4 or newer and `/gateway/manage/settings` responds with valid authorization.
+2. Add the integration, confirm the device and 44 default entities exist; the queue stays updated even if Ollama is offline.
+3. While idle, change priority aging to a different valid number, confirm the management API revision increments, restart HA and verify the value is still present. Restore the original value if desired.
+4. Add a disabled test provider/model, verify the registry and key status, remove it when finished. Do not send test prompts to an unintended provider.
+5. Send an instant and private AI Task test. Observe route and privacy metadata during activity. Existing v0.4 privacy regression tests cover cloud prohibition; this HA integration does not alter it.
+6. Stop gateway or interrupt networking temporarily; verify entity availability and recovery. Restore service before using automations.
+
+Local standalone HTTP client tests use a mock aiohttp server; the release workflow runs them plus import/schema/dashboard checks in the official HA stable container, in addition to the existing .NET regression suite. These checks do not replace a real Home Assistant installation test, and no integration UI test has yet been run on the user's actual instance. If a form error occurs, report the safe error message without the token or keys.

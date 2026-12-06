@@ -1,0 +1,204 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to the gateway",
+        "description": "Enter the gateway base URL and management token. Use HTTPS or an isolated trusted LAN. The token is stored in the HA config entry, not in an entity.",
+        "data": {
+          "url": "Gateway base URL",
+          "token": "Management token"
+        }
+      },
+      "reconfigure": {
+        "title": "Connect to the gateway",
+        "description": "Enter the gateway base URL and management token. Use HTTPS or an isolated trusted LAN. The token is stored in the HA config entry, not in an entity.",
+        "data": {
+          "url": "Gateway base URL",
+          "token": "Management token"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate",
+        "data": {
+          "token": "New management token"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "Enter an HTTP(S) base URL without credentials, path, query or fragment.",
+      "invalid_auth": "Management token rejected.",
+      "forbidden": "Gateway denied access from this network.",
+      "unsupported_version": "Gateway v0.4.0 or newer is required.",
+      "unavailable": "Management API is disabled or unavailable.",
+      "cannot_connect": "Could not connect to the gateway.",
+      "invalid_response": "Unexpected gateway response.",
+      "http_error": "Gateway request failed.",
+      "invalid_settings": "Gateway rejected the configuration. Check ranges and dependencies.",
+      "conflict": "Gateway is busy or settings changed. Reopen the form and retry when idle.",
+      "invalid_key": "Choose replace with a nonempty key, or explicitly clear/keep without entering a key.",
+      "invalid_value": "Invalid identifier or numeric value.",
+      "duplicate_id": "ID already exists.",
+      "model_referenced": "Remove references from all explicit profile model orders first.",
+      "not_found": "Provider or model no longer exists.",
+      "invalid_order": "Use unique existing provider/model IDs.",
+      "private_profile": "Local-only profiles cannot have a cloud model order.",
+      "already_configured": "This gateway is already configured."
+    },
+    "abort": {
+      "invalid_url": "Enter an HTTP(S) base URL without credentials, path, query or fragment.",
+      "invalid_auth": "Management token rejected.",
+      "forbidden": "Gateway denied access from this network.",
+      "unsupported_version": "Gateway v0.4.0 or newer is required.",
+      "unavailable": "Management API is disabled or unavailable.",
+      "cannot_connect": "Could not connect to the gateway.",
+      "invalid_response": "Unexpected gateway response.",
+      "http_error": "Gateway request failed.",
+      "invalid_settings": "Gateway rejected the configuration. Check ranges and dependencies.",
+      "conflict": "Gateway is busy or settings changed. Reopen the form and retry when idle.",
+      "invalid_key": "Choose replace with a nonempty key, or explicitly clear/keep without entering a key.",
+      "invalid_value": "Invalid identifier or numeric value.",
+      "duplicate_id": "ID already exists.",
+      "model_referenced": "Remove references from all explicit profile model orders first.",
+      "not_found": "Provider or model no longer exists.",
+      "invalid_order": "Use unique existing provider/model IDs.",
+      "private_profile": "Local-only profiles cannot have a cloud model order.",
+      "already_configured": "This gateway is already configured.",
+      "no_providers": "Add a provider first.",
+      "no_models": "Add a model to this provider first.",
+      "no_cloud_profiles": "No profile allows cloud processing.",
+      "cancelled": "Removal cancelled.",
+      "reauth_successful": "Authentication updated.",
+      "reconfigure_successful": "Connection updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Manage the gateway",
+        "menu_options": {
+          "polling": "Home Assistant polling intervals",
+          "add_provider": "Add provider",
+          "edit_provider": "Edit provider / credential",
+          "delete_provider": "Remove provider",
+          "add_model": "Add model",
+          "edit_model": "Edit model",
+          "delete_model": "Remove model",
+          "profile_order": "Edit profile cloud model order"
+        }
+      },
+      "polling": {
+        "title": "Polling intervals",
+        "data": {
+          "queue_interval": "Queue polling (seconds)",
+          "settings_interval": "Settings polling (seconds)",
+          "status_interval": "Ollama reachability polling (seconds)"
+        }
+      },
+      "choose_provider": {
+        "title": "Choose provider",
+        "data": {
+          "provider": "Provider ID"
+        }
+      },
+      "provider_form": {
+        "title": "Provider settings",
+        "description": "Provider: {provider}. API key: {key_status}. Enter a new key only when replacing it. Endpoint must be HTTPS (HTTP loopback only for broker tests). Disable global cloud routing first if removing its last usable provider.",
+        "data": {
+          "id": "Unique provider ID",
+          "endpoint": "Chat Completions endpoint",
+          "enabled": "Enabled",
+          "concurrency": "Concurrency limit",
+          "key_action": "Credential operation",
+          "api_key": "New API key (write-only)"
+        }
+      },
+      "choose_model": {
+        "title": "Choose model",
+        "data": {
+          "model": "Model ID"
+        }
+      },
+      "model_form": {
+        "title": "Model settings",
+        "description": "Provider: {provider}; model ID: {model}. Blank temperature/output limit use the provider default. Set capabilities to match the actual model.",
+        "data": {
+          "id": "Unique model ID",
+          "model": "Provider API model name",
+          "enabled": "Enabled",
+          "supports_tools": "Supports tools",
+          "supports_json": "Supports JSON/structured outputs",
+          "supports_streaming": "Supports streaming",
+          "reasoning_effort": "Reasoning effort",
+          "temperature": "Temperature (blank = default)",
+          "max_completion_tokens": "Maximum completion tokens (blank = default)"
+        }
+      },
+      "confirm_delete": {
+        "title": "Confirm removal",
+        "description": "Remove {target}? This is permanent. Models referenced by explicit profile orders must be removed from those orders first.",
+        "data": {
+          "confirm": "Confirm removal"
+        }
+      },
+      "profile_order": {
+        "title": "Choose a cloud-enabled profile",
+        "data": {
+          "profile": "Profile"
+        }
+      },
+      "order_form": {
+        "title": "Ordered cloud fallback models",
+        "description": "Profile: {profile}. Enter one provider/model ID per line, in preference order. Empty means ALL eligible enabled models. Available IDs: {models}",
+        "data": {
+          "model_order": "Ordered provider/model IDs"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "Enter an HTTP(S) base URL without credentials, path, query or fragment.",
+      "invalid_auth": "Management token rejected.",
+      "forbidden": "Gateway denied access from this network.",
+      "unsupported_version": "Gateway v0.4.0 or newer is required.",
+      "unavailable": "Management API is disabled or unavailable.",
+      "cannot_connect": "Could not connect to the gateway.",
+      "invalid_response": "Unexpected gateway response.",
+      "http_error": "Gateway request failed.",
+      "invalid_settings": "Gateway rejected the configuration. Check ranges and dependencies.",
+      "conflict": "Gateway is busy or settings changed. Reopen the form and retry when idle.",
+      "invalid_key": "Choose replace with a nonempty key, or explicitly clear/keep without entering a key.",
+      "invalid_value": "Invalid identifier or numeric value.",
+      "duplicate_id": "ID already exists.",
+      "model_referenced": "Remove references from all explicit profile model orders first.",
+      "not_found": "Provider or model no longer exists.",
+      "invalid_order": "Use unique existing provider/model IDs.",
+      "private_profile": "Local-only profiles cannot have a cloud model order.",
+      "already_configured": "This gateway is already configured."
+    },
+    "abort": {
+      "invalid_url": "Enter an HTTP(S) base URL without credentials, path, query or fragment.",
+      "invalid_auth": "Management token rejected.",
+      "forbidden": "Gateway denied access from this network.",
+      "unsupported_version": "Gateway v0.4.0 or newer is required.",
+      "unavailable": "Management API is disabled or unavailable.",
+      "cannot_connect": "Could not connect to the gateway.",
+      "invalid_response": "Unexpected gateway response.",
+      "http_error": "Gateway request failed.",
+      "invalid_settings": "Gateway rejected the configuration. Check ranges and dependencies.",
+      "conflict": "Gateway is busy or settings changed. Reopen the form and retry when idle.",
+      "invalid_key": "Choose replace with a nonempty key, or explicitly clear/keep without entering a key.",
+      "invalid_value": "Invalid identifier or numeric value.",
+      "duplicate_id": "ID already exists.",
+      "model_referenced": "Remove references from all explicit profile model orders first.",
+      "not_found": "Provider or model no longer exists.",
+      "invalid_order": "Use unique existing provider/model IDs.",
+      "private_profile": "Local-only profiles cannot have a cloud model order.",
+      "already_configured": "This gateway is already configured.",
+      "no_providers": "Add a provider first.",
+      "no_models": "Add a model to this provider first.",
+      "no_cloud_profiles": "No profile allows cloud processing.",
+      "cancelled": "Removal cancelled.",
+      "reauth_successful": "Authentication updated.",
+      "reconfigure_successful": "Connection updated."
+    }
+  }
+}

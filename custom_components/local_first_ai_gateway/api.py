@@ -1,0 +1,104 @@
+"""Small async HTTP client. Never log headers, bodies, or server error messages."""
+from copy import deepcopy
+from urllib.parse import urlsplit
+import asyncio
+import aiohttp
+
+
+class GatewayError(Exception):
+    """Safe error code, not an upstream body or credential."""
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def normalize_url(value: str) -> str:
+    try:
+        url = urlsplit(value.strip())
+        if (url.scheme not in ("http", "https") or not url.hostname
+                or url.username is not None or url.password is not None
+                or url.query or url.fragment or url.path not in ("", "/")
+                or any(c.isspace() for c in value) or url.port == 0):
+            raise ValueError
+        return url.geturl().rstrip("/")
+    except (ValueError, AttributeError):
+        raise GatewayError("invalid_url") from None
+
+
+def public_document(doc):
+    """Fail closed if a broker returns the wrong contract; never retain provider keys."""
+    if not isinstance(doc, dict) or type(doc.get("revision")) is not int:
+        raise GatewayError("invalid_response")
+    settings = doc.get("settings")
+    if not isinstance(settings, dict) or not isinstance(settings.get("providers"), list) or not isinstance(settings.get("profiles"), dict):
+        raise GatewayError("invalid_response")
+    safe = deepcopy(settings)
+    for provider in safe["providers"]:
+        if not isinstance(provider, dict) or not isinstance(provider.get("models"), list):
+            raise GatewayError("invalid_response")
+        provider["apiKey"] = None
+    keys = doc.get("configuredKeys", [])
+    if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+        raise GatewayError("invalid_response")
+    return {"revision": doc["revision"], "settings": safe, "configuredKeys": keys.copy()}
+
+
+class GatewayApi:
+    def __init__(self, session, url, token):
+        self.session = session
+        self.url = normalize_url(url)
+        self._token = token
+
+    async def request(self, path, *, method="GET", data=None, timeout=10):
+        headers = {"Accept": "application/json"}
+        if path.startswith("/gateway/manage/"):
+            headers["Authorization"] = f"Bearer {self._token}"
+        try:
+            async with self.session.request(method, self.url + path, headers=headers,
+                                            json=data, timeout=aiohttp.ClientTimeout(total=timeout),
+                                            allow_redirects=False) as response:
+                if response.status != 200:
+                    raise GatewayError({400: "invalid_settings", 401: "invalid_auth",
+                                        403: "forbidden", 404: "unsupported_version",
+                                        409: "conflict", 413: "invalid_settings",
+                                        503: "unavailable"}.get(response.status, "http_error"))
+                # Queue and settings payloads can grow; bound memory use even for chunked replies.
+                import json
+                payload = bytearray()
+                async for chunk in response.content.iter_chunked(65536):
+                    if len(payload) + len(chunk) > 4 * 1024 * 1024:
+                        raise GatewayError("invalid_response")
+                    payload.extend(chunk)
+                try:
+                    return json.loads(payload)
+                except (ValueError, UnicodeError):
+                    raise GatewayError("invalid_response") from None
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            raise GatewayError("cannot_connect") from None
+
+    async def settings(self):
+        return public_document(await self.request("/gateway/manage/settings"))
+
+    async def replace(self, revision, settings):
+        return public_document(await self.request("/gateway/manage/settings", method="PUT",
+                                                  data={"revision": revision, "settings": settings}))
+
+    async def queue(self):
+        doc = await self.request("/gateway/queue")
+        if not isinstance(doc, dict) or type(doc.get("queue")) is not int or not isinstance(doc.get("waiting"), list):
+            raise GatewayError("invalid_response")
+        # Allowlist metadata fields, rather than storing arbitrary request objects in HA.
+        fields = ("id", "endpoint", "priority", "effectivePriority", "stage", "enqueuedAt", "startedAt",
+                  "waitSeconds", "profile", "allowCloud", "remainingLocalWaitSeconds", "privacy", "reason", "provider", "model")
+        def entry(value):
+            return {k: value[k] for k in fields if k in value and isinstance(value[k], (str, int, float, bool, type(None)))} if isinstance(value, dict) else None
+        return {k: doc.get(k) for k in ("queue", "active", "queueLimit", "cloudActive", "localModelReady", "warmupStage")} | {
+            "activeRequest": entry(doc.get("activeRequest")),
+            "waiting": [entry(v) for v in doc["waiting"] if isinstance(v, dict)],
+            "cloudRequests": [entry(v) for v in (doc.get("cloudRequests") or []) if isinstance(v, dict)]}
+
+    async def status(self):
+        doc = await self.request("/gateway/status", timeout=70)
+        if not isinstance(doc, dict) or type(doc.get("ollamaReachable")) is not bool:
+            raise GatewayError("invalid_response")
+        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled")}

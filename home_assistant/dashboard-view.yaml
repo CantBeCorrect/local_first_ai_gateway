@@ -1,0 +1,148 @@
+# Preview view: merge under views: in existing dashboard; not a replacement.
+# Default entity IDs assumed; check registry and adjust if needed.
+title: AI Gateway
+path: ai-gateway
+icon: mdi:server-network
+cards:
+- type: entities
+  title: Gateway overview
+  show_header_toggle: false
+  entities:
+  - binary_sensor.local_first_ai_gateway_connected
+  - binary_sensor.local_first_ai_gateway_ollama_reachable
+  - binary_sensor.local_first_ai_gateway_local_model_ready
+  - binary_sensor.local_first_ai_gateway_active
+  - sensor.local_first_ai_gateway_queue
+  - sensor.local_first_ai_gateway_queue_capacity
+  - sensor.local_first_ai_gateway_cloud_active
+  - sensor.local_first_ai_gateway_warmup_stage
+  - sensor.local_first_ai_gateway_execution_route
+  - sensor.local_first_ai_gateway_configuration_revision
+  - sensor.local_first_ai_gateway_providers
+  - sensor.local_first_ai_gateway_cloud_models
+- type: markdown
+  title: Live request queue
+  content: |-
+    {% set entity = 'sensor.local_first_ai_gateway_queue' %}
+    {% if states(entity) in ['unknown','unavailable'] %}
+    Gateway queue unavailable.
+    {% else %}
+    {% set active = state_attr(entity, 'active_request') %}
+    {% set waiting = state_attr(entity, 'waiting') or [] %}
+    {% set cloud = state_attr(entity, 'cloud_requests') or [] %}
+    **Local active**
+    {% if active %}
+    - {{ active.profile | e }} · {{ active.effectivePriority | e }} · {{ active.stage | e }}
+    - Privacy: {{ 'Cloud allowed' if active.allowCloud else 'Local only' }} · ID: `{{ active.id | e }}`
+    {% else %}
+    No active local request.
+    {% endif %}
+
+    **Local queue ({{ waiting | length }})**
+    {% for r in waiting %}
+    {{ loop.index }}. {{ r.profile | e }} · {{ r.priority | e }} → {{ r.effectivePriority | e }} · waited {{ r.waitSeconds | round(1) }} s · {{ 'Cloud allowed' if r.allowCloud else 'Local only' }}{% if r.remainingLocalWaitSeconds is not none %} · {{ r.remainingLocalWaitSeconds | round(1) }} s remaining{% endif %}
+       `{{ r.id | e }}`
+    {% else %}
+    No waiting requests.
+    {% endfor %}
+
+    **Cloud active ({{ cloud | length }})**
+    {% for r in cloud %}
+    - {{ r.profile | e }} · {{ r.provider | e }}/{{ r.model | e }} · {{ r.reason | e }} · `{{ r.id | e }}`
+    {% else %}
+    No active cloud requests.
+    {% endfor %}
+    {% endif %}
+- type: markdown
+  title: Cloud providers and model order
+  content: |-
+    {% set entity = 'sensor.local_first_ai_gateway_providers' %}
+    {% if states(entity) in ['unknown','unavailable'] %}
+    Provider configuration unavailable.
+    {% else %}
+    {% for p in state_attr(entity,'providers') or [] %}
+    **{{ p.id | e }}** — {{ 'enabled' if p.enabled else 'disabled' }} · {{ 'key configured' if p.key_configured else 'no key' }} · concurrency {{ p.concurrency }}
+    {% for m in p.models %}
+    - {{ m.id | e }}: {{ m.model | e }} ({{ 'enabled' if m.enabled else 'disabled' }})
+    {% else %}
+    - No models configured.
+    {% endfor %}
+    {% else %}
+    No configured providers.
+    {% endfor %}
+
+    **Profile model order**
+    {% for name,p in (state_attr(entity,'profiles') or {}).items() %}
+    - {{ name | e }}: {% if not p.allow_cloud %}Local only{% elif p.model_order %}{{ p.model_order | join(' → ') | e }}{% else %}All eligible enabled models{% endif %}
+    {% endfor %}
+    {% endif %}
+- type: button
+  name: Manage providers, models and polling
+  icon: mdi:cog
+  tap_action:
+    action: navigate
+    navigation_path: /config/integrations
+- type: entities
+  title: Gateway and scheduler
+  show_header_toggle: false
+  entities:
+  - switch.local_first_ai_gateway_inference_enabled
+  - number.local_first_ai_gateway_queue_limit
+  - select.local_first_ai_gateway_default_priority
+  - number.local_first_ai_gateway_priority_aging_seconds
+  - number.local_first_ai_gateway_metadata_cache_seconds
+  - number.local_first_ai_gateway_probe_timeout_seconds
+  - number.local_first_ai_gateway_metadata_timeout_seconds
+- type: entities
+  title: Wake and model readiness
+  show_header_toggle: false
+  entities:
+  - switch.local_first_ai_gateway_wake_enabled
+  - number.local_first_ai_gateway_wake_timeout_seconds
+  - number.local_first_ai_gateway_wake_retry_seconds
+  - number.local_first_ai_gateway_wake_poll_seconds
+  - text.local_first_ai_gateway_local_model
+  - number.local_first_ai_gateway_keep_alive_seconds
+  - number.local_first_ai_gateway_warmup_timeout_seconds
+  - number.local_first_ai_gateway_warmup_cooldown_seconds
+  - number.local_first_ai_gateway_readiness_poll_seconds
+- type: entities
+  title: Cloud settings
+  show_header_toggle: false
+  entities:
+  - switch.local_first_ai_gateway_cloud_enabled
+  - number.local_first_ai_gateway_cloud_timeout_seconds
+  - number.local_first_ai_gateway_cloud_concurrency
+- type: entities
+  title: Instant
+  show_header_toggle: false
+  entities:
+  - select.local_first_ai_gateway_instant_priority
+  - number.local_first_ai_gateway_instant_local_wait_seconds
+  - switch.local_first_ai_gateway_instant_allow_cloud
+- type: entities
+  title: Balanced
+  show_header_toggle: false
+  entities:
+  - select.local_first_ai_gateway_balanced_priority
+  - number.local_first_ai_gateway_balanced_local_wait_seconds
+  - switch.local_first_ai_gateway_balanced_allow_cloud
+- type: entities
+  title: Background
+  show_header_toggle: false
+  entities:
+  - select.local_first_ai_gateway_background_priority
+  - number.local_first_ai_gateway_background_local_wait_seconds
+  - switch.local_first_ai_gateway_background_allow_cloud
+- type: entities
+  title: Private — local only
+  show_header_toggle: false
+  entities:
+  - select.local_first_ai_gateway_private_priority
+  - number.local_first_ai_gateway_private_local_wait_seconds
+- type: entities
+  title: Private Interactive — local only
+  show_header_toggle: false
+  entities:
+  - select.local_first_ai_gateway_private_interactive_priority
+  - number.local_first_ai_gateway_private_interactive_local_wait_seconds

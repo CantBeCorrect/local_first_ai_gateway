@@ -1,0 +1,82 @@
+"""One declarative list for all editable fields supported by broker v0.4."""
+from dataclasses import dataclass
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity import EntityCategory
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from .const import DOMAIN, PROFILE_NAMES, PRIORITIES
+
+
+@dataclass(frozen=True)
+class Setting:
+    key: str
+    name: str
+    path: tuple[str, ...]
+    kind: str
+    minimum: int = 0
+    maximum: int = 0
+    unit: str | None = None
+    choices: tuple[str, ...] = ()
+
+
+def number(key, name, field, minimum, maximum, unit="s"):
+    return Setting(key, name, (field,), "number", minimum, maximum, unit)
+
+
+SETTINGS = [
+    number("queue_limit", "Queue limit", "queueLimit", 0, 1024, None),
+    number("priority_aging_seconds", "Priority aging seconds", "priorityAgingSeconds", 1, 3600),
+    Setting("default_priority", "Default priority", ("defaultPriority",), "select", choices=PRIORITIES),
+    Setting("inference_enabled", "Inference enabled", ("inferenceEnabled",), "switch"),
+    number("metadata_cache_seconds", "Metadata cache seconds", "metadataCacheSeconds", 0, 86400),
+    number("probe_timeout_seconds", "Probe timeout seconds", "probeTimeoutSeconds", 1, 60),
+    number("metadata_timeout_seconds", "Metadata timeout seconds", "metadataTimeoutSeconds", 1, 60),
+    Setting("wake_enabled", "Wake enabled", ("wakeEnabled",), "switch"),
+    number("wake_timeout_seconds", "Wake timeout seconds", "wakeTimeoutSeconds", 1, 1800),
+    number("wake_retry_seconds", "Wake retry seconds", "wakeRetrySeconds", 1, 120),
+    number("wake_poll_seconds", "Wake poll seconds", "wakePollSeconds", 1, 60),
+    Setting("local_model", "Local model", ("localModel",), "text"),
+    Setting("cloud_enabled", "Cloud enabled", ("cloudEnabled",), "switch"),
+    number("keep_alive_seconds", "Keep alive seconds", "keepAliveSeconds", 1, 3600),
+    number("warmup_timeout_seconds", "Warmup timeout seconds", "warmupTimeoutSeconds", 1, 1800),
+    number("warmup_cooldown_seconds", "Warmup cooldown seconds", "warmupCooldownSeconds", 0, 3600),
+    number("readiness_poll_seconds", "Readiness poll seconds", "readinessPollSeconds", 1, 60),
+    number("cloud_timeout_seconds", "Cloud timeout seconds", "cloudTimeoutSeconds", 1, 600),
+    number("cloud_concurrency", "Cloud concurrency", "cloudConcurrency", 1, 64, None),
+]
+for profile in PROFILE_NAMES:
+    key = profile.replace("-", "_")
+    name = profile.replace("-", " ").capitalize()
+    SETTINGS.extend([
+        Setting(f"{key}_priority", f"{name} priority", ("profiles", profile, "priority"), "select", choices=PRIORITIES),
+        Setting(f"{key}_local_wait_seconds", f"{name} local wait seconds", ("profiles", profile, "localWaitSeconds"), "number", 1 if profile.startswith("private") else 0, 1800, "s"),
+    ])
+    if not profile.startswith("private"):
+        SETTINGS.append(Setting(f"{key}_allow_cloud", f"{name} allow cloud", ("profiles", profile, "allowCloud"), "switch"))
+
+
+class GatewayEntity(CoordinatorEntity):
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator, entry, key, name):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self._attr_name = name
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)}, name="Local First AI Gateway", manufacturer="Local First AI Gateway")
+
+
+class SettingEntity(GatewayEntity):
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, entry, spec):
+        super().__init__(entry.runtime_data.settings, entry, spec.key, spec.name)
+        self.spec = spec
+
+    @property
+    def value(self):
+        value = self.coordinator.data["settings"]
+        for part in self.spec.path:
+            value = value[part]
+        return value
+
+    async def set_value(self, value):
+        await self.coordinator.set_field(self.spec.path, value)

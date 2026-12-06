@@ -1,0 +1,153 @@
+"""Standalone aiohttp contract regression tests; no HA installation required."""
+import asyncio
+import copy
+import importlib
+import pathlib
+import sys
+import types
+import unittest
+from aiohttp import web, ClientSession
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+# Import pure modules without executing the integration __init__ (requires HA).
+pkg = types.ModuleType("gateway_test")
+pkg.__path__ = [str(ROOT / "custom_components/local_first_ai_gateway")]
+sys.modules[pkg.__name__] = pkg
+api_module = importlib.import_module("gateway_test.api")
+ops = importlib.import_module("gateway_test.settings_ops")
+GatewayApi, GatewayError = api_module.GatewayApi, api_module.GatewayError
+
+
+def example():
+    return {"revision": 0, "settings": {"queueLimit": 16, "providers": [
+        {"id": "p", "endpoint": "https://example.invalid/v1/chat/completions", "apiKey": "mock-private-key", "enabled": True,
+         "concurrency": 2, "models": [{"id": "a", "model": "model-a", "enabled": True}, {"id": "b", "model": "model-b", "enabled": True}]}],
+        "profiles": {"instant": {"priority": "interactive", "allowCloud": True, "modelOrder": ["p/a"]},
+                     "private": {"priority": "background", "allowCloud": False, "modelOrder": []}}}, "configuredKeys": ["p"]}
+
+
+class ClientTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.doc = example()
+        self.last = None
+        self.busy = False
+        self.redirect = False
+        self.leaked = False
+        self.app = web.Application()
+        self.app.router.add_route("*", "/gateway/manage/settings", self.manage)
+        self.app.router.add_get("/gateway/queue", self.queue)
+        self.app.router.add_get("/gateway/status", self.status)
+        self.app.router.add_get("/redirect", self.redirect_target)
+        self.runner = web.AppRunner(self.app)
+        await self.runner.setup()
+        self.site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await self.site.start()
+        self.session = ClientSession()
+        self.client = GatewayApi(self.session, f"http://127.0.0.1:{self.runner.addresses[0][1]}", "test-token")
+
+    async def asyncTearDown(self):
+        await self.session.close()
+        await self.runner.cleanup()
+
+    async def manage(self, request):
+        if self.redirect:
+            raise web.HTTPFound("/redirect")
+        if request.headers.get("Authorization") != "Bearer test-token":
+            return web.json_response({"error": "do not disclose secret body"}, status=401)
+        if request.method == "PUT":
+            self.last = await request.json()
+            if self.busy or self.last["revision"] != self.doc["revision"]:
+                return web.json_response({"error": "busy or stale"}, status=409)
+            if set(self.last) != {"revision", "settings"}:
+                return web.json_response({}, status=400)
+            self.doc["revision"] += 1
+            self.doc["settings"] = self.last["settings"]
+        return web.json_response(self.doc)
+
+    async def queue(self, request):
+        self.assertNotIn("Authorization", request.headers)
+        return web.json_response({"queue": 1, "queueLimit": 16, "active": True, "localModelReady": True,
+                                  "warmupStage": "ready", "cloudActive": 0, "cloudRequests": [], "activeRequest": None,
+                                  "waiting": [{"id": "test", "profile": "private", "allowCloud": False, "prompt": "secret prompt"}]})
+
+    async def status(self, request):
+        self.assertNotIn("Authorization", request.headers)
+        return web.json_response({"ollamaReachable": False, "cloudEnabled": True})
+
+    async def redirect_target(self, request):
+        self.leaked = True
+        return web.json_response(self.doc)
+
+    async def test_redact_and_revision(self):
+        doc = await self.client.settings()
+        self.assertIsNone(doc["settings"]["providers"][0]["apiKey"])
+        self.assertEqual(doc["configuredKeys"], ["p"])
+        doc["settings"]["queueLimit"] = 24
+        updated = await self.client.replace(doc["revision"], doc["settings"])
+        self.assertEqual(updated["revision"], 1)
+        self.assertEqual(updated["settings"]["queueLimit"], 24)
+        self.assertIsNone(self.last["settings"]["providers"][0]["apiKey"])
+        self.assertEqual(set(self.last), {"revision", "settings"})
+        with self.assertRaisesRegex(GatewayError, "conflict"):
+            await self.client.replace(0, doc["settings"])
+
+    async def test_write_only_credential_replacement(self):
+        doc = await self.client.settings()
+        doc["settings"]["providers"][0]["apiKey"] = "replacement"
+        updated = await self.client.replace(0, doc["settings"])
+        self.assertEqual(self.last["settings"]["providers"][0]["apiKey"], "replacement")
+        self.assertIsNone(updated["settings"]["providers"][0]["apiKey"])
+
+    async def test_busy_and_auth(self):
+        doc = await self.client.settings()
+        self.busy = True
+        with self.assertRaisesRegex(GatewayError, "conflict"):
+            await self.client.replace(0, doc["settings"])
+        client = GatewayApi(self.session, self.client.url, "invalid")
+        with self.assertRaisesRegex(GatewayError, "invalid_auth"):
+            await client.settings()
+
+    async def test_queue_metadata(self):
+        queue = await self.client.queue()
+        self.assertNotIn("prompt", queue["waiting"][0])
+        self.assertIs(queue["waiting"][0]["allowCloud"], False)
+        self.assertFalse((await self.client.status())["ollamaReachable"])
+
+    async def test_no_redirect(self):
+        self.redirect = True
+        with self.assertRaisesRegex(GatewayError, "http_error"):
+            await self.client.settings()
+        self.assertFalse(self.leaked)
+
+
+class OperationsTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = example()["settings"]
+
+    def test_orders_and_reference_protection(self):
+        for op in (lambda: ops.remove_provider(self.settings, "p"), lambda: ops.remove_model(self.settings, "p", "a")):
+            with self.assertRaisesRegex(GatewayError, "model_referenced"):
+                op()
+        with self.assertRaisesRegex(GatewayError, "invalid_order"):
+            ops.set_model_order(self.settings, "instant", ["p/missing"])
+        with self.assertRaisesRegex(GatewayError, "invalid_order"):
+            ops.set_model_order(self.settings, "instant", ["p/a", "p/a"])
+        with self.assertRaisesRegex(GatewayError, "private_profile"):
+            ops.set_model_order(self.settings, "private", ["p/b"])
+        ops.set_model_order(self.settings, "instant", ["p/b", "p/a"])
+        self.assertEqual(self.settings["profiles"]["instant"]["modelOrder"], ["p/b", "p/a"])
+        ops.update_field(self.settings, ("profiles", "instant", "allowCloud"), False)
+        self.assertEqual(self.settings["profiles"]["instant"]["modelOrder"], [])
+        ops.remove_model(self.settings, "p", "a")
+        ops.remove_provider(self.settings, "p")
+        self.assertEqual(self.settings["providers"], [])
+
+    def test_url_validation(self):
+        self.assertEqual(api_module.normalize_url("https://example.invalid/"), "https://example.invalid")
+        for url in ("http://user:pass@host", "file:///x", "http://host/path", "http://host?key=value", "http://host#abc", "http://host:99999"):
+            with self.assertRaises(GatewayError):
+                api_module.normalize_url(url)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -58,15 +58,25 @@ jobs:
           cd "$RUNNER_TEMP/gateway-assets"
           tar -czf local-first-ai-gateway-linux-x64.tar.gz -C "$RUNNER_TEMP/gateway-publish" .
           sha256sum local-first-ai-gateway-linux-x64.tar.gz > local-first-ai-gateway-linux-x64.tar.gz.sha256
+          cd "$GITHUB_WORKSPACE"
+          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md -x "*/__pycache__/*" "*.pyc"
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/')
         with:
           name: gateway-release
           path: ${{ runner.temp }}/gateway-assets/
           if-no-files-found: error
+  home_assistant:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test Home Assistant client and integration imports
+        run: |
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/test_client.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/ha_smoke.py
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [build, home_assistant]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -79,4 +89,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" assets/local-first-ai-gateway-linux-x64.tar.gz assets/local-first-ai-gateway-linux-x64.tar.gz.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" assets/local-first-ai-gateway-linux-x64.tar.gz assets/local-first-ai-gateway-linux-x64.tar.gz.sha256 assets/local-first-ai-gateway-home-assistant.zip
