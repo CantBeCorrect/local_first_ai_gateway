@@ -3,7 +3,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <AssemblyName>OllamaGateway</AssemblyName>
+    <AssemblyName>LocalFirstAiGateway</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
     <Content Update="appsettings.*.json" CopyToOutputDirectory="Never" CopyToPublishDirectory="Never" />

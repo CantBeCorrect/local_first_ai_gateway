@@ -1,0 +1,12 @@
+[Unit]
+Description=Update Local First AI Gateway from GitHub Releases
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/local-first-ai-gateway-updater.conf
+ExecStart=/usr/local/sbin/local-first-ai-gateway-update
+TimeoutStartSec=10min
+UMask=0077

@@ -62,7 +62,7 @@ app.Use(async (ctx, next) => {
     await next(ctx);
 });
 app.MapGet("/", () => Results.Text("Ollama is running"));
-app.MapGet("/health", () => Results.Json(new { status = "ok", service = "ollama-gateway" }));
+app.MapGet("/health", () => Results.Json(new { status = "ok", service = "local-first-ai-gateway" }));
 app.MapGet("/gateway/status", async (CancellationToken ct) => Results.Json(new {
     ollamaReachable = await Probe(ct), queue = limiter.GetStatistics()?.CurrentQueuedCount,
     active = limiter.GetStatistics()?.CurrentAvailablePermits == 0

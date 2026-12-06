@@ -1,0 +1,129 @@
+#!/bin/bash
+set -Eeuo pipefail
+umask 077
+: "${REPOSITORY:?Missing REPOSITORY}" "${GATEWAY_URL:?Missing GATEWAY_URL}"
+[[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+app=/opt/local-first-ai-gateway
+previous=/opt/local-first-ai-gateway.previous
+state=/var/lib/local-first-ai-gateway-updater
+service=local-first-ai-gateway.service
+asset=local-first-ai-gateway-linux-x64.tar.gz
+install -d -m 0700 "$state"
+exec 9>"$state/lock"
+flock -n 9 || exit 0
+stage=''
+work=''
+healthy() {
+  systemctl is-active --quiet "$service" &&
+    curl -fsS --max-time 3 "${GATEWAY_URL%/}/health" | jq -e '.status == "ok"' >/dev/null
+}
+wait_healthy() {
+  local i
+  for i in {1..20}; do
+    if healthy; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+idle() {
+  curl -fsS --max-time 6 "${GATEWAY_URL%/}/gateway/status" |
+    jq -e '.active == false and .queue == 0' >/dev/null
+}
+rollback() {
+  local failed
+  failed=$(cat "$state/pending") || return 1
+  echo "Rolling back incomplete/failed deployment: $failed" >&2
+  systemctl stop "$service" || return 1
+  if [[ -d "$previous" ]]; then
+    rm -rf -- "$app" || return 1
+    mv -- "$previous" "$app" || return 1
+  fi
+  systemctl reset-failed "$service" || true
+  systemctl start "$service" || return 1
+  wait_healthy || return 1
+  printf '%s\n' "$failed" > "$state/failed-version" || return 1
+  rm -f "$state/pending" || return 1
+}
+finish() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if [[ -f "$state/pending" ]]; then
+    rollback || { echo 'Rollback failed; manual intervention required.' >&2; rc=1; }
+  fi
+  [[ -z "$stage" ]] || rm -rf -- "$stage"
+  [[ -z "$work" ]] || rm -rf -- "$work"
+  exit "$rc"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# A pending marker means the previous run did not finish committing the update.
+if [[ -f "$state/pending" ]]; then
+  rollback || exit 1
+fi
+[[ -d "$app" && ! -L "$app" && -f "$app/appsettings.Production.json" ]] || {
+  echo 'Missing application directory or production configuration. Run bootstrap first.' >&2; exit 1;
+}
+work=$(mktemp -d "$state/download.XXXXXX")
+api="https://api.github.com/repos/$REPOSITORY/releases/latest"
+http=$(curl -sS --retry 2 --max-time 30 -H 'Accept: application/vnd.github+json' -o "$work/release.json" -w '%{http_code}' "$api")
+if [[ "$http" == 404 ]]; then echo 'No stable release available (or repository inaccessible).'; exit 0; fi
+[[ "$http" == 200 ]] || { echo "GitHub API HTTP $http" >&2; exit 1; }
+tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' "$work/release.json")
+[[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Unsupported release tag: $tag" >&2; exit 1; }
+current=$(cat "$app/.release-version" 2>/dev/null || true)
+if [[ "$current" == "$tag" ]]; then exit 0; fi
+if [[ -n "$current" ]]; then
+  [[ "$current" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
+  [[ $(printf '%s\n' "$current" "$tag" | sort -V | tail -n 1) == "$tag" ]] || { echo 'Refusing automatic downgrade.'; exit 0; }
+fi
+if [[ $(cat "$state/failed-version" 2>/dev/null || true) == "$tag" ]]; then
+  echo "Skipping previously failed release $tag"; exit 0
+fi
+if ! healthy || ! idle; then echo 'Gateway unavailable or busy; deferring update.'; exit 0; fi
+base="https://github.com/$REPOSITORY/releases/download/$tag"
+for name in "$asset" "$asset.sha256"; do
+  jq -e --arg name "$name" 'any(.assets[]; .name == $name)' "$work/release.json" >/dev/null
+  curl -fLsS --retry 2 --max-time 180 "$base/$name" -o "$work/$name"
+done
+# Require precisely the expected checksum entry (do not accept arbitrary paths).
+read -r digest filename extra < "$work/$asset.sha256"
+[[ "$digest" =~ ^[A-Fa-f0-9]{64}$ && "$filename" == "$asset" && -z "$extra" ]]
+printf '%s  %s\n' "$digest" "$asset" | (cd "$work" && sha256sum --check --strict -)
+stage=$(mktemp -d /opt/local-first-ai-gateway.stage.XXXXXX)
+# Only extract regular files and directories, rejecting absolute/traversal paths and links.
+python3 - "$work/$asset" "$stage" <<'PY'
+import sys, tarfile
+from pathlib import PurePosixPath
+with tarfile.open(sys.argv[1], 'r:gz') as archive:
+    members = archive.getmembers()
+    for member in members:
+        path = PurePosixPath(member.name)
+        if path.is_absolute() or '..' in path.parts or not (member.isfile() or member.isdir()):
+            raise ValueError(f'Unsafe archive member: {member.name}')
+        if path.name in ('appsettings.Production.json', '.release-version'):
+            raise ValueError(f'Unexpected private or generated file: {member.name}')
+    archive.extractall(sys.argv[2], members=members, filter='data')
+PY
+[[ -f "$stage/LocalFirstAiGateway" && -f "$stage/LocalFirstAiGateway.dll" && -f "$stage/appsettings.json" ]]
+chown -R root:root "$stage"
+chmod -R u+rwX,go+rX,go-w "$stage"
+chmod 0755 "$stage" "$stage/LocalFirstAiGateway"
+# Recheck immediately before the cutover. This is best effort until a drain API exists.
+if ! healthy || ! idle; then echo 'Gateway became busy; deferring update.'; exit 0; fi
+install -m 0640 -o root -g local-first-ai-gateway "$app/appsettings.Production.json" "$stage/appsettings.Production.json"
+printf '%s\n' "$tag" > "$stage/.release-version"
+chmod 0644 "$stage/.release-version"
+# Keep a single previous installation. The current directory remains intact until cutover.
+rm -rf -- "$previous"
+printf '%s\n' "$tag" > "$state/pending.tmp"
+mv -- "$state/pending.tmp" "$state/pending"
+systemctl stop "$service"
+mv -- "$app" "$previous"
+mv -- "$stage" "$app"
+stage=''
+systemctl start "$service"
+wait_healthy || { echo 'New version failed health check.' >&2; exit 1; }
+rm -f "$state/pending"
+rm -f "$state/failed-version"
+echo "Installed $tag; previous installation retained in $previous"
