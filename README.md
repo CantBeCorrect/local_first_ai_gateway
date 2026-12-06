@@ -101,3 +101,44 @@ Use the existing Ollama integration at the gateway URL. With the desktop awake a
 See `docs/home-assistant-delivery-checklist.md` for the cumulative, mandatory final HA integration/package/dashboard handover. This is not a ready-to-install HA package yet.
 
 Privacy boundary: the gateway never sends private requests to its configured cloud adapter. Configure an actual locally executed Ollama model and a trusted local upstream; an upstream that itself uses a remote/cloud model would not provide end-to-end local privacy. Cloud-enabled requests may contain full conversation history and tool definitions.
+
+## v0.4.0 — runtime management and cloud provider registry
+
+The existing v0.3.0 configuration remains supported. On startup, if no runtime settings file exists, its `Gateway` operational values and `Routing` settings are imported into revision 0 in memory. The old single cloud model becomes provider `legacy`, model `default` (reference `legacy/default`). No production config is overwritten. The first successful runtime edit saves the entire validated settings document atomically; later starts prefer the saved settings to the legacy operational values. Static listener/upstream/network/MAC/cache path and management token remain administrator configuration. The default saved settings path is the cache directory path plus `.settings.json` (normally `/var/lib/local-first-ai-gateway/cache.settings.json`); override with `Management:StateFile` if needed. The service must be able to write its parent directory. Back up this file separately: it contains provider credentials, is created mode 0600 on Linux, and is not included in the release archive. The existing updater preserves it because it is outside the installation directory. Rollback to v0.3.0 ignores the new file and uses the original production config; a subsequent upgrade resumes saved settings. To reset to legacy configuration, stop the gateway, securely back up the runtime file, remove it, and restart.
+
+### Enable management
+
+Set `Management:Token` in the private production configuration (random secret, at least 32 characters) or via an administrator-provided environment variable. Restart once to enable it. Without a token, the management API is disabled. LAN restrictions still apply. Use HTTPS through a trusted TLS endpoint or a trusted isolated network; native HTTP does not encrypt bearer tokens or cloud keys. Never expose the API to the public internet. The token grants full management privileges, including changing cloud destinations. Keep it separate from inference clients. `/health`, `/gateway/status`, `/gateway/queue` and `/gateway/profiles` retain the existing LAN-only contract for the updater and monitoring. Prompt bodies are never exposed in telemetry.
+
+### Management API
+
+- `GET /gateway/manage/settings`: bearer authenticated; returns `{revision, settings, configuredKeys}`. `apiKey` is always null; `configuredKeys` lists IDs with a nonempty key. Responses are marked `Cache-Control: no-store`.
+- `PUT /gateway/manage/settings`: bearer authenticated; send exactly `{revision, settings}` (omit the read-only `configuredKeys` field). Full replacement, so start with the latest GET and edit desired fields. A provider with `apiKey: null` retains the previous key by ID; supply a new string to replace it, or an empty string to clear it. Changing an endpoint requires explicitly replacing/clearing the old credential. Deleted providers are removed; remove their references from all profile `modelOrder` lists as well. Unknown JSON fields or invalid ranges return 400, stale revisions or busy gateway return 409. No changes are persisted on validation or busy failures. Successful edits increment revision and return the redacted document.
+- Updates are applied without restarting the process, but only when no proxied requests, queued or active inference, or independent warmup are running. Retry busy conflicts after the gateway is idle. No request observes a partially replaced scheduler/router or newly relaxed privacy. Readiness is re-probed after each edit. This intentionally trades always-immediate updates for in-flight safety; settings edits do not cancel active work.
+- Runtime values: `queueLimit`, `priorityAgingSeconds`, `defaultPriority`, `inferenceEnabled`, `metadataCacheSeconds`, `probeTimeoutSeconds`, `metadataTimeoutSeconds`, `wakeEnabled`, `wakeTimeoutSeconds`, `wakeRetrySeconds`, `wakePollSeconds`, `localModel`, `cloudEnabled`, `keepAliveSeconds`, `warmupTimeoutSeconds`, `warmupCooldownSeconds`, `readinessPollSeconds`, `cloudTimeoutSeconds`, `cloudConcurrency`, `profiles`, `providers`. Exactly the existing five profile names are supported. Each profile has `priority`, `localWaitSeconds`, `allowCloud`, `modelOrder`. Private aliases can never enable cloud, even via management. Plain Ollama model names stay local-only. Local execution remains single-slot; do not advertise configurable local concurrency yet.
+
+### Provider registry
+
+Providers use the OpenAI-compatible Chat Completions adapter. Each provider has a unique ID, endpoint (HTTPS; loopback HTTP for tests), write-only API key, enabled flag, concurrency limit, and array of models. Model settings: unique ID within the provider, actual model name, enabled flag, `supportsTools`, `supportsJson`, `supportsStreaming`, optional `reasoningEffort`, `temperature`, `maxCompletionTokens`. Set capability flags to match actual model support. Model options override client values when set; unsupported provider parameters may still be rejected. Direct OpenAI and compatible endpoints (including OpenRouter and Gemini's compatibility endpoint) can be configured; native Anthropic/Google adapters, automatic model discovery and measured price/latency selection are not part of this release. Adding native adapters is future work. Local model aliases share one configured local model; ordinary local Ollama model requests continue to pass through as before.
+
+Example provider object (illustrative, not a live endpoint or key):
+
+```json
+{
+  "id": "openai",
+  "endpoint": "https://api.openai.com/v1/chat/completions",
+  "apiKey": null,
+  "enabled": false,
+  "concurrency": 2,
+  "models": [
+    {"id":"fast", "model":"your-fast-model", "enabled":true, "supportsTools":true, "supportsJson":true, "supportsStreaming":true, "reasoningEffort":"none"},
+    {"id":"quality", "model":"your-quality-model", "enabled":true, "supportsTools":true, "supportsJson":true, "supportsStreaming":true}
+  ]
+}
+```
+
+A profile's ordered `modelOrder` (e.g. `["openai/fast", "other/backup"]`) is an exclusive allowlist and fallback order. Empty order uses all enabled provider/models in registry order. Disable cloud for a profile to prohibit every provider. Global cloud enablement and the captured request permission must both allow the request; `X-Gateway-Privacy: local-only` tightens the policy. Before dispatch, incompatible models and providers with no available slot are skipped. Explicit HTTP 429 responses can advance to the next configured eligible model, sharing one overall cloud timeout. Do not retry after ambiguous failures, other HTTP errors, or a started response (avoid replay and unexpected costs). No failover to a provider outside the profile's list. Native Ollama requests still use buffered cloud responses; native image inputs are unsupported. Provider/model IDs appear in active cloud queue telemetry and successful cloud response headers; no provider secrets or prompt content are returned.
+
+### Testing and remaining work
+
+CI now runs `tests/management_regression.py` against mock upstreams in addition to the v0.2/v0.3 suites. It checks legacy import, authentication, key redaction, invalid changes, stale revision, idle-only edits, persistent state file permissions, multiple providers/models and explicit 429 failover, privacy, restart persistence. The Home Assistant integration in the next release must use this management contract and expose all operational values. Queue mutation, maintenance/drain, native vendor adapters, model discovery, power agent, budgets and statistics remain separate work. The mandatory final Home Assistant package and merged dashboard are tracked in `docs/home-assistant-delivery-checklist.md`.

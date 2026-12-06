@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using LocalFirstAiGateway.Routing;
+using LocalFirstAiGateway.Management;
 using LocalFirstAiGateway.Scheduling;
 using Microsoft.AspNetCore.Http.Features;
 
@@ -27,24 +28,28 @@ var allowedNetworks = (config.GetSection("AllowedNetworks").Get<string[]>() ?? [
     .Select(System.Net.IPNetwork.Parse).ToArray();
 if (allowedNetworks.Any(network => network.BaseAddress.AddressFamily != AddressFamily.InterNetwork))
     throw new InvalidOperationException("Gateway:AllowedNetworks must contain IPv4 CIDR ranges.");
-var wakeTimeout = TimeSpan.FromSeconds(config.GetValue("WakeTimeoutSeconds", 120));
 var cacheDir = config["CacheDirectory"]!;
 Directory.CreateDirectory(cacheDir);
 using var client = new HttpClient(new SocketsHttpHandler {
     ConnectTimeout = TimeSpan.FromSeconds(2), PooledConnectionIdleTimeout = TimeSpan.FromSeconds(15),
     AllowAutoRedirect = false, UseProxy = false, UseCookies = false
 }) { Timeout = Timeout.InfiniteTimeSpan };
-var scheduler = new InferenceScheduler(config.GetValue("QueueLimit", 16),
-    TimeSpan.FromSeconds(config.GetValue("PriorityAgingSeconds", 30)));
-var defaultPriorityText = config["DefaultPriority"] ?? "normal";
-if (!TryPriority(defaultPriorityText, out var defaultPriority))
-    throw new InvalidOperationException("Gateway:DefaultPriority must be background, normal or interactive.");
+var store = new SettingsStore(builder.Configuration["Management:StateFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".settings.json", RuntimeSettings.FromLegacy(builder.Configuration));
+var settings = store.Current.Settings;
+var scheduler = new InferenceScheduler(settings.QueueLimit, TimeSpan.FromSeconds(settings.PriorityAgingSeconds));
+var defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
+var admission = new object();
+var admitted = 0;
+var managementToken = builder.Configuration["Management:Token"];
+if (!string.IsNullOrEmpty(managementToken) && managementToken.Length < 32) throw new InvalidOperationException("Management token must contain at least 32 characters.");
+var tokenHash = string.IsNullOrEmpty(managementToken) ? null : SHA256.HashData(Encoding.UTF8.GetBytes(managementToken));
 using var wakeLock = new SemaphoreSlim(1);
 var app = builder.Build();
 var log = app.Logger;
 using var localGate = new SemaphoreSlim(1);
-var router = new HybridRouter(builder.Configuration.GetSection("Routing"), client, upstream, localGate,
-    ct => EnsureAwake(ct, null), app.Lifetime.ApplicationStopping, log);
+var pollLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
+var router = new HybridRouter(settings, client, upstream, localGate,
+    ct => EnsureAwake(ct, null), pollLifetime.Token, log);
 var readinessPoll = router.PollAsync();
 var inference = new HashSet<string>(StringComparer.Ordinal) {
     "/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
@@ -68,6 +73,57 @@ app.Use(async (ctx, next) => {
         return;
     }
     await next(ctx);
+});
+// Management is opt-in. Never expose the bearer token or API keys in responses.
+app.Use(async (ctx, next) => {
+    if (ctx.Request.Path.StartsWithSegments("/gateway/manage")) {
+        ctx.Response.Headers.CacheControl = "no-store";
+        if (tokenHash is null) { await Error(ctx, 503, "Management API is disabled."); return; }
+        var auth = ctx.Request.Headers.Authorization;
+        var value = auth.ToString();
+        if (auth.Count != 1 || !value.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ||
+            !CryptographicOperations.FixedTimeEquals(tokenHash, SHA256.HashData(Encoding.UTF8.GetBytes(value[7..])))) {
+            await Error(ctx, 401, "Management authentication required."); return;
+        }
+        await next(ctx); return;
+    }
+    // Hold a logical admission lease for all proxy requests. Config commits are allowed only
+    // when no work (including independent warmup) can observe partially replaced settings.
+    lock (admission) admitted++;
+    try { await next(ctx); }
+    finally { lock (admission) admitted--; }
+});
+app.MapGet("/gateway/manage/settings", () => { lock (admission) return Results.Json(store.Public()); });
+app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
+    if (ctx.Request.ContentLength is > 1048576) return Results.Json(new { error="Settings payload too large." },statusCode:413);
+    SettingsDocument? submitted;
+    try {
+        // Bound chunked as well as fixed-length request bodies.
+        using var buffer = new MemoryStream(); var bytes = new byte[8192]; int n;
+        while ((n = await ctx.Request.Body.ReadAsync(bytes.AsMemory(), ctx.RequestAborted)) != 0) {
+            if (buffer.Length + n > 1048576) return Results.Json(new { error="Settings payload too large." },statusCode:413);
+            buffer.Write(bytes,0,n);
+        }
+        submitted = JsonSerializer.Deserialize<SettingsDocument>(buffer.ToArray(),SettingsStore.Json);
+    } catch (JsonException) { return Results.Json(new { error="Invalid settings JSON." },statusCode:400); }
+    if (submitted is null) return Results.BadRequest(new { error="Settings document required." });
+    lock (admission) {
+        if (submitted.Revision != store.Current.Revision) return Results.Conflict(new { error="Configuration revision changed; reload settings." });
+        if (admitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active) return Results.Conflict(new { error="Gateway busy; retry when idle." });
+        SettingsDocument updated;
+        try { updated = store.Prepare(submitted); }
+        catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
+        var nextLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
+        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log);
+        var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds));
+        try { store.Commit(updated); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
+        var oldLifetime = pollLifetime; var oldPoll = readinessPoll;
+        settings = updated.Settings; scheduler = nextScheduler; defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
+        router = nextRouter; pollLifetime = nextLifetime; readinessPoll = router.PollAsync();
+        oldLifetime.Cancel(); _ = oldPoll.ContinueWith(_ => oldLifetime.Dispose(), TaskScheduler.Default);
+        return Results.Json(store.Public());
+    }
 });
 app.MapGet("/", () => Results.Text("Ollama is running"));
 app.MapGet("/health", () => Results.Json(new { status = "ok", service = "local-first-ai-gateway" }));
@@ -101,6 +157,7 @@ app.MapFallback("{**path}", async ctx => {
     var isDiscovery = isShow || (HttpMethods.IsGet(method) && (discovery.Contains(path) || path.StartsWith("/v1/models/", StringComparison.Ordinal)));
     var isPs = HttpMethods.IsGet(method) && path == "/api/ps";
     if (!isInference && !isDiscovery && !isPs) { await Error(ctx, 404, "Endpoint not enabled by gateway."); return; }
+    if (isInference && !settings.InferenceEnabled) { await Error(ctx, 503, "Inference is disabled by the administrator."); return; }
     // Never wake the desktop for cached metadata or /api/ps polling.
     try {
         byte[]? body = null;
@@ -133,11 +190,11 @@ app.MapFallback("{**path}", async ctx => {
         if (isDiscovery) {
             var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(method + " " + path + ctx.Request.QueryString + " " + Convert.ToHexString(SHA256.HashData(body ?? Array.Empty<byte>())))));
             var file = Path.Combine(cacheDir, key + ".json");
-            if (File.Exists(file) && DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < TimeSpan.FromSeconds(60)) {
+            if (File.Exists(file) && DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < TimeSpan.FromSeconds(settings.MetadataCacheSeconds)) {
                 await Cached(ctx, file, "HIT", ct, path, metadataAlias); return;
             }
             using var fast = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            fast.CancelAfter(TimeSpan.FromSeconds(3));
+            fast.CancelAfter(TimeSpan.FromSeconds(settings.MetadataTimeoutSeconds));
             HttpResponseMessage? response = null;
             byte[]? payload = null;
             try {
@@ -169,7 +226,7 @@ app.MapFallback("{**path}", async ctx => {
         }
         if (isPs) {
             using var fast = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            fast.CancelAfter(TimeSpan.FromSeconds(3));
+            fast.CancelAfter(TimeSpan.FromSeconds(settings.MetadataTimeoutSeconds));
             await Forward(ctx, null, fast.Token); return;
         }
         var priority = defaultPriority;
@@ -281,10 +338,11 @@ app.MapFallback("{**path}", async ctx => {
 });
 await app.RunAsync();
 await readinessPoll;
+pollLifetime.Dispose();
 
 async Task<bool> Probe(CancellationToken ct) {
     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-    timeout.CancelAfter(TimeSpan.FromSeconds(2));
+    timeout.CancelAfter(TimeSpan.FromSeconds(settings.ProbeTimeoutSeconds));
     try {
         using var response = await client.GetAsync(new Uri(upstream, "api/version"), HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         return response.IsSuccessStatusCode;
@@ -292,12 +350,13 @@ async Task<bool> Probe(CancellationToken ct) {
 }
 async Task<bool> EnsureAwake(CancellationToken ct, InferenceScheduler.Lease? lease) {
     if (await Probe(ct)) return true;
+    if (!settings.WakeEnabled) return false;
     lease?.SetStage("waiting_for_upstream");
     await wakeLock.WaitAsync(ct);
     try {
         if (await Probe(ct)) return true;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(wakeTimeout);
+        timeout.CancelAfter(TimeSpan.FromSeconds(settings.WakeTimeoutSeconds));
         var token = timeout.Token;
         var nextWake = DateTimeOffset.MinValue;
         try {
@@ -310,10 +369,10 @@ async Task<bool> EnsureAwake(CancellationToken ct, InferenceScheduler.Lease? lea
                     using var udp = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = true };
                     await udp.SendAsync(packet.AsMemory(), new IPEndPoint(broadcast, 9), token);
                     log.LogInformation("Wake-on-LAN packet sent to {Broadcast}", broadcast);
-                    nextWake = DateTimeOffset.UtcNow.AddSeconds(5);
+                    nextWake = DateTimeOffset.UtcNow.AddSeconds(settings.WakeRetrySeconds);
                 }
                 if (await Probe(token)) { log.LogInformation("Ollama is available"); return true; }
-                await Task.Delay(TimeSpan.FromSeconds(1), token);
+                await Task.Delay(TimeSpan.FromSeconds(settings.WakePollSeconds), token);
             }
         } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; }
     } finally { wakeLock.Release(); }

@@ -5,13 +5,14 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using LocalFirstAiGateway.Scheduling;
+using LocalFirstAiGateway.Management;
 
 namespace LocalFirstAiGateway.Routing;
 
 public sealed record RoutingProfile(string Name, InferencePriority Priority, int LocalWaitSeconds, bool AllowCloud);
 public sealed class HybridRouter
 {
-    private readonly IConfigurationSection cfg;
+    private readonly RuntimeSettings cfg;
     private readonly HttpClient client;
     private readonly Uri upstream;
     private readonly CancellationToken stopping;
@@ -28,60 +29,35 @@ public sealed class HybridRouter
     private readonly SemaphoreSlim cloudSlots;
     private readonly ConcurrentDictionary<Guid, object> cloudRequests = new();
     private readonly Dictionary<string, RoutingProfile> profiles = new(StringComparer.Ordinal);
-    private readonly string? apiKey;
-    private readonly Uri cloudUri;
-    private readonly string cloudModel;
+    private readonly Dictionary<string, SemaphoreSlim> providerSlots;
     private readonly int keepAlive;
     private readonly int warmTimeout;
     private readonly int cloudTimeout;
     public string LocalModel { get; }
     public bool CloudEnabled { get; }
     public bool Enabled => LocalModel.Length > 0;
-    public bool Ready { get { lock (sync) return readyAt != 0 && Stopwatch.GetElapsedTime(readyAt) < TimeSpan.FromSeconds(6); } }
+    public bool Ready { get { lock (sync) return readyAt != 0 && Stopwatch.GetElapsedTime(readyAt) < TimeSpan.FromSeconds(cfg.ReadinessPollSeconds + 2 * cfg.ProbeTimeoutSeconds); } }
     public bool Warming { get { lock (sync) return warming is { IsCompleted: false }; } }
     public string WarmupStage { get { lock (sync) return warmupStage; } }
     public int CloudActive => cloudRequests.Count;
     public object[] CloudRequests => cloudRequests.Values.ToArray();
     public IReadOnlyDictionary<string, RoutingProfile> Profiles => profiles;
 
-    public HybridRouter(IConfigurationSection cfg, HttpClient client, Uri upstream, SemaphoreSlim localGate,
+    public HybridRouter(RuntimeSettings cfg, HttpClient client, Uri upstream, SemaphoreSlim localGate,
         Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log)
     {
         this.cfg = cfg; this.client = client; this.upstream = upstream; this.localGate = localGate;
         this.wake = wake; this.stopping = stopping; this.log = log;
-        LocalModel = (cfg["LocalModel"] ?? "").Trim();
-        CloudEnabled = cfg.GetValue("CloudEnabled", false);
-        apiKey = cfg["CloudApiKey"];
-        cloudModel = cfg["CloudModel"] ?? "";
-        cloudUri = new Uri(cfg["CloudEndpoint"] ?? "https://api.openai.com/v1/chat/completions");
-        if (cloudUri.Scheme != "https" && !(cloudUri.Scheme == "http" && cloudUri.IsLoopback))
-            throw new InvalidOperationException("CloudEndpoint must use HTTPS (HTTP loopback allowed for tests).");
-        if (CloudEnabled && (!Enabled || string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(cloudModel)))
-            throw new InvalidOperationException("CloudEnabled requires LocalModel, CloudModel and CloudApiKey.");
-        keepAlive = Range("KeepAliveSeconds", 60, 1, 3600);
-        warmTimeout = Range("WarmupTimeoutSeconds", 180, 1, 1800);
-        cloudTimeout = Range("CloudTimeoutSeconds", 90, 1, 600);
-        cloudSlots = new SemaphoreSlim(Range("CloudConcurrency", 4, 1, 64));
-        if (Enabled)
-        {
-            Add("instant", InferencePriority.Interactive, 0, true);
-            Add("balanced", InferencePriority.Normal, 5, true);
-            Add("background", InferencePriority.Background, 120, true);
-            Add("private", InferencePriority.Background, 180, false);
-            Add("private-interactive", InferencePriority.Interactive, 180, false);
-        }
-    }
-    private int Range(string key, int fallback, int min, int max)
-    {
-        var value = cfg.GetValue(key, fallback);
-        if (value < min || value > max) throw new InvalidOperationException($"Routing:{key} outside allowed range.");
-        return value;
-    }
-    private void Add(string name, InferencePriority priority, int seconds, bool allowCloud)
-    {
-        var wait = Range($"Profiles:{name}:LocalWaitSeconds", seconds, 0, 1800);
-        if (!allowCloud && wait == 0) throw new InvalidOperationException("Private profile must have a positive wait budget.");
-        profiles.Add($"gateway-{name}:latest", new(name, priority, wait, allowCloud));
+        LocalModel = cfg.LocalModel;
+        CloudEnabled = cfg.CloudEnabled;
+        keepAlive = cfg.KeepAliveSeconds;
+        warmTimeout = cfg.WarmupTimeoutSeconds;
+        cloudTimeout = cfg.CloudTimeoutSeconds;
+        cloudSlots = new SemaphoreSlim(cfg.CloudConcurrency);
+        providerSlots = cfg.Providers.ToDictionary(p => p.Id, p => new SemaphoreSlim(p.Concurrency));
+        if (Enabled) foreach (var (name,p) in cfg.Profiles)
+            profiles.Add($"gateway-{name}:latest", new(name, RuntimeSettings.Priority(p.Priority), p.LocalWaitSeconds,
+                p.AllowCloud && !name.StartsWith("private", StringComparison.Ordinal)));
     }
     public RoutingProfile? Resolve(string? model)
     {
@@ -96,7 +72,7 @@ public sealed class HybridRouter
         try {
             while (!stopping.IsCancellationRequested) {
                 await CheckReady(stopping);
-                await Task.Delay(TimeSpan.FromSeconds(2), stopping);
+                await Task.Delay(TimeSpan.FromSeconds(cfg.ReadinessPollSeconds), stopping);
             }
         } catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
     }
@@ -105,7 +81,7 @@ public sealed class HybridRouter
         var sequence = Interlocked.Increment(ref probeSequence);
         bool ready = false;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(2));
+        timeout.CancelAfter(TimeSpan.FromSeconds(cfg.ProbeTimeoutSeconds));
         try {
             using var response = await client.GetAsync(new Uri(upstream, "api/ps"), timeout.Token);
             if (response.IsSuccessStatusCode) {
@@ -126,7 +102,7 @@ public sealed class HybridRouter
         lock (sync) {
             if (warming is { IsCompleted: false }) return warming;
             if (Ready) return Task.FromResult(true);
-            if (failedAt != 0 && Stopwatch.GetElapsedTime(failedAt) < TimeSpan.FromSeconds(10)) return Task.FromResult(false);
+            if (failedAt != 0 && Stopwatch.GetElapsedTime(failedAt) < TimeSpan.FromSeconds(cfg.WarmupCooldownSeconds)) return Task.FromResult(false);
             warmupStage = "waiting_for_local_slot";
             // Lifetime is independent of the triggering client and cloud response.
             return warming = Task.Run(WarmAsync);
@@ -159,35 +135,71 @@ public sealed class HybridRouter
     public async Task CloudAsync(HttpContext ctx, JsonObject input, string alias, RoutingProfile policy, Guid id, string reason, CancellationToken ct)
     {
         if (!policy.AllowCloud || !CloudEnabled) { await Error(ctx, 503, "Local execution unavailable; cloud fallback prohibited or disabled."); return; }
-        JsonObject payload;
-        try { payload = CloudPayload(ctx.Request.Path.Value!, input); }
-        catch (NotSupportedException) { await Error(ctx, 503, "This request is not supported by the cloud adapter; nothing was sent to the cloud."); return; }
-        catch (Exception ex) when (ex is InvalidOperationException or JsonException or ArgumentException) { await Error(ctx, 400, "Invalid cloud-compatible request."); return; }
+        // Provider selection is limited to this profile's allowlist/order. No dispatch without captured consent.
+        var path = ctx.Request.Path.Value!;
+        var order = cfg.Profiles[policy.Name].ModelOrder;
+        var candidates = cfg.Providers.Where(p => p.Enabled && !string.IsNullOrEmpty(p.ApiKey))
+            .SelectMany(p => p.Models.Where(m => m.Enabled).Select(m => (Provider:p, Model:m)))
+            .Where(x => order.Length == 0 || order.Contains(x.Provider.Id + "/" + x.Model.Id, StringComparer.Ordinal))
+            .OrderBy(x => order.Length == 0 ? 0 : Array.IndexOf(order, x.Provider.Id + "/" + x.Model.Id)).ToArray();
         if (!await cloudSlots.WaitAsync(0, ct)) { await Error(ctx, 429, "Cloud concurrency limit reached."); return; }
-        cloudRequests[id] = new { id, profile = policy.Name, privacy = "cloud_allowed", stage = "cloud", reason, startedAt = DateTimeOffset.UtcNow };
         try {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping);
             timeout.CancelAfter(TimeSpan.FromSeconds(cloudTimeout));
-            using var request = new HttpRequestMessage(HttpMethod.Post, cloudUri) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") };
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-            if (!response.IsSuccessStatusCode) { await Error(ctx, 502, $"Cloud provider returned HTTP {(int)response.StatusCode}."); return; }
-            ctx.Response.Headers["X-Gateway-Route"] = "cloud";
-            if (ctx.Request.Path == "/v1/chat/completions") {
-                ctx.Response.ContentType = response.Content.Headers.ContentType?.ToString() ?? "application/json";
-                await response.Content.CopyToAsync(ctx.Response.Body, timeout.Token); return;
+            bool compatible = false;
+            foreach (var (provider,model) in candidates) {
+                timeout.Token.ThrowIfCancellationRequested();
+                JsonObject payload;
+                try {
+                    payload = CloudPayload(path, input, model.Model);
+                    if (!Compatible(payload, model)) continue;
+                    if (model.ReasoningEffort is not null) payload["reasoning_effort"] = model.ReasoningEffort;
+                    if (model.Temperature is double temperature) payload["temperature"] = temperature;
+                    if (model.MaxCompletionTokens is int max) {
+                        payload.Remove("max_tokens");
+                        payload["max_completion_tokens"] = max;
+                    }
+                } catch (NotSupportedException) { continue; }
+                catch (Exception ex) when (ex is InvalidOperationException or JsonException or ArgumentException) { await Error(ctx, 400, "Invalid cloud-compatible request."); return; }
+                compatible = true;
+                var slot = providerSlots[provider.Id];
+                if (!await slot.WaitAsync(0, timeout.Token)) continue;
+                cloudRequests[id] = new { id, profile = policy.Name, privacy = "cloud_allowed", stage = "cloud", reason, provider = provider.Id, model = model.Id, startedAt = DateTimeOffset.UtcNow };
+                try {
+                    using var request = new HttpRequestMessage(HttpMethod.Post, provider.Endpoint) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") };
+                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", provider.ApiKey);
+                    using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+                    // Only explicit rate-limit rejection permits retry. Never replay after ambiguous failure or response start.
+                    if ((int)response.StatusCode == 429) continue;
+                    if (!response.IsSuccessStatusCode) { await Error(ctx, 502, $"Cloud provider returned HTTP {(int)response.StatusCode}."); return; }
+                    ctx.Response.Headers["X-Gateway-Route"] = "cloud";
+                    ctx.Response.Headers["X-Gateway-Provider"] = provider.Id;
+                    ctx.Response.Headers["X-Gateway-Cloud-Model"] = model.Id;
+                    if (path == "/v1/chat/completions") {
+                        ctx.Response.ContentType = response.Content.Headers.ContentType?.ToString() ?? "application/json";
+                        await response.Content.CopyToAsync(ctx.Response.Body, timeout.Token); return;
+                    }
+                    var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+                    var result = NativeResponse(path, alias, json!);
+                    bool stream = input["stream"]?.GetValue<bool>() ?? true;
+                    ctx.Response.ContentType = stream ? "application/x-ndjson" : "application/json";
+                    await ctx.Response.WriteAsync(result.ToJsonString() + (stream ? "\n" : ""), timeout.Token); return;
+                } finally { cloudRequests.TryRemove(id, out _); slot.Release(); }
             }
-            var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
-            var result = NativeResponse(ctx.Request.Path.Value!, alias, json!);
-            bool stream = input["stream"]?.GetValue<bool>() ?? true;
-            ctx.Response.ContentType = stream ? "application/x-ndjson" : "application/json";
-            await ctx.Response.WriteAsync(result.ToJsonString() + (stream ? "\n" : ""), timeout.Token);
+            await Error(ctx, compatible ? 429 : 503, compatible ? "Eligible cloud providers busy or rate limited." : "No compatible cloud model; nothing sent to the cloud.");
         } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or JsonException or InvalidOperationException) {
             if (!ct.IsCancellationRequested && !ctx.Response.HasStarted) { ctx.Response.Clear(); await Error(ctx, 502, "Cloud inference failed."); }
             else if (ctx.Response.HasStarted) ctx.Abort();
-        } finally { cloudRequests.TryRemove(id, out _); cloudSlots.Release(); }
+        } finally { cloudSlots.Release(); }
     }
-    private JsonObject CloudPayload(string path, JsonObject input)
+    private static bool Compatible(JsonObject payload, CloudModel model)
+    {
+        if (!model.SupportsTools && (payload["tools"] is JsonArray { Count: > 0 } || payload["messages"] is JsonArray messages && messages.Any(m => m is JsonObject obj && (obj.ContainsKey("tool_calls") || obj.ContainsKey("tool_call_id"))))) return false;
+        if (!model.SupportsJson && payload["response_format"] is not null) return false;
+        if (!model.SupportsStreaming && payload["stream"]?.GetValue<bool>() == true) return false;
+        return true;
+    }
+    private JsonObject CloudPayload(string path, JsonObject input, string cloudModel)
     {
         if (path == "/v1/chat/completions") {
             var direct = (JsonObject)input.DeepClone(); direct["model"] = cloudModel; return direct;
