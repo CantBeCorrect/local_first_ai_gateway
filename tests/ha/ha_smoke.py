@@ -34,6 +34,15 @@ assert all(f"{s.kind}.local_first_ai_gateway_{s.key}" in ids for s in settings)
 # Validate packaged scripts with the actual Home Assistant script schema.
 from homeassistant.components.script.config import SCRIPT_ENTITY_SCHEMA
 package = yaml.safe_load((ROOT / "home_assistant/packages/local_first_ai_gateway.yaml").read_text())
-for script in package["script"].values():
-    SCRIPT_ENTITY_SCHEMA(script)
+import asyncio
+from tempfile import TemporaryDirectory
+from homeassistant.core import HomeAssistant
+
+async def validate_package_scripts():
+    with TemporaryDirectory() as config_dir:
+        hass = HomeAssistant(config_dir)
+        for script in package["script"].values():
+            SCRIPT_ENTITY_SCHEMA(script)
+
+asyncio.run(validate_package_scripts())
 print("Home Assistant class imports, script schema and dashboard coverage passed.")
