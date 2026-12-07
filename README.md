@@ -238,3 +238,7 @@ This is a release candidate until real HA inference, Windows headless inference 
 ## Signed releases (v1.3.0 and later)
 
 GitHub builds a draft; the maintainer signs and publishes it locally. Both binary auto-updaters require an independently provisioned public certificate. See [signed release migration and publishing](docs/v1.3-signed-releases.md) before enabling updates. Normal HACS release installation remains supported, but does not enforce these binary signatures.
+
+## v1.3.1 update coordination and repairs
+
+See [v1.3.1 upgrade and signing guide](docs/v1.3.1-upgrade.md). The independently trusted local signing tools now support `prepare-release.ps1` and `publish-release.ps1`, with an explicitly pinned certificate and approved commit record. Windows agent heartbeats carry version/protocol negotiation and rate-limited update requests. The verified Windows runtime can update its mutable worker/helpers without replacing the pinned certificate or verifier. Home Assistant provides native repair issues, metadata-only diagnostics, health and a bounded observed update event history. Wake ownership remains conservatively revoked across agent restarts. HACS installation remains normal and does not independently enforce the binary signature policy.

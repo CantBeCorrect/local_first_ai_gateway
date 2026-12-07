@@ -82,7 +82,7 @@ jobs:
           tar -czf local-first-ai-gateway-linux-x64.tar.gz -C "$RUNNER_TEMP/gateway-publish" .
           sha256sum local-first-ai-gateway-linux-x64.tar.gz > local-first-ai-gateway-linux-x64.tar.gz.sha256
           cd "$GITHUB_WORKSPACE"
-          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md docs/home-assistant-acceptance.md docs/v1.1-development.md docs/v1.1-upgrade.md docs/v1.1.1-upgrade.md docs/v1.1.2-upgrade.md docs/v1.2-upgrade.md docs/v1.3-signed-releases.md tools/merge_dashboard.py tools/gateway_preflight.py -x "*/__pycache__/*" "*.pyc"
+          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md docs/home-assistant-acceptance.md docs/v1.1-development.md docs/v1.1-upgrade.md docs/v1.1.1-upgrade.md docs/v1.1.2-upgrade.md docs/v1.2-upgrade.md docs/v1.3-signed-releases.md docs/v1.3.1-upgrade.md tools/merge_dashboard.py tools/gateway_preflight.py -x "*/__pycache__/*" "*.pyc"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gateway-release
@@ -98,10 +98,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Test Home Assistant client and integration imports
         run: |
-          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/release/test_hacs_release.py
-          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/test_client.py
-          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/ha_smoke.py
-          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/test_delivery.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/release/test_hacs_release.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_client.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_health.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/ha_smoke.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_delivery.py
   frontend:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -139,7 +140,7 @@ jobs:
           New-Item -ItemType Directory -Path $root | Out-Null
           dotnet publish windows/LocalFirstAiGateway.Agent/LocalFirstAiGateway.Agent.csproj -c Release -r win-x64 --self-contained true -o (Join-Path $root 'agent')
           if ($LASTEXITCODE -ne 0) { throw 'Windows agent publish failed' }
-          foreach ($script in @('install-agent.ps1','upgrade-agent.ps1','uninstall-agent.ps1','enable-auto-update.ps1','auto-update-agent.ps1','updater-common.ps1','release-signature.ps1')) {
+          foreach ($script in @('install-agent.ps1','upgrade-agent.ps1','uninstall-agent.ps1','enable-auto-update.ps1','auto-update-agent.ps1','updater-common.ps1','release-signature.ps1','update-worker.ps1','updater-task.ps1')) {
             $tokens=$null; $errors=$null
             [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD ('windows/'+$script)),[ref]$tokens,[ref]$errors) | Out-Null
             if ($errors.Count -ne 0) { throw ($errors | Out-String) }
@@ -149,6 +150,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows updater tests failed' }
           & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/release/test-signatures.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Windows signature tests failed' }
+          & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/release/test-signing-flow.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Windows signing flow tests failed' }
           $version = 'v' + (Get-Content custom_components/local_first_ai_gateway/manifest.json -Raw | ConvertFrom-Json).version
           if ($version -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Invalid manifest version' }
           Set-Content -LiteralPath (Join-Path $root 'agent/release-version.txt') -Value $version -Encoding ascii
@@ -158,6 +161,7 @@ jobs:
           Copy-Item docs/v1.1.2-upgrade.md $root
           Copy-Item docs/v1.2-upgrade.md $root
           Copy-Item docs/v1.3-signed-releases.md $root
+          Copy-Item docs/v1.3.1-upgrade.md $root
           Copy-Item LICENSE $root
           $assets=Join-Path $env:RUNNER_TEMP 'windows-assets'
           New-Item -ItemType Directory -Path $assets | Out-Null

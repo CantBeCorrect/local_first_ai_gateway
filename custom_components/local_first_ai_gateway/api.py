@@ -70,7 +70,7 @@ class GatewayApi:
                         reason = json.loads(raw).get("reason") if len(raw) <= 4096 else None
                     except (ValueError, AttributeError, UnicodeError):
                         reason = None
-                    allowed = {"agent_not_configured", "power_management_disabled", "transition_pending", "agent_offline", "gateway_busy_or_maintenance", "agent_upgrade_required", "resume_settling", "session_state_unknown", "policy_disallows_restore", "no_claimed_wake", "wake_claim_expired", "waiting_for_new_transition", "wake_packet_intent", "transition_predates_wake", "unknown_transition", "transition_changed", "manual_wake", "resume_grace_expired", "action_authorized", "requested_action_not_eligible", "agent_user_resume_event", "agent_critical_resume_event", "agent_session_sessionunlock", "agent_session_sessionlogon", "agent_session_remoteconnect", "agent_unlocked_session", "agent_user_session_present", "agent_session_query_failed", "agent_suspended", "agent_service_started", "agent_legacy_agent", "agent_none", "wake_disabled", "wake_send_failed", "agent_prior_session_query_failed"}
+                    allowed = {"agent_not_configured", "power_management_disabled", "transition_pending", "agent_offline", "gateway_busy_or_maintenance", "agent_upgrade_required", "waiting_for_windows_update", "resume_settling", "session_state_unknown", "policy_disallows_restore", "no_claimed_wake", "wake_claim_expired", "waiting_for_new_transition", "wake_packet_intent", "transition_predates_wake", "unknown_transition", "transition_changed", "manual_wake", "resume_grace_expired", "action_authorized", "requested_action_not_eligible", "agent_user_resume_event", "agent_critical_resume_event", "agent_session_sessionunlock", "agent_session_sessionlogon", "agent_session_remoteconnect", "agent_unlocked_session", "agent_user_session_present", "agent_session_query_failed", "agent_suspended", "agent_service_started", "agent_legacy_agent", "agent_none", "wake_disabled", "wake_send_failed", "agent_prior_session_query_failed"}
                     raise GatewayError(reason if isinstance(reason, str) and reason in allowed else "conflict")
                 if response.status != 200:
                     raise GatewayError({400: "invalid_settings", 401: "invalid_auth",
@@ -100,7 +100,7 @@ class GatewayApi:
 
     async def manage_action(self, action):
         paths = {"refresh_prices": "pricing/refresh", "maintenance_start": "maintenance/start",
-                 "maintenance_stop": "maintenance/stop", "check_update": "deployment/check", "clear_queue": "queue/clear", "revalidate_metadata": "metadata/revalidate"}
+                 "maintenance_stop": "maintenance/stop", "check_update": "deployment/check", "check_windows_update": "windows-update/check", "clear_queue": "queue/clear", "revalidate_metadata": "metadata/revalidate"}
         if action not in paths:
             raise GatewayError("invalid_value")
         return await self.request("/gateway/manage/" + paths[action], method="POST", timeout=50 if action == "refresh_prices" else 10)
@@ -233,7 +233,7 @@ class GatewayApi:
             raise GatewayError("invalid_response")
         power = doc.get("power")
         fields = ("agentConfigured", "agentOnline", "agentLastSeenSeconds", "previousState", "wakeClaimed",
-                  "safeToRestore", "inhibitionActive", "agentOllamaReachable", "transitionPending", "lastAction", "idleSeconds", "restoreBlockReason", "restoreEligibleAction", "restoreCountdownSeconds", "manualRestoreRequested", "manualPowerBlockReason", "ownershipState", "ownershipReason", "wakeId", "transitionId", "agentSafetyState", "agentSafetyReason", "agentRawSafeToRestore", "agentProtocolVersion")
+                  "safeToRestore", "inhibitionActive", "agentOllamaReachable", "transitionPending", "lastAction", "idleSeconds", "restoreBlockReason", "restoreEligibleAction", "restoreCountdownSeconds", "manualRestoreRequested", "manualPowerBlockReason", "ownershipState", "ownershipReason", "wakeId", "transitionId", "agentSafetyState", "agentSafetyReason", "agentRawSafeToRestore", "agentProtocolVersion", "agentVersion", "agentProtocolCompatibility")
         safe_power = {k: power[k] for k in fields if k in power and isinstance(power[k], (str, int, float, bool, type(None)))} if isinstance(power, dict) else {}
         # Only known aggregate fields; never retain arbitrary response bodies.
         usage = doc.get("usage")
@@ -262,5 +262,7 @@ class GatewayApi:
             safe_pricing = fields(pricing, ("enabled",))
             safe_pricing["sources"] = [fields(v, ("source", "lastSuccess", "lastAttempt", "error")) for v in pricing.get("sources", []) if isinstance(v, dict)] if isinstance(pricing.get("sources"), list) else []
             safe_pricing["models"] = [fields(v, ("provider", "model")) | {"quote": fields(v.get("quote"), ("input", "output", "source", "fetchedAt", "stale"))} for v in pricing.get("models", []) if isinstance(v, dict)] if isinstance(pricing.get("models"), list) else []
-        deployment = fields(doc.get("deployment"), ("maintenanceActive", "maintenanceRemainingSeconds", "deploymentActive", "deploymentRemainingSeconds", "installedVersion", "availableVersion", "failedVersion", "updateState", "lastCheckUtc", "checkRequested", "windowsUpdateActive", "windowsInstalledVersion", "windowsTargetVersion", "windowsUpdateState", "windowsLastCheckUtc"))
+        deployment = fields(doc.get("deployment"), ("maintenanceActive", "maintenanceRemainingSeconds", "deploymentActive", "deploymentRemainingSeconds", "installedVersion", "availableVersion", "failedVersion", "updateState", "lastCheckUtc", "checkRequested", "windowsUpdateActive", "windowsInstalledVersion", "windowsTargetVersion", "windowsUpdateState", "windowsLastCheckUtc", "windowsCheckRequested", "windowsLastVerifiedVersion", "windowsCertificateFingerprint", "windowsCertificateExpiry", "linuxLastVerifiedVersion", "linuxCertificateFingerprint", "linuxCertificateExpiry", "windowsUpdaterRuntimeVersion", "windowsFailureStage"))
+        raw_events = doc.get("deployment", {}).get("updateEvents", []) if isinstance(doc.get("deployment"), dict) else []
+        deployment["updateEvents"] = [fields(v, ("timestamp", "component", "state", "version")) for v in raw_events[:100] if isinstance(v, dict)] if isinstance(raw_events, list) else []
         return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled", "inferenceAuthRequired")} | {"power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred"))}

@@ -1,10 +1,11 @@
+from .health import assess
 from homeassistant.components.sensor import SensorEntity
 from .entities import GatewayEntity
 from .const import PROFILE_NAMES
 
 class GatewaySensor(GatewayEntity, SensorEntity):
     # Queue changes can be frequent; never write request lists to recorder history.
-    _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons", "sources", "jobs"})
+    _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons", "sources", "jobs", "update_events"})
 
     def __init__(self, entry, source, key, name, getter, attributes=None, unit=None):
         super().__init__(getattr(entry.runtime_data, source), entry, key, name)
@@ -62,6 +63,18 @@ async def async_setup_entry(hass, entry, async_add_entities):
     async_add_entities(stats + [
         GatewaySensor(entry, "status", "pricing_unknown_models", "Pricing unknown models", lambda d: sum(m.get("quote", {}).get("input") is None or m.get("quote", {}).get("output") is None for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, lambda d: {"models": d.get("pricing", {}).get("models", []), "sources": d.get("pricing", {}).get("sources", [])}),
         GatewaySensor(entry, "status", "pricing_stale_models", "Pricing stale models", lambda d: sum(m.get("quote", {}).get("stale") is True for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None),
+        GatewaySensor(entry, "status", "system_health", "System health", lambda d: assess(d)[0]),
+        GatewaySensor(entry, "status", "ha_integration_version", "HA integration version", lambda d: "1.3.1"),
+        GatewaySensor(entry, "status", "agent_protocol_compatibility", "Agent protocol compatibility", lambda d: d.get("power", {}).get("agentProtocolCompatibility")),
+        GatewaySensor(entry, "status", "linux_last_verified_version", "Linux last verified version", lambda d: d.get("deployment", {}).get("linuxLastVerifiedVersion")),
+        GatewaySensor(entry, "status", "windows_last_verified_version", "Windows last verified version", lambda d: d.get("deployment", {}).get("windowsLastVerifiedVersion")),
+        GatewaySensor(entry, "status", "linux_certificate_fingerprint", "Linux certificate fingerprint", lambda d: d.get("deployment", {}).get("linuxCertificateFingerprint")),
+        GatewaySensor(entry, "status", "windows_certificate_fingerprint", "Windows certificate fingerprint", lambda d: d.get("deployment", {}).get("windowsCertificateFingerprint")),
+        GatewaySensor(entry, "status", "linux_certificate_expiry", "Linux certificate expiry", lambda d: d.get("deployment", {}).get("linuxCertificateExpiry")),
+        GatewaySensor(entry, "status", "windows_certificate_expiry", "Windows certificate expiry", lambda d: d.get("deployment", {}).get("windowsCertificateExpiry")),
+        GatewaySensor(entry, "status", "windows_updater_runtime_version", "Windows updater runtime version", lambda d: d.get("deployment", {}).get("windowsUpdaterRuntimeVersion")),
+        GatewaySensor(entry, "status", "windows_failure_stage", "Windows failure stage", lambda d: d.get("deployment", {}).get("windowsFailureStage")),
+        GatewaySensor(entry, "status", "update_security_events", "Update security events", lambda d: len(d.get("deployment", {}).get("updateEvents", [])), lambda d: {"update_events": d.get("deployment", {}).get("updateEvents", [])}),
         GatewaySensor(entry, "status", "windows_installed_version", "Windows installed version", lambda d: d.get("deployment", {}).get("windowsInstalledVersion")),
         GatewaySensor(entry, "status", "windows_target_version", "Windows target version", lambda d: d.get("deployment", {}).get("windowsTargetVersion")),
         GatewaySensor(entry, "status", "windows_update_state", "Windows update state", lambda d: d.get("deployment", {}).get("windowsUpdateState")),

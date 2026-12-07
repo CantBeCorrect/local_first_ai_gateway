@@ -226,5 +226,39 @@
       "queue_action_success": "Queue action completed.",
       "queue_empty": "There are no waiting requests."
     }
+  },
+  "issues": {
+    "gateway_unreachable": {
+      "title": "AI Gateway unreachable",
+      "description": "The gateway has not returned a successful status refresh for at least 45 seconds. Check the LXC service, network and management configuration."
+    },
+    "linux_update_failed": {
+      "title": "Linux gateway update failed",
+      "description": "The Linux updater reported failure. Inspect its systemd journal and failed-version marker. Do not clear the marker until the failure has been resolved."
+    },
+    "windows_update_failed": {
+      "title": "Windows agent update failed",
+      "description": "Inspect the protected updater log and pending reservation. Do not release a reservation unless the existing services and heartbeat are healthy."
+    },
+    "signature_failed": {
+      "title": "Release signature verification failed",
+      "description": "An updater rejected the release signature or signed asset. Do not bypass verification. Check the release manifest and independently provisioned trust certificate."
+    },
+    "protocol_incompatible": {
+      "title": "Windows agent protocol incompatible",
+      "description": "The gateway rejected an unsupported power-agent protocol. Automatic power actions are disabled. Update the Windows agent using a verified release."
+    },
+    "certificate_expiring": {
+      "title": "Release signing certificate expires soon",
+      "description": "At least one reported trust certificate expires within 30 days or has expired. Plan a manual, independently authenticated key rotation."
+    },
+    "certificate_mismatch": {
+      "title": "Updater trust certificates differ",
+      "description": "Linux and Windows report different certificate fingerprints. Verify the independently provisioned trust anchors before continuing updates."
+    },
+    "version_mismatch": {
+      "title": "Windows and Linux versions remain different",
+      "description": "The Windows agent has been online with a different version for at least 15 minutes. Check the updater state, automatic-update switch and scheduled task."
+    }
   }
 }

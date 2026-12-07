@@ -6,8 +6,8 @@ namespace LocalFirstAiGateway.Power;
 public sealed record AgentReport(Guid TransitionId, string PreviousState, double TransitionAgeSeconds,
     bool SafeToRestore, bool InhibitionActive, bool OllamaReachable,
     string SafetyState = "legacy", string SafetyReason = "legacy_agent", int ProtocolVersion = 1,
-    long ActivityRevision = 0);
-public sealed record AgentDirective(bool KeepAwake, int PollSeconds, int LeaseSeconds, string RestoreAction);
+    long ActivityRevision = 0, string? AgentVersion = null);
+public sealed record AgentDirective(bool KeepAwake, int PollSeconds, int LeaseSeconds, string RestoreAction, bool CheckForUpdate = false, int MinimumProtocol = 1, int MaximumProtocol = 2);
 
 /// <summary>All operations serialized by the gateway admission lock. WOL is correlation, not proof of cause.</summary>
 public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null, Action<string>? log = null)
@@ -18,6 +18,14 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
     private long manualRevision;
     private int pendingSeconds;
     private AgentReport? report;
+    private int? incompatibleProtocol;
+    private Guid? incompatibleTransition;
+    private long? incompatibleAt;
+    public static bool SupportsProtocol(int version) => version is >=1 and <=2;
+    public void ObserveIncompatibleProtocol(int version,Guid transition) {
+        incompatibleTransition=transition==Guid.Empty?null:transition; incompatibleProtocol=version; incompatibleAt=time.GetTimestamp(); lastHeartbeat=null; Revoke("agent_upgrade_required");
+    }
+    private bool Incompatible(RuntimeSettings s) => incompatibleAt is long t && Age(t)<=Math.Max(10,s.PowerAgentPollSeconds*3+2);
     private bool disarmed;
     private string? requestedRestore;
     private string lastAction = "none", ownershipReason = "no_wake_intent";
@@ -50,14 +58,14 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
     public void ObserveWork(bool busy) { if(busy) { idleAt=null; CancelManualRestore(); } else idleAt ??=time.GetTimestamp(); }
     private static bool Temporary(AgentReport r) => r.ProtocolVersion>=2 && r.SafetyState=="settling" && !r.SafeToRestore;
     private static bool Safe(AgentReport r) => r.SafeToRestore && (r.ProtocolVersion<2 || r.SafetyState=="safe");
-    public AgentDirective Heartbeat(RuntimeSettings s, AgentReport r, bool busy) {
+    public AgentDirective Heartbeat(RuntimeSettings s, AgentReport r, bool busy, bool delayAutomatic=false) {
         if(r.TransitionId==Guid.Empty || r.PreviousState is not ("unknown" or "sleep" or "shutdown") ||
             !double.IsFinite(r.TransitionAgeSeconds) || r.TransitionAgeSeconds<0 || r.TransitionAgeSeconds>604800 ||
-            r.ProtocolVersion is <1 or >2 || r.ActivityRevision<0 || r.SafetyState is not ("legacy" or "safe" or "settling" or "unsafe") ||
+            !SupportsProtocol(r.ProtocolVersion) || (r.AgentVersion is not null && !Operations.ValidRelease(r.AgentVersion)) || r.ActivityRevision<0 || r.SafetyState is not ("legacy" or "safe" or "settling" or "unsafe") ||
             (r.ProtocolVersion==2 && (r.SafetyState=="legacy" || r.SafeToRestore!=(r.SafetyState=="safe"))) ||
             r.SafetyReason is null || r.SafetyReason.Length>80 || r.SafetyReason.Any(c=>!char.IsAsciiLetterOrDigit(c)&&c!='_'))
             throw new SettingsException("Invalid agent report.");
-        lastHeartbeat=time.GetTimestamp(); report=r; ObserveWork(busy);
+        incompatibleProtocol=null; incompatibleAt=null; lastHeartbeat=time.GetTimestamp(); report=r; ObserveWork(busy);
         if(!s.PowerManagementEnabled) { if(owner is not null || wakeAt is not null || !disarmed) Disable(); }
         if(owner is Guid existing && existing!=r.TransitionId) Revoke("transition_changed");
         if(wakeAt is long w && !disarmed && owner is null) {
@@ -78,15 +86,16 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
         if(requestedRestore?.StartsWith("manual_",StringComparison.Ordinal)==true &&
             (manualTransition!=r.TransitionId || manualRevision!=r.ActivityRevision)) CancelManualRestore();
         return new(configured && (s.PowerManagementEnabled || requestedRestore is not null) && busy && !Pending,
-            s.PowerAgentPollSeconds,s.PowerLeaseSeconds,Candidate(s,busy));
+            s.PowerAgentPollSeconds,s.PowerLeaseSeconds,Candidate(s,busy,delayAutomatic));
     }
-    private string Candidate(RuntimeSettings s,bool busy) {
+    private string Candidate(RuntimeSettings s,bool busy,bool delayAutomatic=false) {
         if(requestedRestore is string manual && manual.StartsWith("manual_",StringComparison.Ordinal) &&
             requestedAt is long mt && Age(mt)<=15 && ManualBlockReason(s,busy)=="eligible" &&
             report?.TransitionId==manualTransition && report.ActivityRevision==manualRevision) return manual;
         var eligible=EligibleAction(s,busy);
         if(eligible=="none") return "none";
         if(requestedRestore==eligible && requestedAt is long requested && Age(requested)<=15) return eligible;
+        if(delayAutomatic) return "none";
         if(idleAt is not long idle || ownerAt is not long acquired || Age(idle)<s.PowerIdleSeconds || Age(acquired)<s.PowerMinimumAwakeSeconds) return "none";
         return eligible;
     }
@@ -98,6 +107,7 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
         if(!configured) return "agent_not_configured";
         if(Pending) return "transition_pending";
         if(busy) return "gateway_busy_or_maintenance";
+        if(Incompatible(s)) return "agent_upgrade_required";
         if(!Fresh(s)) return "agent_offline";
         if(report is null || report.ProtocolVersion<2) return "agent_upgrade_required";
         if(report.SafetyState=="settling" || report.SafetyReason=="suspended") return "resume_settling";
@@ -113,31 +123,33 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
         return (s.PowerRestorePolicy,report.PreviousState) switch {
             ("restore_sleep_only" or "restore_previous","sleep")=>"sleep", ("restore_previous","shutdown")=>"shutdown", _=>"none"};
     }
-    public string Authorize(RuntimeSettings s,AgentReport r,bool busy) {
-        var action=Heartbeat(s,r,busy).RestoreAction;
+    public string Authorize(RuntimeSettings s,AgentReport r,bool busy,bool delayAutomatic=false) {
+        var action=Heartbeat(s,r,busy,delayAutomatic).RestoreAction;
         if(action=="none") return action;
         pendingAt=time.GetTimestamp(); pendingSeconds=s.PowerTransitionSeconds;
         Revoke("action_authorized"); manualWakeAt=null; lastAction=action; log?.Invoke($"Power action authorized: {action}"); return action;
     }
-    public string RestoreBlockReason(RuntimeSettings s,bool busy) {
+    public string RestoreBlockReason(RuntimeSettings s,bool busy,bool delayAutomatic=false) {
         if(!configured) return "agent_not_configured";
         if(!s.PowerManagementEnabled) return "power_management_disabled";
         if(Pending) return "transition_pending";
+        if(Incompatible(s)) return "agent_upgrade_required";
         if(!Fresh(s)) return "agent_offline";
         if(busy) return "gateway_busy_or_maintenance";
         if(disarmed) return ownershipReason;
         if(owner is null) return wakeAt is not null ? ownershipReason : "no_claimed_wake";
         if(report is null || !Safe(report) || report.TransitionId!=owner) return ownershipReason;
         if(EligibleAction(s,busy)=="none") return "policy_disallows_restore";
-        return Candidate(s,busy)=="none" ? "waiting_for_idle_or_minimum_awake" : "eligible";
+        return delayAutomatic && Candidate(s,busy)!="none" && Candidate(s,busy,true)=="none" ? "waiting_for_windows_update" : Candidate(s,busy,delayAutomatic)=="none" ? "waiting_for_idle_or_minimum_awake" : "eligible";
     }
-    public object Status(RuntimeSettings s,bool busy=false)=>new {
-        restoreBlockReason=RestoreBlockReason(s,busy), restoreEligibleAction=EligibleAction(s,busy),
+    public object Status(RuntimeSettings s,bool busy=false,bool delayAutomatic=false)=>new {
+        restoreBlockReason=RestoreBlockReason(s,busy,delayAutomatic), restoreEligibleAction=EligibleAction(s,busy),
         restoreCountdownSeconds=EligibleAction(s,busy)!="none" && idleAt is long idle && ownerAt is long acquired ? (double?)Math.Round(Math.Max(0,Math.Max(s.PowerIdleSeconds-Age(idle),s.PowerMinimumAwakeSeconds-Age(acquired))),1):null,
         manualRestoreRequested=requestedAt is long requested && Age(requested)<=15,
         manualPowerBlockReason=ManualBlockReason(s,busy), ownershipState, ownershipReason, wakeId, transitionId=Fresh(s)?report?.TransitionId:null,
         agentSafetyState=Fresh(s)?report?.SafetyState:null, agentSafetyReason=Fresh(s)?report?.SafetyReason:null,
-        agentRawSafeToRestore=Fresh(s)?report?.SafeToRestore:null, agentProtocolVersion=Fresh(s)?report?.ProtocolVersion:null,
+        agentRawSafeToRestore=Fresh(s)?report?.SafeToRestore:null, agentProtocolVersion=Incompatible(s)?incompatibleProtocol:Fresh(s)?report?.ProtocolVersion:null,
+        agentVersion=Fresh(s)?report?.AgentVersion:null, agentIncompatibleTransitionId=Incompatible(s)?incompatibleTransition:null, agentProtocolCompatibility=Incompatible(s)?"incompatible":Fresh(s)?"compatible":"unknown",
         agentConfigured=configured, agentOnline=configured&&Fresh(s), agentLastSeenSeconds=lastHeartbeat is long t?(double?)Math.Round(Age(t),1):null,
         previousState=Fresh(s)?report?.PreviousState??"unknown":"unknown", wakeClaimed=owner is not null&&!disarmed&&Fresh(s),
         safeToRestore=Fresh(s)&&owner is not null&&report is not null&&report.TransitionId==owner&&Safe(report)&&!disarmed,

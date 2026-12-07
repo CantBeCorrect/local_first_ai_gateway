@@ -63,6 +63,8 @@ SETTINGS = [
     number("pricing_refresh_hours", "Pricing refresh hours", "pricingRefreshHours", 1, 168, "h"),
     number("pricing_max_age_hours", "Pricing max age hours", "pricingMaxAgeHours", 1, 720, "h"),
     number("maintenance_lease_seconds", "Maintenance lease seconds", "maintenanceLeaseSeconds", 30, 3600),
+    number("windows_update_check_interval_seconds", "Windows update check interval seconds", "windowsUpdateCheckIntervalSeconds", 60, 900),
+    Setting("windows_update_before_restore", "Windows update before restore", ("windowsUpdateBeforeRestore",), "switch"),
     Setting("windows_automatic_updates_enabled", "Windows automatic updates enabled", ("windowsAutomaticUpdatesEnabled",), "switch"),
     Setting("automatic_updates_enabled", "Automatic updates enabled", ("automaticUpdatesEnabled",), "switch"),
     number("update_check_interval_seconds", "Update check interval seconds", "updateCheckIntervalSeconds", 60, 86400),

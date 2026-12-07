@@ -242,6 +242,7 @@ app.MapPost("/gateway/manage/maintenance/start", () => { lock(admission) { opera
 app.MapPost("/gateway/manage/maintenance/stop", () => { lock(admission) { operations.StopMaintenance(); return Results.Json(operations.Status(installedVersion,updaterStatusPath)); } });
 app.MapGet("/gateway/manage/deployment", () => { lock(admission) return Results.Json(operations.Status(installedVersion,updaterStatusPath)); });
 app.MapPost("/gateway/manage/deployment/check", () => { lock(admission) { operations.RequestCheck(); return Results.Json(new {requested=true}); } });
+app.MapPost("/gateway/manage/windows-update/check", () => { lock(admission) { if(!settings.WindowsAutomaticUpdatesEnabled) return Results.Conflict(new {error="Windows automatic updates disabled."}); operations.RequestWindowsCheck(); return Results.Json(new {requested=true}); } });
 app.MapPost("/gateway/manage/deployment/poll", () => { lock(admission) return Results.Json(new {check=operations.ClaimCheck(settings)}); });
 app.MapPost("/gateway/manage/deployment/prepare", () => {
     lock(admission) {
@@ -321,10 +322,10 @@ app.MapDelete("/gateway/manage/deferred/{id:guid}", (Guid id) => {
 // never general management access. All admissions and the reservation share one lock.
 app.MapPost("/gateway/agent/update/check", (WindowsUpdateReport report) => {
     if(!Operations.ValidRelease(report.InstalledVersion) || (report.TargetVersion is not null && !Operations.ValidRelease(report.TargetVersion)) ||
-       report.State is not ("checking" or "up_to_date" or "disabled" or "downloading" or "deferred" or "installing" or "installed" or "failed" or "recovery_required"))
+       report.State is not ("checking" or "up_to_date" or "disabled" or "downloading" or "deferred" or "installing" or "installed" or "failed" or "recovery_required" or "signature_failed" or "updater_refresh_failed"))
         return Results.BadRequest(new {error="Invalid Windows update report."});
     lock(admission) {
-        operations.ReportWindowsUpdate(report.InstalledVersion,report.TargetVersion,report.State);
+        operations.ReportWindowsUpdate(report.InstalledVersion,report.TargetVersion,report.State,report.VerifiedVersion,report.CertificateFingerprint,report.CertificateExpiry,report.RuntimeVersion,report.FailureStage);
         return Results.Json(new {enabled=settings.WindowsAutomaticUpdatesEnabled, gatewayVersion=installedVersion, localModel=settings.LocalModel, reservationActive=operations.WindowsUpdateActive});
     }
 });
@@ -354,7 +355,7 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
     var reachable = await Probe(ct);
     var snapshot = scheduler.Snapshot();
     object powerStatus, deploymentStatus, deferredStatus; bool powerPending, workActive; RuntimeSettings observed;
-    lock (admission) { observed=settings; powerStatus = power.Status(settings,PowerBusy() || operations.Blocked); powerPending = power.Pending; workActive=PowerBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); deferredStatus=deferred.Status(settings); }
+    lock (admission) { observed=settings; powerStatus = power.Status(settings,PowerBusy() || operations.Blocked,operations.DelayForWindowsUpdate(settings,installedVersion)); powerPending = power.Pending; workActive=PowerBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); deferredStatus=deferred.Status(settings); }
     return Results.Json(new { ollamaReachable = reachable, queue = snapshot.Queue,
         active = workActive || powerPending,
         localModelReady = router.Ready, warmupStage = router.WarmupStage,
@@ -723,8 +724,17 @@ async Task<IResult> AgentEndpoint(HttpContext ctx, bool authorize) {
     if (report is null) return Results.BadRequest(new { error="Agent report required." });
     lock (admission) {
         try {
-            if (authorize) return Results.Json(new { action=power.Authorize(settings, report, PowerBusy() || operations.Blocked) });
-            return Results.Json(power.Heartbeat(settings, report, PowerBusy() || operations.Blocked));
+            if(!PowerCoordinator.SupportsProtocol(report.ProtocolVersion)) {
+                power.ObserveIncompatibleProtocol(report.ProtocolVersion,report.TransitionId);
+                operations.ObserveProtocol(false);
+                return Results.BadRequest(new {error="Unsupported agent protocol; power commands disabled.",minimumProtocol=1,maximumProtocol=2});
+            }
+            if (authorize) return Results.Json(new { action=power.Authorize(settings, report, PowerBusy() || operations.Blocked,operations.DelayForWindowsUpdate(settings,installedVersion)) });
+            var directive=power.Heartbeat(settings, report, PowerBusy() || operations.Blocked,operations.DelayForWindowsUpdate(settings,installedVersion));
+            operations.ObserveProtocol(true);
+            var notify=operations.ShouldNotifyWindows(settings,installedVersion,report.AgentVersion,directive.RestoreAction=="none");
+            // Do not delay or cancel already authorized power operations for a mere check.
+            return Results.Json(directive with { CheckForUpdate=notify && directive.RestoreAction=="none" });
         } catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
     }
 }

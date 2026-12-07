@@ -216,7 +216,19 @@ views:
       show_header_toggle: false
       entities:
       - sensor.local_first_ai_gateway_installed_version
+      - sensor.local_first_ai_gateway_system_health
+      - sensor.local_first_ai_gateway_ha_integration_version
+      - sensor.local_first_ai_gateway_agent_protocol_compatibility
+      - sensor.local_first_ai_gateway_linux_last_verified_version
+      - sensor.local_first_ai_gateway_windows_last_verified_version
+      - sensor.local_first_ai_gateway_linux_certificate_fingerprint
+      - sensor.local_first_ai_gateway_windows_certificate_fingerprint
+      - sensor.local_first_ai_gateway_linux_certificate_expiry
+      - sensor.local_first_ai_gateway_windows_certificate_expiry
       - sensor.local_first_ai_gateway_windows_installed_version
+      - sensor.local_first_ai_gateway_windows_updater_runtime_version
+      - sensor.local_first_ai_gateway_windows_failure_stage
+      - sensor.local_first_ai_gateway_update_security_events
       - sensor.local_first_ai_gateway_windows_target_version
       - sensor.local_first_ai_gateway_windows_update_state
       - sensor.local_first_ai_gateway_windows_last_update_check
@@ -242,6 +254,17 @@ views:
           entity_id: button.local_first_ai_gateway_check_update
         confirmation:
           text: Check for a release and install it automatically when idle?
+      grid_options:
+        columns: 12
+        rows: auto
+    - type: button
+      entity: button.local_first_ai_gateway_check_windows_update
+      name: Check Windows update (when online)
+      tap_action:
+        action: perform-action
+        perform_action: button.press
+        target:
+          entity_id: button.local_first_ai_gateway_check_windows_update
       grid_options:
         columns: 12
         rows: auto
@@ -901,6 +924,8 @@ views:
       entities:
       - switch.local_first_ai_gateway_automatic_updates_enabled
       - switch.local_first_ai_gateway_windows_automatic_updates_enabled
+      - switch.local_first_ai_gateway_windows_update_before_restore
+      - number.local_first_ai_gateway_windows_update_check_interval_seconds
       - number.local_first_ai_gateway_update_check_interval_seconds
       - number.local_first_ai_gateway_maintenance_lease_seconds
       grid_options:

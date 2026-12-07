@@ -14,8 +14,8 @@ else ServiceBase.Run(new DesktopService());
 sealed record AgentConfig(string GatewayUrl, string Token, string ListenAddress);
 sealed record OllamaConfig(string OllamaExecutable, string ModelsDirectory, string ListenAddress);
 sealed record AgentReport(Guid TransitionId, string PreviousState, double TransitionAgeSeconds,
-    bool SafeToRestore, bool InhibitionActive, bool OllamaReachable, string SafetyState, string SafetyReason, int ProtocolVersion, long ActivityRevision);
-sealed record AgentDirective(bool KeepAwake, int PollSeconds, int LeaseSeconds, string RestoreAction);
+    bool SafeToRestore, bool InhibitionActive, bool OllamaReachable, string SafetyState, string SafetyReason, int ProtocolVersion, long ActivityRevision, string? AgentVersion = null);
+sealed record AgentDirective(bool KeepAwake, int PollSeconds, int LeaseSeconds, string RestoreAction, bool CheckForUpdate = false, int MinimumProtocol = 1, int MaximumProtocol = 2);
 sealed record RestoreReply(string Action);
 sealed record ShutdownMarker(DateTimeOffset BootAt);
 
@@ -39,6 +39,16 @@ sealed class DesktopService : ServiceBase
     private readonly object logSync=new();
     private Thread? worker;
     private AgentConfig cfg = null!;
+    private string? releaseVersion;
+    private long? lastUpdateTrigger;
+    private void TriggerUpdater() {
+        if(lastUpdateTrigger is long last && Stopwatch.GetElapsedTime(last).TotalSeconds<60) return;
+        lastUpdateTrigger=Stopwatch.GetTimestamp();
+        try {
+            using var p=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"schtasks.exe"),"/Run /TN LocalFirstAiGatewayUpdater") {UseShellExecute=false,CreateNoWindow=true});
+            Log("Gateway requested scheduled update check.");
+        } catch(Exception ex) { Log("Could not trigger updater: "+ex.GetType().Name); }
+    }
     private string Marker => Path.Combine(data, "shutdown.json");
 
     public DesktopService() {
@@ -46,6 +56,8 @@ sealed class DesktopService : ServiceBase
         CanHandlePowerEvent = true; CanHandleSessionChangeEvent = true; AutoLog = false;
     }
     protected override void OnStart(string[] args) {
+        var markerPath=Path.Combine(AppContext.BaseDirectory,"release-version.txt");
+        if(File.Exists(markerPath)) { var v=File.ReadAllText(markerPath).Trim(); if(System.Text.RegularExpressions.Regex.IsMatch(v,@"\Av(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z")) releaseVersion=v; }
         cfg = JsonSerializer.Deserialize<AgentConfig>(File.ReadAllText(Path.Combine(data, "agent.json")),Json) ?? throw new InvalidOperationException("Agent configuration missing.");
         if (!Uri.TryCreate(cfg.GatewayUrl, UriKind.Absolute, out var u) || u.Scheme is not ("http" or "https") ||
             u.UserInfo.Length != 0 || u.Query.Length != 0 || u.Fragment.Length != 0 || u.AbsolutePath != "/" || cfg.Token.Length < 32 ||
@@ -141,7 +153,7 @@ sealed class DesktopService : ServiceBase
         lock(sync) {
             var safety=SafetyLocked(); var diagnostic=safety.State+":"+safety.Reason;
             if(diagnostic!=lastSafety) { Log($"Agent safety: {diagnostic}; transition={transition}"); lastSafety=diagnostic; }
-            return new(transition,previous,Math.Min(604800,initialAge+Stopwatch.GetElapsedTime(transitionAt).TotalSeconds),safety.State=="safe",inhibition,ollamaReachable,safety.State,safety.Reason,2,activityRevision);
+            return new(transition,previous,Math.Min(604800,initialAge+Stopwatch.GetElapsedTime(transitionAt).TotalSeconds),safety.State=="safe",inhibition,ollamaReachable,safety.State,safety.Reason,2,activityRevision,releaseVersion);
         }
     }
     private void Loop() {
@@ -155,6 +167,8 @@ sealed class DesktopService : ServiceBase
                     ollamaReachable = Probe(http,probe);
                     var reply = Post<AgentDirective>(http,gateway+"/gateway/agent/heartbeat",Report());
                     if (reply.PollSeconds is <1 or >10 || reply.LeaseSeconds is <15 or >300 || reply.LeaseSeconds < 3*reply.PollSeconds+5 || reply.RestoreAction is not ("none" or "sleep" or "shutdown" or "manual_sleep" or "manual_shutdown")) throw new InvalidDataException();
+                    if(reply.CheckForUpdate || reply.MinimumProtocol>2 || reply.MaximumProtocol<2) TriggerUpdater();
+                    if(reply.MinimumProtocol>2 || reply.MaximumProtocol<2) throw new InvalidDataException("Incompatible gateway protocol.");
                     pollSeconds = reply.PollSeconds;
                     if (reply.KeepAwake) { leaseStart=Stopwatch.GetTimestamp(); leaseSeconds=reply.LeaseSeconds; }
                     else leaseStart=0;
@@ -197,7 +211,16 @@ sealed class DesktopService : ServiceBase
     private T Post<T>(HttpClient http,string url,AgentReport report) where T : class {
         using var req=new HttpRequestMessage(HttpMethod.Post,url) { Content=JsonContent.Create(report,options:Json) };
         req.Headers.Authorization=new AuthenticationHeaderValue("Bearer",cfg.Token);
-        using var response=http.SendAsync(req,cancellation.Token).GetAwaiter().GetResult(); response.EnsureSuccessStatusCode();
+        using var response=http.SendAsync(req,cancellation.Token).GetAwaiter().GetResult();
+        if(response.StatusCode==HttpStatusCode.BadRequest) {
+            try {
+                using var body=JsonDocument.Parse(response.Content.ReadAsStream(cancellation.Token));
+                if(body.RootElement.TryGetProperty("minimumProtocol",out var min) && min.TryGetInt32(out int minimum) &&
+                    body.RootElement.TryGetProperty("maximumProtocol",out var max) && max.TryGetInt32(out int maximum) &&
+                    (minimum>2 || maximum<2)) TriggerUpdater();
+            } catch(JsonException) { }
+        }
+        response.EnsureSuccessStatusCode();
         return response.Content.ReadFromJsonAsync<T>(Json,cancellation.Token).GetAwaiter().GetResult() ?? throw new InvalidDataException();
     }
     private void SetInhibition(bool active) {

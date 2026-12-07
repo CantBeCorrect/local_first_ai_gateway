@@ -40,6 +40,8 @@ async def async_setup_entry(hass, entry):
     await runtime.status.async_config_entry_first_refresh()
     entry.runtime_data = runtime
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    from .repairs import register_repairs
+    register_repairs(hass, entry)
     return True
 
 

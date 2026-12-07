@@ -36,3 +36,40 @@ function Expand-VerifiedAgent([string]$Archive,[string]$Destination,[string]$Tag
   if ((Read-AgentVersion $bin) -cne $Tag -or !(Test-Path -LiteralPath (Join-Path $bin 'LocalFirstAiGateway.Agent.exe') -PathType Leaf)) { throw 'Release binary/version marker mismatch.' }
   return $bin
 }
+
+# Each runtime is immutable once selected. Called only from the independently
+# verified bootstrap or after signed archive verification under the update lock.
+function Stage-UpdaterRuntime([string]$Source,[string]$Root,[string]$Version) {
+  $null=ConvertTo-StableVersion $Version
+  $name='runtime-'+$Version+'-'+[guid]::NewGuid().ToString('N')
+  $dir=Join-Path $Root $name
+  New-Item -ItemType Directory -Path $dir | Out-Null
+  try {
+    foreach ($script in @('update-worker.ps1','updater-common.ps1','upgrade-agent.ps1')) {
+      $file=Join-Path $Source $script
+      $item=Get-Item -LiteralPath $file -ErrorAction Stop
+      if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 1MB) { throw 'Unsafe runtime file.' }
+      $tokens=$null; $errors=$null
+      [System.Management.Automation.Language.Parser]::ParseFile($file,[ref]$tokens,[ref]$errors) | Out-Null
+      if ($errors.Count -ne 0) { throw 'Invalid updater runtime script.' }
+      Copy-Item -LiteralPath $file -Destination $dir
+    }
+    return $name
+  } catch { Remove-Item -LiteralPath $dir -Recurse -Force; throw }
+}
+function Select-UpdaterRuntime([string]$Root,[string]$Name) {
+  if ($Name -cnotmatch '^runtime-v(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{32}\z' -or !(Test-Path -LiteralPath (Join-Path $Root ($Name+'\update-worker.ps1')) -PathType Leaf)) { throw 'Invalid runtime selection.' }
+  $pointer=Join-Path $Root 'runtime-current.txt'
+  $temp=Join-Path $Root ('pointer-'+[guid]::NewGuid().ToString('N'))
+  $oldName=if (Test-Path -LiteralPath $pointer) { (Get-Content -LiteralPath $pointer -Raw).Trim() } else { '' }
+  try {
+    $stream=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $bytes=[Text.Encoding]::ASCII.GetBytes($Name); $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    if (Test-Path -LiteralPath $pointer) { [IO.File]::Replace($temp,$pointer,$pointer+'.previous') } else { [IO.File]::Move($temp,$pointer) }
+  } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } }
+  try { foreach ($dir in @(Get-ChildItem -LiteralPath $Root -Directory -Force)) {
+    if ($dir.Name -cnotin @($Name,$oldName) -and $dir.Name -cmatch '^runtime-v(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-[a-f0-9]{32}\z' -and !($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -and !(Get-ChildItem -LiteralPath $dir.FullName -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1)) {
+      Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  } } catch { Write-Warning "Inactive updater runtime cleanup deferred." }
+}

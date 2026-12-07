@@ -120,3 +120,7 @@ Some Windows systems report `ResumeSuspend` immediately after `ResumeAutomatic` 
 ## Automatic agent updates (v1.2.0 and later)
 
 For v1.3.0 or later, register the protected SYSTEM task only with the locally provisioned release public certificate and its independently recorded SHA-256: `./enable-auto-update.ps1 -PublicCertificate <path> -ExpectedSha256 <sha256>`. See [signed release migration](../docs/v1.3-signed-releases.md). It checks on startup, Power-Troubleshooter resume and every 15 minutes while already awake. See [v1.2 upgrade and acceptance](../docs/v1.2-upgrade.md) for reservation recovery, HA controls, limits and manual repair. Stop/disable the task and wait for its current run to finish before manual agent changes or refreshing updater scripts. Do not delete the pending reservation marker or force-stop a running updater.
+
+## v1.3.1 protected runtime refresh
+
+See [v1.3.1 upgrade guide](../docs/v1.3.1-upgrade.md). The v1.3.0 updater can install the new binaries but needs one verified bootstrap refresh to install the stable launcher and versioned runtime. Do not rerun the original installer or move model files. Subsequent signed releases may update the mutable worker/helper runtime; the local certificate, verification code, scheduler and launcher stay separately protected.

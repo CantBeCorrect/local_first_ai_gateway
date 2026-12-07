@@ -41,6 +41,8 @@ public sealed record RuntimeSettings
     public int MaintenanceLeaseSeconds { get; init; } = 300;
     public bool AutomaticUpdatesEnabled { get; init; } = true;
     public bool WindowsAutomaticUpdatesEnabled { get; init; } = true;
+    public int WindowsUpdateCheckIntervalSeconds { get; init; } = 900;
+    public bool WindowsUpdateBeforeRestore { get; init; } = false;
     public int UpdateCheckIntervalSeconds { get; init; } = 60;
     public bool PowerManagementEnabled { get; init; } = true;
     public string PowerRestorePolicy { get; init; } = "never";
@@ -108,7 +110,7 @@ public sealed record RuntimeSettings
         Range(s.UsageRetentionDays,32,366,nameof(s.UsageRetentionDays)); Range(s.CostInputWeight,1,100,nameof(s.CostInputWeight));
         Range(s.PricingRefreshHours,1,168,nameof(s.PricingRefreshHours)); Range(s.PricingMaxAgeHours,1,720,nameof(s.PricingMaxAgeHours));
         if(s.PricingMaxAgeHours < s.PricingRefreshHours) throw new SettingsException("Maximum price age must be at least the refresh interval.");
-        Range(s.MaintenanceLeaseSeconds,30,3600,nameof(s.MaintenanceLeaseSeconds)); Range(s.UpdateCheckIntervalSeconds,60,86400,nameof(s.UpdateCheckIntervalSeconds));
+        Range(s.MaintenanceLeaseSeconds,30,3600,nameof(s.MaintenanceLeaseSeconds)); Range(s.UpdateCheckIntervalSeconds,60,86400,nameof(s.UpdateCheckIntervalSeconds)); Range(s.WindowsUpdateCheckIntervalSeconds,60,900,nameof(s.WindowsUpdateCheckIntervalSeconds));
         Range(s.HistoryRetentionDays,1,365,nameof(s.HistoryRetentionDays)); Range(s.HistoryMaxRows,100,100000,nameof(s.HistoryMaxRows));
         Range(s.DeferredCapacity,1,128,nameof(s.DeferredCapacity)); Range(s.DeferredDefaultWaitSeconds,1,604800,nameof(s.DeferredDefaultWaitSeconds));
         Range(s.DeferredDeadlineGraceSeconds,1,3600,nameof(s.DeferredDeadlineGraceSeconds)); Range(s.DeferredPollSeconds,1,60,nameof(s.DeferredPollSeconds));

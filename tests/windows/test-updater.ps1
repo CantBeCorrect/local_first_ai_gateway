@@ -1,5 +1,5 @@
 $ErrorActionPreference='Stop'
-foreach ($script in @('install-agent.ps1','upgrade-agent.ps1','uninstall-agent.ps1','enable-auto-update.ps1','auto-update-agent.ps1','updater-common.ps1')) {
+foreach ($script in @('install-agent.ps1','upgrade-agent.ps1','uninstall-agent.ps1','enable-auto-update.ps1','auto-update-agent.ps1','updater-common.ps1','updater-task.ps1','update-worker.ps1','release-signature.ps1')) {
   $tokens=$null; $errors=$null
   [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot ('../../windows/'+$script)),[ref]$tokens,[ref]$errors) | Out-Null
   if ($errors.Count -ne 0) { throw ($errors | Out-String) }
@@ -29,5 +29,24 @@ try {
   $zip=[IO.Compression.ZipFile]::Open($unsafe,[IO.Compression.ZipArchiveMode]::Create)
   try { $null=$zip.CreateEntry('../escape.exe') } finally { $zip.Dispose() }
   Assert-Throws { Expand-VerifiedAgent $unsafe (Join-Path $root 'unsafe') 'v1.2.0' }
-  Write-Host 'Windows stable-version, checksum, release marker and ZIP traversal tests passed.'
+  $runtimeSource=Join-Path $root 'runtime-source'; New-Item -ItemType Directory -Path $runtimeSource | Out-Null
+  foreach ($name in @('update-worker.ps1','upgrade-agent.ps1','updater-common.ps1')) { Set-Content -LiteralPath (Join-Path $runtimeSource $name) -Value '# fixture' -Encoding ascii }
+  $a=Stage-UpdaterRuntime $runtimeSource $root 'v1.3.1'; Select-UpdaterRuntime $root $a
+  if ((Get-Content -LiteralPath (Join-Path $root 'runtime-current.txt') -Raw) -cne $a) { throw 'Initial runtime pointer failed.' }
+  $b=Stage-UpdaterRuntime $runtimeSource $root 'v1.3.2'; Select-UpdaterRuntime $root $b
+  if ((Get-Content -LiteralPath (Join-Path $root 'runtime-current.txt') -Raw) -cne $b -or !(Test-Path -LiteralPath (Join-Path $root $a))) { throw 'Runtime pointer promotion/backup failed.' }
+  Assert-Throws { Select-UpdaterRuntime $root '../outside' }
+  . (Join-Path $PSScriptRoot '../../windows/updater-task.ps1')
+  $taskName='GatewayUpdaterTest-'+[guid]::NewGuid().ToString('N')
+  $marker=Join-Path $root 'system.txt'
+  $fixture=Join-Path $root 'task-fixture.ps1'
+  Set-Content -LiteralPath $fixture -Encoding ascii -Value ('[Security.Principal.WindowsIdentity]::GetCurrent().IsSystem | Set-Content -LiteralPath "'+$marker+'"')
+  $xml=New-UpdaterTaskXml $root ('-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$fixture+'"')
+  try {
+    Register-ScheduledTask -TaskName $taskName -Xml $xml -User "SYSTEM" -Force | Out-Null
+    Start-ScheduledTask -TaskName $taskName
+    for ($i=0; $i -lt 30 -and !(Test-Path -LiteralPath $marker); $i++) { Start-Sleep -Seconds 1 }
+    if (!(Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -Raw).Trim() -ne 'True') { throw 'Scheduled task did not run as SYSTEM.' }
+  } finally { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue }
+  Write-Host 'Windows stable-version, checksum, ZIP traversal, runtime promotion and actual task registration tests passed.' 
 } finally { Remove-Item -LiteralPath $root -Recurse -Force }

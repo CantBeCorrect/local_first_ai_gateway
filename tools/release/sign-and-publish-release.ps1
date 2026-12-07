@@ -1,4 +1,4 @@
-﻿# Run a locally reviewed copy of this script, outside the mutable repository checkout.
+# Run a locally reviewed copy of this script, outside the mutable repository checkout.
 # GitHub CLI (recent version with attestation verify) and git must be installed.
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$Version,[Parameter(Mandatory=$true)][string]$ExpectedCommit,[Parameter(Mandatory=$true)][string]$CertificateThumbprint,[Parameter(Mandatory=$true)][string]$ExpectedPublicSha256)
@@ -10,7 +10,7 @@ $names=@('local-first-ai-gateway-linux-x64.tar.gz','local-first-ai-gateway-linux
 $cert=Get-Item -LiteralPath ('Cert:\CurrentUser\My\'+$CertificateThumbprint)
 $hasher=[Security.Cryptography.SHA256]::Create()
 try { $certHash=([BitConverter]::ToString($hasher.ComputeHash($cert.RawData))).Replace('-','') } finally { $hasher.Dispose() }
-if (!$cert.HasPrivateKey -or $certHash -ine $ExpectedPublicSha256) { throw 'Signing certificate does not match pinned public certificate.' }
+if (!$cert.HasPrivateKey -or $certHash -ine $ExpectedPublicSha256 -or $cert.NotAfter -le (Get-Date) -or $cert.NotBefore -gt (Get-Date)) { throw 'Signing certificate does not match pinned public certificate.' }
 function Get-Draft {
   $r=Gh release view $Version --repo $repo --json "isDraft,isPrerelease,tagName,assets" | ConvertFrom-Json
   if ($r.isDraft -ne $true -or $r.isPrerelease -ne $false -or $r.tagName -cne $Version) { throw 'Expected an unpublished stable draft release.' }
@@ -44,6 +44,10 @@ try {
     $hashes[$name]=$digest
     $lines+="$digest  $name"
   }
+  foreach ($asset in @('local-first-ai-gateway-linux-x64.tar.gz','local-first-ai-gateway-windows-x64.zip')) {
+    $checksum=(Get-Content -LiteralPath (Join-Path $work ($asset+'.sha256')) -Raw).Trim()
+    if ($checksum -cnotmatch ('^([a-fA-F0-9]{64})[ \t]+\*?'+[regex]::Escape($asset)+'\z') -or $Matches[1] -ine $hashes[$asset]) { throw "Release checksum does not match artifact: $asset" }
+  }
   Write-Host ($lines -join "`n")
   if ((Read-Host "Type $Version to authorize these exact build hashes and publish") -cne $Version) { throw 'Release authorization cancelled.' }
   $manifest=Join-Path $work 'release-manifest.txt'; $signature=Join-Path $work 'release-manifest.sig'
@@ -66,4 +70,3 @@ try {
   Gh release edit $Version --repo $repo --draft=false --latest
   Write-Host "Signed release $Version published. Binary updaters can now install it."
 } finally { Remove-Item -LiteralPath $work -Recurse -Force }
-

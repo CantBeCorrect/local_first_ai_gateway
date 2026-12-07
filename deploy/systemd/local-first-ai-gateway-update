@@ -26,10 +26,11 @@ manage() {
     curl -fsS --max-time 10 -H @- -X "$method" "${GATEWAY_URL%/}/gateway/manage/$path"
 }
 write_status() {
-  local status_tmp failed
+  local status_tmp failed verified
   failed=$(cat "$state/failed-version" 2>/dev/null || true)
+  verified=$(cat "$state/last-verified-version" 2>/dev/null || true)
   status_tmp=$(mktemp "$public/.status.XXXXXX")
-  jq -n --arg available "$available" --arg checked "$checked" --arg result "$result" --arg failed "$failed" '{availableVersion:($available|select(length>0)//null),lastCheckUtc:($checked|select(length>0)//null),state:$result,failedVersion:($failed|select(length>0)//null)}' > "$status_tmp"
+  jq -n --arg available "$available" --arg checked "$checked" --arg result "$result" --arg failed "$failed" --arg verified "$verified" '{availableVersion:($available|select(length>0)//null),lastCheckUtc:($checked|select(length>0)//null),state:$result,failedVersion:($failed|select(length>0)//null),lastVerifiedVersion:($verified|select(length>0)//null)}' > "$status_tmp"
   chmod 0644 "$status_tmp"
   mv -f -- "$status_tmp" "$public/status.json"
 }
@@ -72,7 +73,7 @@ finish() {
   fi
   if [[ -n "$lease" ]]; then manage POST "deployment/release/$lease" >/dev/null 2>&1 || true; fi
   if [[ -n "$checked" ]]; then
-    if (( rc != 0 )); then result=failed; fi
+    if (( rc != 0 )) && [[ "$result" != signature_failed ]]; then result=failed; fi
     write_status || true
   fi
   [[ -z "$stage" ]] || rm -rf -- "$stage"
@@ -116,7 +117,10 @@ fi
 if ! healthy || ! idle; then result=deferred; echo 'Gateway unavailable or busy; deferring update.'; exit 0; fi
 base="https://github.com/$REPOSITORY/releases/download/$tag"
 for name in release-manifest.txt release-manifest.sig "$asset" "$asset.sha256"; do
-  jq -e --arg name "$name" 'any(.assets[]; .name == $name)' "$work/release.json" >/dev/null
+  if ! jq -e --arg name "$name" 'any(.assets[]; .name == $name)' "$work/release.json" >/dev/null; then
+    if [[ "$name" == release-manifest.* ]]; then result=signature_failed; fi
+    exit 1
+  fi
   case "$name" in
     release-manifest.txt) limit=8192 ;;
     release-manifest.sig) limit=1024 ;;
@@ -128,12 +132,14 @@ done
 # The certificate and verifier are provisioned locally by root, outside releases.
 # No fallback to unsigned releases, even when the certificate is missing.
 for name in "$asset" "$asset.sha256"; do
-  /usr/bin/python3 /usr/local/lib/local-first-ai-gateway/verify-release.py "$work" /etc/local-first-ai-gateway-release.cer "$REPOSITORY" "$tag" "$name"
+  if ! /usr/bin/python3 /usr/local/lib/local-first-ai-gateway/verify-release.py "$work" /etc/local-first-ai-gateway-release.cer "$REPOSITORY" "$tag" "$name"; then result=signature_failed; exit 1; fi
 done
 # Require precisely the expected checksum entry (do not accept arbitrary paths).
 read -r digest filename extra < "$work/$asset.sha256"
 [[ "$digest" =~ ^[A-Fa-f0-9]{64}$ && "$filename" == "$asset" && -z "$extra" ]]
 printf '%s  %s\n' "$digest" "$asset" | (cd "$work" && sha256sum --check --strict -)
+printf '%s\n' "$tag" > "$state/last-verified-version.tmp"
+mv -f -- "$state/last-verified-version.tmp" "$state/last-verified-version"
 stage=$(mktemp -d /opt/local-first-ai-gateway.stage.XXXXXX)
 # Only extract regular files and directories, rejecting absolute/traversal paths and links.
 python3 - "$work/$asset" "$stage" <<'PY'

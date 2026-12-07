@@ -85,6 +85,27 @@ try {
     try { _=new Operations(clock,reservationPath); throw new Exception("Corrupt reservation must fail closed"); } catch(InvalidDataException) { }
     File.Delete(reservationPath);
 
+    // Version-aware hinting, manual requests, bounded update-before-restore and audit persistence.
+    var update=new Operations(clock,Path.Combine(dir,"hint-reservation"));
+    var ucfg=cfg with {WindowsAutomaticUpdatesEnabled=true,WindowsUpdateCheckIntervalSeconds=900,WindowsUpdateBeforeRestore=true};
+    Check(update.ShouldNotifyWindows(ucfg,"v1.3.1","v1.3.0"),"First mismatched heartbeat requests update");
+    Check(!update.ShouldNotifyWindows(ucfg,"v1.3.1","v1.3.0"),"Hints throttled");
+    update.ReportWindowsUpdate("v1.3.0","v1.3.1","downloading");
+    Check(update.DelayForWindowsUpdate(ucfg,"v1.3.1"),"Opt-in bounded restoration delay");
+    clock.Advance(301); update.ReportWindowsUpdate("v1.3.0","v1.3.1","downloading");
+    Check(!update.DelayForWindowsUpdate(ucfg,"v1.3.1"),"Repeated reports cannot extend delay");
+    update.ReportWindowsUpdate("v1.3.0","v1.3.1","signature_failed");
+    var journal=new UpdateJournal(Path.Combine(dir,"hint-reservation.events.json"),clock);
+    Check(journal.Snapshot().Any(x=>x.State=="signature_failed"),"Security event survives restart");
+    update.RequestWindowsCheck();
+    Check(!update.ShouldNotifyWindows(ucfg with {WindowsAutomaticUpdatesEnabled=false},"v1.3.1","v1.3.0"),"Disabled update cannot be forced by hint");
+    Check(update.ShouldNotifyWindows(ucfg,"v1.3.1","v1.3.0"),"Manual check triggers once enabled");
+    update.ReportWindowsUpdate("v1.3.1","v1.3.1","checking");
+    clock.Advance(61);
+    Check(!update.ShouldNotifyWindows(ucfg,"v1.3.1","v1.3.1"),"Equal versions honor interval");
+    clock.Advance(840);
+    Check(update.ShouldNotifyWindows(ucfg,"v1.3.1","v1.3.1"),"Configured interval elapses");
+
     var scheduler=new InferenceScheduler(4,TimeSpan.FromSeconds(30),clock);
     using var active=await scheduler.AcquireAsync("/api/chat",InferencePriority.Normal,CancellationToken.None);
     var firstId=Guid.NewGuid();var secondId=Guid.NewGuid();

@@ -171,7 +171,7 @@ Actual AI Task and conversation entity IDs come from official Ollama subentries 
 | `sensor.local_first_ai_gateway_power_restore_eligible_action` | Eligible restoration action, not proof of OS success |
 | `sensor.local_first_ai_gateway_power_restore_countdown_seconds` | Remaining broker delay when otherwise eligible |
 
-68 editable scalar entities, 85 telemetry entities, four buttons (157 total). No new YAML-owned entities. Existing unique IDs are preserved. History and provider cards are automatically registered by the integration. A single gateway device is assumed by the generic dashboard; if you use multiple gateways or renamed entities, adapt its IDs and card `config_entry_id` as needed.
+70 editable scalar entities, 97 telemetry entities, five buttons (172 total). No new YAML-owned entities. Existing unique IDs are preserved. History and provider cards are automatically registered by the integration. A single gateway device is assumed by the generic dashboard; if you use multiple gateways or renamed entities, adapt its IDs and card `config_entry_id` as needed.
 
 Native actions (all in `local_first_ai_gateway`):
 - `submit_deferred` — Store a local-only text generation job and return its ID immediately. Prompts are persisted on the gateway; avoid sensitive data in HA automation traces.
@@ -194,11 +194,9 @@ Native actions (all in `local_first_ai_gateway`):
 
 ## Complete default native entity ID index (v1.1)
 
-All 157 IDs below are represented across the five gateway views. Verify the live entity registry if you renamed any entities.
+All 172 IDs below are represented across the five gateway views. Verify the live entity registry if you renamed any entities.
 
 ### binary_sensor (22)
-
-- `binary_sensor.local_first_ai_gateway_windows_update_active`
 
 - `binary_sensor.local_first_ai_gateway_active`
 - `binary_sensor.local_first_ai_gateway_agent_configured`
@@ -221,15 +219,17 @@ All 157 IDs below are represented across the five gateway views. Verify the live
 - `binary_sensor.local_first_ai_gateway_update_check_requested`
 - `binary_sensor.local_first_ai_gateway_usage_ledger_healthy`
 - `binary_sensor.local_first_ai_gateway_wake_claimed`
+- `binary_sensor.local_first_ai_gateway_windows_update_active`
 
-### button (4)
+### button (5)
 
 - `button.local_first_ai_gateway_check_update`
+- `button.local_first_ai_gateway_check_windows_update`
 - `button.local_first_ai_gateway_maintenance_start`
 - `button.local_first_ai_gateway_maintenance_stop`
 - `button.local_first_ai_gateway_refresh_prices`
 
-### number (42)
+### number (43)
 
 - `number.local_first_ai_gateway_background_local_wait_seconds`
 - `number.local_first_ai_gateway_balanced_local_wait_seconds`
@@ -273,6 +273,7 @@ All 157 IDs below are represented across the five gateway views. Verify the live
 - `number.local_first_ai_gateway_wake_timeout_seconds`
 - `number.local_first_ai_gateway_warmup_cooldown_seconds`
 - `number.local_first_ai_gateway_warmup_timeout_seconds`
+- `number.local_first_ai_gateway_windows_update_check_interval_seconds`
 
 ### select (10)
 
@@ -287,14 +288,10 @@ All 157 IDs below are represented across the five gateway views. Verify the live
 - `select.local_first_ai_gateway_private_interactive_priority`
 - `select.local_first_ai_gateway_private_priority`
 
-### sensor (63)
-
-- `sensor.local_first_ai_gateway_windows_installed_version`
-- `sensor.local_first_ai_gateway_windows_target_version`
-- `sensor.local_first_ai_gateway_windows_update_state`
-- `sensor.local_first_ai_gateway_windows_last_update_check`
+### sensor (75)
 
 - `sensor.local_first_ai_gateway_agent_last_seen_seconds`
+- `sensor.local_first_ai_gateway_agent_protocol_compatibility`
 - `sensor.local_first_ai_gateway_agent_protocol_version`
 - `sensor.local_first_ai_gateway_agent_safety_reason`
 - `sensor.local_first_ai_gateway_agent_safety_state`
@@ -324,8 +321,12 @@ All 157 IDs below are represented across the five gateway views. Verify the live
 - `sensor.local_first_ai_gateway_deferred_waiting`
 - `sensor.local_first_ai_gateway_execution_route`
 - `sensor.local_first_ai_gateway_failed_version`
+- `sensor.local_first_ai_gateway_ha_integration_version`
 - `sensor.local_first_ai_gateway_installed_version`
 - `sensor.local_first_ai_gateway_last_update_check`
+- `sensor.local_first_ai_gateway_linux_certificate_expiry`
+- `sensor.local_first_ai_gateway_linux_certificate_fingerprint`
+- `sensor.local_first_ai_gateway_linux_last_verified_version`
 - `sensor.local_first_ai_gateway_local_month_attempts`
 - `sensor.local_first_ai_gateway_local_month_average_latency_seconds`
 - `sensor.local_first_ai_gateway_local_month_failures`
@@ -351,12 +352,21 @@ All 157 IDs below are represented across the five gateway views. Verify the live
 - `sensor.local_first_ai_gateway_providers`
 - `sensor.local_first_ai_gateway_queue`
 - `sensor.local_first_ai_gateway_queue_capacity`
+- `sensor.local_first_ai_gateway_system_health`
+- `sensor.local_first_ai_gateway_update_security_events`
 - `sensor.local_first_ai_gateway_update_state`
 - `sensor.local_first_ai_gateway_warmup_stage`
+- `sensor.local_first_ai_gateway_windows_certificate_expiry`
+- `sensor.local_first_ai_gateway_windows_certificate_fingerprint`
+- `sensor.local_first_ai_gateway_windows_failure_stage`
+- `sensor.local_first_ai_gateway_windows_installed_version`
+- `sensor.local_first_ai_gateway_windows_last_update_check`
+- `sensor.local_first_ai_gateway_windows_last_verified_version`
+- `sensor.local_first_ai_gateway_windows_target_version`
+- `sensor.local_first_ai_gateway_windows_update_state`
+- `sensor.local_first_ai_gateway_windows_updater_runtime_version`
 
-### switch (15)
-
-- `switch.local_first_ai_gateway_windows_automatic_updates_enabled`
+### switch (16)
 
 - `switch.local_first_ai_gateway_automatic_pricing_enabled`
 - `switch.local_first_ai_gateway_automatic_updates_enabled`
@@ -372,6 +382,8 @@ All 157 IDs below are represented across the five gateway views. Verify the live
 - `switch.local_first_ai_gateway_instant_allow_cloud`
 - `switch.local_first_ai_gateway_power_management_enabled`
 - `switch.local_first_ai_gateway_wake_enabled`
+- `switch.local_first_ai_gateway_windows_automatic_updates_enabled`
+- `switch.local_first_ai_gateway_windows_update_before_restore`
 
 ### text (1)
 

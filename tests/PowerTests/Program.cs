@@ -107,6 +107,7 @@ Check(advisoryPower.Authorize(cfg,advisoryReport,false)=="none","No restoration 
 advisoryClock.Advance(6);
 var advisorySafe=advisoryReport with {TransitionAgeSeconds=7,SafeToRestore=true,SafetyState="safe",SafetyReason="locked_or_no_session"};
 advisoryPower.Heartbeat(cfg,advisorySafe,false); advisoryClock.Advance(11);
+Check(advisoryPower.Authorize(cfg,advisorySafe with {TransitionAgeSeconds=18},false,true)=="none","Pending update delays automatic restoration");
 Check(advisoryPower.Authorize(cfg,advisorySafe with {TransitionAgeSeconds=18},false)=="sleep","Locked WOL wake restores after grace and idle");
 // Actual user session unlock during grace must still permanently revoke a claimed wake.
 var unlockClock=new FakeClock(); var unlockPower=new PowerCoordinator(true,unlockClock);

@@ -84,7 +84,11 @@ def main():
                 assert call(manual+'?confirm=true',token=AGENT,method='POST')[0]==401
                 assert call(manual,token=ADMIN,method='POST')[0]==400
                 report2=report|{'transitionId':str(uuid.uuid4()),'previousState':'unknown','safeToRestore':False,'safetyState':'unsafe','safetyReason':'service_started','protocolVersion':2,'activityRevision':0}
+                assert call(heartbeat,report2|{'protocolVersion':99},AGENT)[0]==400
+                status,doc=call('/gateway/status'); assert doc['power']['agentProtocolCompatibility']=='incompatible' and not doc['power']['agentOnline']
+                assert call(manual+'?confirm=true',token=ADMIN,method='POST')[0]==409
                 assert call(heartbeat,report2,AGENT)[0]==200
+                assert call('/gateway/status')[1]['power']['agentProtocolCompatibility']=='compatible'
                 status,doc=call('/gateway/status'); assert doc['power']['agentProtocolVersion']==2 and doc['power']['agentSafetyReason']=='service_started' and doc['power']['agentRawSafeToRestore'] is False
                 assert call(manual+'?confirm=true',token=ADMIN,method='POST')[0]==200
                 assert call(heartbeat,report2,AGENT)[1]['restoreAction']=='manual_sleep'
