@@ -1,18 +1,18 @@
-# Run a locally reviewed copy of this script, outside the mutable repository checkout.
+﻿# Run a locally reviewed copy of this script, outside the mutable repository checkout.
 # GitHub CLI (recent version with attestation verify) and git must be installed.
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$Version,[Parameter(Mandatory=$true)][string]$ExpectedCommit,[Parameter(Mandatory=$true)][string]$CertificateThumbprint,[Parameter(Mandatory=$true)][string]$ExpectedPublicSha256)
 $ErrorActionPreference='Stop'
 $repo='CantBeCorrect/local_first_ai_gateway'
 if ($Version -cnotmatch '^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z' -or $ExpectedCommit -cnotmatch '^[a-f0-9]{40}\z' -or $CertificateThumbprint -notmatch '^[a-fA-F0-9]{40}$' -or $ExpectedPublicSha256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid version, commit or certificate identity.' }
-function Gh { & gh @args; if ($LASTEXITCODE -ne 0) { throw 'GitHub CLI command failed.' } }
+function Gh { & gh.exe @args; if ($LASTEXITCODE -ne 0) { throw 'GitHub CLI command failed.' } }
 $names=@('local-first-ai-gateway-linux-x64.tar.gz','local-first-ai-gateway-linux-x64.tar.gz.sha256','local-first-ai-gateway-windows-x64.zip','local-first-ai-gateway-windows-x64.zip.sha256','local-first-ai-gateway-home-assistant.zip')
 $cert=Get-Item -LiteralPath ('Cert:\CurrentUser\My\'+$CertificateThumbprint)
 $hasher=[Security.Cryptography.SHA256]::Create()
 try { $certHash=([BitConverter]::ToString($hasher.ComputeHash($cert.RawData))).Replace('-','') } finally { $hasher.Dispose() }
 if (!$cert.HasPrivateKey -or $certHash -ine $ExpectedPublicSha256) { throw 'Signing certificate does not match pinned public certificate.' }
 function Get-Draft {
-  $r=Gh release view $Version --repo $repo --json isDraft,isPrerelease,tagName,assets | ConvertFrom-Json
+  $r=Gh release view $Version --repo $repo --json "isDraft,isPrerelease,tagName,assets" | ConvertFrom-Json
   if ($r.isDraft -ne $true -or $r.isPrerelease -ne $false -or $r.tagName -cne $Version) { throw 'Expected an unpublished stable draft release.' }
   $r
 }
@@ -66,3 +66,4 @@ try {
   Gh release edit $Version --repo $repo --draft=false --latest
   Write-Host "Signed release $Version published. Binary updaters can now install it."
 } finally { Remove-Item -LiteralPath $work -Recurse -Force }
+
