@@ -37,6 +37,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewayBinarySensor(entry, "queue", "active", "Active", lambda d: d["active"]),
         GatewayBinarySensor(entry, "status", "agent_configured", "Agent configured", lambda d: d.get("power", {}).get("agentConfigured")),
         GatewayBinarySensor(entry, "status", "agent_online", "Agent online", lambda d: d.get("power", {}).get("agentOnline"), BinarySensorDeviceClass.CONNECTIVITY),
+        GatewayBinarySensor(entry, "status", "agent_raw_safe_to_restore", "Agent raw safe to restore", lambda d: d.get("power", {}).get("agentRawSafeToRestore")),
         GatewayBinarySensor(entry, "status", "wake_claimed", "Wake claimed", lambda d: d.get("power", {}).get("wakeClaimed")),
         GatewayBinarySensor(entry, "status", "safe_to_restore", "Safe to restore", lambda d: d.get("power", {}).get("safeToRestore")),
         GatewayBinarySensor(entry, "status", "inhibition_active", "Inhibition active", lambda d: d.get("power", {}).get("inhibitionActive")),

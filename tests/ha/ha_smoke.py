@@ -27,6 +27,7 @@ for platform in integration.PLATFORMS:
     module = importlib.import_module(PREFIX + "." + platform.value)
     assert callable(module.async_setup_entry)
 manifest = json.loads((ROOT / "custom_components/local_first_ai_gateway/manifest.json").read_text())
+assert "frontend" in manifest["dependencies"]
 assert manifest["config_flow"] and re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
 view = (ROOT / "home_assistant/dashboard-view.yaml").read_text()
 from entity_inventory import inventory
@@ -52,7 +53,8 @@ asyncio.run(validate_package_scripts())
 async def validate_frontend_registration():
     module = importlib.import_module(PREFIX + ".frontend")
     hass = Mock()
-    hass.config.components = {"frontend"}
+    # Explicit manifest dependency handles setup ordering; do not silently skip registration.
+    hass.config.components = set()
     hass.data = {}
     hass.http.async_register_static_paths = AsyncMock()
     with patch.object(module, "add_extra_js_url") as add_url:
@@ -60,6 +62,8 @@ async def validate_frontend_registration():
         await module.async_register_frontend(hass)
         hass.http.async_register_static_paths.assert_awaited_once()
         assert add_url.call_count == 2
+        assert module.MODULE_URL.endswith("?v=" + manifest["version"])
+        assert module.PROVIDERS_MODULE_URL.endswith("?v=" + manifest["version"])
         add_url.assert_any_call(hass, module.MODULE_URL)
         add_url.assert_any_call(hass, module.PROVIDERS_MODULE_URL)
         assert (ROOT / "custom_components/local_first_ai_gateway/frontend/history-card.js").is_file()

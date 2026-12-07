@@ -14,7 +14,7 @@ else ServiceBase.Run(new DesktopService());
 sealed record AgentConfig(string GatewayUrl, string Token, string ListenAddress);
 sealed record OllamaConfig(string OllamaExecutable, string ModelsDirectory, string ListenAddress);
 sealed record AgentReport(Guid TransitionId, string PreviousState, double TransitionAgeSeconds,
-    bool SafeToRestore, bool InhibitionActive, bool OllamaReachable);
+    bool SafeToRestore, bool InhibitionActive, bool OllamaReachable, string SafetyState, string SafetyReason, int ProtocolVersion, long ActivityRevision);
 sealed record AgentDirective(bool KeepAwake, int PollSeconds, int LeaseSeconds, string RestoreAction);
 sealed record RestoreReply(string Action);
 sealed record ShutdownMarker(DateTimeOffset BootAt);
@@ -24,7 +24,6 @@ sealed class DesktopService : ServiceBase
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "LocalFirstAiGatewayAgent");
     private readonly object sync = new();
-    private readonly HashSet<int> locked = new();
     private readonly ManualResetEventSlim stop = new(false);
     private readonly CancellationTokenSource cancellation = new();
     private readonly DateTimeOffset bootAt = DateTimeOffset.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64);
@@ -33,6 +32,9 @@ sealed class DesktopService : ServiceBase
     private long transitionAt = Stopwatch.GetTimestamp();
     private double initialAge;
     private bool disarmed = true, suspended, inhibition, ollamaReachable;
+    private long activityRevision;
+    private string unsafeReason="service_started", lastSafety="";
+    private readonly object logSync=new();
     private Thread? worker;
     private AgentConfig cfg = null!;
     private string Marker => Path.Combine(data, "shutdown.json");
@@ -52,10 +54,11 @@ sealed class DesktopService : ServiceBase
                 var marker = JsonSerializer.Deserialize<ShutdownMarker>(File.ReadAllText(Marker),Json);
                 File.Delete(Marker); // A service restart is never a new boot claim.
                 if (marker is not null && bootAt > marker.BootAt.AddSeconds(30)) {
-                    previous = "shutdown"; initialAge = Math.Max(0, Environment.TickCount64 / 1000d); disarmed = false;
+                    previous = "shutdown"; initialAge = Math.Max(0, Environment.TickCount64 / 1000d); disarmed = false; unsafeReason="none";
                 }
             }
         } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { disarmed = true; }
+        Log($"Agent started; previous={previous}; transition={transition}");
         worker = new Thread(Loop) { IsBackground = true, Name = "Gateway power lease" }; worker.Start();
     }
     protected override void OnStop() => StopWorker();
@@ -67,43 +70,64 @@ sealed class DesktopService : ServiceBase
     private void StopWorker() {
         stop.Set(); cancellation.Cancel(); worker?.Join(TimeSpan.FromSeconds(10));
     }
+    private void Disarm(string reason) {
+        if(!disarmed || unsafeReason!=reason) Log($"Automatic restore disarmed: {reason}; transition={transition}");
+        disarmed=true; unsafeReason=reason;
+    }
     protected override bool OnPowerEvent(PowerBroadcastStatus status) {
-        lock (sync) {
-            if (status == PowerBroadcastStatus.Suspend) { suspended = true; disarmed = true; }
-            else if (status is PowerBroadcastStatus.ResumeAutomatic or PowerBroadcastStatus.ResumeSuspend or PowerBroadcastStatus.ResumeCritical) {
-                if (suspended) {
-                    transition = Guid.NewGuid(); previous = "sleep"; transitionAt = Stopwatch.GetTimestamp(); initialAge = 0;
-                    disarmed = status != PowerBroadcastStatus.ResumeAutomatic; suspended = false;
-                } else if (status != PowerBroadcastStatus.ResumeAutomatic) disarmed = true;
+        lock(sync) {
+            Log($"Windows power event: {status}; transition={transition}");
+            if(status==PowerBroadcastStatus.Suspend) { activityRevision++; suspended=true; Disarm("suspended"); }
+            else if(status is PowerBroadcastStatus.ResumeAutomatic or PowerBroadcastStatus.ResumeSuspend or PowerBroadcastStatus.ResumeCritical) {
+                if(suspended) {
+                    activityRevision++; transition=Guid.NewGuid(); previous="sleep"; transitionAt=Stopwatch.GetTimestamp(); initialAge=0;
+                    disarmed=false; unsafeReason="none"; suspended=false;
+                    Log($"New sleep transition: {transition}");
+                }
+                // User-present or critical resume is a safety signal, not a transient WTS error.
+                if(status!=PowerBroadcastStatus.ResumeAutomatic) { activityRevision++; Disarm(status==PowerBroadcastStatus.ResumeSuspend?"user_resume_event":"critical_resume_event"); }
             }
         }
         return true;
     }
     protected override void OnSessionChange(SessionChangeDescription change) {
-        lock (sync) {
-            switch (change.Reason) {
-                case SessionChangeReason.SessionLock: locked.Add(change.SessionId); break;
-                case SessionChangeReason.SessionLogoff: locked.Remove(change.SessionId); break;
+        lock(sync) {
+            Log($"Windows session event: {change.Reason}; session={change.SessionId}");
+            switch(change.Reason) {
                 case SessionChangeReason.SessionUnlock:
                 case SessionChangeReason.SessionLogon:
-                case SessionChangeReason.ConsoleConnect:
                 case SessionChangeReason.RemoteConnect:
-                    locked.Remove(change.SessionId); disarmed = true; break;
-                default: break;
+                    activityRevision++; Disarm("session_"+change.Reason.ToString().ToLowerInvariant()); break;
+                case SessionChangeReason.ConsoleConnect:
+                case SessionChangeReason.SessionLock:
+                case SessionChangeReason.SessionLogoff:
+                case SessionChangeReason.ConsoleDisconnect:
+                case SessionChangeReason.RemoteDisconnect:
+                    activityRevision++; break;
             }
         }
     }
-    // Unknown or newly logged-in sessions are deliberately unsafe, including disconnected/RDP sessions.
-    private bool SafeLocked() {
-        if (disarmed || suspended || previous == "unknown") return false;
-        var sessions = WindowsPower.UserSessions();
-        if (sessions is null || (previous == "shutdown" ? sessions.Count != 0 : sessions.Any(id => !locked.Contains(id)))) {
-            disarmed = true; return false;
+    private (string State,string Reason) SafetyLocked() {
+        if(suspended) return ("unsafe","suspended");
+        var sessions=WindowsPower.UserSessionLocks();
+        if(sessions is null) {
+            if(!disarmed && Stopwatch.GetElapsedTime(transitionAt).TotalSeconds<=30) return ("settling","session_query_failed");
+            if(!disarmed) Disarm("session_query_failed");
+            return ("unsafe","session_query_failed");
         }
-        return true;
+        if(disarmed || previous=="unknown") return ("unsafe",unsafeReason=="session_query_failed"?"prior_session_query_failed":unsafeReason);
+        if(previous=="shutdown" ? sessions.Count!=0 : sessions.Any(x=>!x)) {
+            Disarm(previous=="shutdown"?"user_session_present":"unlocked_session"); return ("unsafe",unsafeReason);
+        }
+        if(Stopwatch.GetElapsedTime(transitionAt).TotalSeconds<5) return ("settling","resume_grace");
+        return ("safe","locked_or_no_session");
     }
     private AgentReport Report() {
-        lock (sync) return new(transition,previous,Math.Min(604800,initialAge + Stopwatch.GetElapsedTime(transitionAt).TotalSeconds),SafeLocked(),inhibition,ollamaReachable);
+        lock(sync) {
+            var safety=SafetyLocked(); var diagnostic=safety.State+":"+safety.Reason;
+            if(diagnostic!=lastSafety) { Log($"Agent safety: {diagnostic}; transition={transition}"); lastSafety=diagnostic; }
+            return new(transition,previous,Math.Min(604800,initialAge+Stopwatch.GetElapsedTime(transitionAt).TotalSeconds),safety.State=="safe",inhibition,ollamaReachable,safety.State,safety.Reason,2,activityRevision);
+        }
     }
     private void Loop() {
         using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false, UseCookies=false, UseProxy=false }) { Timeout=TimeSpan.FromSeconds(3) };
@@ -115,27 +139,28 @@ sealed class DesktopService : ServiceBase
                 try {
                     ollamaReachable = Probe(http,probe);
                     var reply = Post<AgentDirective>(http,gateway+"/gateway/agent/heartbeat",Report());
-                    if (reply.PollSeconds is <1 or >10 || reply.LeaseSeconds is <15 or >300 || reply.LeaseSeconds < 3*reply.PollSeconds+5 || reply.RestoreAction is not ("none" or "sleep" or "shutdown")) throw new InvalidDataException();
+                    if (reply.PollSeconds is <1 or >10 || reply.LeaseSeconds is <15 or >300 || reply.LeaseSeconds < 3*reply.PollSeconds+5 || reply.RestoreAction is not ("none" or "sleep" or "shutdown" or "manual_sleep" or "manual_shutdown")) throw new InvalidDataException();
                     pollSeconds = reply.PollSeconds;
                     if (reply.KeepAwake) { leaseStart=Stopwatch.GetTimestamp(); leaseSeconds=reply.LeaseSeconds; }
                     else leaseStart=0;
                     SetInhibition(leaseStart != 0);
-                    if (reply.RestoreAction != "none" && !reply.KeepAwake && Report().SafeToRestore) {
-                        // Recheck local user state and broker busy state immediately before action.
-                        var candidate = Report();
-                        var authorized = Post<RestoreReply>(http,gateway+"/gateway/agent/restore",candidate);
-                        if (authorized.Action == reply.RestoreAction) {
-                            lock (sync) {
-                                if (transition != candidate.TransitionId || !SafeLocked()) continue;
-                                disarmed=true; // At most one attempt; never retry an OS-rejected power action.
+                    if(reply.RestoreAction!="none" && !reply.KeepAwake) {
+                        var candidate=Report(); var manual=reply.RestoreAction.StartsWith("manual_",StringComparison.Ordinal);
+                        if(manual ? candidate.SafetyState=="settling" || candidate.SafetyReason is "session_query_failed" or "suspended" : !candidate.SafeToRestore) { stop.Wait(TimeSpan.FromSeconds(pollSeconds)); continue; }
+                        var authorized=Post<RestoreReply>(http,gateway+"/gateway/agent/restore",candidate);
+                        if(authorized.Action==reply.RestoreAction) {
+                            lock(sync) {
+                                if(transition!=candidate.TransitionId || activityRevision!=candidate.ActivityRevision || suspended ||
+                                    (manual ? WindowsPower.UserSessionLocks() is null : SafetyLocked().State!="safe")) { Log("Final local safety check rejected authorized action."); continue; }
+                                activityRevision++; Disarm("action_authorized");
                             }
                             SetInhibition(false); leaseStart=0;
-                            Log("Broker authorized automatic " + authorized.Action + ".");
-                            if (authorized.Action == "sleep") {
-                                if (!WindowsPower.TrySleep()) Log("Windows refused sleep.");
-                            } else if (authorized.Action == "shutdown") {
+                            Log("Broker authorized "+authorized.Action+".");
+                            if(authorized.Action is "sleep" or "manual_sleep") {
+                                if(!WindowsPower.TrySleep()) Log("Windows refused sleep.");
+                            } else if(authorized.Action is "shutdown" or "manual_shutdown") {
                                 using var process=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"shutdown.exe"),"/s /t 0") { UseShellExecute=false,CreateNoWindow=true });
-                                if (process is null) Log("Windows shutdown could not be started.");
+                                if(process is null) Log("Windows shutdown could not be started.");
                             }
                         }
                     }
@@ -167,7 +192,7 @@ sealed class DesktopService : ServiceBase
         if (!active) WindowsPower.SetThreadExecutionState(0x80000000u);
     }
     private void Log(string message) {
-        try { var file=Path.Combine(data,"agent.log"); if (File.Exists(file) && new FileInfo(file).Length>262144) File.Delete(file); File.AppendAllText(file,$"{DateTimeOffset.UtcNow:O} {message}\n"); }
+        try { lock(logSync) { var file=Path.Combine(data,"agent.log"); if(File.Exists(file) && new FileInfo(file).Length>262144) File.Move(file,file+".1",true); File.AppendAllText(file,$"{DateTimeOffset.UtcNow:O} {message}\n"); } }
         catch (Exception) { }
     }
 }
@@ -197,16 +222,28 @@ static class WindowsPower
     [DllImport("wtsapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] private static extern bool WTSEnumerateSessions(IntPtr server,int reserved,int version,out IntPtr sessions,out int count);
     [DllImport("wtsapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] private static extern bool WTSQuerySessionInformation(IntPtr server,int session,int field,out IntPtr buffer,out int bytes);
     [DllImport("wtsapi32.dll")] private static extern void WTSFreeMemory(IntPtr memory);
-    internal static List<int>? UserSessions() {
-        if (!WTSEnumerateSessions(IntPtr.Zero,0,1,out var sessions,out int count)) return null;
+    // WTSInfoEx (25), WTSINFOEXW.Level=1; the x64 ABI aligns the union at offset 8.
+    // WTSINFOEX_LEVEL1_W begins with SessionId, SessionState and SessionFlags (0 locked, 1 unlocked).
+    // The distributed Windows agent is win-x64; fail closed on unknown layout or flags.
+    internal static List<bool>? UserSessionLocks() {
+        if(IntPtr.Size!=8 || !WTSEnumerateSessions(IntPtr.Zero,0,1,out var sessions,out int count)) return null;
         try {
-            var result=new List<int>(); int size=Marshal.SizeOf<Session>();
+            var result=new List<bool>(); int size=Marshal.SizeOf<Session>();
             for(int i=0;i<count;i++) {
                 var s=Marshal.PtrToStructure<Session>(IntPtr.Add(sessions,i*size));
-                if(s.Id==0 || s.State is 6 or 7 or 8 or 9) continue; // listeners/reset/down/init have no user session
+                if(s.Id==0 || s.State is 6 or 7 or 8 or 9) continue;
                 if(!WTSQuerySessionInformation(IntPtr.Zero,s.Id,5,out var name,out _)) return null;
-                try { if(!string.IsNullOrWhiteSpace(Marshal.PtrToStringUni(name))) result.Add(s.Id); }
+                bool hasUser;
+                try { hasUser=!string.IsNullOrWhiteSpace(Marshal.PtrToStringUni(name)); }
                 finally { WTSFreeMemory(name); }
+                if(!hasUser) continue;
+                if(!WTSQuerySessionInformation(IntPtr.Zero,s.Id,25,out var info,out int bytes)) return null;
+                try {
+                    if(bytes<20 || Marshal.ReadInt32(info)!=1 || Marshal.ReadInt32(info,8)!=s.Id) return null;
+                    int flags=Marshal.ReadInt32(info,16);
+                    if(flags is not (0 or 1)) return null;
+                    result.Add(flags==0);
+                } finally { WTSFreeMemory(info); }
             }
             return result;
         } finally { WTSFreeMemory(sessions); }

@@ -77,6 +77,23 @@ def main():
                 status,doc=call('/gateway/status'); assert status==200 and doc['power']['agentOnline'] and not doc['power']['wakeClaimed']
                 assert AGENT not in json.dumps(doc) and ADMIN not in json.dumps(doc)
                 assert AGENT not in json.dumps(call('/gateway/manage/settings',token=ADMIN))
+                manual='/gateway/manage/power/manual/sleep'
+                # Old agent can still report, but cannot receive an independent power directive.
+                status,doc=call(manual+'?confirm=true',token=ADMIN,method='POST')
+                assert status==409 and doc['reason']=='agent_upgrade_required',doc
+                assert call(manual+'?confirm=true',token=AGENT,method='POST')[0]==401
+                assert call(manual,token=ADMIN,method='POST')[0]==400
+                report2=report|{'transitionId':str(uuid.uuid4()),'previousState':'unknown','safeToRestore':False,'safetyState':'unsafe','safetyReason':'service_started','protocolVersion':2,'activityRevision':0}
+                assert call(heartbeat,report2,AGENT)[0]==200
+                status,doc=call('/gateway/status'); assert doc['power']['agentProtocolVersion']==2 and doc['power']['agentSafetyReason']=='service_started' and doc['power']['agentRawSafeToRestore'] is False
+                assert call(manual+'?confirm=true',token=ADMIN,method='POST')[0]==200
+                assert call(heartbeat,report2,AGENT)[1]['restoreAction']=='manual_sleep'
+                # A session change cancels the queued manual action; a fresh confirmation is required.
+                report2=report2|{'activityRevision':1}
+                assert call(restore,report2,AGENT)==(200,{'action':'none'})
+                assert call(manual+'?confirm=true',token=ADMIN,method='POST')[0]==200
+                assert call(restore,report2,AGENT)==(200,{'action':'manual_sleep'})
+                assert call(restore,report2,AGENT)==(200,{'action':'none'})
                 print('Power agent HTTP regression passed.')
             finally:
                 finish.set(); proc.terminate()

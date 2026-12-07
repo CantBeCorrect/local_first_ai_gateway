@@ -99,6 +99,15 @@ views:
       - sensor.local_first_ai_gateway_power_previous_state
       - sensor.local_first_ai_gateway_power_last_action
       - sensor.local_first_ai_gateway_power_restore_block_reason
+      - sensor.local_first_ai_gateway_power_ownership_state
+      - sensor.local_first_ai_gateway_power_ownership_reason
+      - sensor.local_first_ai_gateway_power_wake_id
+      - sensor.local_first_ai_gateway_power_transition_id
+      - sensor.local_first_ai_gateway_agent_safety_state
+      - sensor.local_first_ai_gateway_agent_safety_reason
+      - sensor.local_first_ai_gateway_agent_protocol_version
+      - sensor.local_first_ai_gateway_power_manual_block_reason
+      - binary_sensor.local_first_ai_gateway_agent_raw_safe_to_restore
       - sensor.local_first_ai_gateway_power_restore_eligible_action
       - sensor.local_first_ai_gateway_power_restore_countdown_seconds
       - binary_sensor.local_first_ai_gateway_manual_restore_requested
@@ -120,8 +129,51 @@ views:
             confirm: true
           confirmation:
             text: Send manual Wake-on-LAN? Manual wake is not automatically restored.
-      - type: button
-        name: Restore sleep now
+      - type: conditional
+        conditions:
+        - condition: state
+          entity: sensor.local_first_ai_gateway_power_manual_block_reason
+          state: eligible
+        card:
+          type: button
+          name: Sleep desktop (manual)
+          icon: mdi:sleep
+          tap_action:
+            action: perform-action
+            perform_action: local_first_ai_gateway.desktop_power
+            data:
+              operation: manual_sleep
+              confirm: true
+            confirmation:
+              text: Put the desktop to sleep now, even if it was manually started? Save your work first.
+      - type: conditional
+        conditions:
+        - condition: state
+          entity: sensor.local_first_ai_gateway_power_manual_block_reason
+          state: eligible
+        card:
+          type: button
+          name: Shut down desktop (manual)
+          icon: mdi:power
+          tap_action:
+            action: perform-action
+            perform_action: local_first_ai_gateway.desktop_power
+            data:
+              operation: manual_shutdown
+              confirm: true
+            confirmation:
+              text: Shut down the desktop even if it was manually started? Save your work first. Windows may block shutdown for unsaved work.
+      grid_options:
+        columns: 12
+        rows: auto
+    - type: conditional
+      conditions:
+      - condition: state
+        entity: sensor.local_first_ai_gateway_power_restore_eligible_action
+        state: sleep
+      card:
+        type: button
+        name: Restore sleep now (automatic wake)
         icon: mdi:sleep
         tap_action:
           action: perform-action
@@ -130,9 +182,18 @@ views:
             operation: sleep
             confirm: true
           confirmation:
-            text: Request safe restoration to sleep? Only a claimed, idle, safe wake can be restored.
-      - type: button
-        name: Restore shutdown now
+            text: Expedite safe automatic restoration to sleep?
+      grid_options:
+        columns: 12
+        rows: auto
+    - type: conditional
+      conditions:
+      - condition: state
+        entity: sensor.local_first_ai_gateway_power_restore_eligible_action
+        state: shutdown
+      card:
+        type: button
+        name: Restore shutdown now (automatic wake)
         icon: mdi:power
         tap_action:
           action: perform-action
@@ -141,7 +202,7 @@ views:
             operation: shutdown
             confirm: true
           confirmation:
-            text: Request safe restoration to shutdown? Only a claimed, idle, safe wake can be restored.
+            text: Expedite safe automatic restoration to shutdown?
       grid_options:
         columns: 12
         rows: auto

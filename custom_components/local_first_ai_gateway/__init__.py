@@ -26,6 +26,8 @@ async def async_setup(hass, config):
 
 
 async def async_setup_entry(hass, entry):
+    from .frontend import async_register_frontend
+    await async_register_frontend(hass)
     api = GatewayApi(async_get_clientsession(hass), entry.data[CONF_URL], entry.data[CONF_TOKEN])
     runtime = RuntimeData(
         GatewayCoordinator(hass, entry, api, "settings", entry.options.get(CONF_SETTINGS_INTERVAL, DEFAULT_SETTINGS_INTERVAL)),

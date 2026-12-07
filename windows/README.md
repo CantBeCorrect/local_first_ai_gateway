@@ -1,8 +1,12 @@
-# Windows desktop agent (v1.1.0)
+# Windows desktop agent (v1.1.1)
 
 Existing installations: use `upgrade-agent.ps1` from the verified v1.1 Windows release after draining work and disabling automatic restoration. See [the upgrade guide](../docs/v1.1-upgrade.md). The older v0.6 instructions below are historical; do not rerun the fresh installer.
 
 The Windows release contains `agent/LocalFirstAiGateway.Agent.exe` and its self-contained .NET runtime, `install-agent.ps1`, `upgrade-agent.ps1`, `uninstall-agent.ps1` and this document. It does **not** contain Ollama binaries or models. Windows x64 only. No desktop login or auto-login is required for the services to start. GPU inference in Windows session 0 must be verified with the actual GPU driver and Ollama version; service startup alone is not proof that the GPU is usable.
+
+## v1.1.1 upgrade and safety changes
+
+See [v1.1.1 acceptance](../docs/v1.1.1-upgrade.md). Existing installations use `upgrade-agent.ps1`; no model migration is needed. The v2 heartbeat adds raw safety state and activity revision. Resume uncertainty is bounded to 30 seconds; actual unlock, logon, remote connection, unlocked session or user-present resume remains a sticky veto. Explicit manual sleep/shutdown requires administrator confirmation, no gateway work and a fresh v2 heartbeat; it is deliberately independent of automatic restoration ownership and policy. Save work first; shutdown does not use `/f`. Only broker-observed inference is protected. The new `agent.log` starts at service startup and rotates at 256 KiB, retaining one previous file. Logs do not include tokens or prompt content. Earlier sections are historical.
 
 ## Design and safety
 

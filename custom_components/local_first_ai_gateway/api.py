@@ -58,6 +58,20 @@ class GatewayApi:
             async with self.session.request(method, self.url + path, headers=headers,
                                             json=data, timeout=aiohttp.ClientTimeout(total=timeout),
                                             allow_redirects=False) as response:
+                if response.status == 409 and path.startswith("/gateway/manage/power/"):
+                    # Only allowlisted machine codes from a bounded response, never arbitrary error text.
+                    import json
+                    try:
+                        raw = bytearray()
+                        async for chunk in response.content.iter_chunked(1024):
+                            raw.extend(chunk)
+                            if len(raw) > 4096:
+                                break
+                        reason = json.loads(raw).get("reason") if len(raw) <= 4096 else None
+                    except (ValueError, AttributeError, UnicodeError):
+                        reason = None
+                    allowed = {"agent_not_configured", "power_management_disabled", "transition_pending", "agent_offline", "gateway_busy_or_maintenance", "agent_upgrade_required", "resume_settling", "session_state_unknown", "policy_disallows_restore", "no_claimed_wake", "wake_claim_expired", "waiting_for_new_transition", "wake_packet_intent", "transition_predates_wake", "unknown_transition", "transition_changed", "manual_wake", "resume_grace_expired", "action_authorized", "requested_action_not_eligible", "agent_user_resume_event", "agent_critical_resume_event", "agent_session_sessionunlock", "agent_session_sessionlogon", "agent_session_remoteconnect", "agent_unlocked_session", "agent_user_session_present", "agent_session_query_failed", "agent_suspended", "agent_service_started", "agent_legacy_agent", "agent_none", "wake_disabled", "wake_send_failed", "agent_prior_session_query_failed"}
+                    raise GatewayError(reason if isinstance(reason, str) and reason in allowed else "conflict")
                 if response.status != 200:
                     raise GatewayError({400: "invalid_settings", 401: "invalid_auth",
                                         403: "forbidden", 404: "unsupported_version",
@@ -137,9 +151,9 @@ class GatewayApi:
         return {k: doc.get(k) for k in ("id", "hasContent", "promptText", "responseText")}
 
     async def power_action(self, action, confirm=False):
-        if not confirm or action not in ("wake", "sleep", "shutdown"):
+        if not confirm or action not in ("wake", "sleep", "shutdown", "manual_sleep", "manual_shutdown"):
             raise GatewayError("invalid_value")
-        path = "wake" if action == "wake" else "restore/" + action
+        path = "wake" if action == "wake" else "manual/" + action.removeprefix("manual_") if action.startswith("manual_") else "restore/" + action
         return await self.request("/gateway/manage/power/" + path + "?confirm=true", method="POST")
 
     async def delete_history(self, request_id=None, confirm=False):
@@ -219,7 +233,7 @@ class GatewayApi:
             raise GatewayError("invalid_response")
         power = doc.get("power")
         fields = ("agentConfigured", "agentOnline", "agentLastSeenSeconds", "previousState", "wakeClaimed",
-                  "safeToRestore", "inhibitionActive", "agentOllamaReachable", "transitionPending", "lastAction", "idleSeconds", "restoreBlockReason", "restoreEligibleAction", "restoreCountdownSeconds", "manualRestoreRequested")
+                  "safeToRestore", "inhibitionActive", "agentOllamaReachable", "transitionPending", "lastAction", "idleSeconds", "restoreBlockReason", "restoreEligibleAction", "restoreCountdownSeconds", "manualRestoreRequested", "manualPowerBlockReason", "ownershipState", "ownershipReason", "wakeId", "transitionId", "agentSafetyState", "agentSafetyReason", "agentRawSafeToRestore", "agentProtocolVersion")
         safe_power = {k: power[k] for k in fields if k in power and isinstance(power[k], (str, int, float, bool, type(None)))} if isinstance(power, dict) else {}
         # Only known aggregate fields; never retain arbitrary response bodies.
         usage = doc.get("usage")

@@ -100,6 +100,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def action(self, request):
         self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
+        if self.busy and request.match_info["action"].startswith("power/"):
+            return web.json_response({"reason": "gateway_busy_or_maintenance", "error": "private details must not be exposed"}, status=409)
         self.actions.append(request.match_info["action"])
         self.last_power_query = request.query.get("confirm")
         return web.json_response({"ok": True})
@@ -229,13 +231,18 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doc, {"id": request_id, "hasContent": True, "promptText": "retained prompt", "responseText": "retained response"})
         with self.assertRaisesRegex(GatewayError, "invalid_value"):
             await self.client.history_content("../settings")
-        for action in ("wake", "sleep", "shutdown"):
+        for action in ("wake", "sleep", "shutdown", "manual_sleep", "manual_shutdown"):
             with self.assertRaisesRegex(GatewayError, "invalid_value"):
                 await self.client.power_action(action)
             await self.client.power_action(action, True)
             self.assertEqual(self.last_power_query, "true")
         await self.client.manage_action("revalidate_metadata")
-        self.assertEqual(self.actions, ["power/wake", "power/restore/sleep", "power/restore/shutdown", "metadata/revalidate"])
+        self.assertEqual(self.actions, ["power/wake", "power/restore/sleep", "power/restore/shutdown", "power/manual/sleep", "power/manual/shutdown", "metadata/revalidate"])
+
+    async def test_power_conflict_reason(self):
+        self.busy = True
+        with self.assertRaisesRegex(GatewayError, "gateway_busy_or_maintenance"):
+            await self.client.power_action("manual_sleep", True)
 
     async def test_no_redirect(self):
         self.redirect = True

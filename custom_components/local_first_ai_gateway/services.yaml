@@ -179,13 +179,13 @@ get_history_content:
         text:
 desktop_power:
   name: Request desktop power action
-  description: Wake manually, or expedite safe restoration of a gateway-owned wake. Never forces sleep or shutdown of a manually used PC.
+  description: Wake manually, expedite a gateway-owned restoration, or explicitly request independent sleep/shutdown. Independent actions can affect an unlocked PC; save work first. All require administrator confirmation and an idle gateway.
   fields:
     operation:
       required: true
       selector:
         select:
-          options: [wake, sleep, shutdown]
+          options: [wake, sleep, shutdown, manual_sleep, manual_shutdown]
     confirm:
       required: true
       default: false

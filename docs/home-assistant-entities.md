@@ -1,4 +1,4 @@
-# v1.1.0 Home Assistant entity inventory (cumulative)
+# v1.1.1 Home Assistant entity inventory (cumulative)
 
 These are default entity IDs for one device named `Local First AI Gateway`. Home Assistant may append a suffix or honor existing renames; verify actual IDs in the device entity registry. Unique IDs are entry ID plus stable field key. All settings are broker-owned and persisted through the management API.
 
@@ -171,7 +171,7 @@ Actual AI Task and conversation entity IDs come from official Ollama subentries 
 | `sensor.local_first_ai_gateway_power_restore_eligible_action` | Eligible restoration action, not proof of OS success |
 | `sensor.local_first_ai_gateway_power_restore_countdown_seconds` | Remaining broker delay when otherwise eligible |
 
-67 editable scalar entities, 71 telemetry entities, four buttons (142 total). No new YAML-owned entities. Existing unique IDs are preserved. History and provider cards are automatically registered by the integration. A single gateway device is assumed by the generic dashboard; if you use multiple gateways or renamed entities, adapt its IDs and card `config_entry_id` as needed.
+67 editable scalar entities, 80 telemetry entities, four buttons (151 total). No new YAML-owned entities. Existing unique IDs are preserved. History and provider cards are automatically registered by the integration. A single gateway device is assumed by the generic dashboard; if you use multiple gateways or renamed entities, adapt its IDs and card `config_entry_id` as needed.
 
 Native actions (all in `local_first_ai_gateway`):
 - `submit_deferred` — Store a local-only text generation job and return its ID immediately. Prompts are persisted on the gateway; avoid sensitive data in HA automation traces.
@@ -184,7 +184,7 @@ Native actions (all in `local_first_ai_gateway`):
 - `manage_waiting_request` — Cancel or reprioritize a waiting request. Cannot interrupt active inference or change privacy.
 - `clear_waiting_queue` — Cancel all waiting requests without cloud fallback. Active inference is unaffected.
 - `get_history_content` — Explicit administrator-only retrieval. May contain sensitive content; avoid traces and exports.
-- `desktop_power` — Wake manually, or expedite safe restoration of a gateway-owned wake. Never forces sleep or shutdown of a manually used PC.
+- `desktop_power` — Wake manually, expedite a gateway-owned restoration, or request independent manual sleep/shutdown after explicit confirmation. Independent actions can affect an unlocked PC; save work first.
 - `list_provider_configuration` — Return redacted provider/model configuration and current settings revision.
 - `set_cloud_target_enabled` — Set a provider or individual model enabled flag using the displayed settings revision. Existing order and credentials are retained.
 - `set_profile_model_order` — Replace a cloud-eligible profile's explicit model order using provider/model IDs and displayed revision. Empty order uses all eligible models.
@@ -194,14 +194,15 @@ Native actions (all in `local_first_ai_gateway`):
 
 ## Complete default native entity ID index (v1.1)
 
-All 142 IDs below are represented across the five gateway views. Verify the live entity registry if you renamed any entities.
+All 151 IDs below are represented across the five gateway views. Verify the live entity registry if you renamed any entities.
 
-### binary_sensor (20)
+### binary_sensor (21)
 
 - `binary_sensor.local_first_ai_gateway_active`
 - `binary_sensor.local_first_ai_gateway_agent_configured`
 - `binary_sensor.local_first_ai_gateway_agent_ollama_reachable`
 - `binary_sensor.local_first_ai_gateway_agent_online`
+- `binary_sensor.local_first_ai_gateway_agent_raw_safe_to_restore`
 - `binary_sensor.local_first_ai_gateway_cloud_daily_budget_reached`
 - `binary_sensor.local_first_ai_gateway_cloud_monthly_budget_reached`
 - `binary_sensor.local_first_ai_gateway_connected`
@@ -284,9 +285,12 @@ All 142 IDs below are represented across the five gateway views. Verify the live
 - `select.local_first_ai_gateway_private_interactive_priority`
 - `select.local_first_ai_gateway_private_priority`
 
-### sensor (51)
+### sensor (59)
 
 - `sensor.local_first_ai_gateway_agent_last_seen_seconds`
+- `sensor.local_first_ai_gateway_agent_protocol_version`
+- `sensor.local_first_ai_gateway_agent_safety_reason`
+- `sensor.local_first_ai_gateway_agent_safety_state`
 - `sensor.local_first_ai_gateway_available_version`
 - `sensor.local_first_ai_gateway_cloud_active`
 - `sensor.local_first_ai_gateway_cloud_models`
@@ -325,11 +329,16 @@ All 142 IDs below are represented across the five gateway views. Verify the live
 - `sensor.local_first_ai_gateway_local_today_successes`
 - `sensor.local_first_ai_gateway_maintenance_remaining_seconds`
 - `sensor.local_first_ai_gateway_power_last_action`
+- `sensor.local_first_ai_gateway_power_manual_block_reason`
 - `sensor.local_first_ai_gateway_power_observed_idle_seconds`
+- `sensor.local_first_ai_gateway_power_ownership_reason`
+- `sensor.local_first_ai_gateway_power_ownership_state`
 - `sensor.local_first_ai_gateway_power_previous_state`
 - `sensor.local_first_ai_gateway_power_restore_block_reason`
 - `sensor.local_first_ai_gateway_power_restore_countdown_seconds`
 - `sensor.local_first_ai_gateway_power_restore_eligible_action`
+- `sensor.local_first_ai_gateway_power_transition_id`
+- `sensor.local_first_ai_gateway_power_wake_id`
 - `sensor.local_first_ai_gateway_pricing_stale_models`
 - `sensor.local_first_ai_gateway_pricing_unknown_models`
 - `sensor.local_first_ai_gateway_providers`
@@ -358,4 +367,3 @@ All 142 IDs below are represented across the five gateway views. Verify the live
 ### text (1)
 
 - `text.local_first_ai_gateway_local_model`
-

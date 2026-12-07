@@ -1,7 +1,7 @@
 {
   "domain": "local_first_ai_gateway",
   "name": "Local First AI Gateway",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "config_flow": true,
   "documentation": "https://github.com/CantBeCorrect/local_first_ai_gateway/blob/main/docs/home-assistant.md",
   "issue_tracker": "https://github.com/CantBeCorrect/local_first_ai_gateway/issues",
@@ -11,7 +11,7 @@
   "integration_type": "hub",
   "iot_class": "local_polling",
   "requirements": [],
-  "after_dependencies": [
+  "dependencies": [
     "frontend"
   ]
 }

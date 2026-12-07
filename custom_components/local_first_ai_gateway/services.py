@@ -109,14 +109,14 @@ def register_services(hass):
                 return await api.deferred_mutate(call.data["job_id"], "cancel" if call.service == "cancel_deferred" else "delete")
             raise HomeAssistantError("Unknown deferred job action.")
         except GatewayError as exc:
-            raise HomeAssistantError("Gateway action failed: " + exc.code) from None
+            raise HomeAssistantError("Gateway action failed: " + exc.code.replace("_", " ") if call.service == "desktop_power" else "Gateway action failed: " + exc.code) from None
 
     base = {vol.Optional("config_entry_id"): cv.string}
     by_id = vol.Schema(base | {vol.Required("job_id"): cv.string})
     schemas = {
         "revalidate_metadata": vol.Schema(base),
         "get_history_content": vol.Schema(base | {vol.Required("request_id"): cv.string, vol.Required("confirm"): cv.boolean}),
-        "desktop_power": vol.Schema(base | {vol.Required("operation"): vol.In(["wake", "sleep", "shutdown"]), vol.Required("confirm"): cv.boolean}),
+        "desktop_power": vol.Schema(base | {vol.Required("operation"): vol.In(["wake", "sleep", "shutdown", "manual_sleep", "manual_shutdown"]), vol.Required("confirm"): cv.boolean}),
         "list_provider_configuration": vol.Schema(base),
         "set_cloud_target_enabled": vol.Schema(base | {vol.Required("provider_id"): cv.string, vol.Optional("model_id"): cv.string, vol.Required("enabled"): cv.boolean, vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
         "set_profile_model_order": vol.Schema(base | {vol.Required("profile"): vol.In(["instant", "balanced", "background"]), vol.Required("model_order"): [cv.string], vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),

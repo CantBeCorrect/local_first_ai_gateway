@@ -53,7 +53,7 @@ var inferenceAdmitted = 0;
 var agentToken = builder.Configuration["PowerAgent:Token"];
 if (!string.IsNullOrEmpty(agentToken) && agentToken.Length < 32) throw new InvalidOperationException("Power agent token must contain at least 32 characters.");
 var agentHash = string.IsNullOrEmpty(agentToken) ? null : SHA256.HashData(Encoding.UTF8.GetBytes(agentToken));
-var power = new PowerCoordinator(agentHash is not null);
+
 var managementToken = builder.Configuration["Management:Token"];
 if (!string.IsNullOrEmpty(managementToken) && managementToken.Length < 32) throw new InvalidOperationException("Management token must contain at least 32 characters.");
 var tokenHash = string.IsNullOrEmpty(managementToken) ? null : SHA256.HashData(Encoding.UTF8.GetBytes(managementToken));
@@ -64,6 +64,7 @@ var inferenceHash = string.IsNullOrEmpty(inferenceToken) ? null : SHA256.HashDat
 using var wakeLock = new SemaphoreSlim(1);
 var app = builder.Build();
 var log = app.Logger;
+var power = new PowerCoordinator(agentHash is not null, log: message => log.LogInformation("{PowerDecision}",message));
 var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".usage.json", log);
 var conversations = new ConversationTracker();
 var history = new RequestHistory(builder.Configuration["Management:HistoryFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".history.sqlite3", log);
@@ -216,7 +217,7 @@ app.MapPost("/gateway/manage/queue/clear", () => { lock(admission) return Result
 app.MapPost("/gateway/manage/power/wake", (Func<HttpContext,Task<IResult>>)(async ctx => {
     if(ctx.Request.Query["confirm"]!="true") return Results.BadRequest(new {error="Confirmation required."});
     lock(admission) {
-        if(!settings.WakeEnabled || operations.Blocked || power.Pending || PowerBusy() || admitted!=0) return Results.Conflict(new {error="Wake not available while busy, disabled or in maintenance."});
+        if(!settings.WakeEnabled || operations.Blocked || power.Pending || PowerBusy() || admitted!=0) return Results.Conflict(new {error="Wake not available while busy, disabled or in maintenance.",reason=!settings.WakeEnabled ? "wake_disabled" : power.Pending ? "transition_pending" : "gateway_busy_or_maintenance"});
         power.NoteManualWake(); admitted++; inferenceAdmitted++;
     }
     try { await SendWakePacket(ctx.RequestAborted); return Results.Json(new {requested=true,action="wake",automaticRestore=false}); }
@@ -225,7 +226,15 @@ app.MapPost("/gateway/manage/power/wake", (Func<HttpContext,Task<IResult>>)(asyn
 app.MapPost("/gateway/manage/power/restore/{action}", (string action,bool? confirm) => {
     if(confirm!=true || action is not ("sleep" or "shutdown")) return Results.BadRequest(new {error="Explicit confirmation and valid action required."});
     lock(admission) {
-        if(operations.Blocked || !power.RequestRestore(settings,action,PowerBusy())) return Results.Conflict(new {error="Unsafe or unavailable restoration."});
+        if(operations.Blocked || !power.RequestRestore(settings,action,PowerBusy())) return Results.Conflict(new {error="Unsafe or unavailable restoration.", reason=power.RestoreBlockReason(settings,PowerBusy() || operations.Blocked) is "eligible" or "waiting_for_idle_or_minimum_awake" ? "requested_action_not_eligible" : power.RestoreBlockReason(settings,PowerBusy() || operations.Blocked)});
+        return Results.Json(new {requested=true,action});
+    }
+});
+app.MapPost("/gateway/manage/power/manual/{action}", (string action,bool? confirm) => {
+    if(confirm!=true || action is not ("sleep" or "shutdown")) return Results.BadRequest(new {error="Explicit confirmation and valid action required."});
+    lock(admission) {
+        var busy=PowerBusy() || operations.Blocked;
+        if(!power.RequestManual(settings,action,busy)) return Results.Conflict(new {error="Manual power unavailable.",reason=power.ManualBlockReason(settings,busy)});
         return Results.Json(new {requested=true,action});
     }
 });
@@ -719,12 +728,14 @@ async Task<bool> EnsureAwake(CancellationToken ct, InferenceScheduler.Lease? lea
         timeout.CancelAfter(TimeSpan.FromSeconds(settings.WakeTimeoutSeconds));
         var token = timeout.Token;
         var nextWake = DateTimeOffset.MinValue;
+        bool wakeIntentNoted=false;
         try {
             while (true) {
                 token.ThrowIfCancellationRequested();
                 if (DateTimeOffset.UtcNow >= nextWake) {
-                    lock (admission) power.NoteWake(settings);
-                    await SendWakePacket(token);
+                    if(!wakeIntentNoted) { lock(admission) power.NoteWake(settings); wakeIntentNoted=true; }
+                    try { await SendWakePacket(token); }
+                    catch { lock(admission) power.WakeSendFailed(); throw; }
                     log.LogInformation("Wake-on-LAN packet sent to {Broadcast}", broadcast);
                     nextWake = DateTimeOffset.UtcNow.AddSeconds(settings.WakeRetrySeconds);
                 }
