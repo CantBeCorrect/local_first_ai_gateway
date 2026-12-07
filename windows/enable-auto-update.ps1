@@ -1,6 +1,6 @@
 # One-time elevated bootstrap from a verified release; the scheduled task runs only protected copies.
 [CmdletBinding()]
-param()
+param([Parameter(Mandatory=$true)][string]$PublicCertificate,[Parameter(Mandatory=$true)][string]$ExpectedSha256)
 $ErrorActionPreference='Stop'
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run elevated PowerShell.' }
@@ -9,6 +9,11 @@ $base=Join-Path $env:ProgramData 'LocalFirstAiGatewayAgent'
 $dest=Join-Path $base 'updater'
 $bin=Join-Path $env:ProgramFiles 'LocalFirstAiGateway\agent'
 $null=Read-AgentVersion $bin
+$PublicCertificate=(Resolve-Path -LiteralPath $PublicCertificate).Path
+if ($ExpectedSha256 -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $PublicCertificate -Algorithm SHA256).Hash -ine $ExpectedSha256) { throw 'Public certificate fingerprint mismatch.' }
+$cert=[Security.Cryptography.X509Certificates.X509Certificate2]::new([IO.File]::ReadAllBytes($PublicCertificate))
+$rsa=[Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($cert)
+try { if (!$rsa -or $rsa.KeySize -lt 2048 -or $cert.HasPrivateKey) { throw 'Expected public RSA certificate.' } } finally { if ($rsa) { $rsa.Dispose() }; $cert.Dispose() }
 if ((Get-Item -LiteralPath $base -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe agent data directory.' }
 $taskName='LocalFirstAiGatewayUpdater'
 $task=Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
@@ -29,12 +34,16 @@ foreach ($path in @($base,$dest)) {
 $updateLock=[IO.File]::Open((Join-Path $dest 'update.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
 try {
 if (Test-Path -LiteralPath (Join-Path $dest 'pending.json')) { throw 'An update reservation requires recovery first.' }
-foreach ($script in @('auto-update-agent.ps1','upgrade-agent.ps1','updater-common.ps1')) {
+foreach ($script in @('auto-update-agent.ps1','upgrade-agent.ps1','updater-common.ps1','release-signature.ps1')) {
   $file=Join-Path $dest $script
   # Re-create inherited ACLs on the protected destination; never preserve source ACLs.
   if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination $file
 }
+$pin=Join-Path $dest 'release-public.cer'
+if (Test-Path -LiteralPath $pin) { Remove-Item -LiteralPath $pin -Force }
+Copy-Item -LiteralPath $PublicCertificate -Destination $pin
+if ((Get-FileHash -LiteralPath $pin -Algorithm SHA256).Hash -ine $ExpectedSha256) { throw 'Copied certificate fingerprint mismatch.' }
 $ps=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $command=[Security.SecurityElement]::Escape($ps)
 $argsXml=[Security.SecurityElement]::Escape('-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+(Join-Path $dest 'auto-update-agent.ps1')+'"')

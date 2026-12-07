@@ -8,12 +8,17 @@ permissions:
   contents: read
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.x'
+      - name: Signed release regression tests
+        run: |
+          python3 tests/release/test_signatures.py
+          python3 tests/release/test_release_promotion.py
       - name: Scheduler regression tests
         run: dotnet run --project tests/SchedulerTests/SchedulerTests.csproj -c Release
       - name: Usage ledger and budget regression tests
@@ -67,50 +72,63 @@ jobs:
           curl -fsS --max-time 2 "$Urls/gateway/queue" | jq -e '.active == false and .queue == 0 and .waiting == [] and .activeRequest == null'
           test "$(curl -sS -o /dev/null -w '%{http_code}' "$Urls/unsupported")" = 404
       - name: Package release
-        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          python3 -c 'import json, os; assert "v" + json.load(open("custom_components/local_first_ai_gateway/manifest.json"))["version"] == os.environ["GITHUB_REF_NAME"], "Manifest/tag mismatch"'
+          version=$(python3 -c 'import json; print("v" + json.load(open("custom_components/local_first_ai_gateway/manifest.json"))["version"])')
+          [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           mkdir -p "$RUNNER_TEMP/gateway-assets"
           cd "$RUNNER_TEMP/gateway-assets"
           tar -czf local-first-ai-gateway-linux-x64.tar.gz -C "$RUNNER_TEMP/gateway-publish" .
           sha256sum local-first-ai-gateway-linux-x64.tar.gz > local-first-ai-gateway-linux-x64.tar.gz.sha256
           cd "$GITHUB_WORKSPACE"
-          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md docs/home-assistant-acceptance.md docs/v1.1-development.md docs/v1.1-upgrade.md docs/v1.1.1-upgrade.md docs/v1.1.2-upgrade.md docs/v1.2-upgrade.md tools/merge_dashboard.py tools/gateway_preflight.py -x "*/__pycache__/*" "*.pyc"
-      - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/')
+          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md docs/home-assistant-acceptance.md docs/v1.1-development.md docs/v1.1-upgrade.md docs/v1.1.1-upgrade.md docs/v1.1.2-upgrade.md docs/v1.2-upgrade.md docs/v1.3-signed-releases.md tools/merge_dashboard.py tools/gateway_preflight.py -x "*/__pycache__/*" "*.pyc"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gateway-release
           path: ${{ runner.temp }}/gateway-assets/
           if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+          compression-level: 0
   home_assistant:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Test Home Assistant client and integration imports
         run: |
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/release/test_hacs_release.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/test_client.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/ha_smoke.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant:stable tests/ha/test_delivery.py
   frontend:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Browser regression tests
         run: |
-          python -m pip install playwright
-          python -m playwright install --with-deps chromium
+          set -euo pipefail
+          python -m pip install playwright==1.65.3
+          export GATEWAY_CHROMIUM_PATH="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)"
+          if [[ -z "$GATEWAY_CHROMIUM_PATH" ]]; then
+            # Rare fallback when a runner image no longer includes Chrome.
+            python -m playwright install --with-deps chromium
+            unset GATEWAY_CHROMIUM_PATH
+          else
+            "$GATEWAY_CHROMIUM_PATH" --version
+          fi
           python tests/ha/test_history_card.py
   windows_agent:
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.x'
       - name: Build Windows service and validate scripts
@@ -121,7 +139,7 @@ jobs:
           New-Item -ItemType Directory -Path $root | Out-Null
           dotnet publish windows/LocalFirstAiGateway.Agent/LocalFirstAiGateway.Agent.csproj -c Release -r win-x64 --self-contained true -o (Join-Path $root 'agent')
           if ($LASTEXITCODE -ne 0) { throw 'Windows agent publish failed' }
-          foreach ($script in @('install-agent.ps1','upgrade-agent.ps1','uninstall-agent.ps1','enable-auto-update.ps1','auto-update-agent.ps1','updater-common.ps1')) {
+          foreach ($script in @('install-agent.ps1','upgrade-agent.ps1','uninstall-agent.ps1','enable-auto-update.ps1','auto-update-agent.ps1','updater-common.ps1','release-signature.ps1')) {
             $tokens=$null; $errors=$null
             [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD ('windows/'+$script)),[ref]$tokens,[ref]$errors) | Out-Null
             if ($errors.Count -ne 0) { throw ($errors | Out-String) }
@@ -129,46 +147,107 @@ jobs:
           }
           & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/windows/test-updater.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Windows updater tests failed' }
-          if ($env:GITHUB_REF -like 'refs/tags/*') {
-            Set-Content -LiteralPath (Join-Path $root 'agent/release-version.txt') -Value $env:GITHUB_REF_NAME -Encoding ascii
-          }
+          & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/release/test-signatures.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Windows signature tests failed' }
+          $version = 'v' + (Get-Content custom_components/local_first_ai_gateway/manifest.json -Raw | ConvertFrom-Json).version
+          if ($version -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Invalid manifest version' }
+          Set-Content -LiteralPath (Join-Path $root 'agent/release-version.txt') -Value $version -Encoding ascii
           Copy-Item windows/README.md $root
           Copy-Item docs/v1.1-upgrade.md $root
           Copy-Item docs/v1.1.1-upgrade.md $root
           Copy-Item docs/v1.1.2-upgrade.md $root
           Copy-Item docs/v1.2-upgrade.md $root
+          Copy-Item docs/v1.3-signed-releases.md $root
           Copy-Item LICENSE $root
-          if ($env:GITHUB_REF -like 'refs/tags/*') {
-            $assets=Join-Path $env:RUNNER_TEMP 'windows-assets'
-            New-Item -ItemType Directory -Path $assets | Out-Null
-            $zip=Join-Path $assets 'local-first-ai-gateway-windows-x64.zip'
-            Compress-Archive -Path (Join-Path $root '*') -DestinationPath $zip
-            $hash=(Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
-            Set-Content -Path ($zip+'.sha256') -Value "$hash  local-first-ai-gateway-windows-x64.zip" -Encoding ascii
-          }
-      - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/')
+          $assets=Join-Path $env:RUNNER_TEMP 'windows-assets'
+          New-Item -ItemType Directory -Path $assets | Out-Null
+          $zip=Join-Path $assets 'local-first-ai-gateway-windows-x64.zip'
+          Compress-Archive -Path (Join-Path $root '*') -DestinationPath $zip
+          $hash=(Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          Set-Content -Path ($zip+'.sha256') -Value "$hash  local-first-ai-gateway-windows-x64.zip" -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gateway-windows-release
           path: ${{ runner.temp }}/windows-assets/
           if-no-files-found: error
-  release:
-    if: startsWith(github.ref, 'refs/tags/')
+          retention-days: 30
+          overwrite: true
+          compression-level: 0
+  verified_build:
+    if: github.ref == 'refs/heads/main'
     needs: [build, home_assistant, frontend, windows_agent]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: gateway-release
           path: assets
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: gateway-windows-release
           path: assets
-      - name: Create stable release
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: 'assets/*'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-release
+          path: assets/
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+          compression-level: 0
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require release commit on main and matching manifest version
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          python3 -c 'import json, os; assert "v" + json.load(open("custom_components/local_first_ai_gateway/manifest.json"))["version"] == os.environ["GITHUB_REF_NAME"], "Manifest/tag mismatch"'
+      - name: Find previously tested build for this exact commit
+        id: tested
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" assets/local-first-ai-gateway-linux-x64.tar.gz assets/local-first-ai-gateway-linux-x64.tar.gz.sha256 assets/local-first-ai-gateway-home-assistant.zip assets/local-first-ai-gateway-windows-x64.zip assets/local-first-ai-gateway-windows-x64.zip.sha256
+          set -euo pipefail
+          run_id=$(python3 tools/release/select-tested-run.py)
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-release
+          path: assets
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.tested.outputs.run_id }}
+      - name: Verify the tested artifacts before promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          expected=(local-first-ai-gateway-linux-x64.tar.gz local-first-ai-gateway-linux-x64.tar.gz.sha256 local-first-ai-gateway-home-assistant.zip local-first-ai-gateway-windows-x64.zip local-first-ai-gateway-windows-x64.zip.sha256)
+          test "$(find assets -mindepth 1 -maxdepth 1 | wc -l)" -eq "${#expected[@]}"
+          for name in "${expected[@]}"; do
+            test -f "assets/$name" && test ! -L "assets/$name"
+            gh attestation verify "assets/$name" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref refs/heads/main --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+      - name: Create draft release for independent local authorization
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --title "$GITHUB_REF_NAME" assets/local-first-ai-gateway-linux-x64.tar.gz assets/local-first-ai-gateway-linux-x64.tar.gz.sha256 assets/local-first-ai-gateway-home-assistant.zip assets/local-first-ai-gateway-windows-x64.zip assets/local-first-ai-gateway-windows-x64.zip.sha256

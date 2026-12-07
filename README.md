@@ -234,3 +234,7 @@ This release integrates the cumulative management, routing, power, pricing, depl
 - `tools/gateway_preflight.py`: read-only metadata/readiness checks by default; optional explicit synthetic inference and explicit cloud opt-in.
 
 This is a release candidate until real HA inference, Windows headless inference and power-state behavior are validated. Existing users should deploy gateway first, then update through HACS and restart HA. No new runtime settings or Windows agent changes. See [checklist](docs/home-assistant-delivery-checklist.md) for outstanding acceptance and scope decisions.
+
+## Signed releases (v1.3.0 and later)
+
+GitHub builds a draft; the maintainer signs and publishes it locally. Both binary auto-updaters require an independently provisioned public certificate. See [signed release migration and publishing](docs/v1.3-signed-releases.md) before enabling updates. Normal HACS release installation remains supported, but does not enforce these binary signatures.

@@ -115,9 +115,20 @@ if [[ $(cat "$state/failed-version" 2>/dev/null || true) == "$tag" ]]; then
 fi
 if ! healthy || ! idle; then result=deferred; echo 'Gateway unavailable or busy; deferring update.'; exit 0; fi
 base="https://github.com/$REPOSITORY/releases/download/$tag"
-for name in "$asset" "$asset.sha256"; do
+for name in release-manifest.txt release-manifest.sig "$asset" "$asset.sha256"; do
   jq -e --arg name "$name" 'any(.assets[]; .name == $name)' "$work/release.json" >/dev/null
-  curl -fLsS --retry 2 --max-time 180 "$base/$name" -o "$work/$name"
+  case "$name" in
+    release-manifest.txt) limit=8192 ;;
+    release-manifest.sig) limit=1024 ;;
+    *.sha256) limit=4096 ;;
+    *) limit=536870912 ;;
+  esac
+  curl -fLsS --retry 2 --max-time 180 --max-filesize "$limit" "$base/$name" -o "$work/$name"
+done
+# The certificate and verifier are provisioned locally by root, outside releases.
+# No fallback to unsigned releases, even when the certificate is missing.
+for name in "$asset" "$asset.sha256"; do
+  /usr/bin/python3 /usr/local/lib/local-first-ai-gateway/verify-release.py "$work" /etc/local-first-ai-gateway-release.cer "$REPOSITORY" "$tag" "$name"
 done
 # Require precisely the expected checksum entry (do not accept arbitrary paths).
 read -r digest filename extra < "$work/$asset.sha256"

@@ -157,5 +157,10 @@ install -m 0755 "$here/local-first-ai-gateway-update" /usr/local/sbin/local-firs
 install -m 0644 "$here/local-first-ai-gateway-update.service" /etc/systemd/system/local-first-ai-gateway-update.service
 install -m 0644 "$here/local-first-ai-gateway-update.timer" /etc/systemd/system/local-first-ai-gateway-update.timer
 systemctl daemon-reload
-systemctl enable --now local-first-ai-gateway-update.timer
-systemctl list-timers local-first-ai-gateway-update.timer --no-pager
+if [[ -f /etc/local-first-ai-gateway-release.cer && -f /usr/local/lib/local-first-ai-gateway/verify-release.py ]]; then
+  systemctl enable --now local-first-ai-gateway-update.timer
+  systemctl list-timers local-first-ai-gateway-update.timer --no-pager
+else
+  systemctl disable --now local-first-ai-gateway-update.timer
+  echo 'Updater configured but disabled: provision the independently verified certificate using enable-signed-updates.sh before enabling automatic updates.'
+fi

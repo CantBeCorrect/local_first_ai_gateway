@@ -5,6 +5,9 @@ $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 if (-not ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem)) { throw 'Updater requires LocalSystem.' }
 . (Join-Path $PSScriptRoot 'updater-common.ps1')
+. (Join-Path $PSScriptRoot 'release-signature.ps1')
+$trustedCertificate=Join-Path $PSScriptRoot 'release-public.cer'
+if (!(Test-Path -LiteralPath $trustedCertificate -PathType Leaf)) { throw 'Pinned release certificate missing; refusing automatic updates.' }
 $agentData=Join-Path $env:ProgramData 'LocalFirstAiGatewayAgent'
 $bin=Join-Path $env:ProgramFiles 'LocalFirstAiGateway\agent'
 $pending=Join-Path $PSScriptRoot 'pending.json'
@@ -88,9 +91,16 @@ try {
   New-Item -ItemType Directory -Path $work | Out-Null
   $url="https://github.com/$repo/releases/download/$target/$asset"
   $archive=Join-Path $work $asset; $sum=$archive+'.sha256'
+  foreach ($meta in @(@{name='release-manifest.txt';max=8192},@{name='release-manifest.sig';max=1024})) {
+    $entries=@($release.assets | Where-Object { $_.name -ceq $meta.name })
+    if ($entries.Count -ne 1 -or $entries[0].size -le 0 -or $entries[0].size -gt $meta.max) { throw 'Missing or invalid signed release metadata.' }
+    Invoke-WebRequest -Uri "https://github.com/$repo/releases/download/$target/$($meta.name)" -OutFile (Join-Path $work $meta.name) -UseBasicParsing -TimeoutSec 30
+  }
   Invoke-WebRequest -Uri ($url+'.sha256') -OutFile $sum -UseBasicParsing -TimeoutSec 30
   Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing -TimeoutSec 180
   if ((Get-Item -LiteralPath $archive).Length -ne $archives[0].size -or (Get-Item -LiteralPath $sum).Length -ne $checksums[0].size) { throw 'Release asset size mismatch.' }
+  Test-SignedRelease $work $trustedCertificate $repo $target $asset
+  Test-SignedRelease $work $trustedCertificate $repo $target ($asset+'.sha256')
   Test-ReleaseHash $archive $sum
   $source=Expand-VerifiedAgent $archive (Join-Path $work 'extracted') $target
   # Persist our reservation ID before asking the gateway. A lost HTTP response or
