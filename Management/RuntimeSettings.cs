@@ -49,6 +49,9 @@ public sealed record RuntimeSettings
     public int PowerLeaseSeconds { get; init; } = 30;
     public int PowerWakeClaimSeconds { get; init; } = 300;
     public int PowerTransitionSeconds { get; init; } = 30;
+    public bool HistoryEnabled { get; init; } = true;
+    public int HistoryRetentionDays { get; init; } = 30;
+    public int HistoryMaxRows { get; init; } = 20000;
     public bool DeferredEnabled { get; init; } = false;
     public bool DeferredWakeAtDeadline { get; init; } = false;
     public int DeferredCapacity { get; init; } = 32;
@@ -103,6 +106,7 @@ public sealed record RuntimeSettings
         Range(s.PricingRefreshHours,1,168,nameof(s.PricingRefreshHours)); Range(s.PricingMaxAgeHours,1,720,nameof(s.PricingMaxAgeHours));
         if(s.PricingMaxAgeHours < s.PricingRefreshHours) throw new SettingsException("Maximum price age must be at least the refresh interval.");
         Range(s.MaintenanceLeaseSeconds,30,3600,nameof(s.MaintenanceLeaseSeconds)); Range(s.UpdateCheckIntervalSeconds,60,86400,nameof(s.UpdateCheckIntervalSeconds));
+        Range(s.HistoryRetentionDays,1,365,nameof(s.HistoryRetentionDays)); Range(s.HistoryMaxRows,100,100000,nameof(s.HistoryMaxRows));
         Range(s.DeferredCapacity,1,128,nameof(s.DeferredCapacity)); Range(s.DeferredDefaultWaitSeconds,1,604800,nameof(s.DeferredDefaultWaitSeconds));
         Range(s.DeferredDeadlineGraceSeconds,1,3600,nameof(s.DeferredDeadlineGraceSeconds)); Range(s.DeferredPollSeconds,1,60,nameof(s.DeferredPollSeconds));
         Range(s.DeferredExecutionTimeoutSeconds,1,1800,nameof(s.DeferredExecutionTimeoutSeconds)); Range(s.DeferredRetentionHours,1,720,nameof(s.DeferredRetentionHours));

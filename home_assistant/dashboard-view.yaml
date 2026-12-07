@@ -281,11 +281,33 @@ cards:
     target:
       entity_id: button.local_first_ai_gateway_maintenance_stop
 - type: button
-  name: Manage waiting requests (cancel / priority / clear)
-  icon: mdi:format-list-bulleted
+  name: Clear waiting requests
+  icon: mdi:format-list-bulleted-remove
   tap_action:
-    action: navigate
-    navigation_path: /config/integrations
+    action: perform-action
+    perform_action: local_first_ai_gateway.clear_waiting_queue
+    data:
+      confirm: true
+    confirmation:
+      text: Cancel all waiting inference requests? Active requests will not be interrupted.
+- type: custom:auto-entities
+  card:
+    type: vertical-stack
+  card_param: cards
+  show_empty: false
+  filter:
+    template: |-
+      {% set ns = namespace(cards=[]) %}
+      {% for r in state_attr('sensor.local_first_ai_gateway_queue','waiting') or [] %}
+        {% set buttons = namespace(items=[]) %}
+        {% for op, label, icon in [('background','Background','mdi:arrow-down'),('normal','Normal','mdi:minus'),('interactive','Interactive','mdi:arrow-up'),('cancel','Cancel','mdi:close')] %}
+          {% set tap = {'action':'perform-action','perform_action':'local_first_ai_gateway.manage_waiting_request','data':{'request_id':r.id,'operation':op,'confirm':true}} %}
+          {% if op == 'cancel' %}{% set tap = dict(tap, confirmation={'text':'Cancel this waiting request?'}) %}{% endif %}
+          {% set buttons.items = buttons.items + [{'type':'button','name':label,'icon':icon,'tap_action':tap,'show_state':false}] %}
+        {% endfor %}
+        {% set ns.cards = ns.cards + [{'type':'markdown','content':'**' ~ (r.profile | e) ~ '** · ' ~ (r.priority | e) ~ ' · ' ~ ('Cloud allowed' if r.allowCloud else 'Local only') ~ '\n\n`' ~ (r.id | e) ~ '`'}, {'type':'horizontal-stack','cards':buttons.items}] %}
+      {% endfor %}
+      {{ ns.cards | to_json }}
 - type: entities
   title: Deferred local jobs
   show_header_toggle: false
@@ -327,3 +349,11 @@ cards:
   tap_action:
     action: navigate
     navigation_path: /developer-tools/action
+
+- type: entities
+  title: Request history settings
+  show_header_toggle: false
+  entities:
+  - switch.local_first_ai_gateway_history_enabled
+  - number.local_first_ai_gateway_history_retention_days
+  - number.local_first_ai_gateway_history_max_rows

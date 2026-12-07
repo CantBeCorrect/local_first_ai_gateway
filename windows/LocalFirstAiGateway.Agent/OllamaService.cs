@@ -12,6 +12,7 @@ sealed class OllamaService : ServiceBase
     private Thread? worker;
     private Process? child;
     private OllamaConfig cfg = null!;
+    private readonly object logGate = new();
     public OllamaService() { ServiceName="LocalFirstAiGatewayOllama"; CanStop=true; CanShutdown=true; AutoLog=false; }
     protected override void OnStart(string[] args) {
         cfg=JsonSerializer.Deserialize<OllamaConfig>(File.ReadAllText(Path.Combine(data,"ollama.json")),new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new InvalidOperationException("Missing Ollama service configuration.");
@@ -54,7 +55,16 @@ sealed class OllamaService : ServiceBase
         // Never allow an Ollama cloud model through a request marked local-only by the gateway.
         start.Environment["OLLAMA_NO_CLOUD"]="1";
         child=Process.Start(start);
-        if(child is not null) { child.OutputDataReceived+=(_,_)=>{}; child.ErrorDataReceived+=(_,_)=>{}; child.BeginOutputReadLine(); child.BeginErrorReadLine(); Log("Started Ollama service process."); }
+        if(child is not null) { child.OutputDataReceived+=(_,e)=>{ if(e.Data is string line) LogLine("ollama.stdout.log",line); }; child.ErrorDataReceived+=(_,e)=>{ if(e.Data is string line) LogLine("ollama.stderr.log",line); }; child.BeginOutputReadLine(); child.BeginErrorReadLine(); Log("Started Ollama service process."); }
     }
-    private void Log(string text) { try { var file=Path.Combine(data,"logs","service.log"); if(File.Exists(file)&&new FileInfo(file).Length>262144)File.Delete(file); File.AppendAllText(file,$"{DateTimeOffset.UtcNow:O} {text}\n"); } catch(Exception) { } }
+    private void Log(string text) => LogLine("service.log",text);
+    private void LogLine(string name,string text) {
+        // Three independent logs, 1 MiB current + one previous file each. Restricted existing service log directory.
+        lock(logGate) try {
+            var file=Path.Combine(data,"logs",name);
+            if(File.Exists(file) && new FileInfo(file).Length>=1024*1024) File.Move(file,file+".previous",true);
+            if(text.Length>16384) text=text[..16384]+" [truncated]";
+            File.AppendAllText(file,$"{DateTimeOffset.UtcNow:O} {text}\n");
+        } catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { }
+    }
 }

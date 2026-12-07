@@ -101,6 +101,32 @@ class GatewayApi:
         path = "cancel" if operation == "cancel" else "priority/" + operation
         return await self.request(f"/gateway/manage/queue/{request_id}/{path}", method="POST")
 
+    async def history(self, limit=50, offset=0, **filters):
+        from urllib.parse import urlencode
+        if type(limit) is not int or not 1 <= limit <= 200 or type(offset) is not int or not 0 <= offset <= 100000:
+            raise GatewayError("invalid_value")
+        query = {"limit": limit, "offset": offset}
+        for key, value in filters.items():
+            if key not in ("conversation", "source", "route", "outcome") or not isinstance(value, str) or len(value) > 128:
+                raise GatewayError("invalid_value")
+            query[key] = value
+        result = await self.request("/gateway/manage/history?" + urlencode(query))
+        if not isinstance(result, dict) or not isinstance(result.get("requests"), list):
+            raise GatewayError("invalid_response")
+        fields = ("id", "submittedAt", "startedAt", "completedAt", "endpoint", "conversationId", "source",
+                  "requestedModel", "profile", "priority", "cloudAllowed", "route", "provider", "actualModel", "reason",
+                  "preDispatchSeconds", "executionSeconds", "totalSeconds", "inputTokens", "outputTokens", "estimatedApiCostUsd",
+                  "attempts", "httpStatus", "outcome")
+        return {"requests": [{k: row[k] for k in fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
+                             for row in result["requests"] if isinstance(row, dict)],
+                "nextOffset": result.get("nextOffset") if type(result.get("nextOffset")) is int else None}
+
+    async def delete_history(self, request_id=None, confirm=False):
+        if not confirm:
+            raise GatewayError("invalid_value")
+        path = "/gateway/manage/history?confirm=true" if request_id is None else "/gateway/manage/history/" + self.deferred_id(request_id)
+        return await self.request(path, method="DELETE")
+
     @staticmethod
     def deferred_metadata(value):
         if not isinstance(value, dict):

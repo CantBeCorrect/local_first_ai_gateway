@@ -181,6 +181,8 @@ public sealed class HybridRouter
                 bool success = false, rejected = false;
                 long? inputTokens = null, outputTokens = null;
                 var started = Stopwatch.GetTimestamp();
+                var observation=RequestObservation.Get(ctx);
+                observation?.Dispatch("cloud",provider.Id,model.Model,reason);
                 cloudRequests[id] = new { id, profile = policy.Name, privacy = "cloud_allowed", stage = "cloud", reason, provider = provider.Id, model = model.Id, startedAt = DateTimeOffset.UtcNow };
                 try {
                     using var request = new HttpRequestMessage(HttpMethod.Post, provider.Endpoint) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") };
@@ -204,6 +206,8 @@ public sealed class HybridRouter
                     ctx.Response.ContentType = stream ? "application/x-ndjson" : "application/json";
                     await ctx.Response.WriteAsync(result.ToJsonString() + (stream ? "\n" : ""), timeout.Token); success = true; return;
                 } finally {
+                    decimal? estimated = rejected ? 0m : inputTokens is >=0 && outputTokens is >=0 && model.InputUsdPerMillion is decimal ip && model.OutputUsdPerMillion is decimal op ? (inputTokens.Value*ip+outputTokens.Value*op)/1_000_000m : null;
+                    observation?.FinishDispatch(success,inputTokens,outputTokens,estimated);
                     try { usage.Finish(cfg, ticket!, model, success, rejected, inputTokens, outputTokens, Stopwatch.GetElapsedTime(started).TotalSeconds); }
                     finally { cloudRequests.TryRemove(id, out _); slot.Release(); }
                 }

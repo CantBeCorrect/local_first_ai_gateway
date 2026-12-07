@@ -85,3 +85,9 @@ From the gateway, verify `/gateway/status` → `power.agentOnline`, `power.agent
 | `powerTransitionSeconds` | 30 | 10–120 |
 
 The last-action field records broker authorization, not independently verified hardware completion. Offline is not equivalent to asleep or shut down. Local binary paths, bind address, service accounts and agent credential are protected installation parameters, not ordinary HA entities.
+
+## v1.1 development: service-owned model storage and diagnostic logs
+
+For a new install with models under your user profile, pass `-CopyModelsToServiceStorage` along with the source `-ModelsDirectory`. The installer copies the existing files into `ProgramData/LocalFirstAiGatewayOllama/models`, leaves the source untouched, checks free space first, and validates `/api/tags` and `/api/show` before enabling automatic service startup. It does not grant access to the personal profile. A dedicated non-profile model directory can also be reused; accessibility is checked after startup. On failed validation services are disabled; the installer does not delete models, configuration or protected binaries. Do not rerun it over an existing installation. Inspect and remediate first.
+
+Existing installations that have already migrated their model directory only need a Windows agent binary upgrade after the final v1.1 release. Retain all configuration and model files. The service now saves `ollama.stdout.log`, `ollama.stderr.log` and `service.log` in its existing restricted logs directory; each rotates at approximately 1 MiB and retains one previous file. Upstream logs can contain filesystem paths or other sensitive diagnostics; do not share them unredacted. Desktop GUI compatibility and direct-inference power safety still require testing. Do not run two GPU servers or enable restoration when clients bypass the gateway.

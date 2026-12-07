@@ -21,6 +21,8 @@ allow_warm = threading.Event()
 hold_started = threading.Event()
 allow_hold = threading.Event()
 show_unavailable = threading.Event()
+empty_inventory = threading.Event()
+inventory_unavailable = threading.Event()
 cloud_calls = []
 local_calls = []
 
@@ -49,7 +51,10 @@ class Local(Handler):
         if self.path == '/api/ps':
             self.reply({'models': [{'name': 'fake:latest'}] if ready.is_set() else []})
         elif self.path == '/api/tags':
-            self.reply({'models': [{'name': 'fake:latest', 'model': 'fake:latest'}]})
+            if inventory_unavailable.is_set():
+                self.close_connection = True
+                return
+            self.reply({'models': [] if empty_inventory.is_set() else [{'name': 'fake:latest', 'model': 'fake:latest'}]})
         elif self.path == '/v1/models':
             self.reply({'data': [{'id': 'fake:latest'}]})
         else:
@@ -138,6 +143,20 @@ def main():
                 profiles = call('/gateway/profiles')[1]
                 assert len(profiles) == 5
                 assert all(not p['allowCloud'] for p in profiles if p['profile'].startswith('private'))
+                expected = {p['model'] for p in profiles}
+                inventory_unavailable.set()
+                try:
+                    code, doc, headers = call('/api/tags')
+                    assert code == 200 and headers['X-Gateway-Cache'] == 'VIRTUAL'
+                    assert {m['model'] for m in doc['models']} == expected
+                finally:
+                    inventory_unavailable.clear()
+                empty_inventory.set()
+                try:
+                    assert {m['model'] for m in call('/api/tags')[1]['models']} == expected
+                finally:
+                    empty_inventory.clear()
+                assert call('/v1/models/gateway-instant:latest')[1]['id'] == 'gateway-instant:latest'
                 tags = call('/api/tags')[1]['models']
                 assert 'gateway-private:latest' in [m['name'] for m in tags]
                 assert call('/api/show', {'model': 'gateway-private:latest'})[0] == 200

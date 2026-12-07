@@ -100,3 +100,15 @@ Do not treat broker implementation as the end of the project until the final com
 - [ ] Decide whether to extend beyond the implemented scope for native vendor adapters/discovery, active cancellation, measured energy cost and wake/load timing, manual power actions, Windows auto-update and cloud-capable deferred jobs. These are not delivered and are not implied by the version number. Existing deferred jobs are local-only; normal native fallback returns a single final NDJSON record.
 
 Do not treat the project as fully accepted until live checks pass and remaining scope is agreed.
+
+## v1.1.0 development checkpoint 1 (not a release)
+
+- [x] Logical alias list discovery independent of local installed-model inventory and cold cache; `/v1/models/{alias}` metadata; do not fabricate local capabilities for `/api/show`.
+- [x] Metadata-only SQLite history for synchronous inference, explicit caller-provided conversation/source labels, paginated filters, per-request route/model/status/timing/token metadata and price-at-execution estimated API cost where available. Three native settings and authenticated list/delete actions. Retention and row cap, no prompts/responses or IPs in history.
+- [x] Native waiting-request and clear-queue actions with explicit confirmation; generic dashboard preview uses existing auto-entities for dynamic controls. Cancellation does not affect active inference or permit cloud escalation.
+- [x] Windows service restricted rotating stdout/stderr logs and first-install opt-in protected model-storage copy plus model accessibility validation. Existing service upgrades will preserve files.
+- [ ] .NET build, backend HTTP and SQLite persistence regression execution; real HA and Windows service test.
+- [ ] End-to-end request history frontend with pagination, grouping, filters, details, export, deletion; richer timing and deferred/failed/interrupted lifecycle visibility; robust HA source/conversation correlation; optional content storage with independent controls and privacy restrictions.
+- [ ] Better provider/model management and five-view layout, optional native diagnostics, optional inference authentication, metadata refresh, detailed errors, power diagnostics and safeguarded manual power controls, desktop client compatibility and direct-inference power safety.
+- [ ] Final entity inventory and **complete personal dashboard** based on latest user export; do not distribute optional YAML package as a requirement. All operational entities/actions remain HACS-owned. No private dashboard committed to repo.
+- [ ] Bump integration manifest and tag v1.1.0 only after completing remaining scope and CI. This checkpoint intentionally leaves v1.0.0 manifest in place.

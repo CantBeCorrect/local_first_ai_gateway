@@ -1,0 +1,131 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+
+namespace LocalFirstAiGateway.Statistics;
+
+// A per-request observation. No prompt, response, IP address or authorization header is retained.
+public sealed class RequestObservation
+{
+    public Guid Id { get; } = Guid.NewGuid();
+    public DateTimeOffset SubmittedAt { get; } = DateTimeOffset.UtcNow;
+    private readonly long submitted = Stopwatch.GetTimestamp();
+    private long? dispatched;
+    public string Endpoint { get; }
+    public string? ConversationId { get; }
+    public string? Source { get; }
+    public string? RequestedModel { get; set; }
+    public string Profile { get; set; } = "local";
+    public string? Priority { get; set; }
+    public bool CloudAllowed { get; set; }
+    public string? Route { get; private set; }
+    public string? Provider { get; private set; }
+    public string? ActualModel { get; private set; }
+    public string? Reason { get; set; }
+    public DateTimeOffset? StartedAt { get; private set; }
+    public double? PreDispatchSeconds { get; private set; }
+    public double? ExecutionSeconds { get; private set; }
+    public long? InputTokens { get; private set; }
+    public long? OutputTokens { get; private set; }
+    public decimal? EstimatedApiCostUsd { get; private set; }
+    public int Attempts { get; private set; }
+    public bool? DispatchSucceeded { get; private set; }
+    public RequestObservation(HttpContext ctx) {
+        Endpoint = ctx.Request.Path.Value ?? "";
+        ConversationId = Identifier(ctx, "X-Gateway-Conversation-Id");
+        Source = Identifier(ctx, "X-Gateway-Source");
+    }
+    // Explicit, caller-supplied opaque labels only. Not an authenticated identity.
+    private static string? Identifier(HttpContext ctx, string key) {
+        var v = ctx.Request.Headers[key];
+        var s = v.ToString();
+        return v.Count == 1 && s.Length is > 0 and <= 128 && s.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ':') ? s : null;
+    }
+    public static RequestObservation? Get(HttpContext ctx) => ctx.Items.TryGetValue(typeof(RequestObservation), out var value) ? value as RequestObservation : null;
+    public void Dispatch(string route, string? provider, string? model, string? reason) {
+        Route = route; Provider = provider; ActualModel = model; Reason = reason;
+        StartedAt = DateTimeOffset.UtcNow; dispatched = Stopwatch.GetTimestamp();
+        PreDispatchSeconds = Stopwatch.GetElapsedTime(submitted).TotalSeconds;
+        InputTokens = OutputTokens = null; EstimatedApiCostUsd = null; DispatchSucceeded = null; Attempts++;
+    }
+    public void LocalUsage(long? input, long? output) { InputTokens=input; OutputTokens=output; }
+    public void FinishDispatch(bool success, long? input, long? output, decimal? cost) {
+        DispatchSucceeded = success; InputTokens = input; OutputTokens = output; EstimatedApiCostUsd = cost;
+        if (dispatched is long t) ExecutionSeconds = Stopwatch.GetElapsedTime(t).TotalSeconds;
+    }
+    public HistoryRow Complete(int status, bool aborted, bool failed) => new(
+        Id, SubmittedAt, StartedAt, DateTimeOffset.UtcNow, Endpoint, ConversationId, Source,
+        RequestedModel, Profile, Priority, CloudAllowed, Route, Provider, ActualModel, Reason,
+        PreDispatchSeconds, ExecutionSeconds, Stopwatch.GetElapsedTime(submitted).TotalSeconds,
+        InputTokens, OutputTokens, EstimatedApiCostUsd, Attempts, status,
+        aborted ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed");
+}
+public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOffset? StartedAt,
+    DateTimeOffset CompletedAt, string Endpoint, string? ConversationId, string? Source,
+    string? RequestedModel, string Profile, string? Priority, bool CloudAllowed,
+    string? Route, string? Provider, string? ActualModel, string? Reason,
+    double? PreDispatchSeconds, double? ExecutionSeconds, double TotalSeconds,
+    long? InputTokens, long? OutputTokens, decimal? EstimatedApiCostUsd, int Attempts, int HttpStatus, string Outcome);
+
+// Bounded, indexed metadata store. The existing usage ledger remains the billing authority.
+public sealed class RequestHistory
+{
+    private readonly object gate = new();
+    private readonly string path;
+    private readonly ILogger log;
+    private readonly JsonSerializerOptions json = new(JsonSerializerDefaults.Web);
+    private bool initialized;
+    public RequestHistory(string path, ILogger log) { this.path = path; this.log = log; }
+    private SqliteConnection Open() {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = 2 }.ToString());
+        try {
+            connection.Open();
+            if (!initialized) {
+                // No persistent journal containing deleted rows; enable SQLite secure deletion.
+                using var cmd = connection.CreateCommand();
+                cmd.CommandText = "PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS request_history (id TEXT PRIMARY KEY, completed INTEGER NOT NULL, conversation TEXT, source TEXT, route TEXT, outcome TEXT NOT NULL, payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS ix_history_completed ON request_history(completed DESC,id DESC); CREATE INDEX IF NOT EXISTS ix_history_conversation ON request_history(conversation,completed DESC,id DESC);";
+                cmd.ExecuteNonQuery();
+                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                initialized = true;
+            }
+            using var pragma = connection.CreateCommand(); pragma.CommandText = "PRAGMA secure_delete=ON"; pragma.ExecuteNonQuery();
+            return connection;
+        } catch { connection.Dispose(); throw; }
+    }
+    private static void Param(SqliteCommand cmd, string key, object? value) => cmd.Parameters.AddWithValue(key, value ?? DBNull.Value);
+    private static bool StorageError(Exception e) => e is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException or TypeInitializationException or DllNotFoundException;
+    private void Prune(SqliteConnection connection, int days, int maxRows) {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "DELETE FROM request_history WHERE completed < $cutoff; DELETE FROM request_history WHERE id IN (SELECT id FROM request_history ORDER BY completed DESC,id DESC LIMIT -1 OFFSET $max);";
+        Param(cmd,"$cutoff",DateTimeOffset.UtcNow.AddDays(-days).ToUnixTimeMilliseconds()); Param(cmd,"$max",maxRows); cmd.ExecuteNonQuery();
+    }
+    public void Record(HistoryRow row, int days, int maxRows) {
+        lock (gate) try {
+            using var connection = Open(); using var cmd = connection.CreateCommand();
+            cmd.CommandText = "INSERT INTO request_history(id,completed,conversation,source,route,outcome,payload) VALUES ($id,$completed,$conversation,$source,$route,$outcome,$payload)";
+            Param(cmd,"$id",row.Id.ToString()); Param(cmd,"$completed",row.CompletedAt.ToUnixTimeMilliseconds());
+            Param(cmd,"$conversation",row.ConversationId); Param(cmd,"$source",row.Source); Param(cmd,"$route",row.Route); Param(cmd,"$outcome",row.Outcome);
+            Param(cmd,"$payload",JsonSerializer.Serialize(row,json)); cmd.ExecuteNonQuery();
+            Prune(connection,days,maxRows);
+        } catch (Exception e) when (StorageError(e)) { log.LogWarning("Request history write failed ({Type})",e.GetType().Name); }
+    }
+    public void Sweep(int days,int maxRows) {
+        lock(gate) try { if (File.Exists(path)) { using var connection = Open(); Prune(connection,days,maxRows); } }
+        catch(Exception e) when(StorageError(e)) { log.LogWarning("Request history retention failed ({Type})",e.GetType().Name); }
+    }
+    public object List(int limit,int offset,string? conversation,string? source,string? route,string? outcome,int days,int maxRows) {
+        lock(gate) {
+            using var connection = Open(); Prune(connection,days,maxRows); using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT payload FROM request_history WHERE ($conversation IS NULL OR conversation=$conversation) AND ($source IS NULL OR source=$source) AND ($route IS NULL OR route=$route) AND ($outcome IS NULL OR outcome=$outcome) ORDER BY completed DESC,id DESC LIMIT $limit OFFSET $offset";
+            Param(cmd,"$conversation",conversation); Param(cmd,"$source",source); Param(cmd,"$route",route); Param(cmd,"$outcome",outcome); Param(cmd,"$limit",limit+1); Param(cmd,"$offset",offset);
+            using var reader=cmd.ExecuteReader(); var rows=new List<HistoryRow>();
+            while(reader.Read()) rows.Add(JsonSerializer.Deserialize<HistoryRow>(reader.GetString(0),json)!);
+            return new { requests=rows.Take(limit).ToArray(), nextOffset=rows.Count>limit ? (int?)(offset+limit) : null };
+        }
+    }
+    public int Delete(Guid? id) {
+        lock(gate) { using var connection=Open(); using var cmd=connection.CreateCommand();
+            cmd.CommandText=id is null ? "DELETE FROM request_history" : "DELETE FROM request_history WHERE id=$id";
+            if(id is Guid value) Param(cmd,"$id",value.ToString()); return cmd.ExecuteNonQuery(); }
+    }
+}

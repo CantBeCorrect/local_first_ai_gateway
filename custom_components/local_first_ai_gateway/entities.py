@@ -23,6 +23,9 @@ def number(key, name, field, minimum, maximum, unit="s"):
 
 
 SETTINGS = [
+    Setting("history_enabled", "History enabled", ("historyEnabled",), "switch"),
+    number("history_retention_days", "History retention days", "historyRetentionDays", 1, 365, "d"),
+    number("history_max_rows", "History maximum rows", "historyMaxRows", 100, 100000, None),
     Setting("deferred_enabled", "Deferred enabled", ("deferredEnabled",), "switch"),
     Setting("deferred_wake_at_deadline", "Deferred wake at deadline", ("deferredWakeAtDeadline",), "switch"),
     number("deferred_capacity", "Deferred capacity", "deferredCapacity", 1, 128, None),

@@ -40,6 +40,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.app.router.add_get("/gateway/queue", self.queue)
         self.app.router.add_get("/gateway/status", self.status)
         self.app.router.add_get("/redirect", self.redirect_target)
+        self.app.router.add_route("*", "/gateway/manage/history", self.history)
+        self.app.router.add_route("*", "/gateway/manage/history/{request_id}", self.history)
         self.app.router.add_route("*", "/gateway/manage/deferred", self.deferred)
         self.app.router.add_route("*", "/gateway/manage/deferred/{job_id}", self.deferred)
         self.app.router.add_post("/gateway/manage/deferred/{job_id}/cancel", self.deferred)
@@ -69,6 +71,13 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             self.doc["revision"] += 1
             self.doc["settings"] = self.last["settings"]
         return web.json_response(self.doc)
+
+    async def history(self, request):
+        self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
+        self.last = dict(request.query)
+        if request.method == "DELETE":
+            return web.json_response({"deleted": 1})
+        return web.json_response({"requests": [{"id": "test", "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt"}], "nextOffset": 5})
 
     async def deferred(self, request):
         self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
@@ -191,6 +200,19 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.client.deferred_mutate(job_id, "delete"), {"deleted": True})
         with self.assertRaisesRegex(GatewayError, "invalid_value"):
             await self.client.deferred_result("../settings")
+
+    async def test_history_metadata_and_deletion(self):
+        doc = await self.client.history(5, 0, conversation="a/b & c")
+        self.assertEqual(doc["nextOffset"], 5)
+        self.assertEqual(self.last["conversation"], "a/b & c")
+        self.assertNotIn("prompt", doc["requests"][0])
+        self.assertEqual(doc["requests"][0]["estimatedApiCostUsd"], 0.001)
+        with self.assertRaises(GatewayError):
+            await self.client.delete_history()
+        self.assertEqual(await self.client.delete_history(confirm=True), {"deleted": 1})
+        self.assertEqual(self.last["confirm"], "true")
+        with self.assertRaises(GatewayError):
+            await self.client.history(limit=1000)
 
     async def test_no_redirect(self):
         self.redirect = True

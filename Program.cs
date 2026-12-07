@@ -60,6 +60,7 @@ using var wakeLock = new SemaphoreSlim(1);
 var app = builder.Build();
 var log = app.Logger;
 var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".usage.json", log);
+var history = new RequestHistory(builder.Configuration["Management:HistoryFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".history.sqlite3", log);
 var deferred = new DeferredStore(builder.Configuration["Management:DeferredFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".deferred.json", log);
 var pricing = new PriceCatalog(builder.Configuration["Management:PricingFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".pricing.json",client,log);
 RuntimeSettings CurrentSettings() { lock(admission) return settings; }
@@ -132,12 +133,25 @@ app.Use(async (ctx, next) => {
         if (isWork) { inferenceAdmitted++; power.ObserveWork(true); }
         }
     }
-    if (blocked) { await Error(ctx,503,"Gateway is draining or in maintenance mode."); return; }
-    try { await next(ctx); }
-    finally { lock (admission) {
+    var observed = CurrentSettings();
+    RequestObservation? observation = null;
+    if (isWork && observed.HistoryEnabled) {
+        observation = new RequestObservation(ctx);
+        ctx.Items[typeof(RequestObservation)] = observation;
+        ctx.Response.Headers["X-Gateway-Request-Id"] = observation.Id.ToString();
+    }
+    bool failed = false;
+    try {
+        if (blocked) { await Error(ctx,503,"Gateway is draining or in maintenance mode."); return; }
+        await next(ctx);
+    } catch { failed = true; throw; }
+    finally {
+      try {
+        if (observation is not null) history.Record(observation.Complete(ctx.Response.StatusCode,ctx.RequestAborted.IsCancellationRequested,failed),observed.HistoryRetentionDays,observed.HistoryMaxRows);
+      } finally { if (!blocked) lock (admission) {
         admitted--;
         if (isWork) { inferenceAdmitted--; power.ObserveWork(PowerBusy()); }
-    } }
+    } } }
 });
 app.MapGet("/gateway/manage/settings", () => { lock (admission) return Results.Json(store.Public()); });
 app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
@@ -193,6 +207,21 @@ app.MapPost("/gateway/manage/deployment/prepare", () => {
     }
 });
 app.MapPost("/gateway/manage/deployment/release/{id:guid}", (Guid id) => { lock(admission) return Results.Json(new {released=operations.EndDeployment(id)}); });
+app.MapGet("/gateway/manage/history", (int? limit,int? offset,string? conversation,string? source,string? route,string? outcome) => {
+    var cfg=CurrentSettings();
+    if(limit is <1 or >200 || offset is <0 or >100000 || new[]{conversation,source,route,outcome}.Any(v=>v is {Length:>128})) return Results.BadRequest(new {error="Invalid history filter."});
+    try { return Results.Json(history.List(limit??50,offset??0,conversation,source,route,outcome,cfg.HistoryRetentionDays,cfg.HistoryMaxRows)); }
+    catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException or JsonException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
+});
+app.MapDelete("/gateway/manage/history/{id:guid}", (Guid id) => {
+    try { return Results.Json(new {deleted=history.Delete(id)}); }
+    catch (Exception ex) when(ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
+});
+app.MapDelete("/gateway/manage/history", (bool? confirm) => {
+    if(confirm!=true) return Results.BadRequest(new {error="Explicit confirmation required."});
+    try { return Results.Json(new {deleted=history.Delete(null)}); }
+    catch (Exception ex) when(ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
+});
 app.MapGet("/gateway/manage/pricing", () => Results.Json(pricing.Status(CurrentSettings())));
 app.MapPost("/gateway/manage/pricing/refresh", (Func<HttpContext,Task<IResult>>)(async ctx => {
     await pricing.RefreshAsync(CurrentSettings(),true,ctx.RequestAborted);
@@ -273,6 +302,10 @@ app.MapFallback("{**path}", async ctx => {
     var isShow = HttpMethods.IsPost(method) && path == "/api/show";
     var isDiscovery = isShow || (HttpMethods.IsGet(method) && (discovery.Contains(path) || path.StartsWith("/v1/models/", StringComparison.Ordinal)));
     var isPs = HttpMethods.IsGet(method) && path == "/api/ps";
+    // A logical alias is configured, not downloadable. Advertise it even with no local inventory.
+    if (HttpMethods.IsGet(method) && path.StartsWith("/v1/models/",StringComparison.Ordinal) && router.Resolve(path[11..]) is not null) {
+        await ctx.Response.WriteAsJsonAsync(new {id=path[11..],@object="model",owned_by="local-first-ai-gateway",created=0},ct); return;
+    }
     if (!isInference && !isDiscovery && !isPs) { await Error(ctx, 404, "Endpoint not enabled by gateway."); return; }
     if (isInference && !settings.InferenceEnabled) { await Error(ctx, 503, "Inference is disabled by the administrator."); return; }
     // Never wake the desktop for cached metadata or /api/ps polling.
@@ -342,6 +375,7 @@ app.MapFallback("{**path}", async ctx => {
                             finally { File.Delete(temp); }
                         } catch (IOException ex) { log.LogWarning(ex, "Metadata cache write failed"); }
                     }
+                    if (!response.IsSuccessStatusCode && await AliasInventoryFallback(ctx,path,ct)) return;
                     ctx.Response.StatusCode = (int)response.StatusCode;
                     ctx.Response.ContentType = response.Content.Headers.ContentType?.ToString() ?? "application/json";
                     ctx.Response.Headers["X-Gateway-Cache"] = "MISS";
@@ -350,6 +384,7 @@ app.MapFallback("{**path}", async ctx => {
                 return;
             }
             if (File.Exists(file)) { await Cached(ctx, file, "STALE", ct, path, metadataAlias); return; }
+            if (await AliasInventoryFallback(ctx,path,ct)) return;
             await Error(ctx, 503, "Desktop unavailable and metadata not cached. Wake the desktop once to populate the cache.");
             return;
         }
@@ -384,8 +419,14 @@ app.MapFallback("{**path}", async ctx => {
             if (privacy.Count != 1 || privacy.ToString() != "local-only") { await Error(ctx, 400, "X-Gateway-Privacy only accepts local-only."); return; }
             if (profile is not null) profile = profile with { AllowCloud = false };
         }
+        var observation = RequestObservation.Get(ctx);
+        if (!ctx.Request.Headers.ContainsKey("X-Gateway-Priority") && profile is not null) priority=profile.Priority;
+        if (observation is not null) {
+            observation.RequestedModel=alias is {Length:>0 and <=256} && !alias.Any(char.IsControl) ? alias : null;
+            observation.Profile=profile?.Name ?? "local"; observation.Priority=priority.ToString().ToLowerInvariant(); observation.CloudAllowed=profile?.AllowCloud ?? false;
+        }
         if (profile is null) {
-            using var lease = await scheduler.AcquireAsync(path, priority, ct);
+            using var lease = await scheduler.AcquireAsync(path, priority, ct, id:observation?.Id);
             if (lease is null) { await Error(ctx, 429, "Inference queue is full."); return; }
             ctx.Response.Headers["X-Gateway-Request-Id"] = lease.Id.ToString();
             ctx.Response.Headers["X-Gateway-Route"] = "local";
@@ -402,7 +443,7 @@ app.MapFallback("{**path}", async ctx => {
         }
         // Priority may be overridden, never the captured cloud permission.
         if (!ctx.Request.Headers.ContainsKey("X-Gateway-Priority")) priority = profile.Priority;
-        var id = Guid.NewGuid();
+        var id = observation?.Id ?? Guid.NewGuid();
         ctx.Response.Headers["X-Gateway-Request-Id"] = id.ToString();
         var local = (JsonObject)input!.DeepClone(); local["model"] = router.LocalModel;
         var localBody = JsonSerializer.SerializeToUtf8Bytes(local);
@@ -458,6 +499,7 @@ app.MapFallback("{**path}", async ctx => {
             } finally { if (held) localGate.Release(); lease?.Dispose(); }
         }
         ct.ThrowIfCancellationRequested();
+        if (observation is not null) observation.Reason=reason;
         await router.CloudAsync(ctx, input!, alias!, profile, id, reason, ct);
     } catch (QueueCancelledException) {
         // Explicit cancellation is never interpreted as a cloud-eligible timeout.
@@ -471,12 +513,20 @@ app.MapFallback("{**path}", async ctx => {
     }
 });
 var deferredPoll=DeferredLoopAsync(app.Lifetime.ApplicationStopping);
+var historyPoll=HistoryLoopAsync(app.Lifetime.ApplicationStopping);
 await app.RunAsync();
 await deferredPoll;
+await historyPoll;
 await readinessPoll;
 await pricingPoll;
 pollLifetime.Dispose();
 
+async Task HistoryLoopAsync(CancellationToken stopping) {
+    try { while(!stopping.IsCancellationRequested) {
+        var cfg=CurrentSettings(); history.Sweep(cfg.HistoryRetentionDays,cfg.HistoryMaxRows);
+        await Task.Delay(TimeSpan.FromMinutes(15),stopping);
+    } } catch(OperationCanceledException) when(stopping.IsCancellationRequested) { }
+}
 // All calls to PowerBusy are made under the admission lock, including the final power authorization.
 bool PowerBusy() => inferenceAdmitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active;
 // Deferred jobs never use cloud adapters. Reserve the same scheduler/local slot and admission lease
@@ -622,8 +672,10 @@ HttpRequestMessage MakeRequest(HttpContext ctx, byte[]? body) {
 }
 async Task ForwardLocal(HttpContext ctx, byte[]? body, CancellationToken ct) {
     var started = System.Diagnostics.Stopwatch.GetTimestamp(); bool success = false;
+    var observation=RequestObservation.Get(ctx);
+    observation?.Dispatch("local",null,observation.Profile=="local" ? observation.RequestedModel : router.LocalModel,"local_dispatch");
     try { await Forward(ctx, body, ct); success = ctx.Response.StatusCode is >= 200 and < 300; }
-    finally { usage.Local(settings, success, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds); }
+    finally { observation?.FinishDispatch(success,observation.InputTokens,observation.OutputTokens,0m); usage.Local(settings, success, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds); }
 }
 async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct) {
     using var request = MakeRequest(ctx, body);
@@ -640,10 +692,40 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct) {
     await ctx.Response.StartAsync(ct);
     await using var stream = await response.Content.ReadAsStreamAsync(ct);
     var buffer = new byte[16384];
+    var observation=RequestObservation.Get(ctx);
+    using var sample=observation?.Route=="local" ? new MemoryStream() : null;
+    bool overflow=false;
     int read;
     while ((read = await stream.ReadAsync(buffer.AsMemory(), ct)) != 0) {
+        if(sample is not null && !overflow) {
+            if(sample.Length+read<=4*1024*1024) sample.Write(buffer,0,read);
+            else { overflow=true; sample.SetLength(0); }
+        }
         await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, read), ct);
         await ctx.Response.Body.FlushAsync(ct);
+    }
+    if(sample is not null && !overflow && response.IsSuccessStatusCode) {
+        // Metadata only; keep no response text. Unknown counts stay null for oversized/unsupported streams.
+        try {
+            var text=Encoding.UTF8.GetString(sample.ToArray());
+            (long? Input,long? Output) tokens=(null,null);
+            void ReadCounts(JsonNode? node) {
+                var found=UsageLedger.ReadUsage(node);
+                if(found.Input is not null) { tokens=found; return; }
+                var i=node?["prompt_eval_count"]?.GetValue<long>(); var o=node?["eval_count"]?.GetValue<long>();
+                if(i is >=0 and <=1000000000 && o is >=0 and <=1000000000) tokens=(i,o);
+            }
+            var media=response.Content.Headers.ContentType?.MediaType;
+            if(media is "application/x-ndjson" or "text/event-stream") {
+                using var reader=new StringReader(text);
+                while(reader.ReadLine() is string line) {
+                    if(media=="text/event-stream") { if(!line.StartsWith("data:",StringComparison.Ordinal)) continue; line=line[5..].Trim(); }
+                    if(string.IsNullOrWhiteSpace(line) || line=="[DONE]") continue;
+                    ReadCounts(JsonNode.Parse(line));
+                }
+            } else ReadCounts(JsonNode.Parse(text));
+            observation!.LocalUsage(tokens.Input,tokens.Output);
+        } catch(Exception ex) when(ex is JsonException or InvalidOperationException or FormatException or OverflowException) { }
     }
 }
 byte[] DecorateMetadata(byte[] bytes, string path, string? alias) {
@@ -653,15 +735,15 @@ byte[] DecorateMetadata(byte[] bytes, string path, string? alias) {
         if (root is null) return bytes;
         if (path == "/api/tags" && root["models"] is JsonArray models) {
             var real = models.FirstOrDefault(m => router.Matches(m?["name"]?.GetValue<string>()) || router.Matches(m?["model"]?.GetValue<string>()));
-            if (real is not null) foreach (var name in router.Profiles.Keys) {
+            foreach (var name in router.Profiles.Keys) {
                 if (models.Any(m => m?["name"]?.GetValue<string>() == name)) continue;
-                var copy = (JsonObject)real.DeepClone(); copy["name"] = name; copy["model"] = name; models.Add(copy);
+                var copy = real is JsonObject entry ? (JsonObject)entry.DeepClone() : new JsonObject { ["size"]=0,["digest"]="",["modified_at"]=DateTimeOffset.UnixEpoch.ToString("O"),["details"]=new JsonObject() }; copy["name"] = name; copy["model"] = name; models.Add(copy);
             }
         } else if (path == "/v1/models" && root["data"] is JsonArray data) {
             var real = data.FirstOrDefault(m => router.Matches(m?["id"]?.GetValue<string>()));
-            if (real is not null) foreach (var name in router.Profiles.Keys) {
+            foreach (var name in router.Profiles.Keys) {
                 if (data.Any(m => m?["id"]?.GetValue<string>() == name)) continue;
-                var copy = (JsonObject)real.DeepClone(); copy["id"] = name; data.Add(copy);
+                var copy = real is JsonObject entry ? (JsonObject)entry.DeepClone() : new JsonObject { ["object"]="model",["owned_by"]="local-first-ai-gateway",["created"]=0 }; copy["id"] = name; data.Add(copy);
             }
         } else if (path == "/api/show" && alias is not null) {
             if (root.ContainsKey("name")) root["name"] = alias;
@@ -669,6 +751,12 @@ byte[] DecorateMetadata(byte[] bytes, string path, string? alias) {
         } else return bytes;
         return JsonSerializer.SerializeToUtf8Bytes(root);
     } catch (Exception ex) when (ex is JsonException or InvalidOperationException) { return bytes; }
+}
+async Task<bool> AliasInventoryFallback(HttpContext ctx,string path,CancellationToken ct) {
+    if(!router.Enabled || path is not ("/api/tags" or "/v1/models")) return false;
+    ctx.Response.StatusCode=200; ctx.Response.ContentType="application/json"; ctx.Response.Headers["X-Gateway-Cache"]="VIRTUAL";
+    var empty=Encoding.UTF8.GetBytes(path=="/api/tags" ? "{\"models\":[]}" : "{\"object\":\"list\",\"data\":[]}");
+    await ctx.Response.Body.WriteAsync(DecorateMetadata(empty,path,null),ct); return true;
 }
 async Task Cached(HttpContext ctx, string file, string state, CancellationToken ct, string path, string? alias) {
     ctx.Response.ContentType = "application/json";

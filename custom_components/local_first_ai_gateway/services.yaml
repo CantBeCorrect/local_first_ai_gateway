@@ -76,3 +76,87 @@ delete_deferred:
     config_entry_id:
       selector:
         text:
+
+list_history:
+  name: List request history
+  description: Return a page of metadata-only inference history. Filter by explicit conversation/source identifiers, route or outcome.
+  fields:
+    limit:
+      default: 50
+      selector:
+        number:
+          min: 1
+          max: 200
+          mode: box
+    offset:
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 100000
+          mode: box
+    conversation:
+      selector:
+        text:
+    source:
+      selector:
+        text:
+    route:
+      selector:
+        select:
+          options: [local, cloud]
+    outcome:
+      selector:
+        select:
+          options: [completed, failed, cancelled, disconnected]
+    config_entry_id:
+      selector:
+        text:
+delete_history:
+  name: Delete request history
+  description: Permanently delete one request or all history if no ID is supplied. Does not alter usage accounting.
+  fields:
+    request_id:
+      selector:
+        text:
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:
+manage_waiting_request:
+  name: Manage waiting request
+  description: Cancel or reprioritize a waiting request. Cannot interrupt active inference or change privacy.
+  fields:
+    request_id:
+      required: true
+      selector:
+        text:
+    operation:
+      required: true
+      selector:
+        select:
+          options: [cancel, background, normal, interactive]
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:
+clear_waiting_queue:
+  name: Clear waiting queue
+  description: Cancel all waiting requests without cloud fallback. Active inference is unaffected.
+  fields:
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:

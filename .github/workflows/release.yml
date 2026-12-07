@@ -22,6 +22,8 @@ jobs:
         run: dotnet run --project tests/PowerTests/PowerTests.csproj -c Release
       - name: Pricing and operations regression tests
         run: dotnet run --project tests/OperationsTests/OperationsTests.csproj -c Release
+      - name: Request history persistence regression tests
+        run: dotnet run --project tests/HistoryTests/HistoryTests.csproj -c Release
       - name: Build and publish
         run: |
           dotnet build LocalFirstAiGateway.csproj -c Release

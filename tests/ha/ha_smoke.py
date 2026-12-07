@@ -12,11 +12,11 @@ integration = importlib.import_module(PREFIX)
 flow = importlib.import_module(PREFIX + ".config_flow")
 services = importlib.import_module(PREFIX + ".services")
 assert callable(services.register_services)
-assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())) == {"submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred"}
+assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())) == {"submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue"}
 settings = importlib.import_module(PREFIX + ".entities").SETTINGS
 from homeassistant.config_entries import OptionsFlow
 assert issubclass(flow.GatewayOptionsFlow, OptionsFlow)
-assert len(settings) == 62
+assert len(settings) == 65
 assert len({s.key for s in settings}) == len(settings)
 assert not any(s.key.startswith("private") and s.path[-1] == "allowCloud" for s in settings)
 # Ensure every scalar runtime setting is represented. Complex lists are handled by forms.

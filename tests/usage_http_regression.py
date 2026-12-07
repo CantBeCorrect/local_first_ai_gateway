@@ -31,9 +31,9 @@ def main():
     for server in (local,cloud): threading.Thread(target=server.serve_forever,daemon=True).start()
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0)); url=f'http://127.0.0.1:{sock.getsockname()[1]}'
-    def call(path, body=None, method=None):
+    def call(path, body=None, method=None, auth=True):
         req=urllib.request.Request(url+path,data=None if body is None else json.dumps(body).encode(),method=method,
-            headers={'Content-Type':'application/json','Authorization':'Bearer '+TOKEN})
+            headers={'Content-Type':'application/json','X-Gateway-Conversation-Id':'synthetic-conversation','X-Gateway-Source':'test-suite', **({'Authorization':'Bearer '+TOKEN} if auth else {})})
         try:
             with urllib.request.urlopen(req,timeout=25) as r: return r.status,json.loads(r.read()),r.headers
         except urllib.error.HTTPError as e: return e.code,json.loads(e.read()),e.headers
@@ -74,7 +74,27 @@ def main():
                 assert infer('gateway-private:latest')[1]['response']=='local'
                 until(lambda:stats()['today']['local']['successes']==1)
                 assert calls==['cheap','expensive']
-                print('Usage HTTP regression passed.')
+                def history(): return call('/gateway/manage/history?conversation=synthetic-conversation')[1]['requests']
+                until(lambda:len(history())==5)
+                rows=history()
+                assert sum(r['outcome']=='completed' for r in rows)==3
+                assert all(r['source']=='test-suite' for r in rows)
+                cloud_rows=[r for r in rows if r['route']=='cloud']
+                assert len(cloud_rows)==2
+                assert abs(sum(r['estimatedApiCostUsd'] for r in cloud_rows)-0.034)<1e-8
+                assert all(r['inputTokens']==4000 and r['outputTokens']==3000 for r in cloud_rows)
+                assert all(r['estimatedApiCostUsd']==0 for r in rows if r['route']=='local')
+                assert 'PRIVATE TEST CONTENT' not in json.dumps(rows)
+                assert 'mock-secret' not in json.dumps(rows)
+                assert call('/gateway/manage/history',auth=False)[0]==401
+                page=call('/gateway/manage/history?limit=2')[1]
+                assert len(page['requests'])==2 and page['nextOffset']==2
+                assert call('/gateway/manage/history',method='DELETE')[0]==400
+                assert call('/gateway/manage/history/'+rows[0]['id'],method='DELETE')[1]['deleted']==1
+                assert len(history())==4
+                assert call('/gateway/manage/history?confirm=true',method='DELETE')[1]['deleted']==4
+                assert history()==[]
+                print('Usage and request history HTTP regression passed.')
             except BaseException:
                 log.seek(0); print(log.read(),file=sys.stderr); raise
             finally:
