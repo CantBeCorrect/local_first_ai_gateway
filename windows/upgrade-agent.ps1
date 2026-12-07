@@ -1,0 +1,89 @@
+# Run from a verified, extracted Windows release as Administrator. Existing installation only.
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory=$true)][string]$LocalModel,
+  [Parameter(Mandatory=$true)][switch]$ConfirmIdle
+)
+$ErrorActionPreference = 'Stop'
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run elevated PowerShell.' }
+if (!$ConfirmIdle) { throw 'Disable restoration, drain all inference and confirm the gateway and desktop are idle first.' }
+$agentName='LocalFirstAiGatewayAgent'; $ollamaName='LocalFirstAiGatewayOllama'; $virtual="NT SERVICE\$ollamaName"
+$base=Join-Path $env:ProgramFiles 'LocalFirstAiGateway'
+$bin=Join-Path $base 'agent'; $source=Join-Path $PSScriptRoot 'agent'
+$exe=Join-Path $bin 'LocalFirstAiGateway.Agent.exe'
+$config=Get-Content -LiteralPath (Join-Path $env:ProgramData 'LocalFirstAiGatewayOllama\ollama.json') -Raw | ConvertFrom-Json
+if (!(Test-Path -LiteralPath (Join-Path $source 'LocalFirstAiGateway.Agent.exe') -PathType Leaf) -or !(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Expected existing installation and extracted release agent directory.' }
+foreach ($path in @($base,$bin,$source)) {
+  if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing reparse point: $path" }
+}
+if (Get-ChildItem -LiteralPath $source -Force -Recurse -Attributes ReparsePoint | Select-Object -First 1) { throw 'Refusing reparse points in release binaries.' }
+$agent=Get-CimInstance Win32_Service -Filter "Name='$agentName'"
+$ollama=Get-CimInstance Win32_Service -Filter "Name='$ollamaName'"
+if ($agent.StartName -ne 'LocalSystem' -or $ollama.StartName -ne $virtual -or $agent.PathName -ne ('"'+$exe+'"') -or $ollama.PathName -ne ('"'+$exe+'" --ollama-service')) { throw 'Unexpected service configuration; do not overwrite it.' }
+if ($agent.State -ne 'Running' -or $ollama.State -ne 'Running') { throw 'Both existing services must be running and healthy before this upgrade.' }
+$listen=[Net.IPAddress]::Parse($config.listenAddress)
+if ($listen.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or $listen.Equals([Net.IPAddress]::Any)) { throw 'Unexpected Ollama listen address.' }
+$url='http://'+$listen.IPAddressToString+':11434'
+if (!$LocalModel.Contains(':')) { $LocalModel += ':latest' }
+function Test-Ollama {
+  $listeners=@(Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction Stop | Where-Object { $_.LocalAddress -eq $listen.IPAddressToString })
+  if ($listeners.Count -ne 1) { throw 'Expected exactly one managed Ollama listener.' }
+  $proc=Get-CimInstance Win32_Process -Filter "ProcessId=$($listeners[0].OwningProcess)"
+  $owner=Invoke-CimMethod -InputObject $proc -MethodName GetOwner
+  if ($proc.ExecutablePath -ne $config.ollamaExecutable -or $owner.ReturnValue -ne 0 -or ($owner.Domain+'\'+$owner.User) -ne $virtual) { throw 'Unexpected Ollama listener; do not stop or replace unrelated processes.' }
+  $tags=Invoke-RestMethod -Uri ($url+'/api/tags') -TimeoutSec 5
+  if (@($tags.models | Where-Object { $_.name -eq $LocalModel -or $_.model -eq $LocalModel }).Count -lt 1) { throw "Configured model $LocalModel is not visible." }
+  Invoke-RestMethod -Uri ($url+'/api/show') -Method Post -ContentType 'application/json' -Body (@{model=$LocalModel} | ConvertTo-Json -Compress) -TimeoutSec 30 | Out-Null
+}
+function Stop-Both {
+  foreach ($name in @($agentName,$ollamaName)) {
+    Stop-Service -Name $name -ErrorAction Stop
+    (Get-Service -Name $name).WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped,[TimeSpan]::FromSeconds(30))
+  }
+  if (Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction SilentlyContinue) { throw 'Port 11434 is still occupied; not terminating unrelated processes.' }
+}
+function Start-And-Verify {
+  Start-Service -Name $ollamaName
+  $verified=$false; $lastError=$null
+  for ($i=0; $i -lt 30; $i++) {
+    try { Test-Ollama; $verified=$true; break } catch { $lastError=$_; Start-Sleep -Seconds 1 }
+  }
+  if (!$verified) { throw "Ollama validation failed: $lastError" }
+  Start-Service -Name $agentName
+  (Get-Service -Name $agentName).WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(30))
+}
+Test-Ollama
+$stamp=Get-Date -Format 'yyyyMMdd-HHmmssfff'
+$stage=Join-Path $base "agent.stage-$stamp"; $backup=Join-Path $base "agent.pre-upgrade-$stamp"; $failed=Join-Path $base "agent.failed-$stamp"
+foreach ($p in @($stage,$backup,$failed)) { if (Test-Path -LiteralPath $p) { throw "Unexpected existing path: $p" } }
+New-Item -ItemType Directory -Path $stage | Out-Null
+# Preserve administrator-owned executable storage. Do not copy ACLs from a user-writable extraction directory.
+& icacls.exe $stage /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${virtual}:(OI)(CI)RX" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Unable to protect staged binaries.' }
+Get-ChildItem -LiteralPath $source -Force | Copy-Item -Destination $stage -Recurse -Force -ErrorAction Stop
+$oldMoved=$false; $newMoved=$false
+try {
+  Stop-Both
+  Move-Item -LiteralPath $bin -Destination $backup; $oldMoved=$true
+  Move-Item -LiteralPath $stage -Destination $bin; $newMoved=$true
+  Start-And-Verify
+} catch {
+  $originalError=$_
+  Write-Warning "Upgrade failed: $originalError"
+  try {
+    if ($oldMoved) {
+      Stop-Both
+      if ($newMoved) { Move-Item -LiteralPath $bin -Destination $failed }
+      Move-Item -LiteralPath $backup -Destination $bin
+    }
+    # If stopping failed before the directory swap, only restart the original services.
+    if ((Get-Service -Name $ollamaName).Status -ne 'Running') { Start-And-Verify }
+    else { Test-Ollama; if ((Get-Service -Name $agentName).Status -ne 'Running') { Start-Service -Name $agentName } }
+    Write-Warning 'Original service binaries restored or left in place.'
+  } catch { throw "Rollback failed: $_. Inspect protected directories $bin, $backup and $failed. No configuration or model files were deleted." }
+  throw $originalError
+}
+Get-Service -Name $ollamaName,$agentName
+Write-Host "Upgrade validated. Previous binaries retained at $backup. Existing models, Ollama executable, service settings and credentials unchanged."
+Write-Host 'Verify gateway heartbeat and locked GPU inference before re-enabling automatic restoration.'

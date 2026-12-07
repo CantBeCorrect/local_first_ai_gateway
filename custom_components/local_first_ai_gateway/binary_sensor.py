@@ -41,7 +41,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewayBinarySensor(entry, "status", "safe_to_restore", "Safe to restore", lambda d: d.get("power", {}).get("safeToRestore")),
         GatewayBinarySensor(entry, "status", "inhibition_active", "Inhibition active", lambda d: d.get("power", {}).get("inhibitionActive")),
         GatewayBinarySensor(entry, "status", "agent_ollama_reachable", "Agent Ollama reachable", lambda d: d.get("power", {}).get("agentOllamaReachable"), BinarySensorDeviceClass.CONNECTIVITY),
-        GatewayBinarySensor(entry, "status", "inference_auth_required", "Inference authentication required", lambda d: d.get("inferenceAuthRequired")),
+        GatewayBinarySensor(entry, "status", "inference_auth_required", "Inference auth required", lambda d: d.get("inferenceAuthRequired")),
         GatewayBinarySensor(entry, "status", "manual_restore_requested", "Manual restore requested", lambda d: d.get("power", {}).get("manualRestoreRequested")),
         GatewayBinarySensor(entry, "status", "power_transition_pending", "Power transition pending", lambda d: d.get("power", {}).get("transitionPending")),
     ])

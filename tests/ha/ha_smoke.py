@@ -28,8 +28,10 @@ for platform in integration.PLATFORMS:
     assert callable(module.async_setup_entry)
 manifest = json.loads((ROOT / "custom_components/local_first_ai_gateway/manifest.json").read_text())
 assert manifest["config_flow"] and re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
-view = yaml.safe_load((ROOT / "home_assistant/dashboard-view.yaml").read_text())
-ids = {i for card in view["cards"] if card["type"] == "entities" for i in card["entities"]}
+view = (ROOT / "home_assistant/dashboard-view.yaml").read_text()
+from entity_inventory import inventory
+ids = set(re.findall(r"\b(?:sensor|binary_sensor|button|switch|number|select|text)\.local_first_ai_gateway_[a-z0-9_]+", view))
+assert ids == set(inventory())
 assert all(f"{s.kind}.local_first_ai_gateway_{s.key}" in ids for s in settings)
 # Validate packaged scripts with the actual Home Assistant script schema.
 from homeassistant.components.script.config import SCRIPT_ENTITY_SCHEMA

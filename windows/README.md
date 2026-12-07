@@ -1,6 +1,8 @@
-# Windows desktop agent (v0.6.0)
+# Windows desktop agent (v1.1.0)
 
-The Windows release contains `agent/LocalFirstAiGateway.Agent.exe` and its self-contained .NET runtime, `install-agent.ps1`, `uninstall-agent.ps1` and this document. It does **not** contain Ollama binaries or models. Windows x64 only. No desktop login or auto-login is required for the services to start. GPU inference in Windows session 0 must be verified with the actual GPU driver and Ollama version; service startup alone is not proof that the GPU is usable.
+Existing installations: use `upgrade-agent.ps1` from the verified v1.1 Windows release after draining work and disabling automatic restoration. See [the upgrade guide](../docs/v1.1-upgrade.md). The older v0.6 instructions below are historical; do not rerun the fresh installer.
+
+The Windows release contains `agent/LocalFirstAiGateway.Agent.exe` and its self-contained .NET runtime, `install-agent.ps1`, `upgrade-agent.ps1`, `uninstall-agent.ps1` and this document. It does **not** contain Ollama binaries or models. Windows x64 only. No desktop login or auto-login is required for the services to start. GPU inference in Windows session 0 must be verified with the actual GPU driver and Ollama version; service startup alone is not proof that the GPU is usable.
 
 ## Design and safety
 
@@ -96,3 +98,13 @@ Existing installations that have already migrated their model directory only nee
 ### Checkpoint 3 power controls and desktop client caution
 
 The existing agent heartbeat/restore protocol is unchanged. The broker supports confirmed manual WOL (no automatic ownership claim) and expedited, owned, policy-permitted sleep/shutdown. See `docs/v1.1-development.md` for exact restrictions. Do not force shutdown of a manually booted or active Windows session. Automatic restoration is only safe for broker-observed workloads. For manual command-line inference, use the gateway as the Ollama server where the client supports its authentication configuration; for an unauthenticated trusted-LAN gateway, `OLLAMA_HOST` can be set for a single shell session, e.g. `$env:OLLAMA_HOST='http://192.168.1.10:11434'; ollama run gateway-private-interactive:latest`. This does not start another GPU server. GUI support for a non-default server address remains unverified. Keep the desktop app's background server disabled until we validate that it shares the service/gateway correctly; never run two servers against the same model store. For an existing installation, use the final binary upgrade procedure rather than the first-install script.
+
+## v1.1 existing-service upgrade
+
+Verify the published Windows ZIP checksum, extract outside the repository, keep restoration policy `never`, drain and confirm idle. Both existing services must be healthy. From elevated PowerShell in the extracted ZIP directory (replace model name if different):
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; .\upgrade-agent.ps1 -LocalModel 'qwen4:latest' -ConfirmIdle
+```
+
+The script does not copy/move model files or change credentials and service configuration; it stages only agent binaries in protected storage, validates the listening process owner, inventory and show, retains old binaries, and attempts rollback on failure. If rollback fails, inspect the reported directories before further changes. Actual GPU inference and GUI behavior still need live validation. Full procedure is in the [upgrade guide](../docs/v1.1-upgrade.md).

@@ -1,23 +1,25 @@
-# Local First AI Gateway v1.0 — Home Assistant delivery and acceptance
+# Local First AI Gateway — Home Assistant acceptance
+
+Follow [the v1.1 upgrade and acceptance guide](v1.1-upgrade.md) for deployment, backup and full regression order.
 
 ## Install in order
 
-1. Update the Linux gateway through the existing stable release updater. Verify installed version and health; ensure the managed v0.8 updater migration has already been performed. No new runtime settings or Windows service installation are required for this release. Keep your existing private configuration and backups.
-2. Update the management integration **Local First AI Gateway** through HACS; restart Home Assistant. The native integration is the only owner of the 132 configuration, telemetry and button entities. See [inventory](home-assistant-entities.md) and verify actual IDs in the device registry; manually renamed IDs and multiple gateways may differ. The management token belongs only in the management config entry, not in the official Ollama config.
-3. Copy `home_assistant/packages/local_first_ai_gateway.yaml` to `/config/packages/local_first_ai_gateway.yaml`. If HA already loads packages, do not change the existing include. Otherwise, add `packages: !include_dir_named packages` under the existing `homeassistant:` key in `configuration.yaml` (do not create a second key). Check configuration before restarting. The package contains two manually invoked diagnostic scripts; no settings helpers or automatic AI calls are necessary. Both scripts return their response through the calling HA action. They do not prove which route was used: check gateway counters or direct response headers. If you have renamed scripts/entities, use their actual IDs. If you do not want diagnostics, normal inference does not depend on these scripts.
-4. Back up your full existing dashboard YAML from the raw configuration editor. Add `home_assistant/dashboard-view.yaml` as a new view under `views:`, or use the merge utility with your current export. Example (requires Python and PyYAML; input and output must be distinct):
+1. Update the Linux gateway through the existing managed updater after successful CI and a state backup. Verify version and health. Upgrade existing Windows agent binaries with `upgrade-agent.ps1`, not the first-install script. Keep automatic restoration disabled until verified.
+2. Update **Local First AI Gateway** through HACS and restart Home Assistant. The integration owns 142 native entities and 17 actions. See the [inventory](home-assistant-entities.md); manually renamed IDs and multiple gateways may differ. The management token belongs only in the management config entry. The history and provider frontend cards register automatically.
+3. No YAML package is needed. Native `test_ai_task` and `test_conversation` actions replace the legacy optional diagnostic scripts. The new dashboard does not depend on those scripts.
+4. Save the current full dashboard raw YAML. Use the private merged dashboard if it is based on your current export, or merge the generic five gateway views with the utility (requires Python and PyYAML; input and output must be distinct):
 
-```sh
-python tools/merge_dashboard.py current-dashboard.yaml merged-dashboard.yaml
+```powershell
+python tools/merge_dashboard.py current-dashboard.yaml merged-dashboard.yaml --replace-gateway
 ```
 
-The tool refuses a duplicate view path; replace an already-installed AI Gateway view explicitly rather than duplicating it. Validate the output and all gateway entity IDs, then paste the full merged YAML into the raw dashboard editor. Keep the original export for rollback. The generic repo release contains no household dashboard, private addresses or tokens. The separately delivered personalized snapshot merge is only safe to replace the live dashboard if its baseline is still current.
+Only known AI Gateway views are replaced. Validate the output and all gateway IDs, then paste the full merged YAML into the raw dashboard editor. Keep the original export for rollback. The repository release contains no household dashboard, private addresses or tokens.
 
 ## Official Ollama integration
 
-The management integration is not an inference provider. Install or reconfigure the **Ollama** integration separately, pointing at the gateway base URL (not the desktop, `/api`, or `/v1`). No API key is needed for the current trusted-LAN inference endpoints. Do not enter the management token there. See official [Ollama setup](https://www.home-assistant.io/integrations/ollama) and [AI Task](https://www.home-assistant.io/integrations/ai_task/). Use network isolation or authenticated TLS infrastructure appropriate to your deployment; the inference API can incur cloud charges for any authorized network client.
+The management integration is not an inference provider. Install or reconfigure the **Ollama** integration separately, pointing at the gateway base URL (not the desktop, `/api`, or `/v1`). No API key is needed by default. If optional `Inference:Token` is configured, use that separate credential in the supported client API key field. Do not enter the management token there. See official [Ollama setup](https://www.home-assistant.io/integrations/ollama) and [AI Task](https://www.home-assistant.io/integrations/ai_task/). Use network isolation or authenticated TLS infrastructure appropriate to your deployment; the inference API can incur cloud charges for any authorized network client.
 
-First wake the PC and verify the configured local model is installed and actually present in `/api/tags`. From a trusted LAN client with this repository checked out, run (substitute gateway address):
+First wake the PC and verify the configured local model is installed and actually present in the direct desktop `/api/tags`. Virtual aliases are now advertised independently of physical model inventory, but `/api/show` still needs real local model metadata. From a trusted LAN client with this repository checked out, run (substitute gateway address):
 
 ```sh
 python tools/gateway_preflight.py http://192.168.1.50:11434
@@ -47,8 +49,8 @@ Run in the following order; do not send real household data during the initial c
 |---|---|---|
 | Health and management | Read status; edit one harmless setting while idle, refresh, restart HA and restore old value | Successful read, revision increments and persists; token/key never shown |
 | Discovery | Run metadata preflight while awake, then repeat when PC is asleep | All aliases and capabilities visible; cached metadata without wake |
-| Private warm | Run private AI Task test script with explicit private entity while model ready | Structured `GATEWAY_OK`; local attempt increases, no cloud attempt |
-| Plain chat | Run conversation test script with private agent, tools disabled | Text marker; local route |
+| Private warm | Run native `test_ai_task` with explicit private entity and `confirm: true` while model ready | `passed: true`; local attempt increases, no cloud attempt |
+| Plain chat | Run native `test_conversation` with private agent, `confirm: true`, tools disabled | `passed: true`; local route |
 | Cold hybrid | With no loaded model or asleep PC, use instant profile for synthetic data | Cloud response if provider/price/budget allow; local warm-up starts in parallel |
 | Handover | Wait for localModelReady and gateway idle; repeat instant synthetic request | New request uses local; existing cloud generation is not transferred mid-response |
 | Private cold | Submit private request with local unavailable; allow wait to end or finish locally | Local route or error, never a cloud call |
@@ -70,8 +72,8 @@ python tools/gateway_preflight.py http://192.168.1.50:11434 --profile instant --
 python tools/gateway_preflight.py http://192.168.1.50:11434 --profile private
 ```
 
-The packaged scripts appear as `script.local_first_ai_gateway_ai_task_test` and `script.local_first_ai_gateway_conversation_test`; use Developer Tools → Actions and select your actual gateway-backed entity. Review the structured response and trace if it fails. An Ollama entity selector cannot verify your model alias or its backend URL automatically: select the intended gateway-backed subentry. Do not enable tools on the initial conversation test. If cloud fallback fails, check provider key configured, exact provider model, capabilities, effective price/budget, global and per-profile permissions, and provider error. Do not send keys or private data in support logs.
+In Tools / Developer Tools → Actions, select `local_first_ai_gateway.test_ai_task` or `local_first_ai_gateway.test_conversation`, choose your actual gateway-backed entity, and confirm the synthetic test. These native actions validate that the selected Ollama entry points at this gateway; the conversation test refuses agents with device-control tools enabled. Inspect History for actual route, outcome and timing. If cloud fallback fails, check provider key configured, exact provider model, capabilities, effective price/budget, global and per-profile permissions, and provider error. Do not send keys or private data in support logs.
 
 ## Scope and known limitations
 
-No live hardware or HA instance was accessed to produce this candidate. CI must still build/test v1.0, and the original HA setup error needs investigation. The mock tests exercise representative HA request shapes, not a live vendor API or HA UI. Native Ollama cloud fallback emits a single complete NDJSON message for streaming clients, not incremental tokens. Direct OpenAI-compatible provider endpoints only; native vendor adapters/model discovery not delivered. Active inference cancellation, manual power controls, measured power/energy optimization, Windows agent auto-update, wake/load duration statistics and cloud-capable deferred jobs remain separate scope decisions. Deferred jobs persist plaintext prompts/results in protected local storage; ordinary inference does not persist them through this feature. Budgets are estimated spending thresholds, not hard provider caps. Do not relax private routing or enable insecure access to make a test pass.
+No live hardware or HA instance was accessed to produce this candidate. CI must still build and test v1.1; the mock tests exercise representative HA request shapes, not a live vendor API or HA UI. Native Ollama cloud fallback emits a single complete NDJSON message for streaming clients, not incremental tokens. Direct OpenAI-compatible provider endpoints only; native vendor adapters/model discovery not delivered. Active inference cancellation, exact OS wake timing, reliable source attribution from stock HA, full attempt history, measured energy optimization, Windows agent auto-update, verified desktop GUI compatibility and cloud-capable deferred jobs remain separate scope decisions or live checks. Deferred jobs persist plaintext prompts/results in protected local storage; ordinary history is metadata-only by default and bounded text capture is opt-in. Budgets are estimated spending thresholds, not hard provider caps. Do not relax private routing or enable insecure access to make a test pass.

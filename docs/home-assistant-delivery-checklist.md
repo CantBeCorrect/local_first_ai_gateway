@@ -4,7 +4,7 @@ Status: cumulative requirements for the final Home Assistant delivery, establish
 
 ## Final deliverables (required before project completion)
 
-- One complete Home Assistant YAML package, e.g. `packages/local_first_ai_gateway.yaml`, containing all YAML-defined helpers, template entities, automations, scripts and other necessary YAML configuration for the final gateway version.
+- Prefer integration-owned entities and actions. The user explicitly waived the optional package after v1.0; v1.1 must not require any additional YAML package. Keep legacy scripts only for backward compatibility.
 - A dedicated Home Assistant custom integration (`custom_components/local_first_ai_gateway/`) with config flow, native entities, actions and documentation as appropriate. Do not duplicate integration-owned entities in the YAML package. Bundle all needed files and provide a consolidated entity inventory with actual IDs or instructions for resolving generated IDs.
 - Complete updated existing Home Assistant dashboard YAML, preserving unrelated existing cards, templates and functionality. Obtain the latest dashboard YAML before merging; do not invent or replace unrelated dashboard configuration.
 - Installation and migration instructions: official Ollama integration / AI Task and conversation agent setup; how to choose virtual profiles; required secrets, configuration entry and dashboard steps; remove any temporary REST queue sensor if replaced. No actual secrets or prompts in release artifacts.
@@ -133,3 +133,14 @@ Do not treat the project as fully accepted until live checks pass and remaining 
 - [x] 13 client tests, 2 merge/delivery tests and browser mock tests passed locally. Backend and HA runtime tests remain CI-dependent. No new required YAML helpers/scripts.
 - [ ] Reliable HA caller IDs remain limited to explicit client labels; official Ollama integration does not transmit those. Native diagnostic actions and real frontend registration require HA live validation.
 - [ ] Stage 4: full five-view dashboard using the latest actual user export, all new entities and action controls, final inventory and release/Windows update procedure. Windows desktop GUI compatibility remains to be tested; do not enable auto-restore for requests that bypass the gateway. No public commit of the private dashboard. No final release until CI passes.
+
+## v1.1 stage 4 — delivery candidate
+
+- [x] Manifest version 1.1.0, complete five-view dashboard (Overview, Queue, History, Statistics, Configuration), direct queue controls, bundled history/provider cards and native diagnostics; no optional package references.
+- [x] Verified source-derived inventory of 142 default entity IDs (67 editable settings, 71 telemetry, 4 buttons); 17 native actions. Corrected new default name/key mismatches.
+- [x] Merge tool replaces only known gateway paths, preserves unrelated YAML and refuses collisions. Personalized dashboard generated separately from latest available December 6 export, retaining all 14 original non-gateway views and templates. Confirm no later changes before installing.
+- [x] Existing Windows service binary upgrade script with previous binary backup and rollback attempt; retains model store, credentials, service identities and settings. Fresh installer has protected storage copy option and rotating upstream logs. Upgrade and acceptance documentation covers manual GUI/CLI compatibility tests.
+- [x] Local Python client and delivery tests, Chromium mock-HA tests, syntax/inventory checks.
+- [ ] CI compilation/HTTP regressions, real HA stable container, Windows compilation/PowerShell validation and tagged release.
+- [ ] Actual HA Ollama discovery/inference, live queue/history/controls, Windows service GPU/power and GUI compatibility acceptance.
+- [ ] Remaining limitations: exact OS wake timing, reliable source attribution from stock HA, full attempt history, active inference cancellation, automatic Windows updater, measured energy optimization, native vendor adapters and cloud-capable deferred jobs. Do not declare hardware/production acceptance complete from source checks.

@@ -1,4 +1,4 @@
-"""One declarative list for all editable fields supported by broker v1.0."""
+"""One declarative list for all editable fields supported by broker v1.1."""
 from dataclasses import dataclass
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
@@ -24,10 +24,10 @@ def number(key, name, field, minimum, maximum, unit="s"):
 
 SETTINGS = [
     Setting("history_enabled", "History enabled", ("historyEnabled",), "switch"),
-    Setting("history_content_enabled", "Store request and response text", ("historyContentEnabled",), "switch"),
-    Setting("history_infer_conversations", "Infer conversations", ("historyInferConversations",), "switch"),
+    Setting("history_content_enabled", "History content enabled", ("historyContentEnabled",), "switch"),
+    Setting("history_infer_conversations", "History infer conversations", ("historyInferConversations",), "switch"),
     number("history_retention_days", "History retention days", "historyRetentionDays", 1, 365, "d"),
-    number("history_max_rows", "History maximum rows", "historyMaxRows", 100, 100000, None),
+    number("history_max_rows", "History max rows", "historyMaxRows", 100, 100000, None),
     Setting("deferred_enabled", "Deferred enabled", ("deferredEnabled",), "switch"),
     Setting("deferred_wake_at_deadline", "Deferred wake at deadline", ("deferredWakeAtDeadline",), "switch"),
     number("deferred_capacity", "Deferred capacity", "deferredCapacity", 1, 128, None),

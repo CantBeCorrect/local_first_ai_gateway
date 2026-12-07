@@ -1,4 +1,4 @@
-# v1.0.0 Home Assistant entity inventory (cumulative)
+# v1.1.0 Home Assistant entity inventory (cumulative)
 
 These are default entity IDs for one device named `Local First AI Gateway`. Home Assistant may append a suffix or honor existing renames; verify actual IDs in the device entity registry. Unique IDs are entry ID plus stable field key. All settings are broker-owned and persisted through the management API.
 
@@ -145,7 +145,7 @@ Prefix all suffixes below with `local_first_ai_gateway_`; actual entity registry
 
 v0.9 totals: 62 editable scalar entities, 66 telemetry entities and four buttons (132 total). Five new integration actions (not entities): `submit_deferred`, `list_deferred`, `get_deferred_result`, `cancel_deferred`, `delete_deferred`. Prompts and result contents are not entity attributes; only explicit authenticated action responses contain result text.
 
-## v1.0 YAML-owned scripts (optional installation)
+## Legacy v1.0 YAML-owned scripts (not needed in v1.1)
 
 The consolidated package `home_assistant/packages/local_first_ai_gateway.yaml` adds only these two manually invoked scripts. Native entity count remains 132 (62 settings, 66 telemetry, four buttons). No helpers duplicate broker state.
 
@@ -156,11 +156,47 @@ The consolidated package `home_assistant/packages/local_first_ai_gateway.yaml` a
 
 Actual AI Task and conversation entity IDs come from official Ollama subentries created on the target HA instance. See acceptance guide; do not assume the suggested names are existing entity IDs.
 
-## Complete default native entity ID index (v1.0)
+## v1.1 history, power diagnostics and native actions
 
-All 132 default IDs below are represented in the generic gateway dashboard. The actual registry can differ if you have renamed entities or installed more than one gateway.
+| Default entity ID | Purpose |
+|---|---|
+| `switch.local_first_ai_gateway_history_enabled` | Persist request-level metadata (default on) |
+| `switch.local_first_ai_gateway_history_content_enabled` | Opt into bounded retained text (default off) |
+| `switch.local_first_ai_gateway_history_infer_conversations` | Infer continuation groups (default on) |
+| `number.local_first_ai_gateway_history_retention_days` | Retention 1–365 days (default 30) |
+| `number.local_first_ai_gateway_history_max_rows` | 100–100,000 rows (default 20,000) |
+| `binary_sensor.local_first_ai_gateway_inference_auth_required` | Optional inference bearer configured |
+| `binary_sensor.local_first_ai_gateway_manual_restore_requested` | Expedited safe restoration requested |
+| `sensor.local_first_ai_gateway_power_restore_block_reason` | Why broker cannot restore yet |
+| `sensor.local_first_ai_gateway_power_restore_eligible_action` | Eligible restoration action, not proof of OS success |
+| `sensor.local_first_ai_gateway_power_restore_countdown_seconds` | Remaining broker delay when otherwise eligible |
 
-### binary_sensor (18)
+67 editable scalar entities, 71 telemetry entities, four buttons (142 total). No new YAML-owned entities. Existing unique IDs are preserved. History and provider cards are automatically registered by the integration. A single gateway device is assumed by the generic dashboard; if you use multiple gateways or renamed entities, adapt its IDs and card `config_entry_id` as needed.
+
+Native actions (all in `local_first_ai_gateway`):
+- `submit_deferred` — Store a local-only text generation job and return its ID immediately. Prompts are persisted on the gateway; avoid sensitive data in HA automation traces.
+- `list_deferred` — Return metadata only, without prompts or results.
+- `get_deferred_result` — Return job metadata and its completed response text, if available. Result may be present in automation traces.
+- `cancel_deferred` — Permanently cancel a waiting job. Running jobs are not interrupted.
+- `delete_deferred` — Delete a completed, failed, cancelled, expired or interrupted job and its retained result.
+- `list_history` — Return a page of metadata-only inference history. Filter by explicit or inferred conversation ID, source, route or outcome.
+- `delete_history` — Permanently delete one request or all history if no ID is supplied. Does not alter usage accounting.
+- `manage_waiting_request` — Cancel or reprioritize a waiting request. Cannot interrupt active inference or change privacy.
+- `clear_waiting_queue` — Cancel all waiting requests without cloud fallback. Active inference is unaffected.
+- `get_history_content` — Explicit administrator-only retrieval. May contain sensitive content; avoid traces and exports.
+- `desktop_power` — Wake manually, or expedite safe restoration of a gateway-owned wake. Never forces sleep or shutdown of a manually used PC.
+- `list_provider_configuration` — Return redacted provider/model configuration and current settings revision.
+- `set_cloud_target_enabled` — Set a provider or individual model enabled flag using the displayed settings revision. Existing order and credentials are retained.
+- `set_profile_model_order` — Replace a cloud-eligible profile's explicit model order using provider/model IDs and displayed revision. Empty order uses all eligible models.
+- `test_ai_task` — Run a synthetic structured-output test. A cloud-enabled profile may incur cost.
+- `test_conversation` — Run a synthetic text test on a gateway-backed Ollama agent with device tools disabled. A cloud-enabled profile may incur cost.
+- `revalidate_metadata` — Mark cached model metadata stale; the next discovery request refreshes it if the desktop is reachable. No wake or paid inference.
+
+## Complete default native entity ID index (v1.1)
+
+All 142 IDs below are represented across the five gateway views. Verify the live entity registry if you renamed any entities.
+
+### binary_sensor (20)
 
 - `binary_sensor.local_first_ai_gateway_active`
 - `binary_sensor.local_first_ai_gateway_agent_configured`
@@ -171,9 +207,11 @@ All 132 default IDs below are represented in the generic gateway dashboard. The 
 - `binary_sensor.local_first_ai_gateway_connected`
 - `binary_sensor.local_first_ai_gateway_deferred_store_healthy`
 - `binary_sensor.local_first_ai_gateway_deployment_active`
+- `binary_sensor.local_first_ai_gateway_inference_auth_required`
 - `binary_sensor.local_first_ai_gateway_inhibition_active`
 - `binary_sensor.local_first_ai_gateway_local_model_ready`
 - `binary_sensor.local_first_ai_gateway_maintenance_active`
+- `binary_sensor.local_first_ai_gateway_manual_restore_requested`
 - `binary_sensor.local_first_ai_gateway_ollama_reachable`
 - `binary_sensor.local_first_ai_gateway_power_transition_pending`
 - `binary_sensor.local_first_ai_gateway_safe_to_restore`
@@ -188,7 +226,7 @@ All 132 default IDs below are represented in the generic gateway dashboard. The 
 - `button.local_first_ai_gateway_maintenance_stop`
 - `button.local_first_ai_gateway_refresh_prices`
 
-### number (40)
+### number (42)
 
 - `number.local_first_ai_gateway_background_local_wait_seconds`
 - `number.local_first_ai_gateway_balanced_local_wait_seconds`
@@ -204,6 +242,8 @@ All 132 default IDs below are represented in the generic gateway dashboard. The 
 - `number.local_first_ai_gateway_deferred_max_output_tokens`
 - `number.local_first_ai_gateway_deferred_poll_seconds`
 - `number.local_first_ai_gateway_deferred_retention_hours`
+- `number.local_first_ai_gateway_history_max_rows`
+- `number.local_first_ai_gateway_history_retention_days`
 - `number.local_first_ai_gateway_instant_local_wait_seconds`
 - `number.local_first_ai_gateway_keep_alive_seconds`
 - `number.local_first_ai_gateway_maintenance_lease_seconds`
@@ -244,7 +284,7 @@ All 132 default IDs below are represented in the generic gateway dashboard. The 
 - `select.local_first_ai_gateway_private_interactive_priority`
 - `select.local_first_ai_gateway_private_priority`
 
-### sensor (48)
+### sensor (51)
 
 - `sensor.local_first_ai_gateway_agent_last_seen_seconds`
 - `sensor.local_first_ai_gateway_available_version`
@@ -287,6 +327,9 @@ All 132 default IDs below are represented in the generic gateway dashboard. The 
 - `sensor.local_first_ai_gateway_power_last_action`
 - `sensor.local_first_ai_gateway_power_observed_idle_seconds`
 - `sensor.local_first_ai_gateway_power_previous_state`
+- `sensor.local_first_ai_gateway_power_restore_block_reason`
+- `sensor.local_first_ai_gateway_power_restore_countdown_seconds`
+- `sensor.local_first_ai_gateway_power_restore_eligible_action`
 - `sensor.local_first_ai_gateway_pricing_stale_models`
 - `sensor.local_first_ai_gateway_pricing_unknown_models`
 - `sensor.local_first_ai_gateway_providers`
@@ -295,7 +338,7 @@ All 132 default IDs below are represented in the generic gateway dashboard. The 
 - `sensor.local_first_ai_gateway_update_state`
 - `sensor.local_first_ai_gateway_warmup_stage`
 
-### switch (11)
+### switch (14)
 
 - `switch.local_first_ai_gateway_automatic_pricing_enabled`
 - `switch.local_first_ai_gateway_automatic_updates_enabled`
@@ -304,6 +347,9 @@ All 132 default IDs below are represented in the generic gateway dashboard. The 
 - `switch.local_first_ai_gateway_cloud_enabled`
 - `switch.local_first_ai_gateway_deferred_enabled`
 - `switch.local_first_ai_gateway_deferred_wake_at_deadline`
+- `switch.local_first_ai_gateway_history_content_enabled`
+- `switch.local_first_ai_gateway_history_enabled`
+- `switch.local_first_ai_gateway_history_infer_conversations`
 - `switch.local_first_ai_gateway_inference_enabled`
 - `switch.local_first_ai_gateway_instant_allow_cloud`
 - `switch.local_first_ai_gateway_power_management_enabled`

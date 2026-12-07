@@ -1,6 +1,10 @@
 # Local First AI Gateway
 
-A lightweight .NET 10 gateway for a remote Ollama server on a computer that can be started using Wake-on-LAN. It forwards supported Ollama and OpenAI-compatible requests, schedules inference by priority, and caches model metadata without waking the computer for discovery. No external NuGet dependencies.
+A lightweight .NET 10 gateway for a remote Ollama server on a computer that can be started using Wake-on-LAN. It forwards supported Ollama and OpenAI-compatible requests, schedules inference by priority, and caches model metadata without waking the computer for discovery. The v1.1 request history uses Microsoft.Data.Sqlite; release artifacts include its native runtime dependencies.
+
+## Current release candidate: v1.1.0
+
+The cumulative v1.1 release candidate adds durable request history with optional bounded text capture, conversation correlation, detailed timings, native queue and power actions, an automatically registered history/provider frontend, independent virtual model discovery, optional inference authentication, Windows installation/upgrade fixes and five linked dashboard views. Follow [the v1.1 upgrade and acceptance guide](docs/v1.1-upgrade.md) for existing deployments. No HA YAML package is required. Existing settings and credentials are preserved; live acceptance and CI remain release gates. Earlier version sections below describe their historical behavior.
 
 ## Configuration
 

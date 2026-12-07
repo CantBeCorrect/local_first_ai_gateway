@@ -1,6 +1,6 @@
-# Home Assistant management integration — cumulative guide through v1.0.0
+# Home Assistant management integration — cumulative guide through v1.1.0
 
-The custom integration manages Local First AI Gateway; the official Ollama integration continues to handle actual AI Task and conversation requests. The gateway must already be running v0.4.0 or newer with its management token configured. Use matching broker and HACS releases for the latest controls. Earlier version-specific notes below describe their historical scope; the v1.0 acceptance guide is the current installation/test procedure.
+The custom integration manages Local First AI Gateway; the official Ollama integration continues to handle actual AI Task and conversation requests. The gateway must already be running v0.4.0 or newer with its management token configured. Use matching broker and HACS releases for the latest controls. Earlier version-specific notes below describe their historical scope; the [v1.1 upgrade and acceptance guide](v1.1-upgrade.md) is the current procedure. The 142 native entities (67 editable) and 17 actions are integration-owned; no YAML package is needed. History and provider cards register through HACS. Earlier notes about absent capabilities are historical.
 
 ## Install
 
@@ -108,3 +108,7 @@ A separate automation can check metadata and retrieve a terminal result using th
 ## v1.0 delivery and acceptance
 
 See [the v1.0 acceptance guide](home-assistant-acceptance.md) for the installable consolidated package, full-dashboard merge utility, preflight, exact AI Task/agent setup and test matrix. The package adds two explicit test scripts; all settings remain native and no YAML or secrets are required for normal inference. The public release deliberately does not contain any user's personalized dashboard. The personalized merged dashboard is delivered separately, or regenerate it from your current export. No changes to the Windows agent or installed v0.8 updater are required by v1.0.
+
+## v1.1 current workflow
+
+Use the five gateway views in `home_assistant/dashboard-view.yaml` and the merge utility with `--replace-gateway` for an existing dashboard. The history card has metadata-only defaults, explicit content retrieval, filters and page export. Provider/model enablement and order can be changed directly on its card; creation, keys, prices and budgets remain Configure forms. Queue actions and safeguarded desktop actions are direct dashboard controls. The native `test_ai_task` and `test_conversation` actions replace the optional package. See [upgrade guide](v1.1-upgrade.md) and [inventory](home-assistant-entities.md). Inferred conversation IDs are not authoritative HA conversation IDs.
