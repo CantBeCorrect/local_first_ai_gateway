@@ -1,4 +1,4 @@
-# One-time elevated bootstrap from a verified release; the scheduled task runs only protected copies.
+﻿# One-time elevated bootstrap from a verified release; the scheduled task runs only protected copies.
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$PublicCertificate,[Parameter(Mandatory=$true)][string]$ExpectedSha256)
 $ErrorActionPreference='Stop'
@@ -57,12 +57,13 @@ $xml=@"
     <EventTrigger><Enabled>true</Enabled><Subscription>$subscription</Subscription><Delay>PT5S</Delay></EventTrigger>
     <TimeTrigger><Repetition><Interval>PT15M</Interval></Repetition><StartBoundary>$start</StartBoundary><Enabled>true</Enabled></TimeTrigger>
   </Triggers>
-  <Principals><Principal id="System"><UserId>S-1-5-18</UserId><LogonType>ServiceAccount</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Principals><Principal id="System"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled></Settings>
   <Actions Context="System"><Exec><Command>$command</Command><Arguments>$argsXml</Arguments><WorkingDirectory>$working</WorkingDirectory></Exec></Actions>
 </Task>
 "@
-Register-ScheduledTask -TaskName $taskName -Xml $xml -Force | Out-Null
+Register-ScheduledTask -TaskName $taskName -Xml $xml -User "SYSTEM" -Force | Out-Null
 } finally { $updateLock.Dispose() }
 Start-ScheduledTask -TaskName $taskName
 Write-Host "Windows updater enabled: on boot, resume, and every 15 minutes while awake. Log: $dest\updater.log"
+
