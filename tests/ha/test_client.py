@@ -77,7 +77,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.last = dict(request.query)
         if request.method == "DELETE":
             return web.json_response({"deleted": 1})
-        return web.json_response({"requests": [{"id": "test", "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt"}], "nextOffset": 5})
+        return web.json_response({"requests": [{"id": "test", "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt", "conversationAttribution": "inferred", "queueWaitSeconds": 0.25, "sharedWarmup": {"id": "warm", "stage": "ready", "loadSeconds": 3.2, "private": "do not retain"}}], "nextOffset": 5})
 
     async def deferred(self, request):
         self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
@@ -207,6 +207,9 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.last["conversation"], "a/b & c")
         self.assertNotIn("prompt", doc["requests"][0])
         self.assertEqual(doc["requests"][0]["estimatedApiCostUsd"], 0.001)
+        self.assertEqual(doc["requests"][0]["conversationAttribution"], "inferred")
+        self.assertEqual(doc["requests"][0]["queueWaitSeconds"], 0.25)
+        self.assertEqual(doc["requests"][0]["sharedWarmup"], {"id": "warm", "stage": "ready", "loadSeconds": 3.2})
         with self.assertRaises(GatewayError):
             await self.client.delete_history()
         self.assertEqual(await self.client.delete_history(confirm=True), {"deleted": 1})

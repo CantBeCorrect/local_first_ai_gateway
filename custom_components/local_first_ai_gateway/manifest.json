@@ -10,5 +10,8 @@
   ],
   "integration_type": "hub",
   "iot_class": "local_polling",
-  "requirements": []
+  "requirements": [],
+  "after_dependencies": [
+    "frontend"
+  ]
 }

@@ -16,7 +16,7 @@ assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/serv
 settings = importlib.import_module(PREFIX + ".entities").SETTINGS
 from homeassistant.config_entries import OptionsFlow
 assert issubclass(flow.GatewayOptionsFlow, OptionsFlow)
-assert len(settings) == 65
+assert len(settings) == 66
 assert len({s.key for s in settings}) == len(settings)
 assert not any(s.key.startswith("private") and s.path[-1] == "allowCloud" for s in settings)
 # Ensure every scalar runtime setting is represented. Complex lists are handled by forms.
@@ -37,6 +37,7 @@ package = yaml.safe_load((ROOT / "home_assistant/packages/local_first_ai_gateway
 import asyncio
 from tempfile import TemporaryDirectory
 from homeassistant.core import HomeAssistant
+from unittest.mock import AsyncMock, Mock, patch
 
 async def validate_package_scripts():
     with TemporaryDirectory() as config_dir:
@@ -45,4 +46,19 @@ async def validate_package_scripts():
             SCRIPT_ENTITY_SCHEMA(script)
 
 asyncio.run(validate_package_scripts())
+
+async def validate_frontend_registration():
+    module = importlib.import_module(PREFIX + ".frontend")
+    hass = Mock()
+    hass.config.components = {"frontend"}
+    hass.data = {}
+    hass.http.async_register_static_paths = AsyncMock()
+    with patch.object(module, "add_extra_js_url") as add_url:
+        await module.async_register_frontend(hass)
+        await module.async_register_frontend(hass)
+        hass.http.async_register_static_paths.assert_awaited_once()
+        add_url.assert_called_once_with(hass, module.MODULE_URL)
+        assert (ROOT / "custom_components/local_first_ai_gateway/frontend/history-card.js").is_file()
+
+asyncio.run(validate_frontend_registration())
 print("Home Assistant class imports, script schema and dashboard coverage passed.")

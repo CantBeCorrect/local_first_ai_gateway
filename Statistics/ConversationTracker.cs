@@ -1,0 +1,118 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace LocalFirstAiGateway.Statistics;
+
+// Best-effort correlation, not an identity mechanism. Only keyed digests are kept in RAM;
+// the random key and correlation index disappear at restart. No content is written to history.
+public sealed class ConversationTracker(TimeProvider? timeProvider = null)
+{
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
+    private readonly byte[] key = RandomNumberGenerator.GetBytes(32);
+    private readonly object gate = new();
+    private readonly Dictionary<string, Candidate> candidates = new(StringComparer.Ordinal);
+    private const int Capacity = 4096, MaxBytes=256*1024;
+    private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(30);
+    private sealed record Candidate(string? Id, DateTimeOffset Expires);
+    public sealed record Match(string Id, string Fingerprint);
+    private sealed record Message(string Role,string Text,string Calls,int CallCount);
+    private string Hash(string value) => Convert.ToHexString(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(value)));
+    private string Append(string chain, Message m) => Hash($"{chain}:{m.Role.Length}:{m.Role}:{m.Text.Length}:{m.Text}:{m.Calls.Length}:{m.Calls}");
+    // Canonicalize tool arguments, ignoring provider-generated IDs and argument key order.
+    // The returned representation is temporary and never persisted or put into the index.
+    private static JsonNode? Canonical(JsonNode? node,int depth=0) {
+        if(depth>32) throw new InvalidOperationException("Tool arguments too deep.");
+        if(node is JsonObject obj) {
+            var sorted=new JsonObject(); foreach(var pair in obj.OrderBy(p=>p.Key,StringComparer.Ordinal)) sorted[pair.Key]=Canonical(pair.Value,depth+1);
+            return sorted;
+        }
+        if(node is JsonArray array) return new JsonArray(array.Select(v=>Canonical(v,depth+1)).ToArray());
+        return node?.DeepClone();
+    }
+    private static Message? Normalize(JsonObject m) {
+        if(m["role"] is not JsonValue rv || !rv.TryGetValue<string>(out var role) || role is not ("user" or "assistant" or "tool")) return null;
+        if(m["images"] is JsonNode image && image is not JsonArray {Count:0}) return null;
+        string text="";
+        if(m["content"] is JsonNode content) {
+            if(content is not JsonValue cv || !cv.TryGetValue<string>(out var value) || value is null) return null;
+            text=value;
+        }
+        var canonical=new JsonArray();
+        if(m["tool_calls"] is JsonNode callNode) {
+            if(callNode is not JsonArray calls || calls.Count>32 || (calls.Count>0 && role!="assistant")) return null;
+            foreach(var call in calls) {
+                if(call is not JsonObject c || c["function"] is not JsonObject fn || fn["name"] is not JsonValue nv || !nv.TryGetValue<string>(out var name) || string.IsNullOrEmpty(name) || name.Length>256) return null;
+                JsonNode? args=fn["arguments"];
+                if(args is JsonValue av && av.TryGetValue<string>(out var encoded)) args=JsonNode.Parse(encoded!);
+                if(args is not JsonObject) return null;
+                canonical.Add(new JsonObject { ["name"]=name,["arguments"]=Canonical(args) });
+            }
+        }
+        if(string.IsNullOrEmpty(text) && canonical.Count==0 && role!="tool") return null;
+        return new(role,text,canonical.ToJsonString(),canonical.Count);
+    }
+    public Match? Begin(JsonObject input, string scope)
+    {
+        if (input["messages"] is not JsonArray messages || messages.Count is < 1 or > 128) return null;
+        string chain = Hash(scope); string? prefix = null; int count = 0, bytes = 0, toolsRemaining=0;
+        string? lastRole = null;
+        try {
+            foreach(var value in messages) {
+                if(value is not JsonObject m) return null;
+                if(m["role"] is JsonValue rv && rv.TryGetValue<string>(out var role) && role=="system") continue;
+                var normalized=Normalize(m); if(normalized is null) return null;
+                var n=normalized;
+                switch(n.Role) {
+                    case "user":
+                        if(lastRole is not (null or "assistant") || toolsRemaining!=0) return null;
+                        prefix=lastRole=="assistant"?chain:null;
+                        break;
+                    case "assistant":
+                        if(lastRole is not ("user" or "tool") || toolsRemaining!=0) return null;
+                        toolsRemaining=n.CallCount; prefix=null;
+                        break;
+                    case "tool":
+                        if(lastRole is not ("assistant" or "tool") || toolsRemaining<=0) return null;
+                        if(lastRole=="assistant") prefix=chain;
+                        toolsRemaining--;
+                        break;
+                }
+                bytes+=Encoding.UTF8.GetByteCount(n.Text)+Encoding.UTF8.GetByteCount(n.Calls); if(bytes>MaxBytes) return null;
+                chain=Append(chain,n); lastRole=n.Role; count++;
+            }
+        } catch(Exception e) when(e is InvalidOperationException or JsonException or ArgumentException) { return null; }
+        if(lastRole is not ("user" or "tool") || count==0 || toolsRemaining!=0) return null;
+        lock(gate) {
+            Prune();
+            // Consume a unique continuation only. A branch, retry, duplicate answer or
+            // competing candidate must not silently join another conversation.
+            if(prefix is not null && candidates.Remove(prefix,out var candidate) && candidate.Id is not null)
+                return new(candidate.Id,chain);
+            return new("inferred-"+Guid.NewGuid().ToString("N"),chain);
+        }
+    }
+    public void Finish(Match match,string answer) => Finish(match,new JsonObject { ["role"]="assistant",["content"]=answer });
+    public void Finish(Match match,JsonObject message)
+    {
+        string fingerprint;
+        try {
+            var n=Normalize(message);
+            if(n is null || n.Role!="assistant" || Encoding.UTF8.GetByteCount(n.Text)+Encoding.UTF8.GetByteCount(n.Calls)>MaxBytes) return;
+            fingerprint=Append(match.Fingerprint,n);
+        } catch(Exception e) when(e is InvalidOperationException or JsonException or ArgumentException) { return; }
+        lock(gate) {
+            Prune();
+            // Even equal text from a second independent request makes this prefix ambiguous.
+            var id=candidates.ContainsKey(fingerprint) ? null : match.Id;
+            if(candidates.Count>=Capacity) candidates.Remove(candidates.MinBy(p=>p.Value.Expires).Key);
+            candidates[fingerprint]=new(id,clock.GetUtcNow()+Lifetime);
+        }
+    }
+    public void Clear() { lock(gate) candidates.Clear(); }
+    private void Prune() {
+        var now=clock.GetUtcNow();
+        foreach(var p in candidates.Where(p=>p.Value.Expires<=now).ToArray()) candidates.Remove(p.Key);
+    }
+}

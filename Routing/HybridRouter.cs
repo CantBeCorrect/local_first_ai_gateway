@@ -28,6 +28,7 @@ public sealed class HybridRouter
     private long probeSequence;
     private long appliedProbeSequence;
     private Task<bool>? warming;
+    private WarmupTrace? warmupTrace;
     private long readyAt;
     private string warmupStage = "idle";
     private long failedAt;
@@ -103,39 +104,42 @@ public sealed class HybridRouter
         }
         return ready;
     }
-    public Task<bool> StartWarmup(bool force = false)
+    public Task<bool> StartWarmup(bool force = false, RequestObservation? observer = null)
     {
         lock (sync) {
-            if (warming is { IsCompleted: false }) return warming;
+            if (warming is { IsCompleted: false }) { if(observer is not null) observer.SharedWarmup=warmupTrace; return warming; }
             if (!force && Ready) return Task.FromResult(true);
             if (!force && failedAt != 0 && Stopwatch.GetElapsedTime(failedAt) < TimeSpan.FromSeconds(cfg.WarmupCooldownSeconds)) return Task.FromResult(false);
             warmupStage = "waiting_for_local_slot";
             // Lifetime is independent of the triggering client and cloud response.
-            return warming = Task.Run(WarmAsync);
+            var trace=new WarmupTrace(); warmupTrace=trace;
+            if(observer is not null) observer.SharedWarmup=trace;
+            return warming = Task.Run(()=>WarmAsync(trace));
         }
     }
     private void Stage(string value) { lock (sync) { warmupStage = value; if (value.EndsWith("failed", StringComparison.Ordinal)) failedAt = Stopwatch.GetTimestamp(); } }
-    private async Task<bool> WarmAsync()
+    private async Task<bool> WarmAsync(WarmupTrace trace)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         timeout.CancelAfter(TimeSpan.FromSeconds(warmTimeout));
         var ct = timeout.Token;
         bool held = false;
+        void RecordStage(string stage) { trace.Stage(stage); Stage(stage); }
         try {
             await beforeWarmup(ct);
             await localGate.WaitAsync(ct); held = true;
-            if (await CheckReady(ct)) { Stage("ready"); return true; }
-            Stage("waking_desktop");
-            if (!await wake(ct)) { Stage("wake_failed"); return false; }
-            Stage("loading_model");
+            if (await CheckReady(ct)) { RecordStage("ready"); return true; }
+            RecordStage("waking_desktop");
+            if (!await wake(ct)) { RecordStage("wake_failed"); return false; }
+            RecordStage("loading_model");
             using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(upstream, "api/generate")) {
                 Content = new StringContent(JsonSerializer.Serialize(new { model = LocalModel, prompt = "", stream = false, keep_alive = $"{keepAlive}s" }), Encoding.UTF8, "application/json")
             };
             using var response = await client.SendAsync(request, ct);
-            if (!response.IsSuccessStatusCode || !await CheckReady(ct)) { Stage("load_failed"); return false; }
-            Stage("ready"); return true;
+            if (!response.IsSuccessStatusCode || !await CheckReady(ct)) { RecordStage("load_failed"); return false; }
+            RecordStage("ready"); return true;
         } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or System.Net.Sockets.SocketException) {
-            Stage("warmup_failed"); log.LogWarning("Local warm-up failed: {Type}", ex.GetType().Name); return false;
+            RecordStage("warmup_failed"); log.LogWarning("Local warm-up failed: {Type}", ex.GetType().Name); return false;
         } finally { if (held) localGate.Release(); }
     }
     // Cloud permission is a captured request property, never derived from effective queue priority.
@@ -204,7 +208,10 @@ public sealed class HybridRouter
                     var result = NativeResponse(path, alias, json!);
                     bool stream = input["stream"]?.GetValue<bool>() ?? true;
                     ctx.Response.ContentType = stream ? "application/x-ndjson" : "application/json";
-                    await ctx.Response.WriteAsync(result.ToJsonString() + (stream ? "\n" : ""), timeout.Token); success = true; return;
+                    observation?.FirstByte();
+                    await ctx.Response.WriteAsync(result.ToJsonString() + (stream ? "\n" : ""), timeout.Token); success = true;
+                    if(result["message"] is JsonObject message) observation?.ObserveAnswer(message);
+                    return;
                 } finally {
                     decimal? estimated = rejected ? 0m : inputTokens is >=0 && outputTokens is >=0 && model.InputUsdPerMillion is decimal ip && model.OutputUsdPerMillion is decimal op ? (inputTokens.Value*ip+outputTokens.Value*op)/1_000_000m : null;
                     observation?.FinishDispatch(success,inputTokens,outputTokens,estimated);
@@ -227,6 +234,7 @@ public sealed class HybridRouter
         var buffer = new byte[16384]; int read;
         while ((read = await source.ReadAsync(buffer.AsMemory(),ct)) != 0) {
             if (!overflow && sample.Length + read <= cap) sample.Write(buffer,0,read); else overflow = true;
+            RequestObservation.Get(ctx)?.FirstByte();
             await ctx.Response.Body.WriteAsync(buffer.AsMemory(0,read),ct);
             await ctx.Response.Body.FlushAsync(ct);
         }

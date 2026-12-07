@@ -355,5 +355,10 @@ cards:
   show_header_toggle: false
   entities:
   - switch.local_first_ai_gateway_history_enabled
+  - switch.local_first_ai_gateway_history_infer_conversations
   - number.local_first_ai_gateway_history_retention_days
   - number.local_first_ai_gateway_history_max_rows
+
+- type: custom:local-first-ai-gateway-history
+  title: Request history
+  page_size: 30

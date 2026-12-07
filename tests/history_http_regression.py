@@ -1,0 +1,113 @@
+"""Synthetic conversation across cold cloud fallback and warm local execution."""
+import http.server
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+
+from http_regression import until
+from hybrid_regression import Local, Cloud, allow_warm, warm_started, ready
+
+
+def main():
+    exe = pathlib.Path(sys.argv[1]).resolve()
+    servers = [http.server.ThreadingHTTPServer(('127.0.0.1', 0), cls) for cls in (Local, Cloud)]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        url = f'http://127.0.0.1:{sock.getsockname()[1]}'
+    token = 'history-test-management-token-32-characters'
+
+    def call(path, body=None, headers=None, method=None):
+        req = urllib.request.Request(url + path, data=None if body is None else json.dumps(body).encode(),
+                                     headers={'Content-Type': 'application/json', **(headers or {})}, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=25) as response:
+                return response.status, json.loads(response.read()), response.headers
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read()), error.headers
+
+    def chat(messages, source='synthetic', tools=None, **headers):
+        return call('/api/chat', {'model': 'gateway-instant:latest', 'messages': messages, 'stream': False, **({'tools': tools} if tools else {})},
+                    {'X-Gateway-Source': source, **headers})
+
+    def history():
+        status, doc, _ = call('/gateway/manage/history?limit=100', headers={'Authorization': 'Bearer ' + token})
+        assert status == 200, doc
+        return doc['requests']
+
+    def row(request_id):
+        until(lambda: any(r['id'] == request_id for r in history()))
+        return next(r for r in history() if r['id'] == request_id)
+
+    def msg(role, content):
+        return {'role': role, 'content': content}
+
+    with tempfile.TemporaryDirectory() as temp:
+        cache = pathlib.Path(temp) / 'cache'
+        env = dict(os.environ, ASPNETCORE_ENVIRONMENT='Production', Urls=url,
+                   Gateway__Upstream=f'http://127.0.0.1:{servers[0].server_port}/', Gateway__Mac='02:00:00:00:00:01',
+                   Gateway__Broadcast='127.0.0.1', Gateway__CacheDirectory=str(cache),
+                   Management__Token=token, Routing__LocalModel='fake:latest', Routing__CloudEnabled='true',
+                   Routing__CloudModel='mock-cloud', Routing__CloudApiKey='mock-only',
+                   Routing__CloudEndpoint=f'http://127.0.0.1:{servers[1].server_port}/v1/chat/completions')
+        with open(pathlib.Path(temp) / 'gateway.log', 'w+') as log:
+            proc = subprocess.Popen([str(exe)], cwd=exe.parent, env=env, stdout=log, stderr=subprocess.STDOUT)
+            try:
+                until(lambda: call('/health')[0] == 200)
+                code, doc, headers = chat([msg('system','time1'),msg('user','synthetic-private-marker')])
+                assert code == 200 and doc['message']['content'] == 'cloud'
+                assert warm_started.wait(5) and not ready.is_set()
+                first = row(headers['X-Gateway-Request-Id'])
+                assert first['route'] == 'cloud' and first['conversationAttribution'] == 'inferred'
+                assert first['firstByteSeconds'] >= 0 and first['executionSeconds'] >= first['firstByteSeconds']
+                assert first['sharedWarmup']['finished'] is False
+                assert 'synthetic-private-marker' not in json.dumps(first)
+                tool_def = [{'type': 'function', 'function': {'name': 'read_test', 'parameters': {'type': 'object', 'properties': {}}}}]
+                code, tool_doc, headers = chat([msg('user','synthetic tool question')], tools=tool_def)
+                assert code == 200 and tool_doc['message']['tool_calls']
+                tool_first = row(headers['X-Gateway-Request-Id'])
+                allow_warm.set()
+                until(lambda: call('/gateway/queue')[1]['localModelReady'] and not call('/gateway/queue')[1]['active'])
+                code, doc, headers = chat([msg('system','time2'),msg('user','synthetic-private-marker'),msg('assistant','cloud'),msg('user','followup')])
+                assert code == 200 and doc['message']['content'] == 'local'
+                second = row(headers['X-Gateway-Request-Id'])
+                assert second['route'] == 'local' and second['conversationId'] == first['conversationId']
+                assert second['queueWaitSeconds'] >= 0 and second['firstByteSeconds'] >= 0 and second['estimatedApiCostUsd'] == 0
+                code, _, headers = chat([msg('user','synthetic tool question'), tool_doc['message'], msg('tool','synthetic tool result')], tools=tool_def)
+                assert code == 200
+                tool_second = row(headers['X-Gateway-Request-Id'])
+                assert tool_second['route'] == 'local' and tool_second['conversationId'] == tool_first['conversationId']
+                code, _, headers = chat([msg('user','standalone')], **{'X-Gateway-Conversation-Id': 'explicit-123'})
+                assert code == 200
+                explicit = row(headers['X-Gateway-Request-Id'])
+                assert explicit['conversationId'] == 'explicit-123' and explicit['conversationAttribution'] == 'explicit'
+                assert call('/gateway/manage/history')[0] == 401
+                assert 'synthetic-private-marker' not in json.dumps(history())
+                print('Request timing and inferred conversation across cloud/local routing passed.')
+            except BaseException:
+                log.seek(0)
+                print(log.read(), file=sys.stderr)
+                raise
+            finally:
+                allow_warm.set()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                for server in servers:
+                    server.shutdown()
+                    server.server_close()
+
+
+if __name__ == '__main__':
+    main()

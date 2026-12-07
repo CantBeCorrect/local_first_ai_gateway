@@ -24,6 +24,7 @@ def number(key, name, field, minimum, maximum, unit="s"):
 
 SETTINGS = [
     Setting("history_enabled", "History enabled", ("historyEnabled",), "switch"),
+    Setting("history_infer_conversations", "Infer conversations", ("historyInferConversations",), "switch"),
     number("history_retention_days", "History retention days", "historyRetentionDays", 1, 365, "d"),
     number("history_max_rows", "History maximum rows", "historyMaxRows", 100, 100000, None),
     Setting("deferred_enabled", "Deferred enabled", ("deferredEnabled",), "switch"),

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using LocalFirstAiGateway.Statistics;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -22,4 +23,37 @@ try {
     for(int i=0;i<101;i++) reopened.Record(Row(Guid.NewGuid(),DateTimeOffset.UtcNow.AddMilliseconds(i),"cap"),30,100);
     if(List(200).GetProperty("requests").GetArrayLength()!=100) throw new Exception("Row limit failed");
     Console.WriteLine("History persistence, retention, filtering, deletion and capacity passed.");
+    var tracker=new ConversationTracker();
+    JsonObject Chat(params (string Role,string Text)[] messages) => new() { ["messages"]=new JsonArray(messages.Select(m=>(JsonNode)new JsonObject { ["role"]=m.Role,["content"]=m.Text }).ToArray()) };
+    var one=tracker.Begin(Chat(("system","time 1"),("user","unique question")),"scope")!;
+    tracker.Finish(one,"first answer");
+    var continuation=Chat(("system","time 2"),("user","unique question"),("assistant","first answer"),("user","follow-up"));
+    if(tracker.Begin(continuation,"different-scope")!.Id==one.Id) throw new Exception("Cross-source grouping");
+    if(tracker.Begin(Chat(("user","unique question"),("assistant","wrong answer"),("user","follow-up")),"scope")!.Id==one.Id) throw new Exception("Unmatched answer grouped");
+    var two=tracker.Begin(continuation,"scope")!;
+    if(two.Id!=one.Id) throw new Exception("Conversation continuation not grouped");
+    if(tracker.Begin(continuation,"scope")!.Id==one.Id) throw new Exception("Replayed continuation grouped");
+    var dup=Chat(("user","duplicate"));
+    var a1=tracker.Begin(dup,"scope")!; var a2=tracker.Begin(dup,"scope")!;
+    tracker.Finish(a1,"same answer"); tracker.Finish(a2,"same answer");
+    var ambiguous=tracker.Begin(Chat(("user","duplicate"),("assistant","same answer"),("user","next")),"scope")!;
+    if(ambiguous.Id==a1.Id || ambiguous.Id==a2.Id) throw new Exception("Ambiguous history grouped");
+    if(tracker.Begin(Chat(("user","q"),("assistant","a"),("tool","result")),"scope") is not null) throw new Exception("Unsupported role grouped");
+    var toolStart=tracker.Begin(Chat(("user","tool question")),"scope")!;
+    var toolAnswer=JsonNode.Parse("""{"role":"assistant","content":"","tool_calls":[{"function":{"name":"read_test","arguments":{"b":2,"a":1}}}]}""")!.AsObject();
+    tracker.Finish(toolStart,toolAnswer);
+    var toolNext=JsonNode.Parse("""{"messages":[{"role":"user","content":"tool question"},{"role":"assistant","tool_calls":[{"id":"changed","function":{"name":"read_test","arguments":{"a":1,"b":2}}}]},{"role":"tool","content":"synthetic result"}]}""")!.AsObject();
+    var toolMatch=tracker.Begin(toolNext,"scope");
+    if(toolMatch?.Id!=toolStart.Id) throw new Exception("Canonical tool continuation not grouped");
+    var manualClock=new TestClock(); var expiring=new ConversationTracker(manualClock);
+    var expiringFirst=expiring.Begin(Chat(("user","q")),"scope")!; expiring.Finish(expiringFirst,"a");
+    manualClock.Now=manualClock.Now.AddMinutes(31);
+    if(expiring.Begin(Chat(("user","q"),("assistant","a"),("user","follow")),"scope")!.Id==expiringFirst.Id) throw new Exception("Expired conversation retained");
+    var warmup=new WarmupTrace();
+    var initial=warmup.Snapshot(); if(initial.Finished || initial.LoadSeconds is not null) throw new Exception("Unfinished timing not unknown");
+    warmup.Stage("waking_desktop"); warmup.Stage("loading_model"); warmup.Stage("ready");
+    var final=warmup.Snapshot(); if(final.Id!=initial.Id || !final.Finished || final.LoadSeconds is null || final.GateWaitSeconds is null || final.UpstreamWaitSeconds is null || final.ElapsedSeconds<0) throw new Exception("Warmup trace incomplete");
+    Console.WriteLine("Conversation correlation, ambiguity, expiration, isolation and warmup timing passed.");
 } finally { Directory.Delete(folder,true); }
+
+sealed class TestClock : TimeProvider { public DateTimeOffset Now { get; set; }=DateTimeOffset.UtcNow; public override DateTimeOffset GetUtcNow()=>Now; }

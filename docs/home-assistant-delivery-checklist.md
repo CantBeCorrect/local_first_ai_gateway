@@ -112,3 +112,13 @@ Do not treat the project as fully accepted until live checks pass and remaining 
 - [ ] Better provider/model management and five-view layout, optional native diagnostics, optional inference authentication, metadata refresh, detailed errors, power diagnostics and safeguarded manual power controls, desktop client compatibility and direct-inference power safety.
 - [ ] Final entity inventory and **complete personal dashboard** based on latest user export; do not distribute optional YAML package as a requirement. All operational entities/actions remain HACS-owned. No private dashboard committed to repo.
 - [ ] Bump integration manifest and tag v1.1.0 only after completing remaining scope and CI. This checkpoint intentionally leaves v1.0.0 manifest in place.
+
+## v1.1.0 checkpoint 2 (cumulative, not released)
+
+- [x] Add bounded best-effort native chat conversation correlation using ephemeral HMAC fingerprints, matching actual previous assistant answer and canonical tool calls. Explicit caller-supplied conversation/source IDs win; no persistent fingerprints, IP addresses, prompts or tool arguments. Inferred groups are not authenticated HA conversation IDs. Unsupported/modified/ambiguous histories and restarts can split groups. Native `history_infer_conversations` toggle; default on.
+- [x] Add separate queue, local-ready, upstream availability, first response byte and Ollama-reported load timing plus shared warm-up snapshot ID and phase durations. Shared timings are observed at request completion, not additive. Include executed deferred jobs by job ID. No fabricated timing values.
+- [x] Bundled HACS history card with automatic HA frontend module registration, admin-authorized history actions, grouped and ungrouped pages, exact filters, expandable metadata, page JSON export, confirmed deletion and no direct gateway token. Dashboard preview only; full private dashboard merge is stage 4. No YAML package required.
+- [x] Browser regression and backend conversation/timing tests added to CI, existing Python tests and local Chromium mock-HA browser test passed.
+- [ ] Actual HA frontend integration test, .NET build/HTTP regressions and Windows build pending CI.
+- [ ] Stage 3: optional bounded prompt/response retention with explicit opt-in and admin access; reliable HA source identification where supported; power and auth controls, richer diagnostics, provider management and desktop-app compatibility.
+- [ ] Stage 4: five-view personalized dashboard, complete final entity inventory, remove diagnostic-package dependency, migration/upgrade procedure and live acceptance.

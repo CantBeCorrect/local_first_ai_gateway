@@ -15,7 +15,7 @@ def register_services(hass):
         if call.context.user_id is not None:
             user = await hass.auth.async_get_user(call.context.user_id)
             if user is None or not user.is_admin:
-                raise HomeAssistantError("Deferred job management requires an administrator.")
+                raise HomeAssistantError("Gateway management requires an administrator.")
         entries = [e for e in hass.config_entries.async_entries(DOMAIN) if e.state == ConfigEntryState.LOADED]
         if (entry_id := call.data.get("config_entry_id")) is not None:
             entries = [e for e in entries if e.entry_id == entry_id]
@@ -53,7 +53,7 @@ def register_services(hass):
                 return await api.deferred_mutate(call.data["job_id"], "cancel" if call.service == "cancel_deferred" else "delete")
             raise HomeAssistantError("Unknown deferred job action.")
         except GatewayError as exc:
-            raise HomeAssistantError("Deferred job action failed: " + exc.code) from None
+            raise HomeAssistantError("Gateway action failed: " + exc.code) from None
 
     base = {vol.Optional("config_entry_id"): cv.string}
     by_id = vol.Schema(base | {vol.Required("job_id"): cv.string})

@@ -12,7 +12,16 @@ public sealed class RequestObservation
     private readonly long submitted = Stopwatch.GetTimestamp();
     private long? dispatched;
     public string Endpoint { get; }
-    public string? ConversationId { get; }
+    public string? ConversationId { get; private set; }
+    public string ConversationAttribution { get; private set; } = "unassigned";
+    private ConversationTracker? tracker;
+    private ConversationTracker.Match? match;
+    public double? QueueWaitSeconds { get; set; }
+    public double? LocalReadyWaitSeconds { get; set; }
+    public double? UpstreamWaitSeconds { get; set; }
+    public double? FirstByteSeconds { get; private set; }
+    public double? ReportedLoadSeconds { get; set; }
+    public WarmupTrace? SharedWarmup { get; set; }
     public string? Source { get; }
     public string? RequestedModel { get; set; }
     public string Profile { get; set; } = "local";
@@ -34,6 +43,7 @@ public sealed class RequestObservation
         Endpoint = ctx.Request.Path.Value ?? "";
         ConversationId = Identifier(ctx, "X-Gateway-Conversation-Id");
         Source = Identifier(ctx, "X-Gateway-Source");
+        if(ConversationId is not null) ConversationAttribution="explicit";
     }
     // Explicit, caller-supplied opaque labels only. Not an authenticated identity.
     private static string? Identifier(HttpContext ctx, string key) {
@@ -41,12 +51,19 @@ public sealed class RequestObservation
         var s = v.ToString();
         return v.Count == 1 && s.Length is > 0 and <= 128 && s.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ':') ? s : null;
     }
+    public void Correlate(ConversationTracker index, System.Text.Json.Nodes.JsonObject input, string scope) {
+        if(ConversationId is not null || Endpoint!="/api/chat") return;
+        match=index.Begin(input,scope); tracker=index;
+        if(match is not null) { ConversationId=match.Id; ConversationAttribution="inferred"; }
+    }
+    public void ObserveAnswer(System.Text.Json.Nodes.JsonObject answer) { if(match is not null) tracker?.Finish(match,answer); }
+    public void FirstByte() { if(dispatched is long t) FirstByteSeconds ??= Stopwatch.GetElapsedTime(t).TotalSeconds; }
     public static RequestObservation? Get(HttpContext ctx) => ctx.Items.TryGetValue(typeof(RequestObservation), out var value) ? value as RequestObservation : null;
     public void Dispatch(string route, string? provider, string? model, string? reason) {
         Route = route; Provider = provider; ActualModel = model; Reason = reason;
         StartedAt = DateTimeOffset.UtcNow; dispatched = Stopwatch.GetTimestamp();
         PreDispatchSeconds = Stopwatch.GetElapsedTime(submitted).TotalSeconds;
-        InputTokens = OutputTokens = null; EstimatedApiCostUsd = null; DispatchSucceeded = null; Attempts++;
+        InputTokens = OutputTokens = null; EstimatedApiCostUsd = null; DispatchSucceeded = null; FirstByteSeconds=null; Attempts++;
     }
     public void LocalUsage(long? input, long? output) { InputTokens=input; OutputTokens=output; }
     public void FinishDispatch(bool success, long? input, long? output, decimal? cost) {
@@ -58,14 +75,16 @@ public sealed class RequestObservation
         RequestedModel, Profile, Priority, CloudAllowed, Route, Provider, ActualModel, Reason,
         PreDispatchSeconds, ExecutionSeconds, Stopwatch.GetElapsedTime(submitted).TotalSeconds,
         InputTokens, OutputTokens, EstimatedApiCostUsd, Attempts, status,
-        aborted ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed");
+        aborted ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot());
 }
 public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOffset? StartedAt,
     DateTimeOffset CompletedAt, string Endpoint, string? ConversationId, string? Source,
     string? RequestedModel, string Profile, string? Priority, bool CloudAllowed,
     string? Route, string? Provider, string? ActualModel, string? Reason,
     double? PreDispatchSeconds, double? ExecutionSeconds, double TotalSeconds,
-    long? InputTokens, long? OutputTokens, decimal? EstimatedApiCostUsd, int Attempts, int HttpStatus, string Outcome);
+    long? InputTokens, long? OutputTokens, decimal? EstimatedApiCostUsd, int Attempts, int HttpStatus, string Outcome, string? ConversationAttribution = null,
+    double? QueueWaitSeconds = null, double? LocalReadyWaitSeconds = null, double? UpstreamWaitSeconds = null,
+    double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null);
 
 // Bounded, indexed metadata store. The existing usage ledger remains the billing authority.
 public sealed class RequestHistory

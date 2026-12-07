@@ -60,6 +60,7 @@ using var wakeLock = new SemaphoreSlim(1);
 var app = builder.Build();
 var log = app.Logger;
 var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".usage.json", log);
+var conversations = new ConversationTracker();
 var history = new RequestHistory(builder.Configuration["Management:HistoryFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".history.sqlite3", log);
 var deferred = new DeferredStore(builder.Configuration["Management:DeferredFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".deferred.json", log);
 var pricing = new PriceCatalog(builder.Configuration["Management:PricingFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".pricing.json",client,log);
@@ -180,6 +181,7 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
         var oldLifetime = pollLifetime; var oldPoll = readinessPoll;
         if (!updated.Settings.PowerManagementEnabled) power.Disable();
+        if(!updated.Settings.HistoryEnabled || !updated.Settings.HistoryInferConversations) conversations.Clear();
         settings = updated.Settings; scheduler = nextScheduler; defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
         router = nextRouter; pollLifetime = nextLifetime; readinessPoll = router.PollAsync();
         oldLifetime.Cancel(); _ = oldPoll.ContinueWith(_ => oldLifetime.Dispose(), TaskScheduler.Default);
@@ -219,7 +221,7 @@ app.MapDelete("/gateway/manage/history/{id:guid}", (Guid id) => {
 });
 app.MapDelete("/gateway/manage/history", (bool? confirm) => {
     if(confirm!=true) return Results.BadRequest(new {error="Explicit confirmation required."});
-    try { return Results.Json(new {deleted=history.Delete(null)}); }
+    try { conversations.Clear(); return Results.Json(new {deleted=history.Delete(null)}); }
     catch (Exception ex) when(ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
 });
 app.MapGet("/gateway/manage/pricing", () => Results.Json(pricing.Status(CurrentSettings())));
@@ -424,15 +426,23 @@ app.MapFallback("{**path}", async ctx => {
         if (observation is not null) {
             observation.RequestedModel=alias is {Length:>0 and <=256} && !alias.Any(char.IsControl) ? alias : null;
             observation.Profile=profile?.Name ?? "local"; observation.Priority=priority.ToString().ToLowerInvariant(); observation.CloudAllowed=profile?.AllowCloud ?? false;
+            if(settings.HistoryInferConversations && input is not null) observation.Correlate(conversations,input,$"{ctx.Connection.RemoteIpAddress}|{observation.Source}|{alias}");
         }
         if (profile is null) {
-            using var lease = await scheduler.AcquireAsync(path, priority, ct, id:observation?.Id);
+            var queueStart=System.Diagnostics.Stopwatch.GetTimestamp();
+            InferenceScheduler.Lease? acquired;
+            try { acquired=await scheduler.AcquireAsync(path, priority, ct, id:observation?.Id); }
+            finally { if(observation is not null) observation.QueueWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(queueStart).TotalSeconds; }
+            using var lease=acquired;
             if (lease is null) { await Error(ctx, 429, "Inference queue is full."); return; }
             ctx.Response.Headers["X-Gateway-Request-Id"] = lease.Id.ToString();
             ctx.Response.Headers["X-Gateway-Route"] = "local";
             await localGate.WaitAsync(ct);
             try {
-                if (!await EnsureAwake(ct, lease)) { await Error(ctx, 503, "Ollama did not become available within the wake timeout."); return; }
+                var wakeStart=System.Diagnostics.Stopwatch.GetTimestamp();
+                bool awake;
+                try { awake=await EnsureAwake(ct,lease); } finally { if(observation is not null) observation.UpstreamWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(wakeStart).TotalSeconds; }
+                if (!awake) { await Error(ctx, 503, "Ollama did not become available within the wake timeout."); return; }
                 lease.SetStage("forwarding");
                 await ForwardLocal(ctx, body, ct);
             } finally { localGate.Release(); }
@@ -450,19 +460,23 @@ app.MapFallback("{**path}", async ctx => {
         var reason = "local_wait_timeout";
         // A shared warm-up is deliberately independent of the client and the scheduler lease.
         bool powerTransition; lock (admission) powerTransition = power.Pending;
-        var warm = router.StartWarmup(powerTransition);
+        var warm = router.StartWarmup(powerTransition,observation);
         using (var budget = CancellationTokenSource.CreateLinkedTokenSource(ct)) {
             bool held = false;
             InferenceScheduler.Lease? lease = null;
             bool forward = false;
+            long? queueStart=null, readyStart=null;
+            void EndQueue() { if(queueStart is long t && observation is not null) observation.QueueWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds; queueStart=null; }
+            void EndReady() { if(readyStart is long t && observation is not null) observation.LocalReadyWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds; readyStart=null; }
             try {
                 if (profile.LocalWaitSeconds == 0) {
                     if (powerTransition) reason = "power_transition";
                     else if (!router.Ready) reason = "model_not_ready";
                     else {
+                        queueStart=System.Diagnostics.Stopwatch.GetTimestamp();
                         var pending = scheduler.AcquireAsync(path, priority, budget.Token, profile.Name, profile.AllowCloud, profile.LocalWaitSeconds, id);
                         if (!pending.IsCompleted) budget.Cancel();
-                        lease = await pending;
+                        lease = await pending; EndQueue();
                         if (lease is not null && await localGate.WaitAsync(0, ct)) {
                             held = true; forward = router.Ready;
                         }
@@ -470,16 +484,17 @@ app.MapFallback("{**path}", async ctx => {
                     }
                 } else {
                     budget.CancelAfter(TimeSpan.FromSeconds(profile.LocalWaitSeconds));
-                    lease = await scheduler.AcquireAsync(path, priority, budget.Token, profile.Name, profile.AllowCloud, profile.LocalWaitSeconds, id);
+                    queueStart=System.Diagnostics.Stopwatch.GetTimestamp();
+                    lease = await scheduler.AcquireAsync(path, priority, budget.Token, profile.Name, profile.AllowCloud, profile.LocalWaitSeconds, id); EndQueue();
                     if (lease is null) reason = "queue_full";
                     else {
-                        lease.SetStage("waiting_for_model");
+                        lease.SetStage("waiting_for_model"); readyStart=System.Diagnostics.Stopwatch.GetTimestamp();
                         // Warm-up never acquires the scheduler lease, so this cannot deadlock.
                         while (await warm.WaitAsync(budget.Token)) {
                             await localGate.WaitAsync(budget.Token); held = true;
                             if (router.Ready) { forward = true; break; }
                             localGate.Release(); held = false;
-                            warm = router.StartWarmup();
+                            warm = router.StartWarmup(observer:observation);
                             await Task.Delay(50, budget.Token);
                         }
                         if (!forward) reason = "warmup_failed";
@@ -487,6 +502,7 @@ app.MapFallback("{**path}", async ctx => {
                 }
             } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { reason = profile.LocalWaitSeconds == 0 ? "local_busy" : "local_wait_timeout"; }
             catch { if (held) localGate.Release(); lease?.Dispose(); throw; }
+            finally { EndQueue(); EndReady(); }
             try {
                 if (forward) {
                     ct.ThrowIfCancellationRequested();
@@ -561,6 +577,8 @@ async Task DeferredLoopAsync(CancellationToken stopping) {
             if(job is null || lease is null || cfg is null) continue;
             string state="failed", error="local_inference_failed"; string? result=null;
             var started=System.Diagnostics.Stopwatch.GetTimestamp(); bool dispatched=false;
+            long? inputTokens=null, outputTokens=null; double? reportedLoad=null; int? responseStatus=null;
+            var startedAt=DateTimeOffset.UtcNow;
             try {
                 lease.SetStage("forwarding");
                 using var timeout=CancellationTokenSource.CreateLinkedTokenSource(stopping);
@@ -570,7 +588,7 @@ async Task DeferredLoopAsync(CancellationToken stopping) {
                     Content=new StringContent(JsonSerializer.Serialize(new { model=job.Model, prompt=job.Prompt, system=job.System ?? "", stream=false, keep_alive=$"{cfg.KeepAliveSeconds}s", options=new {num_predict=cfg.DeferredMaxOutputTokens} }),Encoding.UTF8,"application/json")
                 };
                 dispatched=true;
-                using var response=await client.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,ct);
+                using var response=await client.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,ct); responseStatus=(int)response.StatusCode;
                 if(response.IsSuccessStatusCode) {
                     using var buffer=new MemoryStream(); await using var stream=await response.Content.ReadAsStreamAsync(ct);
                     var bytes=new byte[8192]; int n;
@@ -579,6 +597,9 @@ async Task DeferredLoopAsync(CancellationToken stopping) {
                         buffer.Write(bytes,0,n);
                     }
                     var doc=JsonNode.Parse(buffer.ToArray());
+                    if(doc?["prompt_eval_count"] is JsonValue promptCount && promptCount.TryGetValue<long>(out var input) && input>=0) inputTokens=input;
+                    if(doc?["eval_count"] is JsonValue evalCount && evalCount.TryGetValue<long>(out var output) && output>=0) outputTokens=output;
+                    if(doc?["load_duration"] is JsonValue loadDuration && loadDuration.TryGetValue<long>(out var load) && load>=0) reportedLoad=load/1e9;
                     if(doc?["done"]?.GetValue<bool>()==true && doc["response"] is JsonValue text && text.TryGetValue<string>(out var answer) && answer is not null && Encoding.UTF8.GetByteCount(answer)<=65536) {
                         result=answer; state="completed"; error="";
                     } else error="invalid_local_response";
@@ -586,7 +607,17 @@ async Task DeferredLoopAsync(CancellationToken stopping) {
             } catch(OperationCanceledException) { error=stopping.IsCancellationRequested ? "restart" : "execution_timeout"; if(stopping.IsCancellationRequested) state="interrupted"; }
               catch(Exception ex) when(ex is HttpRequestException or IOException or JsonException or InvalidOperationException) { log.LogWarning("Deferred inference failed ({Type})",ex.GetType().Name); }
             finally {
-                try { if(dispatched) usage.Local(cfg,state=="completed",System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds); }
+                try {
+                    var duration=System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
+                    if(dispatched) usage.Local(cfg,state=="completed",duration);
+                    if(cfg.HistoryEnabled) {
+                        var finishedAt=DateTimeOffset.UtcNow;
+                        history.Record(new HistoryRow(job.Id,job.CreatedAt,startedAt,finishedAt,"/api/generate",null,"deferred",job.Model,"deferred","background",false,
+                            dispatched?"local":null,null,dispatched?job.Model:null,error.Length==0?"deferred_execution":error,
+                            Math.Max(0,(startedAt-job.CreatedAt).TotalSeconds),duration,Math.Max(0,(finishedAt-job.CreatedAt).TotalSeconds),inputTokens,outputTokens,
+                            dispatched?0m:null,dispatched?1:0,responseStatus??0,state,ReportedLoadSeconds:reportedLoad),cfg.HistoryRetentionDays,cfg.HistoryMaxRows);
+                    }
+                }
                 finally {
                     lock(admission) {
                         try { deferred.Finish(job,state,result,error.Length==0?null:error); } catch(SettingsException) { }
@@ -701,6 +732,7 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct) {
             if(sample.Length+read<=4*1024*1024) sample.Write(buffer,0,read);
             else { overflow=true; sample.SetLength(0); }
         }
+        observation?.FirstByte();
         await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, read), ct);
         await ctx.Response.Body.FlushAsync(ct);
     }
@@ -709,7 +741,20 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct) {
         try {
             var text=Encoding.UTF8.GetString(sample.ToArray());
             (long? Input,long? Output) tokens=(null,null);
+            var answer=new StringBuilder(); var toolCalls=new JsonArray(); bool supported=true, complete=false;
             void ReadCounts(JsonNode? node) {
+                if(node?["load_duration"] is JsonValue duration && duration.TryGetValue<long>(out var nanos) && nanos>=0) observation!.ReportedLoadSeconds=nanos/1e9;
+                if(ctx.Request.Path=="/api/chat") {
+                    if(node?["message"] is JsonObject msg) {
+                        if(msg["tool_calls"] is JsonArray calls && toolCalls.Count+calls.Count<=32) {
+                            foreach(var call in calls) toolCalls.Add(call?.DeepClone());
+                        } else if(msg["tool_calls"] is not null) supported=false;
+                        if(msg["content"] is JsonValue val && val.TryGetValue<string>(out var content) && content is not null && answer.Length+content.Length<=256*1024) answer.Append(content);
+                        else if(msg["content"] is not null) supported=false;
+                    }
+                    if(node?["done"]?.GetValue<bool>()==true) complete=true;
+                    if(node?["error"] is not null) supported=false;
+                }
                 var found=UsageLedger.ReadUsage(node);
                 if(found.Input is not null) { tokens=found; return; }
                 var i=node?["prompt_eval_count"]?.GetValue<long>(); var o=node?["eval_count"]?.GetValue<long>();
@@ -725,6 +770,7 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct) {
                 }
             } else ReadCounts(JsonNode.Parse(text));
             observation!.LocalUsage(tokens.Input,tokens.Output);
+            if(supported && complete) observation.ObserveAnswer(new JsonObject { ["role"]="assistant",["content"]=answer.ToString(),["tool_calls"]=toolCalls });
         } catch(Exception ex) when(ex is JsonException or InvalidOperationException or FormatException or OverflowException) { }
     }
 }

@@ -79,7 +79,7 @@ delete_deferred:
 
 list_history:
   name: List request history
-  description: Return a page of metadata-only inference history. Filter by explicit conversation/source identifiers, route or outcome.
+  description: Return a page of metadata-only inference history. Filter by explicit or inferred conversation ID, source, route or outcome.
   fields:
     limit:
       default: 50
@@ -108,7 +108,7 @@ list_history:
     outcome:
       selector:
         select:
-          options: [completed, failed, cancelled, disconnected]
+          options: [completed, failed, cancelled, disconnected, interrupted]
     config_entry_id:
       selector:
         text:

@@ -20,6 +20,8 @@ class RuntimeData:
 async def async_setup(hass, config):
     from .services import register_services
     register_services(hass)
+    from .frontend import async_register_frontend
+    await async_register_frontend(hass)
     return True
 
 
