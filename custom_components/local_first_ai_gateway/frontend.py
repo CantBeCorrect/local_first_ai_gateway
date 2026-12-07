@@ -6,9 +6,9 @@ from .const import DOMAIN
 
 URL = "/local_first_ai_gateway/frontend/history-card.js"
 # Update this revision whenever the bundled module changes. No manual resource is needed.
-MODULE_URL = URL + "?v=1.1.1"
+MODULE_URL = URL + "?v=1.2.0"
 PROVIDERS_URL = "/local_first_ai_gateway/frontend/providers-card.js"
-PROVIDERS_MODULE_URL = PROVIDERS_URL + "?v=1.1.1"
+PROVIDERS_MODULE_URL = PROVIDERS_URL + "?v=1.2.0"
 
 
 async def async_register_frontend(hass):

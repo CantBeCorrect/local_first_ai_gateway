@@ -43,7 +43,7 @@ var settings = store.Current.Settings;
 var scheduler = new InferenceScheduler(settings.QueueLimit, TimeSpan.FromSeconds(settings.PriorityAgingSeconds));
 var defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
 var admission = new object();
-var operations = new Operations();
+var operations = new Operations(windowsUpdatePath: Path.TrimEndingDirectorySeparator(cacheDir)+".windows-update-reservation");
 var installedVersionFile = Path.Combine(AppContext.BaseDirectory,".release-version");
 var installedVersion = File.Exists(installedVersionFile) ? File.ReadAllText(installedVersionFile).Trim() : null;
 var updaterStatusPath = builder.Configuration["Management:UpdaterStatusFile"] ?? "/var/lib/local-first-ai-gateway-updater-public/status.json";
@@ -185,7 +185,7 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
     if (submitted is null) return Results.BadRequest(new { error="Settings document required." });
     lock (admission) {
         if (submitted.Revision != store.Current.Revision) return Results.Conflict(new { error="Configuration revision changed; reload settings." });
-        if (operations.DeploymentActive || power.Pending || admitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active) return Results.Conflict(new { error="Gateway busy; retry when idle." });
+        if (operations.DeploymentActive || operations.WindowsUpdateActive || power.Pending || admitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active) return Results.Conflict(new { error="Gateway busy; retry when idle." });
         SettingsDocument updated;
         try { updated = store.Prepare(submitted); }
         catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
@@ -272,7 +272,7 @@ app.MapDelete("/gateway/manage/history", (bool? confirm) => {
 app.MapGet("/gateway/manage/pricing", () => Results.Json(pricing.Status(CurrentSettings())));
 app.MapPost("/gateway/manage/metadata/revalidate", () => {
     lock(admission) {
-        if(admitted!=0 || operations.DeploymentActive) return Results.Conflict(new {error="Gateway busy; retry when idle."});
+        if(admitted!=0 || operations.DeploymentActive || operations.WindowsUpdateActive) return Results.Conflict(new {error="Gateway busy; retry when idle."});
         Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks);
         return Results.Json(new {requested=true});
     }
@@ -317,6 +317,32 @@ app.MapDelete("/gateway/manage/deferred/{id:guid}", (Guid id) => {
         catch(SettingsException ex) { return Results.Conflict(new {error=ex.Message}); }
     }
 });
+// The agent credential grants only a narrowly scoped Windows update reservation,
+// never general management access. All admissions and the reservation share one lock.
+app.MapPost("/gateway/agent/update/check", (WindowsUpdateReport report) => {
+    if(!Operations.ValidRelease(report.InstalledVersion) || (report.TargetVersion is not null && !Operations.ValidRelease(report.TargetVersion)) ||
+       report.State is not ("checking" or "up_to_date" or "disabled" or "downloading" or "deferred" or "installing" or "installed" or "failed" or "recovery_required"))
+        return Results.BadRequest(new {error="Invalid Windows update report."});
+    lock(admission) {
+        operations.ReportWindowsUpdate(report.InstalledVersion,report.TargetVersion,report.State);
+        return Results.Json(new {enabled=settings.WindowsAutomaticUpdatesEnabled, gatewayVersion=installedVersion, localModel=settings.LocalModel, reservationActive=operations.WindowsUpdateActive});
+    }
+});
+app.MapPost("/gateway/agent/update/prepare", (WindowsUpdateRequest request) => {
+    if(request.Id==Guid.Empty || !Operations.ValidRelease(request.TargetVersion)) return Results.BadRequest(new {error="Invalid update request."});
+    lock(admission) {
+        if(operations.WindowsLease==request.Id) return Results.Json(new {reserved=true,localModel=settings.LocalModel});
+        if(!settings.WindowsAutomaticUpdatesEnabled || request.TargetVersion!=installedVersion || string.IsNullOrWhiteSpace(settings.LocalModel) ||
+           !operations.BeginWindowsUpdate(request.Id,PowerBusy() || power.Pending || admitted!=0))
+            return Results.Conflict(new {error="Windows update disabled, gateway version changed or gateway busy."});
+        return Results.Json(new {reserved=true,localModel=settings.LocalModel});
+    }
+});
+app.MapPost("/gateway/agent/update/release/{id:guid}", (Guid id) => {
+    lock(admission) return Results.Json(new {released=operations.EndWindowsUpdate(id), reservationActive=operations.WindowsUpdateActive});
+});
+app.MapGet("/gateway/manage/windows-update", () => { lock(admission) return Results.Json(new {reservationId=operations.WindowsLease}); });
+app.MapPost("/gateway/manage/windows-update/release/{id:guid}", (Guid id) => { lock(admission) return Results.Json(new {released=operations.EndWindowsUpdate(id)}); });
 app.MapPost("/gateway/agent/heartbeat",
     (Func<HttpContext, Task<IResult>>)(ctx => AgentEndpoint(ctx, false)));
 

@@ -65,6 +65,26 @@ try {
     op.StopMaintenance(); Check(!op.Blocked,"Resume clears maintenance");
     Check(op.BeginDeployment(30,false).HasValue,"Second deployment"); clock.Advance(31); Check(!op.Blocked,"Deployment expires");
 
+    var reservationPath=Path.Combine(dir,"windows-reservation");
+    var windows=new Operations(clock,reservationPath);
+    var windowsId=Guid.NewGuid();
+    Check(Operations.ValidRelease("v1.2.0") && !Operations.ValidRelease("v01.2.0") && !Operations.ValidRelease("v1.2.0-rc1"),"Stable version validation");
+    Check(!windows.BeginWindowsUpdate(windowsId,true),"Active inference denies Windows update");
+    var linuxLease=windows.BeginDeployment(30,false);
+    Check(linuxLease.HasValue && !windows.BeginWindowsUpdate(windowsId,false),"Linux deployment excludes Windows update");
+    Check(windows.EndDeployment(linuxLease!.Value),"Release Linux deployment");
+    Check(windows.BeginWindowsUpdate(windowsId,false) && windows.Blocked,"Reserve Windows maintenance");
+    Check(windows.BeginWindowsUpdate(windowsId,false),"Idempotent reservation after lost response");
+    Check(!windows.BeginWindowsUpdate(Guid.NewGuid(),false) && windows.BeginDeployment(30,false) is null,"Reservation excludes other deployments");
+    clock.Advance(7200);
+    windows=new Operations(clock,reservationPath);
+    Check(windows.WindowsUpdateActive && windows.Blocked && windows.WindowsLease==windowsId,"Interrupted reservation survives time and restart");
+    Check(!windows.EndWindowsUpdate(Guid.NewGuid()),"Wrong ID cannot release");
+    Check(windows.EndWindowsUpdate(windowsId) && !windows.Blocked && !new Operations(clock,reservationPath).Blocked,"Verified release persists");
+    File.WriteAllText(reservationPath,"corrupt");
+    try { _=new Operations(clock,reservationPath); throw new Exception("Corrupt reservation must fail closed"); } catch(InvalidDataException) { }
+    File.Delete(reservationPath);
+
     var scheduler=new InferenceScheduler(4,TimeSpan.FromSeconds(30),clock);
     using var active=await scheduler.AcquireAsync("/api/chat",InferencePriority.Normal,CancellationToken.None);
     var firstId=Guid.NewGuid();var secondId=Guid.NewGuid();

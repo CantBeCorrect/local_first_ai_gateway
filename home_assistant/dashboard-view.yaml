@@ -216,6 +216,11 @@ views:
       show_header_toggle: false
       entities:
       - sensor.local_first_ai_gateway_installed_version
+      - sensor.local_first_ai_gateway_windows_installed_version
+      - sensor.local_first_ai_gateway_windows_target_version
+      - sensor.local_first_ai_gateway_windows_update_state
+      - sensor.local_first_ai_gateway_windows_last_update_check
+      - binary_sensor.local_first_ai_gateway_windows_update_active
       - sensor.local_first_ai_gateway_available_version
       - sensor.local_first_ai_gateway_failed_version
       - sensor.local_first_ai_gateway_update_state
@@ -895,6 +900,7 @@ views:
       show_header_toggle: false
       entities:
       - switch.local_first_ai_gateway_automatic_updates_enabled
+      - switch.local_first_ai_gateway_windows_automatic_updates_enabled
       - number.local_first_ai_gateway_update_check_interval_seconds
       - number.local_first_ai_gateway_maintenance_lease_seconds
       grid_options:

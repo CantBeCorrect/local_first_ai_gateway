@@ -63,6 +63,7 @@ SETTINGS = [
     number("pricing_refresh_hours", "Pricing refresh hours", "pricingRefreshHours", 1, 168, "h"),
     number("pricing_max_age_hours", "Pricing max age hours", "pricingMaxAgeHours", 1, 720, "h"),
     number("maintenance_lease_seconds", "Maintenance lease seconds", "maintenanceLeaseSeconds", 30, 3600),
+    Setting("windows_automatic_updates_enabled", "Windows automatic updates enabled", ("windowsAutomaticUpdatesEnabled",), "switch"),
     Setting("automatic_updates_enabled", "Automatic updates enabled", ("automaticUpdatesEnabled",), "switch"),
     number("update_check_interval_seconds", "Update check interval seconds", "updateCheckIntervalSeconds", 60, 86400),
     number("cloud_concurrency", "Cloud concurrency", "cloudConcurrency", 1, 64, None),

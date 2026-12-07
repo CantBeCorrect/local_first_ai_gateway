@@ -2,7 +2,7 @@
 
 v1.1.1 adds raw power diagnostics and independent administrator-confirmed manual sleep/shutdown. See [upgrade and acceptance](v1.1.1-upgrade.md) for dashboard/resource troubleshooting and safe rollout. Earlier sections document v1.1.0 behavior.
 
-The custom integration manages Local First AI Gateway; the official Ollama integration continues to handle actual AI Task and conversation requests. The gateway must already be running v0.4.0 or newer with its management token configured. Use matching broker and HACS releases for the latest controls. Earlier version-specific notes below describe their historical scope; the [v1.1 upgrade and acceptance guide](v1.1-upgrade.md) is the current procedure. The 142 native entities (67 editable) and 17 actions are integration-owned; no YAML package is needed. History and provider cards register through HACS. Earlier notes about absent capabilities are historical.
+The custom integration manages Local First AI Gateway; the official Ollama integration continues to handle actual AI Task and conversation requests. The gateway must already be running v0.4.0 or newer with its management token configured. Use matching broker and HACS releases for the latest controls. Earlier version-specific notes below describe their historical scope; the [v1.2 upgrade and acceptance guide](v1.2-upgrade.md) is the current procedure. The 157 native entities (68 editable) and 17 actions are integration-owned; no YAML package is needed. History and provider cards register through HACS. Earlier notes about absent capabilities are historical.
 
 ## Install
 

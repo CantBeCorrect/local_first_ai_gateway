@@ -33,6 +33,8 @@ sealed class DesktopService : ServiceBase
     private double initialAge;
     private bool disarmed = true, suspended, inhibition, ollamaReachable;
     private long activityRevision;
+    private bool automaticResumeObserved;
+    private double? resumeAdvisoryAtSeconds;
     private string unsafeReason="service_started", lastSafety="";
     private readonly object logSync=new();
     private Thread? worker;
@@ -82,10 +84,22 @@ sealed class DesktopService : ServiceBase
                 if(suspended) {
                     activityRevision++; transition=Guid.NewGuid(); previous="sleep"; transitionAt=Stopwatch.GetTimestamp(); initialAge=0;
                     disarmed=false; unsafeReason="none"; suspended=false;
+                    automaticResumeObserved=status==PowerBroadcastStatus.ResumeAutomatic;
+                    resumeAdvisoryAtSeconds=null;
                     Log($"New sleep transition: {transition}");
                 }
-                // User-present or critical resume is a safety signal, not a transient WTS error.
-                if(status!=PowerBroadcastStatus.ResumeAutomatic) { activityRevision++; Disarm(status==PowerBroadcastStatus.ResumeSuspend?"user_resume_event":"critical_resume_event"); }
+                // Some firmware emits ResumeSuspend immediately after an automatic WOL resume,
+                // even while the user session remains locked. Only that bounded paired sequence
+                // is advisory. Real session activity and late/unpaired events still disarm.
+                if(status==PowerBroadcastStatus.ResumeCritical) { activityRevision++; Disarm("critical_resume_event"); }
+                else if(status==PowerBroadcastStatus.ResumeSuspend) {
+                    activityRevision++;
+                    var age=Stopwatch.GetElapsedTime(transitionAt).TotalSeconds;
+                    if(!disarmed && previous=="sleep" && ResumeEventPolicy.IsPairedAdvisory(automaticResumeObserved,age)) {
+                        resumeAdvisoryAtSeconds=age;
+                        Log($"Paired ResumeSuspend advisory; age={age:F3}s; transition={transition}; checking actual session locks");
+                    } else if(!disarmed) Disarm("user_resume_event");
+                }
             }
         }
         return true;
@@ -119,7 +133,8 @@ sealed class DesktopService : ServiceBase
         if(previous=="shutdown" ? sessions.Count!=0 : sessions.Any(x=>!x)) {
             Disarm(previous=="shutdown"?"user_session_present":"unlocked_session"); return ("unsafe",unsafeReason);
         }
-        if(Stopwatch.GetElapsedTime(transitionAt).TotalSeconds<5) return ("settling","resume_grace");
+        var grace=ResumeEventPolicy.GraceReason(Stopwatch.GetElapsedTime(transitionAt).TotalSeconds,resumeAdvisoryAtSeconds);
+        if(grace is not null) return ("settling",grace);
         return ("safe","locked_or_no_session");
     }
     private AgentReport Report() {

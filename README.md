@@ -2,11 +2,15 @@
 
 A lightweight .NET 10 gateway for a remote Ollama server on a computer that can be started using Wake-on-LAN. It forwards supported Ollama and OpenAI-compatible requests, schedules inference by priority, and caches model metadata without waking the computer for discovery. The v1.1 request history uses Microsoft.Data.Sqlite; release artifacts include its native runtime dependencies.
 
-## Current release candidate: v1.1.1
+## Current release candidate: v1.2.0
 
 The cumulative v1.1 release candidate adds durable request history with optional bounded text capture, conversation correlation, detailed timings, native queue and power actions, an automatically registered history/provider frontend, independent virtual model discovery, optional inference authentication, Windows installation/upgrade fixes and five linked dashboard views. Follow [the v1.1 upgrade and acceptance guide](docs/v1.1-upgrade.md) for existing deployments. No HA YAML package is required. Existing settings and credentials are preserved; live acceptance and CI remain release gates. Earlier version sections below describe their historical behavior.
 
 v1.1.1 corrects wake-ownership acquisition for short sleep cycles, records precise ownership and Windows safety diagnostics, queries real WTS lock state, adds explicitly confirmed independent manual sleep/shutdown, and makes HA frontend setup ordering explicit. Upgrade the Linux gateway, Windows agent and HACS integration together; see [v1.1.1 upgrade and acceptance](docs/v1.1.1-upgrade.md). Existing settings and model storage remain unchanged.
+
+v1.2.0 adds an opt-in Windows auto-updater: a one-time elevated task registration checks after boot/resume and every 15 minutes while awake, targets the installed stable gateway release, verifies GitHub release assets, and reserves gateway admission durably before swapping agent binaries. The existing upgrade rollback and live heartbeat validation protect the installation. Windows update state and an independent enable switch are exposed in HA. The updater does not wake the PC, upgrade Ollama itself, or force sleep after a service restart. See [v1.2 upgrade and acceptance](docs/v1.2-upgrade.md).
+
+v1.1.2 is a targeted Windows power restoration fix: a `ResumeSuspend` notification within five seconds of an observed `ResumeAutomatic` during a new sleep transition is advisory, extends the settling window, and still requires verified locked/no-user sessions and gateway wake ownership. Late/unpaired resume events, critical resumes, confirmed user activity and unknown session state remain blocking. No dashboard, configuration, or protocol change is required. See [v1.1.2 upgrade and acceptance](docs/v1.1.2-upgrade.md).
 
 ## Configuration
 

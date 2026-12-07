@@ -2,7 +2,11 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory=$true)][string]$LocalModel,
-  [Parameter(Mandatory=$true)][switch]$ConfirmIdle
+  [Parameter(Mandatory=$true)][switch]$ConfirmIdle,
+  [string]$SourceDirectory,
+  [switch]$ValidateOnly,
+  [switch]$AutomaticReservation,
+  [scriptblock]$PostStartValidation
 )
 $ErrorActionPreference = 'Stop'
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -10,14 +14,26 @@ if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (!$ConfirmIdle) { throw 'Disable restoration, drain all inference and confirm the gateway and desktop are idle first.' }
 $agentName='LocalFirstAiGatewayAgent'; $ollamaName='LocalFirstAiGatewayOllama'; $virtual="NT SERVICE\$ollamaName"
 $base=Join-Path $env:ProgramFiles 'LocalFirstAiGateway'
-$bin=Join-Path $base 'agent'; $source=Join-Path $PSScriptRoot 'agent'
-$exe=Join-Path $bin 'LocalFirstAiGateway.Agent.exe'
+$bin=Join-Path $base 'agent'; $source=if ($SourceDirectory) { $SourceDirectory } else { Join-Path $PSScriptRoot 'agent' }
+$task=Get-ScheduledTask -TaskName 'LocalFirstAiGatewayUpdater' -ErrorAction SilentlyContinue
+if (!$AutomaticReservation -and !$ValidateOnly -and $task -and $task.State -ne 'Disabled') { throw 'Disable the Windows updater task and wait for it to finish before a manual upgrade.' }
+$updateLock=$null
+if (!$AutomaticReservation -and !$ValidateOnly -and $task) {
+  $updaterDir=Join-Path $env:ProgramData 'LocalFirstAiGatewayAgent\updater'
+  if (Test-Path -LiteralPath (Join-Path $updaterDir 'pending.json')) { throw 'Recover the existing updater reservation before manual upgrade.' }
+  $updateLock=[IO.File]::Open((Join-Path $updaterDir 'update.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+}
+try {
+if ($updateLock -and (Test-Path -LiteralPath (Join-Path $updaterDir 'pending.json'))) { throw 'Recover the existing updater reservation before manual upgrade.' }
+$exe=Join-Path $bin 'LocalFirstAiGateway.Agent.exe' 
 $config=Get-Content -LiteralPath (Join-Path $env:ProgramData 'LocalFirstAiGatewayOllama\ollama.json') -Raw | ConvertFrom-Json
-if (!(Test-Path -LiteralPath (Join-Path $source 'LocalFirstAiGateway.Agent.exe') -PathType Leaf) -or !(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Expected existing installation and extracted release agent directory.' }
-foreach ($path in @($base,$bin,$source)) {
+if ((!$ValidateOnly -and !(Test-Path -LiteralPath (Join-Path $source 'LocalFirstAiGateway.Agent.exe') -PathType Leaf)) -or !(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Expected existing installation and extracted release agent directory.' }
+$checkPaths=@($base,$bin)
+if (!$ValidateOnly) { $checkPaths+=@($source) }
+foreach ($path in $checkPaths) {
   if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing reparse point: $path" }
 }
-if (Get-ChildItem -LiteralPath $source -Force -Recurse -Attributes ReparsePoint | Select-Object -First 1) { throw 'Refusing reparse points in release binaries.' }
+if (!$ValidateOnly -and (Get-ChildItem -LiteralPath $source -Force -Recurse -Attributes ReparsePoint | Select-Object -First 1)) { throw 'Refusing reparse points in release binaries.' }
 $agent=Get-CimInstance Win32_Service -Filter "Name='$agentName'"
 $ollama=Get-CimInstance Win32_Service -Filter "Name='$ollamaName'"
 if ($agent.StartName -ne 'LocalSystem' -or $ollama.StartName -ne $virtual -or $agent.PathName -ne ('"'+$exe+'"') -or $ollama.PathName -ne ('"'+$exe+'" --ollama-service')) { throw 'Unexpected service configuration; do not overwrite it.' }
@@ -52,8 +68,10 @@ function Start-And-Verify {
   if (!$verified) { throw "Ollama validation failed: $lastError" }
   Start-Service -Name $agentName
   (Get-Service -Name $agentName).WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(30))
+  if ($PostStartValidation) { & $PostStartValidation }
 }
 Test-Ollama
+if ($ValidateOnly) { return }
 $stamp=Get-Date -Format 'yyyyMMdd-HHmmssfff'
 $stage=Join-Path $base "agent.stage-$stamp"; $backup=Join-Path $base "agent.pre-upgrade-$stamp"; $failed=Join-Path $base "agent.failed-$stamp"
 foreach ($p in @($stage,$backup,$failed)) { if (Test-Path -LiteralPath $p) { throw "Unexpected existing path: $p" } }
@@ -87,3 +105,5 @@ try {
 Get-Service -Name $ollamaName,$agentName
 Write-Host "Upgrade validated. Previous binaries retained at $backup. Existing models, Ollama executable, service settings and credentials unchanged."
 Write-Host 'Verify gateway heartbeat and locked GPU inference before re-enabling automatic restoration.'
+
+} finally { if ($updateLock) { $updateLock.Dispose() } }

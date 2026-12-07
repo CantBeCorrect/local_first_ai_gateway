@@ -62,6 +62,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
     async_add_entities(stats + [
         GatewaySensor(entry, "status", "pricing_unknown_models", "Pricing unknown models", lambda d: sum(m.get("quote", {}).get("input") is None or m.get("quote", {}).get("output") is None for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, lambda d: {"models": d.get("pricing", {}).get("models", []), "sources": d.get("pricing", {}).get("sources", [])}),
         GatewaySensor(entry, "status", "pricing_stale_models", "Pricing stale models", lambda d: sum(m.get("quote", {}).get("stale") is True for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None),
+        GatewaySensor(entry, "status", "windows_installed_version", "Windows installed version", lambda d: d.get("deployment", {}).get("windowsInstalledVersion")),
+        GatewaySensor(entry, "status", "windows_target_version", "Windows target version", lambda d: d.get("deployment", {}).get("windowsTargetVersion")),
+        GatewaySensor(entry, "status", "windows_update_state", "Windows update state", lambda d: d.get("deployment", {}).get("windowsUpdateState")),
+        GatewaySensor(entry, "status", "windows_last_update_check", "Windows last update check", lambda d: d.get("deployment", {}).get("windowsLastCheckUtc")),
         GatewaySensor(entry, "status", "installed_version", "Installed version", lambda d: d.get("deployment", {}).get("installedVersion")),
         GatewaySensor(entry, "status", "available_version", "Available version", lambda d: d.get("deployment", {}).get("availableVersion")),
         GatewaySensor(entry, "status", "failed_version", "Failed version", lambda d: d.get("deployment", {}).get("failedVersion")),

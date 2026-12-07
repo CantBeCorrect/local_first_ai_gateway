@@ -112,3 +112,11 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; .\upgrade-age
 ```
 
 The script does not copy/move model files or change credentials and service configuration; it stages only agent binaries in protected storage, validates the listening process owner, inventory and show, retains old binaries, and attempts rollback on failure. If rollback fails, inspect the reported directories before further changes. Actual GPU inference and GUI behavior still need live validation. Full procedure is in the [upgrade guide](../docs/v1.1-upgrade.md).
+
+## v1.1.2 paired resume handling
+
+Some Windows systems report `ResumeSuspend` immediately after `ResumeAutomatic` on a gateway-triggered WOL while still locked. The agent now treats this bounded paired sequence as advisory (within five seconds of the observed automatic resume), logs it and waits another five seconds before automatic restoration can become eligible. The actual session checks, sticky unlock/logon/remote-connect revocation, critical resume handling and gateway wake ownership remain mandatory. See [v1.1.2 upgrade and acceptance](../docs/v1.1.2-upgrade.md).
+
+## Automatic agent updates (v1.2.0 and later)
+
+After the first verified v1.2.0 agent install/upgrade, register the protected SYSTEM task once with elevated PowerShell: `./enable-auto-update.ps1`. It checks on startup, Power-Troubleshooter resume and every 15 minutes while already awake. See [v1.2 upgrade and acceptance](../docs/v1.2-upgrade.md) for reservation recovery, HA controls, limits and manual repair. Stop/disable the task and wait for its current run to finish before manual agent changes or refreshing updater scripts. Do not delete the pending reservation marker or force-stop a running updater.

@@ -40,6 +40,7 @@ public sealed record RuntimeSettings
     public int PricingMaxAgeHours { get; init; } = 168;
     public int MaintenanceLeaseSeconds { get; init; } = 300;
     public bool AutomaticUpdatesEnabled { get; init; } = true;
+    public bool WindowsAutomaticUpdatesEnabled { get; init; } = true;
     public int UpdateCheckIntervalSeconds { get; init; } = 60;
     public bool PowerManagementEnabled { get; init; } = true;
     public string PowerRestorePolicy { get; init; } = "never";

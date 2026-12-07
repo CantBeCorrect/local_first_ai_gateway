@@ -86,6 +86,35 @@ Check(p11.Authorize(disabled,old with {ActivityRevision=1},false)=="manual_sleep
 Check(p11.Authorize(disabled,old with {ActivityRevision=1},false)=="none","No duplicate manual action");
 var c12=new FakeClock(); var p12=new PowerCoordinator(true,c12); p12.Heartbeat(cfg,boot,false);
 Check(!p12.RequestManual(cfg,"sleep",false),"Legacy agent cannot accept manual action");
+// v1.1.2: observed ResumeAutomatic -> ResumeSuspend after 217 ms on a locked desktop.
+const double advisoryAge=0.217;
+Check(ResumeEventPolicy.IsPairedAdvisory(true,advisoryAge),"Paired resume notification is advisory");
+Check(!ResumeEventPolicy.IsPairedAdvisory(false,advisoryAge),"Unpaired user resume remains unsafe");
+Check(!ResumeEventPolicy.IsPairedAdvisory(true,5.001),"Late user resume remains unsafe");
+Check(!ResumeEventPolicy.IsPairedAdvisory(true,-1),"Invalid negative transition age rejected");
+Check(!ResumeEventPolicy.IsPairedAdvisory(true,double.NaN),"Invalid transition age rejected");
+Check(ResumeEventPolicy.GraceReason(0.1,null)=="resume_grace","Ordinary automatic resume grace retained");
+Check(ResumeEventPolicy.GraceReason(5.1,advisoryAge)=="resume_advisory_grace","Advisory extends grace past original five seconds");
+Check(ResumeEventPolicy.GraceReason(5.3,advisoryAge)==null,"Advisory grace ends");
+Check(ResumeEventPolicy.GraceReason(9.9,5)=="resume_advisory_grace" && ResumeEventPolicy.GraceReason(10,5)==null,"Paired-event grace bounded at ten seconds");
+// Drive the existing gateway protocol with the same advisory reason that the agent emits.
+var advisoryClock=new FakeClock(); var advisoryPower=new PowerCoordinator(true,advisoryClock);
+advisoryPower.Heartbeat(cfg,old,false); advisoryPower.NoteWake(cfg); advisoryClock.Advance(6);
+var advisoryReport=settling with { TransitionId=Guid.NewGuid(), TransitionAgeSeconds=1, SafetyReason=ResumeEventPolicy.GraceReason(1,advisoryAge)!, ActivityRevision=3 };
+advisoryPower.Heartbeat(cfg,advisoryReport,true);
+Check(advisoryPower.RestoreBlockReason(cfg,false)=="resume_settling","Paired event does not revoke matched wake");
+Check(advisoryPower.Authorize(cfg,advisoryReport,false)=="none","No restoration during advisory grace");
+advisoryClock.Advance(6);
+var advisorySafe=advisoryReport with {TransitionAgeSeconds=7,SafeToRestore=true,SafetyState="safe",SafetyReason="locked_or_no_session"};
+advisoryPower.Heartbeat(cfg,advisorySafe,false); advisoryClock.Advance(11);
+Check(advisoryPower.Authorize(cfg,advisorySafe with {TransitionAgeSeconds=18},false)=="sleep","Locked WOL wake restores after grace and idle");
+// Actual user session unlock during grace must still permanently revoke a claimed wake.
+var unlockClock=new FakeClock(); var unlockPower=new PowerCoordinator(true,unlockClock);
+unlockPower.NoteWake(cfg); unlockClock.Advance(6); unlockPower.Heartbeat(cfg,advisoryReport,true); unlockClock.Advance(1);
+unlockPower.Heartbeat(cfg,advisoryReport with {SafetyState="unsafe",SafetyReason="session_sessionunlock",ActivityRevision=4,TransitionAgeSeconds=2},false);
+unlockClock.Advance(20);
+Check(unlockPower.Authorize(cfg,advisorySafe with {ActivityRevision=4,TransitionAgeSeconds=22},false)=="none","Unlock during advisory grace remains sticky");
+Check(unlockPower.RestoreBlockReason(cfg,false)=="agent_session_sessionunlock","Actual unlock reason retained");
 Console.WriteLine("Power coordinator regression tests passed.");
 sealed class FakeClock : TimeProvider {
     private long timestamp;

@@ -121,7 +121,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 "fallbackReasons": {"model_not_ready": 1}}, "month": {"cloud": {"knownCostUsd": 0.02}}},
             "pricing": {"enabled": True, "sources": [{"source": "litellm", "lastSuccess": "2026-12-01T00:00:00Z", "secret": "hidden"}],
                         "models": [{"provider": "p", "model": "a", "quote": {"input": 1, "output": 2, "source": "litellm", "stale": False, "secret": "hidden"}}]},
-            "deployment": {"maintenanceActive": True, "installedVersion": "v0.8.0", "secret": "hidden"},
+            "deployment": {"maintenanceActive": True, "installedVersion": "v0.8.0", "windowsInstalledVersion": "v1.2.0", "windowsTargetVersion": "v1.2.1", "windowsUpdateState": "installing", "windowsUpdateActive": True, "windowsLastCheckUtc": "2026-12-07T18:00:00Z", "reservationId": "hidden", "secret": "hidden"},
             "deferred": {"waiting": 1, "healthy": True, "jobs": [{"id": "test", "state": "waiting", "prompt": "hidden", "result": "hidden"}]}})
 
     async def redirect_target(self, request):
@@ -190,6 +190,10 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["pricing"]["sources"][0]["source"], "litellm")
         self.assertTrue(status["deployment"]["maintenanceActive"])
         self.assertEqual(status["deployment"]["installedVersion"], "v0.8.0")
+        self.assertEqual(status["deployment"]["windowsInstalledVersion"], "v1.2.0")
+        self.assertTrue(status["deployment"]["windowsUpdateActive"])
+        self.assertEqual(status["deployment"]["windowsUpdateState"], "installing")
+        self.assertNotIn("reservationId", status["deployment"])
         self.assertNotIn("secret", repr(status))
 
     async def test_deferred_jobs(self):

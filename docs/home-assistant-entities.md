@@ -171,7 +171,7 @@ Actual AI Task and conversation entity IDs come from official Ollama subentries 
 | `sensor.local_first_ai_gateway_power_restore_eligible_action` | Eligible restoration action, not proof of OS success |
 | `sensor.local_first_ai_gateway_power_restore_countdown_seconds` | Remaining broker delay when otherwise eligible |
 
-67 editable scalar entities, 80 telemetry entities, four buttons (151 total). No new YAML-owned entities. Existing unique IDs are preserved. History and provider cards are automatically registered by the integration. A single gateway device is assumed by the generic dashboard; if you use multiple gateways or renamed entities, adapt its IDs and card `config_entry_id` as needed.
+68 editable scalar entities, 85 telemetry entities, four buttons (157 total). No new YAML-owned entities. Existing unique IDs are preserved. History and provider cards are automatically registered by the integration. A single gateway device is assumed by the generic dashboard; if you use multiple gateways or renamed entities, adapt its IDs and card `config_entry_id` as needed.
 
 Native actions (all in `local_first_ai_gateway`):
 - `submit_deferred` — Store a local-only text generation job and return its ID immediately. Prompts are persisted on the gateway; avoid sensitive data in HA automation traces.
@@ -194,9 +194,11 @@ Native actions (all in `local_first_ai_gateway`):
 
 ## Complete default native entity ID index (v1.1)
 
-All 151 IDs below are represented across the five gateway views. Verify the live entity registry if you renamed any entities.
+All 157 IDs below are represented across the five gateway views. Verify the live entity registry if you renamed any entities.
 
-### binary_sensor (21)
+### binary_sensor (22)
+
+- `binary_sensor.local_first_ai_gateway_windows_update_active`
 
 - `binary_sensor.local_first_ai_gateway_active`
 - `binary_sensor.local_first_ai_gateway_agent_configured`
@@ -285,7 +287,12 @@ All 151 IDs below are represented across the five gateway views. Verify the live
 - `select.local_first_ai_gateway_private_interactive_priority`
 - `select.local_first_ai_gateway_private_priority`
 
-### sensor (59)
+### sensor (63)
+
+- `sensor.local_first_ai_gateway_windows_installed_version`
+- `sensor.local_first_ai_gateway_windows_target_version`
+- `sensor.local_first_ai_gateway_windows_update_state`
+- `sensor.local_first_ai_gateway_windows_last_update_check`
 
 - `sensor.local_first_ai_gateway_agent_last_seen_seconds`
 - `sensor.local_first_ai_gateway_agent_protocol_version`
@@ -347,7 +354,9 @@ All 151 IDs below are represented across the five gateway views. Verify the live
 - `sensor.local_first_ai_gateway_update_state`
 - `sensor.local_first_ai_gateway_warmup_stage`
 
-### switch (14)
+### switch (15)
+
+- `switch.local_first_ai_gateway_windows_automatic_updates_enabled`
 
 - `switch.local_first_ai_gateway_automatic_pricing_enabled`
 - `switch.local_first_ai_gateway_automatic_updates_enabled`

@@ -78,7 +78,7 @@ jobs:
           tar -czf local-first-ai-gateway-linux-x64.tar.gz -C "$RUNNER_TEMP/gateway-publish" .
           sha256sum local-first-ai-gateway-linux-x64.tar.gz > local-first-ai-gateway-linux-x64.tar.gz.sha256
           cd "$GITHUB_WORKSPACE"
-          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md docs/home-assistant-acceptance.md docs/v1.1-development.md docs/v1.1-upgrade.md docs/v1.1.1-upgrade.md tools/merge_dashboard.py tools/gateway_preflight.py -x "*/__pycache__/*" "*.pyc"
+          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md docs/home-assistant-acceptance.md docs/v1.1-development.md docs/v1.1-upgrade.md docs/v1.1.1-upgrade.md docs/v1.1.2-upgrade.md docs/v1.2-upgrade.md tools/merge_dashboard.py tools/gateway_preflight.py -x "*/__pycache__/*" "*.pyc"
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/')
         with:
@@ -121,15 +121,22 @@ jobs:
           New-Item -ItemType Directory -Path $root | Out-Null
           dotnet publish windows/LocalFirstAiGateway.Agent/LocalFirstAiGateway.Agent.csproj -c Release -r win-x64 --self-contained true -o (Join-Path $root 'agent')
           if ($LASTEXITCODE -ne 0) { throw 'Windows agent publish failed' }
-          foreach ($script in @('install-agent.ps1','upgrade-agent.ps1','uninstall-agent.ps1')) {
+          foreach ($script in @('install-agent.ps1','upgrade-agent.ps1','uninstall-agent.ps1','enable-auto-update.ps1','auto-update-agent.ps1','updater-common.ps1')) {
             $tokens=$null; $errors=$null
             [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD ('windows/'+$script)),[ref]$tokens,[ref]$errors) | Out-Null
             if ($errors.Count -ne 0) { throw ($errors | Out-String) }
             Copy-Item ('windows/'+$script) $root
           }
+          & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/windows/test-updater.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Windows updater tests failed' }
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            Set-Content -LiteralPath (Join-Path $root 'agent/release-version.txt') -Value $env:GITHUB_REF_NAME -Encoding ascii
+          }
           Copy-Item windows/README.md $root
           Copy-Item docs/v1.1-upgrade.md $root
           Copy-Item docs/v1.1.1-upgrade.md $root
+          Copy-Item docs/v1.1.2-upgrade.md $root
+          Copy-Item docs/v1.2-upgrade.md $root
           Copy-Item LICENSE $root
           if ($env:GITHUB_REF -like 'refs/tags/*') {
             $assets=Join-Path $env:RUNNER_TEMP 'windows-assets'
