@@ -48,6 +48,7 @@ var installedVersionFile = Path.Combine(AppContext.BaseDirectory,".release-versi
 var installedVersion = File.Exists(installedVersionFile) ? File.ReadAllText(installedVersionFile).Trim() : null;
 var updaterStatusPath = builder.Configuration["Management:UpdaterStatusFile"] ?? "/var/lib/local-first-ai-gateway-updater-public/status.json";
 var admitted = 0;
+long metadataRevalidateTicks=0;
 var inferenceAdmitted = 0;
 var agentToken = builder.Configuration["PowerAgent:Token"];
 if (!string.IsNullOrEmpty(agentToken) && agentToken.Length < 32) throw new InvalidOperationException("Power agent token must contain at least 32 characters.");
@@ -56,6 +57,10 @@ var power = new PowerCoordinator(agentHash is not null);
 var managementToken = builder.Configuration["Management:Token"];
 if (!string.IsNullOrEmpty(managementToken) && managementToken.Length < 32) throw new InvalidOperationException("Management token must contain at least 32 characters.");
 var tokenHash = string.IsNullOrEmpty(managementToken) ? null : SHA256.HashData(Encoding.UTF8.GetBytes(managementToken));
+var inferenceToken = builder.Configuration["Inference:Token"];
+if (!string.IsNullOrEmpty(inferenceToken) && (inferenceToken.Length < 32 || inferenceToken.Any(char.IsWhiteSpace) || inferenceToken == managementToken || inferenceToken == agentToken))
+    throw new InvalidOperationException("Inference token must be distinct, at least 32 characters and contain no whitespace.");
+var inferenceHash = string.IsNullOrEmpty(inferenceToken) ? null : SHA256.HashData(Encoding.UTF8.GetBytes(inferenceToken));
 using var wakeLock = new SemaphoreSlim(1);
 var app = builder.Build();
 var log = app.Logger;
@@ -123,6 +128,15 @@ app.Use(async (ctx, next) => {
         await next(ctx); return;
     }
     if (ctx.Request.Path.StartsWithSegments("/gateway/agent")) { await next(ctx); return; }
+    // Separate optional inference credential, including discovery. Never forward it upstream.
+    var path = ctx.Request.Path.Value ?? "";
+    if (inferenceHash is not null && (inference.Contains(path) || discovery.Contains(path) || (path is "/api/show" or "/api/ps") || path.StartsWith("/v1/models/",StringComparison.Ordinal))) {
+        var auth = ctx.Request.Headers.Authorization; var value = auth.ToString();
+        if (auth.Count != 1 || !value.StartsWith("Bearer ",StringComparison.OrdinalIgnoreCase) ||
+            !CryptographicOperations.FixedTimeEquals(inferenceHash,SHA256.HashData(Encoding.UTF8.GetBytes(value[7..])))) {
+            ctx.Response.Headers["WWW-Authenticate"] = "Bearer"; await Error(ctx,401,"Inference authentication required."); return;
+        }
+    }
     // Hold a logical admission lease for all proxy requests. Config commits are allowed only
     // when no work (including independent warmup) can observe partially replaced settings.
     var isWork = HttpMethods.IsPost(ctx.Request.Method) && inference.Contains(ctx.Request.Path.Value ?? "");
@@ -137,7 +151,7 @@ app.Use(async (ctx, next) => {
     var observed = CurrentSettings();
     RequestObservation? observation = null;
     if (isWork && observed.HistoryEnabled) {
-        observation = new RequestObservation(ctx);
+        observation = new RequestObservation(ctx, observed.HistoryContentEnabled);
         ctx.Items[typeof(RequestObservation)] = observation;
         ctx.Response.Headers["X-Gateway-Request-Id"] = observation.Id.ToString();
     }
@@ -182,6 +196,8 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
         var oldLifetime = pollLifetime; var oldPoll = readinessPoll;
         if (!updated.Settings.PowerManagementEnabled) power.Disable();
         if(!updated.Settings.HistoryEnabled || !updated.Settings.HistoryInferConversations) conversations.Clear();
+        if(settings.LocalModel!=updated.Settings.LocalModel) Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks);
+        power.CancelManualRestore();
         settings = updated.Settings; scheduler = nextScheduler; defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
         router = nextRouter; pollLifetime = nextLifetime; readinessPoll = router.PollAsync();
         oldLifetime.Cancel(); _ = oldPoll.ContinueWith(_ => oldLifetime.Dispose(), TaskScheduler.Default);
@@ -197,6 +213,22 @@ app.MapPost("/gateway/manage/queue/{id:guid}/priority/{priority}", (Guid id,stri
     lock(admission) return scheduler.Reprioritize(id,p) ? Results.Json(new {updated=true}) : Results.Conflict(new {error="Request is no longer waiting."});
 });
 app.MapPost("/gateway/manage/queue/clear", () => { lock(admission) return Results.Json(new {cancelled=scheduler.ClearWaiting()}); });
+app.MapPost("/gateway/manage/power/wake", (Func<HttpContext,Task<IResult>>)(async ctx => {
+    if(ctx.Request.Query["confirm"]!="true") return Results.BadRequest(new {error="Confirmation required."});
+    lock(admission) {
+        if(!settings.WakeEnabled || operations.Blocked || power.Pending || PowerBusy() || admitted!=0) return Results.Conflict(new {error="Wake not available while busy, disabled or in maintenance."});
+        power.NoteManualWake(); admitted++; inferenceAdmitted++;
+    }
+    try { await SendWakePacket(ctx.RequestAborted); return Results.Json(new {requested=true,action="wake",automaticRestore=false}); }
+    finally { lock(admission) { admitted--; inferenceAdmitted--; power.ObserveWork(PowerBusy()); } }
+}));
+app.MapPost("/gateway/manage/power/restore/{action}", (string action,bool? confirm) => {
+    if(confirm!=true || action is not ("sleep" or "shutdown")) return Results.BadRequest(new {error="Explicit confirmation and valid action required."});
+    lock(admission) {
+        if(operations.Blocked || !power.RequestRestore(settings,action,PowerBusy())) return Results.Conflict(new {error="Unsafe or unavailable restoration."});
+        return Results.Json(new {requested=true,action});
+    }
+});
 app.MapPost("/gateway/manage/maintenance/start", () => { lock(admission) { operations.StartMaintenance(settings.MaintenanceLeaseSeconds); return Results.Json(operations.Status(installedVersion,updaterStatusPath)); } });
 app.MapPost("/gateway/manage/maintenance/stop", () => { lock(admission) { operations.StopMaintenance(); return Results.Json(operations.Status(installedVersion,updaterStatusPath)); } });
 app.MapGet("/gateway/manage/deployment", () => { lock(admission) return Results.Json(operations.Status(installedVersion,updaterStatusPath)); });
@@ -215,6 +247,10 @@ app.MapGet("/gateway/manage/history", (int? limit,int? offset,string? conversati
     try { return Results.Json(history.List(limit??50,offset??0,conversation,source,route,outcome,cfg.HistoryRetentionDays,cfg.HistoryMaxRows)); }
     catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException or JsonException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
 });
+app.MapGet("/gateway/manage/history/{id:guid}/content", (Guid id) => {
+    try { var cfg=CurrentSettings(); var content=history.Content(id,cfg.HistoryRetentionDays,cfg.HistoryMaxRows); return content is null ? Results.NotFound(new {error="History record not found."}) : Results.Json(content); }
+    catch (Exception ex) when(ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException or JsonException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
+});
 app.MapDelete("/gateway/manage/history/{id:guid}", (Guid id) => {
     try { return Results.Json(new {deleted=history.Delete(id)}); }
     catch (Exception ex) when(ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
@@ -225,6 +261,13 @@ app.MapDelete("/gateway/manage/history", (bool? confirm) => {
     catch (Exception ex) when(ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
 });
 app.MapGet("/gateway/manage/pricing", () => Results.Json(pricing.Status(CurrentSettings())));
+app.MapPost("/gateway/manage/metadata/revalidate", () => {
+    lock(admission) {
+        if(admitted!=0 || operations.DeploymentActive) return Results.Conflict(new {error="Gateway busy; retry when idle."});
+        Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks);
+        return Results.Json(new {requested=true});
+    }
+});
 app.MapPost("/gateway/manage/pricing/refresh", (Func<HttpContext,Task<IResult>>)(async ctx => {
     await pricing.RefreshAsync(CurrentSettings(),true,ctx.RequestAborted);
     return Results.Json(pricing.Status(CurrentSettings()));
@@ -276,11 +319,11 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
     var reachable = await Probe(ct);
     var snapshot = scheduler.Snapshot();
     object powerStatus, deploymentStatus, deferredStatus; bool powerPending, workActive; RuntimeSettings observed;
-    lock (admission) { observed=settings; powerStatus = power.Status(settings); powerPending = power.Pending; workActive=PowerBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); deferredStatus=deferred.Status(settings); }
+    lock (admission) { observed=settings; powerStatus = power.Status(settings,PowerBusy() || operations.Blocked); powerPending = power.Pending; workActive=PowerBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); deferredStatus=deferred.Status(settings); }
     return Results.Json(new { ollamaReachable = reachable, queue = snapshot.Queue,
         active = workActive || powerPending,
         localModelReady = router.Ready, warmupStage = router.WarmupStage,
-        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed), deployment=deploymentStatus, deferred=deferredStatus });
+        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed), deployment=deploymentStatus, deferred=deferredStatus });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {
@@ -354,7 +397,7 @@ app.MapFallback("{**path}", async ctx => {
         if (isDiscovery) {
             var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(method + " " + path + ctx.Request.QueryString + " " + Convert.ToHexString(SHA256.HashData(body ?? Array.Empty<byte>())))));
             var file = Path.Combine(cacheDir, key + ".json");
-            if (File.Exists(file) && DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < TimeSpan.FromSeconds(settings.MetadataCacheSeconds)) {
+            if (File.Exists(file) && File.GetLastWriteTimeUtc(file).Ticks >= Interlocked.Read(ref metadataRevalidateTicks) && DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < TimeSpan.FromSeconds(settings.MetadataCacheSeconds)) {
                 await Cached(ctx, file, "HIT", ct, path, metadataAlias); return;
             }
             using var fast = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -426,6 +469,7 @@ app.MapFallback("{**path}", async ctx => {
         if (observation is not null) {
             observation.RequestedModel=alias is {Length:>0 and <=256} && !alias.Any(char.IsControl) ? alias : null;
             observation.Profile=profile?.Name ?? "local"; observation.Priority=priority.ToString().ToLowerInvariant(); observation.CloudAllowed=profile?.AllowCloud ?? false;
+            if(input is not null) observation.ObserveInput(input);
             if(settings.HistoryInferConversations && input is not null) observation.Correlate(conversations,input,$"{ctx.Connection.RemoteIpAddress}|{observation.Source}|{alias}");
         }
         if (profile is null) {
@@ -644,8 +688,8 @@ async Task<IResult> AgentEndpoint(HttpContext ctx, bool authorize) {
     if (report is null) return Results.BadRequest(new { error="Agent report required." });
     lock (admission) {
         try {
-            if (authorize) return Results.Json(new { action=power.Authorize(settings, report, PowerBusy()) });
-            return Results.Json(power.Heartbeat(settings, report, PowerBusy()));
+            if (authorize) return Results.Json(new { action=power.Authorize(settings, report, PowerBusy() || operations.Blocked) });
+            return Results.Json(power.Heartbeat(settings, report, PowerBusy() || operations.Blocked));
         } catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
     }
 }
@@ -656,6 +700,12 @@ async Task<bool> Probe(CancellationToken ct) {
         using var response = await client.GetAsync(new Uri(upstream, "api/version"), HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         return response.IsSuccessStatusCode;
     } catch (Exception ex) when (!ct.IsCancellationRequested && (ex is HttpRequestException or OperationCanceledException or IOException)) { return false; }
+}
+async Task SendWakePacket(CancellationToken ct) {
+    var packet=new byte[102]; Array.Fill(packet,(byte)0xff,0,6);
+    for(int i=0;i<16;i++) Buffer.BlockCopy(mac,0,packet,6+i*6,6);
+    using var udp=new UdpClient(AddressFamily.InterNetwork){EnableBroadcast=true};
+    await udp.SendAsync(packet.AsMemory(),new IPEndPoint(broadcast,9),ct);
 }
 async Task<bool> EnsureAwake(CancellationToken ct, InferenceScheduler.Lease? lease) {
     await WaitForPowerTransition(ct);
@@ -673,12 +723,8 @@ async Task<bool> EnsureAwake(CancellationToken ct, InferenceScheduler.Lease? lea
             while (true) {
                 token.ThrowIfCancellationRequested();
                 if (DateTimeOffset.UtcNow >= nextWake) {
-                    var packet = new byte[102];
-                    Array.Fill(packet, (byte)0xff, 0, 6);
-                    for (int i = 0; i < 16; i++) Buffer.BlockCopy(mac, 0, packet, 6 + i * 6, 6);
-                    using var udp = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = true };
                     lock (admission) power.NoteWake(settings);
-                    await udp.SendAsync(packet.AsMemory(), new IPEndPoint(broadcast, 9), token);
+                    await SendWakePacket(token);
                     log.LogInformation("Wake-on-LAN packet sent to {Broadcast}", broadcast);
                     nextWake = DateTimeOffset.UtcNow.AddSeconds(settings.WakeRetrySeconds);
                 }
@@ -724,6 +770,7 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct) {
     await using var stream = await response.Content.ReadAsStreamAsync(ct);
     var buffer = new byte[16384];
     var observation=RequestObservation.Get(ctx);
+    if(observation is not null) observation.UpstreamStatus=(int)response.StatusCode;
     using var sample=observation?.Route=="local" ? new MemoryStream() : null;
     bool overflow=false;
     int read;
@@ -755,6 +802,8 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct) {
                     if(node?["done"]?.GetValue<bool>()==true) complete=true;
                     if(node?["error"] is not null) supported=false;
                 }
+                if(ctx.Request.Path=="/api/generate" && node?["response"] is JsonValue part && part.TryGetValue<string>(out var generated) && generated is not null && answer.Length+generated.Length<=256*1024) answer.Append(generated);
+                if(ctx.Request.Path=="/api/generate" && node?["done"]?.GetValue<bool>()==true) complete=true;
                 var found=UsageLedger.ReadUsage(node);
                 if(found.Input is not null) { tokens=found; return; }
                 var i=node?["prompt_eval_count"]?.GetValue<long>(); var o=node?["eval_count"]?.GetValue<long>();
@@ -810,6 +859,7 @@ async Task Cached(HttpContext ctx, string file, string state, CancellationToken 
     await ctx.Response.Body.WriteAsync(DecorateMetadata(await File.ReadAllBytesAsync(file, ct), path, alias), ct);
 }
 static Task Error(HttpContext ctx, int status, string message) {
+    if(RequestObservation.Get(ctx) is {} observed) observed.FailureDetail=message;
     ctx.Response.StatusCode = status;
     return ctx.Response.WriteAsJsonAsync(new { error = message }, ctx.RequestAborted);
 }

@@ -122,3 +122,14 @@ Do not treat the project as fully accepted until live checks pass and remaining 
 - [ ] Actual HA frontend integration test, .NET build/HTTP regressions and Windows build pending CI.
 - [ ] Stage 3: optional bounded prompt/response retention with explicit opt-in and admin access; reliable HA source identification where supported; power and auth controls, richer diagnostics, provider management and desktop-app compatibility.
 - [ ] Stage 4: five-view personalized dashboard, complete final entity inventory, remove diagnostic-package dependency, migration/upgrade procedure and live acceptance.
+
+
+## v1.1.0 checkpoint 3 (cumulative, not released)
+
+- [x] Opt-in bounded native request/response text retention, default off; explicit admin content endpoint/action, metadata-only list/export, no sensor content. Existing text removed by record deletion/retention, not simply toggling capture off. Unsupported APIs/deferred jobs do not get new history text capture.
+- [x] Optional separate static inference bearer credential, discovery/inference protected, distinct management and agent credentials, safe auth status entity, no default breaking change. Preflight tool supports environment credential and rejects redirects.
+- [x] Explicit manual WOL and immediate policy-checked owned wake restoration with confirmed admin calls, expiry and cancellation on activity/settings changes. No arbitrary/forced power-off. Restore block reason, countdown and eligible action exposed; hardware completion not asserted.
+- [x] Native provider/model quick enable controls and cloud profile order card; full provider CRUD, keys, pricing and budgets remain existing Configure forms. Native synthetic diagnostic actions (no package required). Metadata revalidation on local model configuration change/on-demand, failure detail and upstream HTTP status in history.
+- [x] 13 client tests, 2 merge/delivery tests and browser mock tests passed locally. Backend and HA runtime tests remain CI-dependent. No new required YAML helpers/scripts.
+- [ ] Reliable HA caller IDs remain limited to explicit client labels; official Ollama integration does not transmit those. Native diagnostic actions and real frontend registration require HA live validation.
+- [ ] Stage 4: full five-view dashboard using the latest actual user export, all new entities and action controls, final inventory and release/Windows update procedure. Windows desktop GUI compatibility remains to be tested; do not enable auto-restore for requests that bypass the gateway. No public commit of the private dashboard. No final release until CI passes.

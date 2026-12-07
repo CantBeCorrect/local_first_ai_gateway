@@ -42,6 +42,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.app.router.add_get("/redirect", self.redirect_target)
         self.app.router.add_route("*", "/gateway/manage/history", self.history)
         self.app.router.add_route("*", "/gateway/manage/history/{request_id}", self.history)
+        self.app.router.add_get("/gateway/manage/history/{request_id}/content", self.history_content)
         self.app.router.add_route("*", "/gateway/manage/deferred", self.deferred)
         self.app.router.add_route("*", "/gateway/manage/deferred/{job_id}", self.deferred)
         self.app.router.add_post("/gateway/manage/deferred/{job_id}/cancel", self.deferred)
@@ -79,6 +80,10 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"deleted": 1})
         return web.json_response({"requests": [{"id": "test", "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt", "conversationAttribution": "inferred", "queueWaitSeconds": 0.25, "sharedWarmup": {"id": "warm", "stage": "ready", "loadSeconds": 3.2, "private": "do not retain"}}], "nextOffset": 5})
 
+    async def history_content(self, request):
+        self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
+        return web.json_response({"id": request.match_info["request_id"], "hasContent": True, "promptText": "retained prompt", "responseText": "retained response", "extra": "redacted"})
+
     async def deferred(self, request):
         self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
         job_id = request.match_info.get("job_id")
@@ -96,6 +101,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def action(self, request):
         self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
         self.actions.append(request.match_info["action"])
+        self.last_power_query = request.query.get("confirm")
         return web.json_response({"ok": True})
 
     async def queue(self, request):
@@ -216,6 +222,20 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.last["confirm"], "true")
         with self.assertRaises(GatewayError):
             await self.client.history(limit=1000)
+
+    async def test_explicit_content_and_power_actions(self):
+        request_id = str(uuid.uuid4())
+        doc = await self.client.history_content(request_id)
+        self.assertEqual(doc, {"id": request_id, "hasContent": True, "promptText": "retained prompt", "responseText": "retained response"})
+        with self.assertRaisesRegex(GatewayError, "invalid_value"):
+            await self.client.history_content("../settings")
+        for action in ("wake", "sleep", "shutdown"):
+            with self.assertRaisesRegex(GatewayError, "invalid_value"):
+                await self.client.power_action(action)
+            await self.client.power_action(action, True)
+            self.assertEqual(self.last_power_query, "true")
+        await self.client.manage_action("revalidate_metadata")
+        self.assertEqual(self.actions, ["power/wake", "power/restore/sleep", "power/restore/shutdown", "metadata/revalidate"])
 
     async def test_no_redirect(self):
         self.redirect = True

@@ -24,6 +24,9 @@ def main():
         sock.bind(('127.0.0.1', 0))
         url = f'http://127.0.0.1:{sock.getsockname()[1]}'
     token = 'history-test-management-token-32-characters'
+    inference_token = 'history-test-inference-token-32-characters'
+    inference_auth = {'Authorization': 'Bearer ' + inference_token}
+    admin_auth = {'Authorization': 'Bearer ' + token}
 
     def call(path, body=None, headers=None, method=None):
         req = urllib.request.Request(url + path, data=None if body is None else json.dumps(body).encode(),
@@ -36,7 +39,7 @@ def main():
 
     def chat(messages, source='synthetic', tools=None, **headers):
         return call('/api/chat', {'model': 'gateway-instant:latest', 'messages': messages, 'stream': False, **({'tools': tools} if tools else {})},
-                    {'X-Gateway-Source': source, **headers})
+                    {'X-Gateway-Source': source, **inference_auth, **headers})
 
     def history():
         status, doc, _ = call('/gateway/manage/history?limit=100', headers={'Authorization': 'Bearer ' + token})
@@ -55,13 +58,18 @@ def main():
         env = dict(os.environ, ASPNETCORE_ENVIRONMENT='Production', Urls=url,
                    Gateway__Upstream=f'http://127.0.0.1:{servers[0].server_port}/', Gateway__Mac='02:00:00:00:00:01',
                    Gateway__Broadcast='127.0.0.1', Gateway__CacheDirectory=str(cache),
-                   Management__Token=token, Routing__LocalModel='fake:latest', Routing__CloudEnabled='true',
+                   Management__Token=token, Inference__Token=inference_token, Routing__LocalModel='fake:latest', Routing__CloudEnabled='true',
                    Routing__CloudModel='mock-cloud', Routing__CloudApiKey='mock-only',
                    Routing__CloudEndpoint=f'http://127.0.0.1:{servers[1].server_port}/v1/chat/completions')
         with open(pathlib.Path(temp) / 'gateway.log', 'w+') as log:
             proc = subprocess.Popen([str(exe)], cwd=exe.parent, env=env, stdout=log, stderr=subprocess.STDOUT)
             try:
                 until(lambda: call('/health')[0] == 200)
+                assert call('/api/tags')[0] == 401
+                assert call('/api/tags', headers=admin_auth)[0] == 401
+                assert call('/api/tags', headers=inference_auth)[0] == 200
+                assert call('/gateway/manage/settings', headers=inference_auth)[0] == 401
+                assert call('/api/chat', {'model':'gateway-instant:latest','messages':[msg('user','unauthorized')], 'stream':False})[0] == 401
                 code, doc, headers = chat([msg('system','time1'),msg('user','synthetic-private-marker')])
                 assert code == 200 and doc['message']['content'] == 'cloud'
                 assert warm_started.wait(5) and not ready.is_set()
@@ -91,7 +99,27 @@ def main():
                 assert explicit['conversationId'] == 'explicit-123' and explicit['conversationAttribution'] == 'explicit'
                 assert call('/gateway/manage/history')[0] == 401
                 assert 'synthetic-private-marker' not in json.dumps(history())
-                print('Request timing and inferred conversation across cloud/local routing passed.')
+                assert not first['hasContent']
+                content_path = '/gateway/manage/history/' + first['id'] + '/content'
+                assert call(content_path, headers=inference_auth)[0] == 401
+                assert call(content_path, headers=admin_auth)[1]['promptText'] is None
+                until(lambda: not call('/gateway/queue')[1]['active'])
+                code, settings, _ = call('/gateway/manage/settings', headers=admin_auth)
+                assert code == 200 and settings['settings']['historyContentEnabled'] is False
+                settings['settings']['historyContentEnabled'] = True
+                assert call('/gateway/manage/settings', {'revision':settings['revision'],'settings':settings['settings']}, admin_auth, 'PUT')[0] == 200
+                until(lambda: call('/gateway/queue')[1]['localModelReady'])
+                code, doc, headers = chat([msg('system','do-not-retain-system'),msg('user','old-user-text'),msg('assistant','old-answer'),msg('user','capture-latest-user')])
+                assert code == 200 and doc['message']['content'] == 'local'
+                captured = row(headers['X-Gateway-Request-Id'])
+                assert captured['hasContent'] and captured['promptText'] is None and captured['responseText'] is None
+                content_path = '/gateway/manage/history/' + captured['id'] + '/content'
+                status, content, _ = call(content_path, headers=admin_auth)
+                assert status == 200 and content['promptText'] == 'capture-latest-user' and content['responseText'] == 'local', content
+                assert 'old-user-text' not in json.dumps(content) and 'do-not-retain-system' not in json.dumps(content)
+                assert call('/gateway/manage/history/' + captured['id'], headers=admin_auth, method='DELETE')[0] == 200
+                assert call(content_path, headers=admin_auth)[0] == 404
+                print('Request timing, conversation correlation, inference auth separation and opt-in content retention passed.')
             except BaseException:
                 log.seek(0)
                 print(log.read(), file=sys.stderr)

@@ -21,12 +21,13 @@ def main():
         page.evaluate('''() => {
           window.calls=[];
           window.records=[
-            {id:'1',conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
+            {id:'1',hasContent:true,conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
             {id:'2',conversationId:'conv1',conversationAttribution:'inferred',actualModel:'qwen4',route:'local',outcome:'completed',totalSeconds:0.5,estimatedApiCostUsd:0},
             {id:'3',route:'local',outcome:'failed'}, {id:'4',route:'local',outcome:'completed'}];
           window.hassMock={user:{id:'admin',is_admin:true},callWS:async req=>{
             window.calls.push(req); const data=req.service_data;
             if(req.service==='list_history')return {response:{requests:window.records.filter(r=>(!data.conversation || r.conversationId===data.conversation)&&(!data.route || r.route===data.route)),nextOffset:null}};
+            if(req.service==='get_history_content')return {response:{id:data.request_id,hasContent:true,promptText:'<img src=x onerror=alert(1)>',responseText:'retained synthetic response'}};
             if(req.service==='delete_history'){window.records=data.request_id?window.records.filter(r=>r.id!==data.request_id):[];return {response:{deleted:1}};}
             throw Error('Unexpected request');
           }};
@@ -43,9 +44,18 @@ def main():
         assert page.locator('.group').count() == 1
         page.locator('summary').first.click()
         page.get_by_text('Shared warm-up ID', exact=True).wait_for()
+        assert not page.evaluate('window.calls.some(c=>c.service==="get_history_content")')
+        page.once('dialog', lambda d: d.accept())
+        page.get_by_role('button', name='Show retained text').click()
+        page.get_by_text('retained synthetic response', exact=True).wait_for()
+        assert page.locator('img').count() == 0
+        assert page.evaluate('window.calls.find(c=>c.service==="get_history_content").service_data.confirm') is True
         with page.expect_download() as downloaded:
             page.get_by_role('button', name='Export displayed JSON').click()
         assert downloaded.value.suggested_filename == 'gateway-request-history-page.json'
+        assert 'retained synthetic response' not in downloaded.value.path().read_text()
+        page.get_by_role('button', name='Hide retained text').click()
+        assert page.get_by_text('retained synthetic response', exact=True).count() == 0
         page.once('dialog', lambda d: d.accept())
         page.get_by_role('button', name='Delete request', exact=True).first.click()
         page.get_by_text('1 requests on this page').wait_for()
@@ -55,6 +65,29 @@ def main():
         page.get_by_text('Request history is available only to Home Assistant administrators.').wait_for()
         assert page.locator('.group').count() == 0
         assert page.evaluate('window.calls.length') == count
+        assert not errors, errors
+        page.add_script_tag(path=str(CARD.with_name('providers-card.js')), type='module')
+        page.wait_for_function("() => !!customElements.get('local-first-ai-gateway-providers')")
+        page.evaluate('''() => {
+          window.providerCalls=[];
+          window.providerMock={revision:3,providers:[{id:'p',enabled:true,key_configured:true,models:[{id:'m',model:'<img src=x onerror=alert(1)>',enabled:true}]}],profiles:{instant:{allow_cloud:true,model_order:['p/m'],selection_strategy:'ordered'}}};
+          window.providerHass={user:{id:'admin',is_admin:true},callWS:async req=>{providerCalls.push(req);const d=req.service_data;if(req.service==='list_provider_configuration')return {response:providerMock};if(req.service==='set_cloud_target_enabled'){providerMock.providers[0].models[0].enabled=d.enabled;providerMock.revision++;return {response:{updated:true}};}if(req.service==='set_profile_model_order'){providerMock.profiles.instant.model_order=d.model_order;providerMock.revision++;return {response:{updated:true}};}throw Error('Unexpected request');}};
+          window.providerCard=document.createElement('local-first-ai-gateway-providers');providerCard.setConfig({});providerCard.hass=providerHass;document.querySelector('main').append(providerCard);
+        }''')
+        page.get_by_text('Settings revision 3').wait_for()
+        assert page.locator('img').count() == 0
+        page.once('dialog', lambda d: d.accept())
+        page.get_by_role('button', name='Disable model', exact=True).click()
+        page.get_by_text('Settings revision 4').wait_for()
+        assert page.evaluate('providerCalls.find(c=>c.service==="set_cloud_target_enabled").service_data.revision') == 3
+        assert page.evaluate('providerCalls.find(c=>c.service==="set_cloud_target_enabled").service_data.confirm') is True
+        page.get_by_role('textbox', name='instant model order').fill('p/m')
+        page.once('dialog', lambda d: d.accept())
+        page.get_by_role('button', name='Save instant order').click()
+        page.get_by_text('Settings revision 5').wait_for()
+        page.evaluate('providerCard.hass={...providerHass,user:{id:"admin",is_admin:false}}')
+        page.get_by_text('Provider management is available only to Home Assistant administrators.').wait_for()
+        assert page.get_by_role('button', name='Enable model', exact=True).count() == 0
         assert not errors, errors
         browser.close()
     print('Browser history card grouping, filtering, export, deletion, XSS safety and admin-only display passed.')

@@ -160,6 +160,11 @@ cards:
   - binary_sensor.local_first_ai_gateway_power_transition_pending
   - sensor.local_first_ai_gateway_power_previous_state
   - sensor.local_first_ai_gateway_power_last_action
+  - sensor.local_first_ai_gateway_power_restore_block_reason
+  - sensor.local_first_ai_gateway_power_restore_eligible_action
+  - sensor.local_first_ai_gateway_power_restore_countdown_seconds
+  - binary_sensor.local_first_ai_gateway_manual_restore_requested
+  - binary_sensor.local_first_ai_gateway_inference_auth_required
   - sensor.local_first_ai_gateway_agent_last_seen_seconds
   - sensor.local_first_ai_gateway_power_observed_idle_seconds
   - switch.local_first_ai_gateway_power_management_enabled
@@ -355,6 +360,7 @@ cards:
   show_header_toggle: false
   entities:
   - switch.local_first_ai_gateway_history_enabled
+  - switch.local_first_ai_gateway_history_content_enabled
   - switch.local_first_ai_gateway_history_infer_conversations
   - number.local_first_ai_gateway_history_retention_days
   - number.local_first_ai_gateway_history_max_rows
@@ -362,3 +368,42 @@ cards:
 - type: custom:local-first-ai-gateway-history
   title: Request history
   page_size: 30
+
+- type: horizontal-stack
+  cards:
+  - type: button
+    name: Wake desktop
+    icon: mdi:power-on
+    tap_action:
+      action: perform-action
+      perform_action: local_first_ai_gateway.desktop_power
+      data: {operation: wake, confirm: true}
+      confirmation:
+        text: Send manual Wake-on-LAN? Manual wake is not automatically restored.
+  - type: button
+    name: Restore sleep now
+    icon: mdi:sleep
+    tap_action:
+      action: perform-action
+      perform_action: local_first_ai_gateway.desktop_power
+      data: {operation: sleep, confirm: true}
+      confirmation:
+        text: Request safe restoration to sleep? Only a claimed, idle, safe wake can be restored.
+  - type: button
+    name: Restore shutdown now
+    icon: mdi:power
+    tap_action:
+      action: perform-action
+      perform_action: local_first_ai_gateway.desktop_power
+      data: {operation: shutdown, confirm: true}
+      confirmation:
+        text: Request safe restoration to shutdown? Only a claimed, idle, safe wake can be restored.
+- type: custom:local-first-ai-gateway-providers
+  title: Cloud providers and models
+
+- type: button
+  name: Revalidate model metadata
+  icon: mdi:refresh
+  tap_action:
+    action: perform-action
+    perform_action: local_first_ai_gateway.revalidate_metadata

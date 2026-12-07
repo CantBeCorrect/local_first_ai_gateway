@@ -61,6 +61,10 @@ def main():
                 assert call(heartbeat,report|{'transitionAgeSeconds':-1},AGENT)[0]==400
                 status,doc=call(heartbeat,report,AGENT); assert status==200 and doc['keepAwake'] is False and doc['restoreAction']=='none'
                 assert call(restore,report,AGENT)==(200,{'action':'none'})
+                assert call('/gateway/manage/power/restore/shutdown?confirm=true',token=AGENT,method='POST')[0]==401
+                assert call('/gateway/manage/power/restore/shutdown',token=ADMIN,method='POST')[0]==400
+                assert call('/gateway/manage/power/restore/shutdown?confirm=true',token=ADMIN,method='POST')[0]==409
+                assert call('/gateway/manage/power/wake',token=ADMIN,method='POST')[0]==400
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                     future=pool.submit(call,'/api/generate',{'model':'fake','prompt':'request','stream':False})
                     try:

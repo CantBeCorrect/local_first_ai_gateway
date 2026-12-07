@@ -34,6 +34,21 @@ Check(p4.Authorize(cfg,b3 with {TransitionAgeSeconds=1030},false)=="none","Old b
 var c5=new FakeClock();var p5=new PowerCoordinator(false,c5);p5.NoteWake(cfg);c5.Advance(20);
 Check(!p5.Heartbeat(cfg,b3,true).KeepAwake,"Unconfigured agent cannot receive lease");
 Check(p5.Authorize(cfg,b3,false)=="none","Unconfigured agent cannot authorize");
+// Manual restore is not a forced shutdown: requires ownership, policy and current local safety.
+var c6=new FakeClock(); var p6=new PowerCoordinator(true,c6);
+Check(!p6.RequestRestore(cfg,"shutdown",false),"No manual shutdown on unknown boot");
+p6.NoteWake(cfg); c6.Advance(3); var b6=boot with {TransitionId=Guid.NewGuid(),TransitionAgeSeconds=1};
+p6.Heartbeat(cfg,b6,false);
+Check(!p6.RequestRestore(cfg,"sleep",false),"Cannot substitute another previous state");
+Check(!p6.RequestRestore(cfg,"shutdown",true),"Busy manual restore rejected");
+Check(p6.RequestRestore(cfg,"shutdown",false),"Safe manual restore accepted");
+Check(p6.Authorize(cfg,b6,true)=="none","New request revokes manual restore");
+Check(p6.Heartbeat(cfg,b6,false).RestoreAction=="none","Revoked manual action not replayed");
+Check(p6.RequestRestore(cfg,"shutdown",false),"Re-request safe manual restore");
+Check(p6.Authorize(cfg,b6,false)=="shutdown","Manual restore uses normal authorization");
+var c7=new FakeClock(); var p7=new PowerCoordinator(true,c7);
+p7.NoteManualWake(); c7.Advance(2); p7.NoteWake(cfg); c7.Advance(2);
+p7.Heartbeat(cfg,b6,false); Check(!p7.RequestRestore(cfg,"shutdown",false),"Manual wake never claims recent inference retry");
 Console.WriteLine("Power coordinator regression tests passed.");
 sealed class FakeClock : TimeProvider {
     private long timestamp;

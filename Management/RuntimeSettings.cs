@@ -50,6 +50,7 @@ public sealed record RuntimeSettings
     public int PowerWakeClaimSeconds { get; init; } = 300;
     public int PowerTransitionSeconds { get; init; } = 30;
     public bool HistoryEnabled { get; init; } = true;
+    public bool HistoryContentEnabled { get; init; } = false;
     public bool HistoryInferConversations { get; init; } = true;
     public int HistoryRetentionDays { get; init; } = 30;
     public int HistoryMaxRows { get; init; } = 20000;

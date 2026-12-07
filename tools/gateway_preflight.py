@@ -5,6 +5,7 @@ synthetic text request; cloud-eligible profiles require --allow-cloud or a local
 """
 import argparse
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
@@ -24,11 +25,16 @@ def main():
     if not 1 <= args.timeout <= 3600:
         p.error('timeout must be 1–3600 seconds')
     base = args.url.rstrip('/')
+    token = os.environ.get("GATEWAY_INFERENCE_TOKEN")
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    opener = urllib.request.build_opener(NoRedirect())
     def call(path, body=None, headers=None, timeout=15):
         req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(),
-                                     headers={'Content-Type':'application/json', **(headers or {})})
+                                     headers={'Content-Type':'application/json', **({'Authorization':'Bearer '+token} if token and path.startswith('/api/') else {}), **(headers or {})})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
+            with opener.open(req, timeout=timeout) as response:
                 return response.status, response.headers, json.loads(response.read(4 * 1024 * 1024))
         except urllib.error.HTTPError as error:
             return error.code, error.headers, None

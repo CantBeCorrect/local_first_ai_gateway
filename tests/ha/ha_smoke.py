@@ -12,11 +12,11 @@ integration = importlib.import_module(PREFIX)
 flow = importlib.import_module(PREFIX + ".config_flow")
 services = importlib.import_module(PREFIX + ".services")
 assert callable(services.register_services)
-assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())) == {"submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue"}
+assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())) == {"submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata"}
 settings = importlib.import_module(PREFIX + ".entities").SETTINGS
 from homeassistant.config_entries import OptionsFlow
 assert issubclass(flow.GatewayOptionsFlow, OptionsFlow)
-assert len(settings) == 66
+assert len(settings) == 67
 assert len({s.key for s in settings}) == len(settings)
 assert not any(s.key.startswith("private") and s.path[-1] == "allowCloud" for s in settings)
 # Ensure every scalar runtime setting is represented. Complex lists are handled by forms.
@@ -57,7 +57,9 @@ async def validate_frontend_registration():
         await module.async_register_frontend(hass)
         await module.async_register_frontend(hass)
         hass.http.async_register_static_paths.assert_awaited_once()
-        add_url.assert_called_once_with(hass, module.MODULE_URL)
+        assert add_url.call_count == 2
+        add_url.assert_any_call(hass, module.MODULE_URL)
+        add_url.assert_any_call(hass, module.PROVIDERS_MODULE_URL)
         assert (ROOT / "custom_components/local_first_ai_gateway/frontend/history-card.js").is_file()
 
 asyncio.run(validate_frontend_registration())

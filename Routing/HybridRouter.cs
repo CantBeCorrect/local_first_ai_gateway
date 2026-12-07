@@ -192,6 +192,7 @@ public sealed class HybridRouter
                     using var request = new HttpRequestMessage(HttpMethod.Post, provider.Endpoint) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") };
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", provider.ApiKey);
                     using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+                    if(observation is not null) observation.UpstreamStatus=(int)response.StatusCode;
                     // Only explicit rate-limit rejection permits retry. Never replay after ambiguous failure or response start.
                     if ((int)response.StatusCode == 429) { rejected = true; continue; }
                     if (!response.IsSuccessStatusCode) { await Error(ctx, 502, $"Cloud provider returned HTTP {(int)response.StatusCode}."); return; }
@@ -211,6 +212,7 @@ public sealed class HybridRouter
                     observation?.FirstByte();
                     await ctx.Response.WriteAsync(result.ToJsonString() + (stream ? "\n" : ""), timeout.Token); success = true;
                     if(result["message"] is JsonObject message) observation?.ObserveAnswer(message);
+                    else if(path=="/api/generate") observation?.ObserveAnswer(new JsonObject{["content"]=result["response"]?.DeepClone()});
                     return;
                 } finally {
                     decimal? estimated = rejected ? 0m : inputTokens is >=0 && outputTokens is >=0 && model.InputUsdPerMillion is decimal ip && model.OutputUsdPerMillion is decimal op ? (inputTokens.Value*ip+outputTokens.Value*op)/1_000_000m : null;
@@ -338,5 +340,5 @@ public sealed class HybridRouter
         }
         return result;
     }
-    private static Task Error(HttpContext ctx, int status, string message) { ctx.Response.StatusCode = status; return ctx.Response.WriteAsJsonAsync(new { error = message }, ctx.RequestAborted); }
+    private static Task Error(HttpContext ctx, int status, string message) { if(RequestObservation.Get(ctx) is {} observed) observed.FailureDetail=message; ctx.Response.StatusCode = status; return ctx.Response.WriteAsJsonAsync(new { error = message }, ctx.RequestAborted); }
 }

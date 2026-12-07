@@ -86,7 +86,7 @@ class GatewayApi:
 
     async def manage_action(self, action):
         paths = {"refresh_prices": "pricing/refresh", "maintenance_start": "maintenance/start",
-                 "maintenance_stop": "maintenance/stop", "check_update": "deployment/check", "clear_queue": "queue/clear"}
+                 "maintenance_stop": "maintenance/stop", "check_update": "deployment/check", "clear_queue": "queue/clear", "revalidate_metadata": "metadata/revalidate"}
         if action not in paths:
             raise GatewayError("invalid_value")
         return await self.request("/gateway/manage/" + paths[action], method="POST", timeout=50 if action == "refresh_prices" else 10)
@@ -116,7 +116,7 @@ class GatewayApi:
         fields = ("id", "submittedAt", "startedAt", "completedAt", "endpoint", "conversationId", "source",
                   "requestedModel", "profile", "priority", "cloudAllowed", "route", "provider", "actualModel", "reason",
                   "preDispatchSeconds", "executionSeconds", "totalSeconds", "inputTokens", "outputTokens", "estimatedApiCostUsd",
-                  "attempts", "httpStatus", "outcome", "conversationAttribution", "queueWaitSeconds", "localReadyWaitSeconds", "upstreamWaitSeconds", "firstByteSeconds", "reportedLoadSeconds")
+                  "attempts", "httpStatus", "outcome", "conversationAttribution", "queueWaitSeconds", "localReadyWaitSeconds", "upstreamWaitSeconds", "firstByteSeconds", "reportedLoadSeconds", "hasContent", "failureDetail", "upstreamStatus")
         def safe_row(row):
             value = {k: row[k] for k in fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
             trace = row.get("sharedWarmup")
@@ -126,6 +126,21 @@ class GatewayApi:
             return value
         return {"requests": [safe_row(row) for row in result["requests"] if isinstance(row, dict)],
                 "nextOffset": result.get("nextOffset") if type(result.get("nextOffset")) is int else None}
+
+    async def history_content(self, request_id):
+        doc = await self.request("/gateway/manage/history/" + self.deferred_id(request_id) + "/content")
+        if not isinstance(doc, dict) or type(doc.get("hasContent")) is not bool:
+            raise GatewayError("invalid_response")
+        for k in ("promptText", "responseText"):
+            if not isinstance(doc.get(k), (str, type(None))) or isinstance(doc.get(k), str) and len(doc[k]) > 8250:
+                raise GatewayError("invalid_response")
+        return {k: doc.get(k) for k in ("id", "hasContent", "promptText", "responseText")}
+
+    async def power_action(self, action, confirm=False):
+        if not confirm or action not in ("wake", "sleep", "shutdown"):
+            raise GatewayError("invalid_value")
+        path = "wake" if action == "wake" else "restore/" + action
+        return await self.request("/gateway/manage/power/" + path + "?confirm=true", method="POST")
 
     async def delete_history(self, request_id=None, confirm=False):
         if not confirm:
@@ -204,7 +219,7 @@ class GatewayApi:
             raise GatewayError("invalid_response")
         power = doc.get("power")
         fields = ("agentConfigured", "agentOnline", "agentLastSeenSeconds", "previousState", "wakeClaimed",
-                  "safeToRestore", "inhibitionActive", "agentOllamaReachable", "transitionPending", "lastAction", "idleSeconds")
+                  "safeToRestore", "inhibitionActive", "agentOllamaReachable", "transitionPending", "lastAction", "idleSeconds", "restoreBlockReason", "restoreEligibleAction", "restoreCountdownSeconds", "manualRestoreRequested")
         safe_power = {k: power[k] for k in fields if k in power and isinstance(power[k], (str, int, float, bool, type(None)))} if isinstance(power, dict) else {}
         # Only known aggregate fields; never retain arbitrary response bodies.
         usage = doc.get("usage")
@@ -234,4 +249,4 @@ class GatewayApi:
             safe_pricing["sources"] = [fields(v, ("source", "lastSuccess", "lastAttempt", "error")) for v in pricing.get("sources", []) if isinstance(v, dict)] if isinstance(pricing.get("sources"), list) else []
             safe_pricing["models"] = [fields(v, ("provider", "model")) | {"quote": fields(v.get("quote"), ("input", "output", "source", "fetchedAt", "stale"))} for v in pricing.get("models", []) if isinstance(v, dict)] if isinstance(pricing.get("models"), list) else []
         deployment = fields(doc.get("deployment"), ("maintenanceActive", "maintenanceRemainingSeconds", "deploymentActive", "deploymentRemainingSeconds", "installedVersion", "availableVersion", "failedVersion", "updateState", "lastCheckUtc", "checkRequested"))
-        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled")} | {"power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred"))}
+        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled", "inferenceAuthRequired")} | {"power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred"))}

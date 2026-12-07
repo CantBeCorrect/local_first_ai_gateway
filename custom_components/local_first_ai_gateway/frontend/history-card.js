@@ -12,7 +12,7 @@ const fields = [
   ['Direct upstream availability wait','upstreamWaitSeconds',fmtSec], ['Before final dispatch','preDispatchSeconds',fmtSec], ['First response byte from dispatch','firstByteSeconds',fmtSec],
   ['Final dispatch duration','executionSeconds',fmtSec], ['Total duration','totalSeconds',fmtSec], ['Reported Ollama load','reportedLoadSeconds',fmtSec],
   ['Input tokens','inputTokens',fmtNum], ['Output tokens','outputTokens',fmtNum], ['Estimated final-attempt API cost','estimatedApiCostUsd',fmtCost],
-  ['Dispatch attempts','attempts'], ['HTTP status','httpStatus'], ['Outcome','outcome']
+  ['Dispatch attempts','attempts'], ['HTTP status','httpStatus'], ['Upstream HTTP status','upstreamStatus'], ['Gateway failure','failureDetail'], ['Outcome','outcome']
 ];
 function element(tag, text, cls) {
   const node=document.createElement(tag); if(text!==undefined && text!==null) node.textContent=String(text); if(cls) node.className=cls; return node;
@@ -67,7 +67,7 @@ class GatewayHistoryCard extends HTMLElement {
     const refresh=this.button('Refresh',()=>{this.offset=0;this.load();});
     const groupLabel=element('label',null,'check');const check=element('input');check.type='checkbox';check.checked=this.grouped;check.addEventListener('change',()=>{this.grouped=check.checked;this.renderRows();});groupLabel.append(check,element('span','Group conversations'));actions.append(apply,refresh,groupLabel);
     this.exportButton=this.button('Export displayed JSON',()=>this.exportPage()); actions.append(this.exportButton);
-    this.card.append(element('p','Metadata only. Inferred groups are estimates and may split on retries, unsupported or modified tool calls, history trimming or restarts. Totals and groups below describe this page only.','muted'));
+    this.card.append(element('p','Lists and exports are metadata only. Retained text (if enabled at execution time) is fetched separately on demand. Inferred groups are estimates and may split on retries, unsupported or modified tool calls, history trimming or restarts. Totals and groups below describe this page only.','muted'));
     this.status=element('div',null,'status muted'); this.status.setAttribute('role','status'); this.status.setAttribute('aria-live','polite');
     this.results=element('div');this.pager=element('div',null,'page');this.card.append(this.status,this.results,this.pager);this.load();
   }
@@ -102,6 +102,24 @@ class GatewayHistoryCard extends HTMLElement {
         for(const [name,key,format] of fields) add(name,format?format(row[key]):row[key]);
         const warm=row.sharedWarmup;if(warm && typeof warm==='object'){add('Shared warm-up ID',warm.id);add('Stage at completion',warm.stage);add('Shared gate wait',fmtSec(warm.gateWaitSeconds));add('Shared upstream wait',fmtSec(warm.upstreamWaitSeconds));add('Shared model load',fmtSec(warm.loadSeconds));add('Shared elapsed',fmtSec(warm.elapsedSeconds));add('Shared warm-up finished',warm.finished);}
         detail.append(kv);if(warm) detail.append(element('p','Shared warm-up timings can overlap between requests; they are not additive. Incomplete phases are unknown.','muted'));
+        if(row.hasContent===true){
+          const box=element('div');let revealed=false;
+          const show=this.button('Show retained text',async()=>{
+            if(revealed){box.replaceChildren();revealed=false;show.textContent='Show retained text';return;}
+            if(!window.confirm('Reveal potentially sensitive retained conversation text?'))return;
+            const seq=this.requestSeq;show.disabled=true;
+            try {
+              const content=await this.service('get_history_content',{request_id:row.id,confirm:true});
+              if(seq!==this.requestSeq || !box.isConnected || !this._hass?.user?.is_admin)return;
+              box.replaceChildren();
+              for(const [label,key] of [['Latest user text','promptText'],['Assistant text','responseText']]){
+                box.append(element('h3',label));const pre=element('pre',content[key]??'Not retained');pre.style.whiteSpace='pre-wrap';pre.style.overflowWrap='anywhere';box.append(pre);
+              }
+              revealed=true;show.textContent='Hide retained text';
+            }catch(error){if(box.isConnected)box.replaceChildren(element('p','Retained text unavailable.','error'));}
+            finally{show.disabled=false;}
+          });detail.append(show,box);
+        }
         detail.append(this.button('Delete request',async()=>{if(!window.confirm('Delete this history record? Usage totals are retained.'))return;await this.remove(row.id);},'danger'));section.append(detail);
       }
       this.results.append(section);

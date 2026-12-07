@@ -160,3 +160,148 @@ clear_waiting_queue:
     config_entry_id:
       selector:
         text:
+
+get_history_content:
+  name: Get retained request text
+  description: Explicit administrator-only retrieval. May contain sensitive content; avoid traces and exports.
+  fields:
+    request_id:
+      required: true
+      selector:
+        text:
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:
+desktop_power:
+  name: Request desktop power action
+  description: Wake manually, or expedite safe restoration of a gateway-owned wake. Never forces sleep or shutdown of a manually used PC.
+  fields:
+    operation:
+      required: true
+      selector:
+        select:
+          options: [wake, sleep, shutdown]
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:
+list_provider_configuration:
+  name: List provider configuration
+  description: Return redacted provider/model configuration and current settings revision.
+  fields:
+    config_entry_id:
+      selector:
+        text:
+set_cloud_target_enabled:
+  name: Enable or disable cloud target
+  description: Set a provider or individual model enabled flag using the displayed settings revision. Existing order and credentials are retained.
+  fields:
+    provider_id:
+      required: true
+      selector:
+        text:
+    model_id:
+      selector:
+        text:
+    enabled:
+      required: true
+      selector:
+        boolean:
+    revision:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 2147483647
+          mode: box
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:
+set_profile_model_order:
+  name: Set cloud profile model order
+  description: Replace a cloud-eligible profile's explicit model order using provider/model IDs and displayed revision. Empty order uses all eligible models.
+  fields:
+    profile:
+      required: true
+      selector:
+        select:
+          options: [instant, balanced, background]
+    model_order:
+      required: true
+      selector:
+        object:
+    revision:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 2147483647
+          mode: box
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:
+test_ai_task:
+  name: Test gateway AI Task
+  description: Run a synthetic structured-output test. A cloud-enabled profile may incur cost.
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          filter:
+            - domain: ai_task
+              integration: ollama
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:
+test_conversation:
+  name: Test gateway conversation agent
+  description: Run a synthetic text test on a gateway-backed Ollama agent with device tools disabled. A cloud-enabled profile may incur cost.
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          filter:
+            - domain: conversation
+              integration: ollama
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:
+
+revalidate_metadata:
+  name: Revalidate Ollama metadata
+  description: Mark cached model metadata stale; the next discovery request refreshes it if the desktop is reachable. No wake or paid inference.
+  fields:
+    config_entry_id:
+      selector:
+        text:

@@ -22,6 +22,13 @@ try {
     if(reopened.Delete(null)!=1 || List().GetProperty("requests").GetArrayLength()!=0) throw new Exception("Clear failed");
     for(int i=0;i<101;i++) reopened.Record(Row(Guid.NewGuid(),DateTimeOffset.UtcNow.AddMilliseconds(i),"cap"),30,100);
     if(List(200).GetProperty("requests").GetArrayLength()!=100) throw new Exception("Row limit failed");
+    var secretId=Guid.NewGuid();
+    reopened.Record(Row(secretId,DateTimeOffset.UtcNow.AddSeconds(1),"secret") with {HasContent=true,PromptText="private marker",ResponseText="private response"},30,100);
+    var metadata=List(conversation:"secret").GetProperty("requests")[0];
+    if(!metadata.GetProperty("hasContent").GetBoolean() || metadata.GetProperty("promptText").ValueKind!=JsonValueKind.Null || metadata.GetProperty("responseText").ValueKind!=JsonValueKind.Null) throw new Exception("History list leaked retained text");
+    var storedText=JsonSerializer.SerializeToElement(reopened.Content(secretId,30,100));
+    if(storedText.GetProperty("promptText").GetString()!="private marker" || storedText.GetProperty("responseText").GetString()!="private response") throw new Exception("Content retrieval failed");
+    reopened.Delete(secretId); if(reopened.Content(secretId,30,100) is not null) throw new Exception("Deleted text still accessible");
     Console.WriteLine("History persistence, retention, filtering, deletion and capacity passed.");
     var tracker=new ConversationTracker();
     JsonObject Chat(params (string Role,string Text)[] messages) => new() { ["messages"]=new JsonArray(messages.Select(m=>(JsonNode)new JsonObject { ["role"]=m.Role,["content"]=m.Text }).ToArray()) };

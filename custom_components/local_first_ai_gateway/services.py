@@ -6,6 +6,8 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from .api import GatewayError
 from .const import DOMAIN
+from .settings_ops import provider_by_id, model_by_id, set_model_order
+from .sensor import provider_attributes
 
 
 def register_services(hass):
@@ -27,6 +29,60 @@ def register_services(hass):
         runtime = await entry_runtime(call)
         api = runtime.status.api
         try:
+            if call.service == "revalidate_metadata":
+                return await api.manage_action("revalidate_metadata")
+            if call.service == "get_history_content":
+                # Explicit user retrieval only; do not allow background automations to leak conversation text.
+                if call.context.user_id is None or not call.data["confirm"]:
+                    raise HomeAssistantError("An administrator must explicitly request history content.")
+                return await api.history_content(call.data["request_id"])
+            if call.service == "desktop_power":
+                if call.context.user_id is None or not call.data["confirm"]:
+                    raise HomeAssistantError("An administrator must explicitly confirm desktop power controls.")
+                result = await api.power_action(call.data["operation"], True)
+                await runtime.status.async_request_refresh()
+                return result
+            if call.service == "list_provider_configuration":
+                doc = await runtime.settings.document()
+                return {"revision": doc["revision"], **provider_attributes(doc)}
+            if call.service == "set_cloud_target_enabled":
+                if not call.data["confirm"]:
+                    raise HomeAssistantError("Confirm the provider/model change.")
+                def change(settings):
+                    provider = call.data["provider_id"]
+                    target = model_by_id(settings, provider, call.data["model_id"]) if "model_id" in call.data else provider_by_id(settings, provider)
+                    target["enabled"] = call.data["enabled"]
+                await runtime.settings.mutate(change, call.data["revision"])
+                return {"updated": True}
+            if call.service == "set_profile_model_order":
+                if not call.data["confirm"]:
+                    raise HomeAssistantError("Confirm the profile order change.")
+                await runtime.settings.mutate(lambda s: set_model_order(s, call.data["profile"], call.data["model_order"]), call.data["revision"])
+                return {"updated": True}
+            if call.service in ("test_ai_task", "test_conversation"):
+                if call.context.user_id is None or not call.data["confirm"]:
+                    raise HomeAssistantError("An administrator must explicitly confirm this inference test.")
+                from homeassistant.helpers import entity_registry as er
+                registry = er.async_get(hass)
+                entity_id = call.data["entity_id"]
+                reg = registry.async_get(entity_id)
+                domain = "ai_task" if call.service == "test_ai_task" else "conversation"
+                if reg is None or reg.platform != "ollama" or not entity_id.startswith(domain + "."):
+                    raise HomeAssistantError("Select an Ollama entity of the correct type.")
+                entry = hass.config_entries.async_get_entry(reg.config_entry_id) if reg.config_entry_id else None
+                if entry is None or str(entry.data.get("url", "")).rstrip("/") != api.url:
+                    raise HomeAssistantError("Select an Ollama entity connected to this gateway.")
+                if domain == "ai_task":
+                    response = await hass.services.async_call("ai_task", "generate_data", {"entity_id": entity_id, "task_name": "gateway_connection_test", "instructions": "Return the text GATEWAY_OK in the status field. Do not include any other text.", "structure": {"status": {"description": "Expected synthetic success marker", "required": True, "selector": {"text": {}}}}}, blocking=True, return_response=True, context=call.context)
+                    passed = isinstance(response, dict) and isinstance(response.get("data"), dict) and response["data"].get("status") == "GATEWAY_OK"
+                else:
+                    # No device-control tools in a diagnostic agent, even if the prompt is harmless.
+                    subentry = entry.subentries.get(reg.config_subentry_id)
+                    if subentry is None or subentry.data.get("llm_hass_api"):
+                        raise HomeAssistantError("Use a dedicated Ollama diagnostic conversation agent with device tools disabled.")
+                    response = await hass.services.async_call("conversation", "process", {"agent_id": entity_id, "text": "Reply with the text GATEWAY_OK. Do not use any tools or control any devices."}, blocking=True, return_response=True, context=call.context)
+                    passed = isinstance(response, dict) and "GATEWAY_OK" in str(response.get("response", {}).get("speech", {}).get("plain", {}).get("speech", ""))
+                return {"passed": passed, "entity_id": entity_id}
             if call.service == "list_history":
                 return await api.history(call.data["limit"], call.data["offset"], **{k: call.data[k] for k in ("conversation", "source", "route", "outcome") if k in call.data})
             if call.service == "delete_history":
@@ -58,6 +114,14 @@ def register_services(hass):
     base = {vol.Optional("config_entry_id"): cv.string}
     by_id = vol.Schema(base | {vol.Required("job_id"): cv.string})
     schemas = {
+        "revalidate_metadata": vol.Schema(base),
+        "get_history_content": vol.Schema(base | {vol.Required("request_id"): cv.string, vol.Required("confirm"): cv.boolean}),
+        "desktop_power": vol.Schema(base | {vol.Required("operation"): vol.In(["wake", "sleep", "shutdown"]), vol.Required("confirm"): cv.boolean}),
+        "list_provider_configuration": vol.Schema(base),
+        "set_cloud_target_enabled": vol.Schema(base | {vol.Required("provider_id"): cv.string, vol.Optional("model_id"): cv.string, vol.Required("enabled"): cv.boolean, vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
+        "set_profile_model_order": vol.Schema(base | {vol.Required("profile"): vol.In(["instant", "balanced", "background"]), vol.Required("model_order"): [cv.string], vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
+        "test_ai_task": vol.Schema(base | {vol.Required("entity_id"): cv.entity_id, vol.Required("confirm"): cv.boolean}),
+        "test_conversation": vol.Schema(base | {vol.Required("entity_id"): cv.entity_id, vol.Required("confirm"): cv.boolean}),
         "list_history": vol.Schema(base | {vol.Optional("limit", default=50): vol.All(vol.Coerce(int), vol.Range(min=1,max=200)),
             vol.Optional("offset", default=0): vol.All(vol.Coerce(int), vol.Range(min=0,max=100000)),
             **{vol.Optional(k): cv.string for k in ("conversation", "source", "route", "outcome")}}),
@@ -72,4 +136,4 @@ def register_services(hass):
         "cancel_deferred": by_id, "delete_deferred": by_id,
     }
     for name, schema in schemas.items():
-        hass.services.async_register(DOMAIN, name, handler, schema=schema, supports_response=SupportsResponse.OPTIONAL if name in ("manage_waiting_request", "clear_waiting_queue", "delete_history") else SupportsResponse.ONLY)
+        hass.services.async_register(DOMAIN, name, handler, schema=schema, supports_response=SupportsResponse.OPTIONAL if name in ("manage_waiting_request", "clear_waiting_queue", "delete_history", "desktop_power", "set_cloud_target_enabled", "set_profile_model_order", "revalidate_metadata") else SupportsResponse.ONLY)
