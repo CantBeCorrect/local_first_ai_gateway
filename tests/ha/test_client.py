@@ -27,6 +27,25 @@ def example():
                      "private": {"priority": "background", "allowCloud": False, "modelOrder": []}}}, "configuredKeys": ["p"]}
 
 
+class TerminalEventsTests(unittest.TestCase):
+    def test_terminal_transition_and_privacy(self):
+        tracker = importlib.import_module("gateway_test.deferred_events").DeferredTerminalEvents("entry-1")
+        old, pending, unseen = (str(uuid.uuid4()) for _ in range(3))
+        def snapshot(*jobs, healthy=True):
+            return {"deferred": {"healthy": healthy, "jobs": list(jobs)}}
+        def job(id, state):
+            return {"id": id, "state": state, "finishedAt": "2026-12-08T15:00:00Z", "winner": "local", "prompt": "secret", "result": "secret"}
+        self.assertEqual(tracker.observe(snapshot(job(old, "completed"), job(pending, "waiting"))), [])
+        self.assertEqual(tracker.observe(snapshot(healthy=False)), [])
+        completed = snapshot(job(old, "completed"), job(pending, "completed"), job(unseen, "expired"))
+        events = tracker.observe(completed)
+        self.assertEqual([e["job_id"] for e in events], [pending, unseen])
+        self.assertEqual(set(events[0]), {"config_entry_id", "job_id", "state", "finished_at", "winner"})
+        self.assertEqual(tracker.observe(completed), [])
+        self.assertEqual(tracker.observe(snapshot(healthy=False)), [])
+        self.assertEqual(tracker.observe(completed), [])
+
+
 class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.doc = example()
@@ -89,7 +108,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         job_id = request.match_info.get("job_id")
         if job_id is None and request.method == "POST":
             self.last = await request.json()
-            return web.json_response({"id": self.last["id"], "state": "waiting", "privacy": "local-only", "prompt": "never retain"})
+            return web.json_response({"id": self.last["id"], "state": "waiting", "privacy": "cloud-allowed" if self.last.get("allowCloud") else "local-only", "policy": self.last.get("policy", "eventually"), "cloudEligibleAt": "2026-12-08T15:00:00Z", "cloudActive": False, "preemptions": 1, "prompt": "never retain"})
         if job_id is None:
             return web.json_response({"waiting": 1, "jobs": [{"id": "test", "state": "waiting", "result": "secret result"}]})
         if request.method == "DELETE":
@@ -110,7 +129,9 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Authorization", request.headers)
         return web.json_response({"queue": 1, "queueLimit": 16, "active": True, "localModelReady": True,
                                   "warmupStage": "ready", "cloudActive": 0, "cloudRequests": [], "activeRequest": None,
-                                  "waiting": [{"id": "test", "profile": "private", "allowCloud": False, "prompt": "secret prompt"}]})
+                                  "instantQueueReserve": 3, "instantDisplacements": 4, "instantRejections": 1,
+                                  "readyQueue": 0, "displacedQueue": 1, "instantRestorations": 3, "voiceHoldRemainingSeconds": 12.5,
+                                  "waiting": [{"id": "test", "profile": "private", "allowCloud": False, "stage": "displaced_waiting", "prompt": "secret prompt"}]})
 
     async def status(self, request):
         self.assertNotIn("Authorization", request.headers)
@@ -122,6 +143,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             "pricing": {"enabled": True, "sources": [{"source": "litellm", "lastSuccess": "2026-12-01T00:00:00Z", "secret": "hidden"}],
                         "models": [{"provider": "p", "model": "a", "quote": {"input": 1, "output": 2, "source": "litellm", "stale": False, "secret": "hidden"}}]},
             "deployment": {"maintenanceActive": True, "installedVersion": "v0.8.0", "windowsInstalledVersion": "v1.2.0", "windowsTargetVersion": "v1.2.1", "windowsUpdateState": "installing", "windowsUpdateActive": True, "windowsLastCheckUtc": "2026-12-07T18:00:00Z", "windowsUpdaterRuntimeVersion": "v1.3.1", "updateEvents": [{"component": "windows", "state": "installed", "secret": "hidden"}], "reservationId": "hidden", "secret": "hidden"},
+            "desktopProtection": {"state": "gateway_busy", "blockLocal": False, "externalPercent": 5, "managedOllamaPercent": 95, "ageSeconds": 1.5, "vramTotalBytes": 16000, "vramUsedBytes": 10000, "processNames": ["private.exe"]},
             "deferred": {"waiting": 1, "healthy": True, "jobs": [{"id": "test", "state": "waiting", "prompt": "hidden", "result": "hidden"}]}})
 
     async def redirect_target(self, request):
@@ -161,6 +183,10 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         queue = await self.client.queue()
         self.assertNotIn("prompt", queue["waiting"][0])
         self.assertIs(queue["waiting"][0]["allowCloud"], False)
+        self.assertEqual((queue["instantQueueReserve"], queue["instantDisplacements"], queue["instantRejections"]), (3, 4, 1))
+        self.assertEqual((queue["readyQueue"], queue["displacedQueue"], queue["instantRestorations"]), (0, 1, 3))
+        self.assertEqual(queue["waiting"][0]["stage"], "displaced_waiting")
+        self.assertEqual(queue["voiceHoldRemainingSeconds"], 12.5)
         self.assertFalse((await self.client.status())["ollamaReachable"])
 
     async def test_usage_metadata(self):
@@ -199,6 +225,14 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("reservationId", status["deployment"])
         self.assertNotIn("secret", repr(status))
 
+    async def test_gpu_attribution_metadata(self):
+        protection = (await self.client.status())["desktopProtection"]
+        self.assertEqual(protection["state"], "gateway_busy")
+        self.assertEqual(protection["managedOllamaPercent"], 95)
+        self.assertEqual(protection["vramTotalBytes"] - protection["vramUsedBytes"], 6000)
+        self.assertFalse(protection["blockLocal"])
+        self.assertNotIn("processNames", protection)
+
     async def test_deferred_jobs(self):
         job_id = str(uuid.uuid4())
         submitted = await self.client.deferred_submit("private prompt", "system", 60, 3, job_id)
@@ -215,6 +249,28 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.client.deferred_mutate(job_id, "delete"), {"deleted": True})
         with self.assertRaisesRegex(GatewayError, "invalid_value"):
             await self.client.deferred_result("../settings")
+
+    async def test_eventually_submission_and_privacy(self):
+        await self.client.deferred_submit("private", wait_seconds=60)
+        self.assertNotIn("allowCloud", self.last)
+        self.assertNotIn("policy", self.last)
+        self.assertEqual((await self.client.deferred_submit("default"))["policy"], "eventually")
+        self.assertEqual((await self.client.deferred_submit("old behavior", policy="legacy"))["policy"], "legacy")
+        with self.assertRaisesRegex(GatewayError, "invalid_value"):
+            await self.client.deferred_submit("legacy private", policy="legacy", allow_cloud=True)
+        with self.assertRaisesRegex(GatewayError, "invalid_value"):
+            await self.client.deferred_submit("private", allow_cloud=True)
+        submitted = await self.client.deferred_submit("explicit consent", wait_seconds=60, policy="eventually", allow_cloud=True,
+            wake_at_deadline=True, local_grace_seconds=30, hard_wait_seconds=120)
+        self.assertEqual(self.last["policy"], "eventually")
+        self.assertIs(self.last["allowCloud"], True)
+        self.assertIs(self.last["wakeAtDeadline"], True)
+        self.assertEqual(self.last["localGraceSeconds"], 30)
+        self.assertEqual(self.last["hardWaitSeconds"], 120)
+        self.assertEqual(submitted["privacy"], "cloud-allowed")
+        self.assertIs(submitted["cloudActive"], False)
+        self.assertEqual(submitted["preemptions"], 1)
+        self.assertNotIn("prompt", submitted)
 
     async def test_history_metadata_and_deletion(self):
         doc = await self.client.history(5, 0, conversation="a/b & c")
@@ -280,6 +336,24 @@ class OperationsTests(unittest.TestCase):
         ops.remove_model(self.settings, "p", "a")
         ops.remove_provider(self.settings, "p")
         self.assertEqual(self.settings["providers"], [])
+
+    def test_profile_order_migration(self):
+        profiles = self.settings["profiles"]
+        profiles["interactive"] = {"allowCloud": True, "modelOrder": ["p/a"]}
+        profiles["eventually"] = {"allowCloud": True, "modelOrder": []}
+        ops.set_model_order(self.settings, "balanced", ["p/b"])
+        self.assertEqual(profiles["interactive"]["modelOrder"], ["p/b"])
+        self.assertNotIn("balanced", profiles)
+        ops.set_model_order(self.settings, "eventually", ["p/a"])
+        with self.assertRaisesRegex(GatewayError, "model_referenced"):
+            ops.remove_model(self.settings, "p", "a")
+        ops.update_field(self.settings, ("profiles", "eventually", "allowCloud"), False)
+        self.assertEqual(profiles["eventually"]["modelOrder"], [])
+        with self.assertRaisesRegex(GatewayError, "private_profile"):
+            ops.set_model_order(self.settings, "eventually", ["p/a"])
+        profiles["balanced"] = profiles.pop("interactive")
+        ops.set_model_order(self.settings, "interactive", ["p/a"])
+        self.assertEqual(profiles["balanced"]["modelOrder"], ["p/a"])
 
     def test_url_validation(self):
         self.assertEqual(api_module.normalize_url("https://example.invalid/"), "https://example.invalid")

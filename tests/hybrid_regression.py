@@ -141,7 +141,10 @@ def main():
             try:
                 until(lambda: call('/health')[0] == 200)
                 profiles = call('/gateway/profiles')[1]
-                assert len(profiles) == 5
+                assert len(profiles) == 7
+                names={p['model']:p for p in profiles}
+                assert names['gateway-balanced:latest']['profile']==names['gateway-interactive:latest']['profile']=='interactive'
+                assert names['gateway-eventually:latest']['cloudConsentRequired'] is True
                 assert all(not p['allowCloud'] for p in profiles if p['profile'].startswith('private'))
                 expected = {p['model'] for p in profiles}
                 inventory_unavailable.set()
@@ -196,9 +199,26 @@ def main():
                 assert infer('gateway-private:latest')[1]['response'] == 'local'
                 assert infer('fake:latest')[1]['response'] == 'local'
                 assert len(cloud_calls) == 2
+                # These protocol adapters share alias priority and local admission,
+                # but must not send embeddings or unsupported payloads to chat providers.
+                # Even a cold native endpoint must not trigger generation warmup.
+                native_warmups=sum(x[0]=='warm' for x in local_calls)
+                ready.clear()
+                until(lambda:not queue()['localModelReady'])
+                for path,fields in [('/api/embed',{'input':'text'}),('/api/embeddings',{'prompt':'text'}),('/v1/embeddings',{'input':'text'}),('/v1/completions',{'prompt':'text','stream':False}),('/v1/responses',{'input':'text'})]:
+                    code,_,headers=call(path,{'model':'gateway-instant:latest',**fields})
+                    assert code==200 and headers['X-Gateway-Route']=='local',(path,code)
+                    assert call(path,{'model':'gateway-eventually:latest',**fields})[0]==400,path
+                assert len(cloud_calls)==2
+                assert sum(x[0]=='warm' for x in local_calls)==native_warmups
+                ready.set()
+                until(lambda:queue()['localModelReady'])
+
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                     hold = pool.submit(infer, 'fake:latest', 'hold')
                     assert hold_started.wait(5)
+                    assert call('/api/embed',{'model':'gateway-instant:latest','input':'private vector'})[0]==503
+                    assert len(cloud_calls)==2
                     assert infer('gateway-instant:latest')[1]['response'] == 'cloud'
                     assert len(cloud_calls) == 3
                     # HA's Ollama adapter requests native chat streaming, context options,

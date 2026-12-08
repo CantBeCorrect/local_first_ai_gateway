@@ -28,9 +28,9 @@ These are default entity IDs for one device named `Local First AI Gateway`. Home
 | `select.local_first_ai_gateway_instant_priority` | `profiles.instant.priority` | background, normal, interactive |
 | `number.local_first_ai_gateway_instant_local_wait_seconds` | `profiles.instant.localWaitSeconds` | 0–1800 s |
 | `switch.local_first_ai_gateway_instant_allow_cloud` | `profiles.instant.allowCloud` | On/off |
-| `select.local_first_ai_gateway_balanced_priority` | `profiles.balanced.priority` | background, normal, interactive |
-| `number.local_first_ai_gateway_balanced_local_wait_seconds` | `profiles.balanced.localWaitSeconds` | 0–1800 s |
-| `switch.local_first_ai_gateway_balanced_allow_cloud` | `profiles.balanced.allowCloud` | On/off |
+| `select.local_first_ai_gateway_balanced_priority` | `profiles.interactive.priority` | background, normal, interactive |
+| `number.local_first_ai_gateway_balanced_local_wait_seconds` | `profiles.interactive.localWaitSeconds` | 0–1800 s |
+| `switch.local_first_ai_gateway_balanced_allow_cloud` | `profiles.interactive.allowCloud` | On/off |
 | `select.local_first_ai_gateway_background_priority` | `profiles.background.priority` | background, normal, interactive |
 | `number.local_first_ai_gateway_background_local_wait_seconds` | `profiles.background.localWaitSeconds` | 0–1800 s |
 | `switch.local_first_ai_gateway_background_allow_cloud` | `profiles.background.allowCloud` | On/off |
@@ -56,7 +56,7 @@ These are default entity IDs for one device named `Local First AI Gateway`. Home
 | `sensor.local_first_ai_gateway_providers` | Configured providers |
 | `sensor.local_first_ai_gateway_cloud_models` | Configured cloud models |
 
-Queue attributes: `active_request`, `waiting`, `cloud_requests`, `queue_limit`, `active`, `cloud_active`. Provider sensor attributes: `providers`, `profiles`. No keys or request bodies.
+Queue attributes: `active_request`, `waiting`, `cloud_requests`, `queue_limit`, `instant_queue_reserve`, `instant_displacements`, `instant_rejections`, `ready_queue`, `displaced_queue`, `instant_restorations`, `active`, `cloud_active`. Provider sensor attributes: `providers`, `profiles`. No keys or request bodies. Queue total includes temporarily displaced entries (`stage: displaced_waiting`); `ready_queue` counts admitted dispatch-ready entries. Displaced entries keep their original age and automatically return when a suitable ready seat opens.
 
 ## Configuration forms
 
@@ -174,7 +174,7 @@ Actual AI Task and conversation entity IDs come from official Ollama subentries 
 83 editable scalar entities, 97 telemetry entities, five buttons (185 total). No new YAML-owned entities. Existing unique IDs are preserved. History and provider cards are automatically registered by the integration. A single gateway device is assumed by the generic dashboard; if you use multiple gateways or renamed entities, adapt its IDs and card `config_entry_id` as needed.
 
 Native actions (all in `local_first_ai_gateway`):
-- `submit_deferred` — Store a local-only text generation job and return its ID immediately. Prompts are persisted on the gateway; avoid sensitive data in HA automation traces.
+- `submit_deferred` — Store a text generation job and return its ID immediately. Omitted policy retains legacy local-only behavior; explicit `policy: eventually` permits configurable passive wait, wake, local grace and hard expiry. Cloud requires `allow_cloud: true` and current gateway/Background-profile permission. Prompts are persisted on the gateway; avoid sensitive data in HA automation traces.
 - `list_deferred` — Return metadata only, without prompts or results.
 - `get_deferred_result` — Return job metadata and its completed response text, if available. Result may be present in automation traces.
 - `cancel_deferred` — Permanently cancel a waiting job. Running jobs are not interrupted.
@@ -229,7 +229,7 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `button.local_first_ai_gateway_maintenance_stop`
 - `button.local_first_ai_gateway_refresh_prices`
 
-### number (53)
+### number (57)
 
 - `number.local_first_ai_gateway_background_local_wait_seconds`
 - `number.local_first_ai_gateway_balanced_local_wait_seconds`
@@ -242,6 +242,9 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `number.local_first_ai_gateway_cost_input_weight`
 - `number.local_first_ai_gateway_deferred_capacity`
 - `number.local_first_ai_gateway_deferred_deadline_grace_seconds`
+- `number.local_first_ai_gateway_eventually_passive_seconds`
+- `number.local_first_ai_gateway_eventually_grace_seconds`
+- `number.local_first_ai_gateway_eventually_completion_seconds`
 - `number.local_first_ai_gateway_deferred_default_wait_seconds`
 - `number.local_first_ai_gateway_deferred_execution_timeout_seconds`
 - `number.local_first_ai_gateway_deferred_max_output_tokens`
@@ -286,12 +289,15 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `number.local_first_ai_gateway_warmup_timeout_seconds`
 - `number.local_first_ai_gateway_windows_update_check_interval_seconds`
 
-### select (10)
+### select (11)
+
+- `select.local_first_ai_gateway_eventually_wake`
 
 - `select.local_first_ai_gateway_background_priority`
 - `select.local_first_ai_gateway_background_selection_strategy`
 - `select.local_first_ai_gateway_balanced_priority`
 - `select.local_first_ai_gateway_balanced_selection_strategy`
+- `select.local_first_ai_gateway_eventually_selection_strategy`
 - `select.local_first_ai_gateway_default_priority`
 - `select.local_first_ai_gateway_instant_priority`
 - `select.local_first_ai_gateway_instant_selection_strategy`
@@ -299,7 +305,7 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `select.local_first_ai_gateway_private_interactive_priority`
 - `select.local_first_ai_gateway_private_priority`
 
-### sensor (75)
+### sensor (76)
 
 - `sensor.local_first_ai_gateway_agent_last_seen_seconds`
 - `sensor.local_first_ai_gateway_agent_protocol_compatibility`
@@ -363,6 +369,9 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `sensor.local_first_ai_gateway_providers`
 - `sensor.local_first_ai_gateway_queue`
 - `sensor.local_first_ai_gateway_queue_capacity`
+- `sensor.local_first_ai_gateway_voice_hold_remaining_seconds`
+- `sensor.local_first_ai_gateway_voice_session_count`
+- `sensor.local_first_ai_gateway_runner_cancellation_evidence`
 - `sensor.local_first_ai_gateway_system_health`
 - `sensor.local_first_ai_gateway_update_security_events`
 - `sensor.local_first_ai_gateway_update_state`
@@ -383,6 +392,7 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `switch.local_first_ai_gateway_automatic_updates_enabled`
 - `switch.local_first_ai_gateway_background_allow_cloud`
 - `switch.local_first_ai_gateway_balanced_allow_cloud`
+- `switch.local_first_ai_gateway_eventually_allow_cloud`
 - `switch.local_first_ai_gateway_cloud_enabled`
 - `switch.local_first_ai_gateway_conversation_affinity_enabled`
 - `switch.local_first_ai_gateway_deferred_enabled`
@@ -401,3 +411,57 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 ### text (1)
 
 - `text.local_first_ai_gateway_local_model`
+
+### v1.5 development checkpoint settings
+
+Profile numeric overrides use `-1` to inherit the global default. Instant is an absolute priority tier; the legacy instant priority setting is retained for compatibility. Queue-first applies to speculative chat with existing internal contention; the deferred preemption switch is experimental and defaults off.
+
+- `switch.local_first_ai_gateway_preempt_deferred_for_instant`
+- `number.local_first_ai_gateway_instant_cloud_penalty_percent`
+- `number.local_first_ai_gateway_instant_max_cloud_grace_milliseconds`
+- `number.local_first_ai_gateway_instant_handover_queue_wait_milliseconds`
+- `number.local_first_ai_gateway_instant_local_fallback_milliseconds`
+- `switch.local_first_ai_gateway_instant_queue_first`
+- `number.local_first_ai_gateway_balanced_cloud_penalty_percent`
+- `number.local_first_ai_gateway_balanced_max_cloud_grace_milliseconds`
+- `number.local_first_ai_gateway_balanced_handover_queue_wait_milliseconds`
+- `number.local_first_ai_gateway_balanced_local_fallback_milliseconds`
+- `switch.local_first_ai_gateway_balanced_queue_first`
+
+### v1.5 resident pool and desktop protection checkpoint
+
+Resident pools are comma-separated exact local tags. Leave empty to retain the legacy default model. Pool support is experimental and native chat only. Desktop protection is opt-in and blocks unknown or stale attribution.
+
+- `number.local_first_ai_gateway_desktop_recovery_seconds`
+- `number.local_first_ai_gateway_external_gpu_threshold_percent`
+- `number.local_first_ai_gateway_gpu_attribution_max_age_seconds`
+- `number.local_first_ai_gateway_local_pool_headroom_mib`
+- `sensor.local_first_ai_gateway_desktop_protection_state`
+- `sensor.local_first_ai_gateway_external_gpu_utilization_percent`
+- `sensor.local_first_ai_gateway_gpu_attribution_age_seconds`
+- `sensor.local_first_ai_gateway_managed_ollama_gpu_utilization_percent`
+- `sensor.local_first_ai_gateway_pool_vram_free_mib`
+- `switch.local_first_ai_gateway_desktop_protection_enabled`
+- `text.local_first_ai_gateway_background_local_pool`
+- `text.local_first_ai_gateway_balanced_local_pool`
+- `text.local_first_ai_gateway_instant_local_pool`
+- `text.local_first_ai_gateway_private_interactive_local_pool`
+- `text.local_first_ai_gateway_private_local_pool`
+
+### v1.5 calibrated cold loads and buffered preemption
+
+- `text.local_first_ai_gateway_local_pool_cold_load_plans`
+- `switch.local_first_ai_gateway_exclusive_ollama_model_management`
+- `switch.local_first_ai_gateway_local_pool_idle_eviction_enabled`
+- `switch.local_first_ai_gateway_gaming_model_eviction_enabled`
+- `sensor.local_first_ai_gateway_gaming_eviction_state`
+- `number.local_first_ai_gateway_instant_model_residency_seconds`
+- `number.local_first_ai_gateway_voice_conversation_hold_seconds`
+- `number.local_first_ai_gateway_voice_session_max_seconds`
+- `switch.local_first_ai_gateway_preempt_buffered_for_instant`
+- `number.local_first_ai_gateway_instant_queue_reserve`
+- `number.local_first_ai_gateway_buffered_preemption_retry_limit`
+
+- `switch.local_first_ai_gateway_cloud_native_streaming_enabled` — prefer upstream SSE for supported cloud models, including internally streamed buffered responses; usage availability depends on provider.
+
+Queue diagnostics include process-local Instant displacement and rejection counters (reset when the scheduler is recreated). Instant reserve is additional to the shared waiting limit; once all ordinary and reserved waiting seats are filled with Instant requests, further Instant requests are rejected locally.

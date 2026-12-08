@@ -1,3 +1,5 @@
+using LocalFirstAiGateway.Scheduling;
+using System.Text;
 using System.Net.Http.Json;
 using System.Net.Http.Headers;
 using System.Text.Json.Nodes;
@@ -20,9 +22,9 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         new("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions"),
         new("deepseek", "DeepSeek", "https://api.deepseek.com/v1/chat/completions")];
     public sealed record Model(string Id, long? Bytes = null, long? VramBytes = null, string? Parameters = null, string? Quantization = null,
-        long? Context = null, decimal? InputPrice = null, decimal? OutputPrice = null, string[]? Capabilities = null, string Source = "unknown", string? Digest = null, long? LoadedBytes = null, string? PriceSource = null);
+        long? Context = null, decimal? InputPrice = null, decimal? OutputPrice = null, string[]? Capabilities = null, string Source = "unknown", string? Digest = null, long? LoadedBytes = null, string? PriceSource = null, long? LoadedContext=null,string? LoadedDigest=null,bool Running=false);
     public sealed record Job(Guid Id, string Model, string Kind, string State, long? Completed = null, long? Total = null, string? Error = null,
-        double? Seconds = null, double? TokensPerSecond = null, double? LoadSeconds = null, double? PromptSeconds = null, string Scenario = "simple", bool? CheckPassed = null);
+        double? Seconds = null, double? TokensPerSecond = null, double? LoadSeconds = null, double? PromptSeconds = null, string Scenario = "simple", bool? CheckPassed = null, int? CalibrationContext = null, int? CalibrationBudgetMiB = null, long? CalibrationSampledPeakBytes = null, long? CalibrationResidentBytes = null, int? CalibrationSamples = null, string? CalibrationPlan = null, bool? CalibrationApplied = null, int? CalibrationRecommendedMiB = null);
     private readonly object sync = new();
     private Job[] jobs = Load(statePath);
     private Model[] inventory=[];
@@ -92,20 +94,29 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
             return new Model(id,Context:Long(m["context_length"]),InputPrice:Price(p?["prompt"]),OutputPrice:Price(p?["completion"]),Capabilities:caps.ToArray(),Source:"provider_reported",PriceSource:p is not null?"provider_reported":null);
         }).OfType<Model>().DistinctBy(m=>m.Id).Take(2000).ToArray();
     }
-    public async Task<Model[]> Local(CancellationToken ct) {
+    public async Task<Model[]> Local(CancellationToken ct,bool strictRunning=false) {
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(5));
         var tags=await Read(new(HttpMethod.Get,new Uri(upstream,"api/tags")),timeout.Token);
         if(tags["models"] is not JsonArray list) throw new SettingsException("Invalid local catalog.");
         JsonArray loaded=new();
-        try { var ps=await Read(new(HttpMethod.Get,new Uri(upstream,"api/ps")),timeout.Token); loaded=ps["models"] as JsonArray ?? new(); }
-        catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException) { }
+        try { var ps=await Read(new(HttpMethod.Get,new Uri(upstream,"api/ps")),timeout.Token); loaded=ps["models"] as JsonArray ?? throw new SettingsException("Invalid running model inventory."); }
+        catch(Exception e) when(!strictRunning && (e is HttpRequestException or SettingsException or OperationCanceledException or JsonException)) { }
         var result=list.OfType<JsonObject>().Where(m=>ValidModel(Str(m["name"]??m["model"])) && Long(m["size"])>0 && string.IsNullOrWhiteSpace(Str(m["remote_model"])) && string.IsNullOrWhiteSpace(Str(m["remote_host"]))).Take(1000).Select(m=> {
-            var name=Str(m["name"]??m["model"])!; var running=loaded.OfType<JsonObject>().FirstOrDefault(p=>Str(p["name"]??p["model"])==name);
+            var name=Str(m["name"]??m["model"])!; var running=loaded.OfType<JsonObject>().FirstOrDefault(p=>Str(p["name"]??p["model"]) is string runningName && Canonical(runningName)==Canonical(name));
             var details=m["details"] as JsonObject;
-            return new Model(name,Long(m["size"]),Long(running?["size_vram"]),Str(details?["parameter_size"]),Str(details?["quantization_level"]),Source:"ollama_reported",Digest:Str(m["digest"]),LoadedBytes:Long(running?["size"]));
+            return new Model(name,Long(m["size"]),Long(running?["size_vram"]),Str(details?["parameter_size"]),Str(details?["quantization_level"]),Source:"ollama_reported",Digest:Str(m["digest"]),LoadedBytes:Long(running?["size"]),LoadedContext:Long(running?["context_length"]),LoadedDigest:Str(running?["digest"]),Running:running is not null);
         }).ToArray();
         lock(sync) { inventory=result; inventoryAt=DateTimeOffset.UtcNow; inventoryOnline=true; }
         return result;
+    }
+    // Caller owns the gateway's exclusive local execution slot. Empty prompts
+    // only: no user text, no synthetic generation, and no arbitrary endpoint.
+    public async Task ChangeResidency(string model,int context,int keepAlive,CancellationToken ct) {
+        if(!ValidModel(model) || context<1 || keepAlive<0) throw new SettingsException("Invalid residency request.");
+        var response=await Read(new(HttpMethod.Post,new Uri(upstream,"api/generate")) {
+            Content=new StringContent(keepAlive==0?JsonSerializer.Serialize(new {model,prompt="",stream=false,keep_alive=0}):JsonSerializer.Serialize(new {model,prompt="",stream=false,keep_alive=$"{keepAlive}s",options=new {num_ctx=context}}),Encoding.UTF8,"application/json")
+        },ct);
+        if(response["done"]?.GetValue<bool>()!=true) throw new SettingsException("Residency request incomplete.");
     }
     public async Task<Model> Detail(string model,CancellationToken ct) {
         if(!ValidModel(model)) throw new SettingsException("Invalid model tag.");
@@ -180,17 +191,82 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         lock(sync) { hardware=sample;hardwareAt=DateTimeOffset.UtcNow; } return true;
     }
     public bool Cancel(Guid id) { lock(sync) { if(active is null || jobs.FirstOrDefault()?.Id!=id || jobs[0].State is not ("running" or "waiting_for_desktop")) return false; active.Cancel(); return true; } }
-    public Job Begin(string model,string kind,string scenario,CancellationToken stopping,out CancellationToken token) {
-        if(!ValidModel(model)||kind is not ("pull" or "select" or "benchmark" or "delete") || scenario is not ("simple" or "json" or "tool" or "context")) throw new SettingsException("Invalid local model operation.");
+    public Job Begin(string model,string kind,string scenario,CancellationToken stopping,out CancellationToken token,int? calibrationContext=null,int? calibrationBudgetMiB=null) {
+        if(!ValidModel(model)||kind is not ("pull" or "select" or "benchmark" or "delete" or "calibrate") || scenario is not ("simple" or "json" or "tool" or "context")) throw new SettingsException("Invalid local model operation.");
         lock(sync) {
             if(active is not null) throw new SettingsException("Model job already running.");
             if(jobs.FirstOrDefault()?.Kind=="storage") throw new SettingsException("Model job journal needs recovery.");
-            var job=new Job(Guid.NewGuid(),Canonical(model),kind,"waiting_for_desktop",Scenario:scenario); Save(job);
+            var job=new Job(Guid.NewGuid(),Canonical(model),kind,"waiting_for_desktop",Scenario:scenario,CalibrationContext:calibrationContext,CalibrationBudgetMiB:calibrationBudgetMiB); Save(job);
             active=CancellationTokenSource.CreateLinkedTokenSource(stopping); active.CancelAfter(TimeSpan.FromDays(7)); token=active.Token; return job;
         }
     }
     public Job Running(Job job) { lock(sync) { var running=job with {State="running"}; Save(running); active?.CancelAfter(TimeSpan.FromHours(job.Kind is "pull" or "select"?6:1)); return running; } }
     public void Finish(Job job) { lock(sync) { try { Save(job); } finally { active?.Dispose(); active=null; } } }
+    // Calibration is local-only, explicitly requested and isolated from other runners.
+    // The operator's budget is an admission estimate, not a driver-enforced limit.
+    public async Task<Job> Calibrate(Job job,RuntimeSettings cfg,DesktopProtection protection,Func<bool> allowed,CancellationToken ct) {
+        const long MiB=1048576;
+        if(!cfg.ExclusiveOllamaModelManagement || !cfg.DesktopProtectionEnabled || job.CalibrationContext is not int context || context is <128 or >65536 ||
+            job.CalibrationBudgetMiB is not int budget || budget is <1 or >131072) throw new SettingsException("Calibration requires exclusive management, desktop protection, context and VRAM budget.");
+        using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct); limit.CancelAfter(TimeSpan.FromMinutes(5));
+        var token=limit.Token;
+        async Task<bool> NoRunners(CancellationToken t) {
+            using var timeout=CancellationTokenSource.CreateLinkedTokenSource(t); timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var ps=await Read(new(HttpMethod.Get,new Uri(upstream,"api/ps")),timeout.Token);
+            return ps["models"] is JsonArray {Count:0};
+        }
+        var initial=(await Local(token,true)).SingleOrDefault(x=>Canonical(x.Id)==job.Model);
+        if(initial?.Digest is not string digest || !await NoRunners(token)) throw new SettingsException("Calibration requires an installed model and an empty Ollama runner inventory.");
+        var detail=await Detail(job.Model,token);
+        if(detail.Context is not long supported || supported<context || detail.Capabilities?.Contains("completion")!=true) throw new SettingsException("Model does not confirm the requested context or completion capability.");
+        // Validate digest and plan syntax before any GPU operation.
+        _=ColdLoadPlan.Parse($"{job.Model}@{context}@{budget}@{digest}");
+        if(!allowed() || protection.CalibrationMemory(cfg.GpuAttributionMaxAgeSeconds) is not {} baseline ||
+            baseline.External>10 || baseline.Managed>10 || baseline.Total-baseline.Used-(long)cfg.LocalPoolHeadroomMiB*MiB<(long)budget*MiB) throw new SettingsException("Insufficient fresh idle VRAM for calibration budget and headroom.");
+        long peak=0,last=baseline.Stamp; int samples=0; bool invalid=false;
+        using var monitorStop=CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var workStop=CancellationTokenSource.CreateLinkedTokenSource(token);
+        var workToken=workStop.Token;
+        var monitor=Task.Run(async()=>{
+            try {
+                while(!monitorStop.IsCancellationRequested) {
+                    var sample=protection.CalibrationMemory(cfg.GpuAttributionMaxAgeSeconds);
+                    if(!allowed() || sample is null || sample.Value.Total!=baseline.Total || sample.Value.External>10 || sample.Value.Used>baseline.Total-(long)cfg.LocalPoolHeadroomMiB*MiB ||
+                        sample.Value.Used-baseline.Used>(long)budget*MiB) {invalid=true;workStop.Cancel();return;}
+                    if(sample.Value.Stamp!=last) {last=sample.Value.Stamp;samples++;peak=Math.Max(peak,Math.Max(0,sample.Value.Used-baseline.Used));}
+                    await Task.Delay(100,monitorStop.Token);
+                }
+            } catch(OperationCanceledException) when(monitorStop.IsCancellationRequested) { }
+        });
+        Model? resident=null;
+        try {
+            if(!allowed() || !await NoRunners(workToken)) throw new SettingsException("Desktop changed before calibration load.");
+            await ChangeResidency(job.Model,context,45,workToken);
+            // Run a fixed synthetic generation at the allocated context, never user
+            // prompts or tool calls. Full-context stress is not claimed.
+            var reply=await Read(new(HttpMethod.Post,new Uri(upstream,"api/generate")) {Content=JsonContent.Create(new {model=job.Model,prompt="List the first 32 positive integers separated by commas.",stream=false,keep_alive="45s",options=new {num_ctx=context,num_predict=128,temperature=0}})},workToken);
+            if(reply["done"]?.GetValue<bool>()!=true || Long(reply["eval_count"]) is not >0) throw new SettingsException("Calibration inference incomplete.");
+            var boundary=Stopwatch.GetTimestamp();
+            var until=Stopwatch.GetTimestamp();
+            while((protection.Memory(cfg.GpuAttributionMaxAgeSeconds,boundary) is null || Volatile.Read(ref samples)<2) && Stopwatch.GetElapsedTime(until)<TimeSpan.FromSeconds(15)) await Task.Delay(100,workToken);
+            if(protection.Memory(cfg.GpuAttributionMaxAgeSeconds,boundary) is null) throw new SettingsException("No fresh post-generation memory sample.");
+            resident=(await Local(workToken,true)).SingleOrDefault(x=>Canonical(x.Id)==job.Model);
+            if(resident is null || !resident.Running || resident.Digest!=digest || resident.LoadedDigest!=digest || resident.LoadedContext!=context ||
+                resident.LoadedBytes is not long bytes || bytes<=0 || resident.VramBytes is not long vram || vram<bytes) throw new SettingsException("Calibration runner digest, context or full GPU residency not verified.");
+        } catch(OperationCanceledException) when(!ct.IsCancellationRequested && invalid) { throw new SettingsException("Calibration stopped: GPU protection, budget or Instant admission changed."); }
+        finally { monitorStop.Cancel(); await monitor; }
+        if(invalid || !allowed() || samples<2 || resident?.VramBytes is not long footprint) throw new SettingsException("Insufficient valid calibration samples or desktop no longer idle.");
+        // No cleanup of interrupted or ambiguous runners: their bounded keepalive
+        // expires naturally. On successful verified operation only, unload under
+        // the same exclusive gate and recheck identity immediately before mutation.
+        var plan=ColdLoadPlan.Calibrated(job.Model,context,digest,peak,footprint,budget);
+        var confirmed=(await Local(token,true)).SingleOrDefault(x=>Canonical(x.Id)==job.Model);
+        if(!allowed() || confirmed is null || !confirmed.Running || confirmed.Digest!=digest || confirmed.LoadedDigest!=digest || confirmed.LoadedContext!=context)
+            throw new SettingsException("Calibration runner changed before cleanup.");
+        await ChangeResidency(job.Model,context,0,token);
+        if(!await NoRunners(token)) throw new SettingsException("Calibration runner did not unload cleanly.");
+        return job with {State="completed",CalibrationSampledPeakBytes=peak,CalibrationResidentBytes=footprint,CalibrationSamples=samples,CalibrationPlan=plan,CalibrationApplied=false,CalibrationRecommendedMiB=ColdLoadPlan.RecommendedMiB(peak,footprint),CheckPassed=true};
+    }
     public async Task<Job> Execute(Job job,CancellationToken ct) {
         if(job.Kind is "pull" or "select") {
             if((await Local(ct)).Any(m=>Canonical(m.Id).Equals(job.Model,StringComparison.OrdinalIgnoreCase))) return job with {State="completed"};
@@ -245,7 +321,7 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
 public sealed record ModelDiscoveryRequest(string Provider,string? ApiKey);
 public sealed record ModelAddRequest(string Provider,string Model,string? ApiKey,bool Confirm,bool Enable=false,bool? SupportsTools=null,bool? SupportsJson=null);
 public sealed record ModelDetailRequest(string Model);
-public sealed record ModelJobRequest(string Model,string Kind,bool Confirm,bool Wake=false,bool Benchmark=false,string Scenario="simple");
+public sealed record ModelJobRequest(string Model,string Kind,bool Confirm,bool Wake=false,bool Benchmark=false,string Scenario="simple",int? CalibrationContext=null,int? CalibrationBudgetMiB=null,bool ApplyCalibration=false);
 
 public sealed record AgentGpu(string Name,long? VramTotalBytes,long? VramUsedBytes,int? TemperatureC,int? UtilizationPercent);
 public sealed record AgentHardware(long? RamTotalBytes,long? RamFreeBytes,long? DiskTotalBytes,long? DiskFreeBytes,AgentGpu[] Gpus);

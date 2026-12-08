@@ -17,7 +17,7 @@ assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/serv
 settings = importlib.import_module(PREFIX + ".entities").SETTINGS
 from homeassistant.config_entries import OptionsFlow
 assert issubclass(flow.GatewayOptionsFlow, OptionsFlow)
-assert len(settings) == 83
+assert len(settings) == 118
 assert len({s.key for s in settings}) == len(settings)
 assert not any(s.key.startswith("private") and s.path[-1] == "allowCloud" for s in settings)
 # Ensure every scalar runtime setting is represented. Complex lists are handled by forms.

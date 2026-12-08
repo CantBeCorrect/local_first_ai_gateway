@@ -104,42 +104,19 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
         return self.async_create_entry(title="", data=dict(self.config_entry.options))
 
     async def async_step_init(self, user_input=None):
-        return self.async_show_menu(step_id="init", menu_options=["polling", "add_provider", "edit_provider", "delete_provider", "add_model", "edit_model", "delete_model", "profile_order", "queue_control", "clear_queue"])
+        return self.async_show_menu(step_id="init", menu_options=["polling", "voice_satellites", "add_provider", "edit_provider", "delete_provider", "add_model", "edit_model", "delete_model", "profile_order"])
 
-    async def async_step_queue_control(self, user_input=None):
-        runtime = self.config_entry.runtime_data
+    async def async_step_voice_satellites(self, user_input=None):
+        errors = {}
         if user_input is not None:
-            if not user_input["confirm"]:
-                return self.async_abort(reason="cancelled")
-            try:
-                await runtime.queue.api.queue_action(user_input["request"], user_input["operation"])
-                await runtime.queue.async_request_refresh()
-                return self.async_abort(reason="queue_action_success")
-            except GatewayError as exc:
-                return self.async_abort(reason=exc.code)
-        try:
-            doc = await runtime.queue.api.queue()
-        except GatewayError as exc:
-            return self.async_abort(reason=exc.code)
-        ids = [r["id"] for r in doc["waiting"] if isinstance(r.get("id"), str)]
-        if not ids:
-            return self.async_abort(reason="queue_empty")
-        return self.async_show_form(step_id="queue_control", data_schema=vol.Schema({
-            vol.Required("request"): vol.In(ids), vol.Required("operation"): vol.In(["cancel", "background", "normal", "interactive"]),
-            vol.Required("confirm", default=False): bool}))
-
-    async def async_step_clear_queue(self, user_input=None):
-        if user_input is not None:
-            if not user_input["confirm"]:
-                return self.async_abort(reason="cancelled")
-            try:
-                runtime = self.config_entry.runtime_data
-                await runtime.queue.api.manage_action("clear_queue")
-                await runtime.queue.async_request_refresh()
-                return self.async_abort(reason="queue_action_success")
-            except GatewayError as exc:
-                return self.async_abort(reason=exc.code)
-        return self.async_show_form(step_id="clear_queue", data_schema=vol.Schema({vol.Required("confirm", default=False): bool}))
+            ids = [s.strip() for s in user_input.get("voice_satellites", "").split(",") if s.strip()]
+            fallback = [s.strip() for s in user_input.get("voice_estimate_only", "").split(",") if s.strip()]
+            if len(set(ids)) <= 64 and all(re.fullmatch(r"assist_satellite\.[a-z0-9_]+", s) for s in ids) and set(fallback) <= set(ids):
+                return self.async_create_entry(title="", data={**self.config_entry.options, "voice_satellites": ",".join(dict.fromkeys(ids)), "voice_estimate_only": ",".join(dict.fromkeys(fallback))})
+            errors["base"] = "invalid_value"
+        return self.async_show_form(step_id="voice_satellites", data_schema=vol.Schema({
+            vol.Optional("voice_satellites", default=self.config_entry.options.get("voice_satellites", "")): str,
+            vol.Optional("voice_estimate_only", default=self.config_entry.options.get("voice_estimate_only", "")): str}), errors=errors)
 
     async def async_step_polling(self, user_input=None):
         if user_input is not None:
@@ -270,7 +247,7 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
                     prices.append(price)
                 effort = user_input["reasoning_effort"]
                 replacement = {"id": model_id, "model": user_input["model"].strip(), "enabled": user_input["enabled"],
-                               "supportsTools": user_input["supports_tools"], "supportsJson": user_input["supports_json"], "supportsStreaming": user_input["supports_streaming"],
+                               "supportsTools": user_input["supports_tools"], "supportsJson": user_input["supports_json"], "supportsStreaming": user_input["supports_streaming"], "supportsStreamUsage": user_input.get("supports_stream_usage", old.get("supportsStreamUsage", True)),
                                "reasoningEffort": None if effort == "provider_default" else effort, "temperature": temperature, "maxCompletionTokens": maximum,
                                "inputUsdPerMillion": prices[0], "outputUsdPerMillion": prices[1],
                                "dailyBudgetCents": user_input["daily_budget_cents"], "monthlyBudgetCents": user_input["monthly_budget_cents"]}
@@ -292,6 +269,7 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
                        vol.Required("supports_tools", default=old["supportsTools"]): bool,
                        vol.Required("supports_json", default=old["supportsJson"]): bool,
                        vol.Required("supports_streaming", default=old["supportsStreaming"]): bool,
+                       vol.Required("supports_stream_usage", default=old.get("supportsStreamUsage", True)): bool,
                        vol.Required("reasoning_effort", default=old["reasoningEffort"] or "provider_default"): vol.In(["provider_default", "none", "minimal", "low", "medium", "high", "xhigh"]),
                        vol.Optional("temperature", default="" if old["temperature"] is None else str(old["temperature"])): str,
                        vol.Optional("max_completion_tokens", default="" if old["maxCompletionTokens"] is None else str(old["maxCompletionTokens"])): str,
@@ -323,7 +301,7 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
             await self.load()
         except GatewayError as exc:
             return self.async_abort(reason=exc.code)
-        choices = [p for p in PROFILE_NAMES if self.settings["profiles"][p]["allowCloud"]]
+        choices = [p for p in (*PROFILE_NAMES, "balanced") if self.settings["profiles"].get(p, {}).get("allowCloud")]
         if not choices:
             return self.async_abort(reason="no_cloud_profiles")
         if user_input is not None:

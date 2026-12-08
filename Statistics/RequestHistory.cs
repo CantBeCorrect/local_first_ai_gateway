@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using LocalFirstAiGateway.Routing;
 
 namespace LocalFirstAiGateway.Statistics;
 
@@ -37,6 +38,14 @@ public sealed class RequestObservation
     public double? ReportedLoadSeconds { get; set; }
     public double? ReportedPromptEvalSeconds { get; set; }
     public double? ReportedEvalSeconds { get; set; }
+    public double? CloudFirstContentSeconds { get; private set; }
+    public double? CloudOutputWindowSeconds { get; private set; }
+    public long? CloudReasoningTokens { get; private set; }
+    public void ObserveCloudStream(CloudStreamCapture capture,long started) {
+        CloudFirstContentSeconds=capture.FirstContentSeconds(started);
+        CloudOutputWindowSeconds=capture.OutputWindowSeconds;
+        CloudReasoningTokens=capture.ReasoningTokens;
+    }
     public WarmupTrace? SharedWarmup { get; set; }
     public string? Source { get; }
     public string? RequestedModel { get; set; }
@@ -54,6 +63,7 @@ public sealed class RequestObservation
     public double? ExecutionSeconds { get; private set; }
     public long? InputTokens { get; private set; }
     public long? OutputTokens { get; private set; }
+    public int? AnswerWordCount { get; private set; }
     public decimal? EstimatedApiCostUsd { get; private set; }
     public int Attempts { get; private set; }
     public bool? DispatchSucceeded { get; private set; }
@@ -91,6 +101,7 @@ public sealed class RequestObservation
         else if(Endpoint=="/api/chat" && input["messages"] is System.Text.Json.Nodes.JsonArray messages && messages.Count>0 && messages[^1] is System.Text.Json.Nodes.JsonObject msg && msg["role"]?.ToString()=="user") promptText=BoundedText(msg["content"]);
     }
     public void ObserveAnswer(System.Text.Json.Nodes.JsonObject answer) {
+        if(answer["content"] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var text) && text is not null) AnswerWordCount=text.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries).Length;
         if(match is not null) tracker?.Finish(match,answer,affinityEnabled && (AffinityAfter??(Route=="local")),affinityMinutes,AffinityFailuresAfter);
         if(captureContent && (Endpoint is "/api/chat" or "/api/generate")) responseText=BoundedText(answer["content"]);
     }
@@ -99,11 +110,12 @@ public sealed class RequestObservation
         Route=winner.Route; Provider=winner.Provider; ActualModel=winner.ActualModel; Reason=reason;
         StartedAt=winner.StartedAt; dispatched=winner.dispatched;
         PreDispatchSeconds=StartedAt is {} t ? Math.Max(0,(t-SubmittedAt).TotalSeconds) : null;
-        ExecutionSeconds=winner.ExecutionSeconds; InputTokens=winner.InputTokens; OutputTokens=winner.OutputTokens;
+        ExecutionSeconds=winner.ExecutionSeconds; InputTokens=winner.InputTokens; OutputTokens=winner.OutputTokens; AnswerWordCount=winner.AnswerWordCount;
         EstimatedApiCostUsd=winner.EstimatedApiCostUsd; DispatchSucceeded=winner.DispatchSucceeded;
         UpstreamStatus=winner.UpstreamStatus; FailureDetail=winner.FailureDetail; Attempts=attempts;
         FirstByteSeconds=winner.FirstByteSeconds; ReportedLoadSeconds=winner.ReportedLoadSeconds;
         ReportedPromptEvalSeconds=winner.ReportedPromptEvalSeconds; ReportedEvalSeconds=winner.ReportedEvalSeconds;
+        CloudFirstContentSeconds=winner.CloudFirstContentSeconds; CloudOutputWindowSeconds=winner.CloudOutputWindowSeconds; CloudReasoningTokens=winner.CloudReasoningTokens;
         QueueWaitSeconds=winner.QueueWaitSeconds; LocalReadyWaitSeconds=winner.LocalReadyWaitSeconds;
     }
     public void AccountHandover(HandoverMetrics metrics, RequestObservation local, RequestObservation cloud) {
@@ -116,7 +128,7 @@ public sealed class RequestObservation
         Route = route; Provider = provider; ActualModel = model; Reason = reason;
         StartedAt = DateTimeOffset.UtcNow; dispatched = Stopwatch.GetTimestamp();
         PreDispatchSeconds = Stopwatch.GetElapsedTime(submitted).TotalSeconds;
-        InputTokens = OutputTokens = null; EstimatedApiCostUsd = null; DispatchSucceeded = null; FirstByteSeconds=null; FailureDetail=null; UpstreamStatus=null; Attempts++;
+        InputTokens = OutputTokens = null; EstimatedApiCostUsd = null; DispatchSucceeded = null; FirstByteSeconds=null; FailureDetail=null; UpstreamStatus=null; CloudFirstContentSeconds=null; CloudOutputWindowSeconds=null; CloudReasoningTokens=null; Attempts++;
     }
     public void LocalUsage(long? input, long? output) { InputTokens=input; OutputTokens=output; }
     public void FinishDispatch(bool success, long? input, long? output, decimal? cost) {
@@ -129,7 +141,7 @@ public sealed class RequestObservation
         RequestedModel, Profile, Priority, CloudAllowed, Route, Provider, ActualModel, Reason,
         PreDispatchSeconds, ExecutionSeconds, (delivered is long end ? Stopwatch.GetElapsedTime(submitted,end) : Stopwatch.GetElapsedTime(submitted)).TotalSeconds,
         InputTokens, OutputTokens, EstimatedApiCostUsd, Attempts, status,
-        aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds);
+        aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens);
 }
 public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOffset? StartedAt,
     DateTimeOffset CompletedAt, string Endpoint, string? ConversationId, string? Source,
@@ -138,12 +150,12 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     double? PreDispatchSeconds, double? ExecutionSeconds, double TotalSeconds,
     long? InputTokens, long? OutputTokens, decimal? EstimatedApiCostUsd, int Attempts, int HttpStatus, string Outcome, string? ConversationAttribution = null,
     double? QueueWaitSeconds = null, double? LocalReadyWaitSeconds = null, double? UpstreamWaitSeconds = null,
-    double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null, HandoverMetrics? Handover=null, double? ReportedPromptEvalSeconds=null, double? ReportedEvalSeconds=null);
+    double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null, HandoverMetrics? Handover=null, double? ReportedPromptEvalSeconds=null, double? ReportedEvalSeconds=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null);
 public sealed record HandoverMetrics(string Mode, double? LocalSeconds, double? CloudSeconds, int CloudPenaltyPercent, bool LocalAffinityBefore, bool LocalAffinityAfter, bool LocalAttempted, bool CloudAttempted, decimal? CloudCostUsd, string? CloudOutcome, bool LocalBackgroundWarmup=false, string? LocalOutcome=null,
     string? FallbackTrigger=null, string? AffinityDecision=null, int? ConsecutiveLocalFailures=null,
     double? LocalFirstProgressSeconds=null,double? LocalPromptSeconds=null,double? LocalGenerationSeconds=null,long? LocalOutputTokens=null,double? CloudFirstProgressSeconds=null,
     double? LocalQueueSeconds=null,double? LocalLoadSeconds=null,double? LocalFirstByteSeconds=null,int? LocalHttpStatus=null,
-    double? CloudFirstByteSeconds=null,long? CloudOutputTokens=null);
+    double? CloudFirstByteSeconds=null,long? CloudOutputTokens=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,string? WinnerSelectionBasis=null);
 
 // Bounded, indexed metadata store. The existing usage ledger remains the billing authority.
 public sealed class RequestHistory
@@ -230,7 +242,10 @@ public sealed class RequestHistory
             modelPerformanceCache=rows.GroupBy(r=>new {r.Route,r.Provider,r.ActualModel}).Select(g=>(object)new {g.Key.Route,g.Key.Provider,model=g.Key.ActualModel,samples=g.Count(),
                 meanFirstByteSeconds=Mean(g.Select(r=>r.FirstByteSeconds)),meanTotalSeconds=Mean(g.Select(r=>(double?)r.TotalSeconds)),
                 meanLoadSeconds=Mean(g.Select(r=>r.ReportedLoadSeconds)),meanPromptSeconds=Mean(g.Select(r=>r.ReportedPromptEvalSeconds)),
-                meanTokensPerSecond=Mean(g.Select(r=>r.ReportedEvalSeconds>0 && r.OutputTokens.HasValue?r.OutputTokens.Value/r.ReportedEvalSeconds:null))}).ToArray();
+                meanTokensPerSecond=Mean(g.Select(r=>r.Route=="local" && r.ReportedEvalSeconds>0 && r.OutputTokens.HasValue?r.OutputTokens.Value/r.ReportedEvalSeconds:null)),
+                meanObservedCloudTokensPerSecond=Mean(g.Select(r=>r.Route=="cloud" && r.CloudOutputWindowSeconds>0 && r.OutputTokens.HasValue?r.OutputTokens.Value/r.CloudOutputWindowSeconds:null)),
+                meanEffectiveTokensPerSecond=Mean(g.Select(r=>r.TotalSeconds>0 && r.OutputTokens.HasValue?(double?)r.OutputTokens.Value/r.TotalSeconds:null)),
+                meanCloudFirstContentSeconds=Mean(g.Select(r=>r.CloudFirstContentSeconds))}).ToArray();
             modelPerformanceAt=Stopwatch.GetTimestamp(); return modelPerformanceCache;
         } catch(Exception e) when(StorageError(e)||e is JsonException) { return []; }
     }

@@ -35,6 +35,8 @@ class Local(http.server.BaseHTTPRequestHandler):
         self.reply({'models': [{'name': 'fake:latest'}] if ready.is_set() else []} if self.path == '/api/ps' else {'version': 'fake'})
     def do_POST(self):
         doc = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path == '/api/show':
+            self.reply({'capabilities': ['completion'], 'model_info': {}}); return
         requests.append(doc)
         if doc['prompt'] == '': ready.set()
         elif doc['prompt'] in ('foreground hold', 'interrupt me'):
@@ -73,7 +75,7 @@ def main():
     def get(job): return call(base+'/'+job)[1]
     def state(job): return get(job)['job']['state']
     def submit(prompt,wait=60,delay=0,job_id=None):
-        status,doc=call(base,{'prompt':prompt,'waitSeconds':wait,'delaySeconds':delay,'id':job_id or str(uuid.uuid4())})
+        status,doc=call(base,{'prompt':prompt,'policy':'legacy','waitSeconds':wait,'delaySeconds':delay,'id':job_id or str(uuid.uuid4())})
         assert status==200, (status,doc)
         assert doc['privacy']=='local-only' and 'prompt' not in doc and 'result' not in doc
         return doc['id']

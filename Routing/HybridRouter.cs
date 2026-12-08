@@ -24,7 +24,13 @@ public sealed class HybridRouter
     private readonly SemaphoreSlim localGate;
     private readonly ILogger log;
     private readonly Func<CancellationToken,Task> beforeWarmup;
+    private readonly Func<bool> allowWake;
+    private readonly Func<CancellationToken,Task<bool>> allowLoad;
+    private readonly Func<IDisposable?> enterGpuWork;
     private readonly object sync = new();
+    private readonly Action? localStateChanged;
+    private readonly Func<string,CancellationToken,Task<ModelLibrary.Model?>>? captureColdLoad;
+    private readonly Func<ModelLibrary.Model?,CancellationToken,Task>? confirmColdLoad;
     private long probeSequence;
     private long appliedProbeSequence;
     private Task<bool>? warming;
@@ -56,11 +62,14 @@ public sealed class HybridRouter
     public IReadOnlyDictionary<string, RoutingProfile> Profiles => profiles;
 
     public HybridRouter(RuntimeSettings cfg, HttpClient client, Uri upstream, SemaphoreSlim localGate,
-        Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log, UsageLedger usage, PriceCatalog pricing, Func<CancellationToken,Task>? beforeWarmup = null)
+        Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log, UsageLedger usage, PriceCatalog pricing, Func<CancellationToken,Task>? beforeWarmup = null, Func<bool>? allowWake=null, Func<CancellationToken,Task<bool>>? allowLoad=null, Func<IDisposable?>? enterGpuWork=null, Action? localStateChanged=null,
+        Func<string,CancellationToken,Task<ModelLibrary.Model?>>? captureColdLoad=null, Func<ModelLibrary.Model?,CancellationToken,Task>? confirmColdLoad=null)
     {
         this.usage = usage; this.pricing = pricing; this.cfg = cfg; this.client = client; this.upstream = upstream; this.localGate = localGate;
-        this.wake = wake; this.stopping = stopping; this.log = log;
+        this.captureColdLoad=captureColdLoad; this.confirmColdLoad=confirmColdLoad;
+        this.wake = wake; this.stopping = stopping; this.log = log; this.localStateChanged=localStateChanged;
         this.beforeWarmup = beforeWarmup ?? (_ => Task.CompletedTask);
+        this.allowWake=allowWake??(()=>true); this.allowLoad=allowLoad??(_=>Task.FromResult(true)); this.enterGpuWork=enterGpuWork??(()=>null);
         LocalModel = cfg.LocalModel;
         CloudEnabled = cfg.CloudEnabled;
         keepAlive = cfg.KeepAliveSeconds;
@@ -69,8 +78,9 @@ public sealed class HybridRouter
         cloudSlots = new SemaphoreSlim(cfg.CloudConcurrency);
         providerSlots = cfg.Providers.ToDictionary(p => p.Id, p => new SemaphoreSlim(p.Concurrency));
         if (Enabled) foreach (var (name,p) in cfg.Profiles)
-            profiles.Add($"gateway-{name}:latest", new(name, RuntimeSettings.Priority(p.Priority), p.LocalWaitSeconds,
+            profiles.Add($"gateway-{name}:latest", new(name, name=="instant"?InferencePriority.Instant:RuntimeSettings.Priority(p.Priority), p.LocalWaitSeconds,
                 p.AllowCloud && !name.StartsWith("private", StringComparison.Ordinal)));
+        if (Enabled) profiles.Add("gateway-balanced:latest",profiles["gateway-interactive:latest"]);
     }
     public RoutingProfile? Resolve(string? model)
     {
@@ -105,13 +115,17 @@ public sealed class HybridRouter
             }
         } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or JsonException or InvalidOperationException) { }
         ct.ThrowIfCancellationRequested();
+        bool changed=false;
         lock (sync) {
             if (sequence >= appliedProbeSequence) {
+                var before=(readyAt!=0,confirmedUnloaded,readinessFailures>0);
                 appliedProbeSequence = sequence;
                 if(valid) { readinessFailures=0; confirmedUnloaded=!ready; readyAt=ready?Stopwatch.GetTimestamp():0; }
                 else if(++readinessFailures>=cfg.ReadinessFailureTolerance) readyAt=0;
+                changed=before!=(readyAt!=0,confirmedUnloaded,readinessFailures>0);
             }
         }
+        if(changed) localStateChanged?.Invoke();
         return ready;
     }
     // Only a confirmed transport failure invalidates readiness. A losing/cancelled or
@@ -122,6 +136,7 @@ public sealed class HybridRouter
     }
     public Task<bool> StartWarmup(bool force = false, RequestObservation? observer = null)
     {
+        if(!allowWake()) return Task.FromResult(false);
         lock (sync) {
             if (warming is { IsCompleted: false }) { if(observer is not null) observer.SharedWarmup=warmupTrace; return warming; }
             if (!force && Ready) return Task.FromResult(true);
@@ -145,25 +160,32 @@ public sealed class HybridRouter
             await beforeWarmup(ct);
             await localGate.WaitAsync(ct); held = true;
             if (await CheckReady(ct)) { RecordStage("ready"); return true; }
+            if(!allowWake()) { RecordStage("desktop_protected_failed"); return false; }
             RecordStage("waking_desktop");
             if (!await wake(ct)) { RecordStage("wake_failed"); return false; }
+            if(!await allowLoad(ct)) { RecordStage("desktop_protected_failed"); return false; }
+            var before=captureColdLoad is null?null:await captureColdLoad(LocalModel,ct);
+            if(!await allowLoad(ct)) { RecordStage("desktop_protected_failed"); return false; }
+            using var gpuWork=enterGpuWork();
             RecordStage("loading_model");
             using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(upstream, "api/generate")) {
                 Content = new StringContent(JsonSerializer.Serialize(new { model = LocalModel, prompt = "", stream = false, keep_alive = $"{keepAlive}s" }), Encoding.UTF8, "application/json")
             };
             using var response = await client.SendAsync(request, ct);
             if (!response.IsSuccessStatusCode || !await CheckReady(ct)) { RecordStage("load_failed"); return false; }
+            if(before is not null && confirmColdLoad is not null) await confirmColdLoad(before,ct);
             RecordStage("ready"); return true;
         } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or System.Net.Sockets.SocketException) {
             RecordStage("warmup_failed"); log.LogWarning("Local warm-up failed: {Type}", ex.GetType().Name); return false;
-        } finally { if (held) localGate.Release(); }
+        } finally { if (held) localGate.Release(); localStateChanged?.Invoke(); }
     }
     // Cloud permission is a captured request property, never derived from effective queue priority.
-    public async Task CloudAsync(HttpContext ctx, JsonObject input, string alias, RoutingProfile policy, Guid id, string reason, CancellationToken ct)
+    public async Task CloudAsync(HttpContext ctx, JsonObject input, string alias, RoutingProfile policy, Guid id, string reason, CancellationToken ct, bool relaySpeculativeStream=false)
     {
         if (!policy.AllowCloud || !CloudEnabled) { await Error(ctx, 503, "Local execution unavailable; cloud fallback prohibited or disabled."); return; }
         // Provider selection is limited to this profile's allowlist/order. No dispatch without captured consent.
         var path = ctx.Request.Path.Value!;
+        if(!EndpointPolicy.For(path).CloudAdapter) { await Error(ctx,503,"No semantics-preserving cloud adapter for this endpoint."); return; }
         var order = cfg.Profiles[policy.Name].ModelOrder;
         var candidates = cfg.Providers.Where(p => p.Enabled && !string.IsNullOrEmpty(p.ApiKey))
             .SelectMany(p => p.Models.Where(m => m.Enabled).Select(m => (Provider:p, Model:pricing.Effective(cfg,p,m))))
@@ -185,6 +207,20 @@ public sealed class HybridRouter
                 JsonObject payload;
                 try {
                     payload = CloudPayload(path, input, model.Model);
+                    // Respect per-model streaming and usage-report capabilities.
+                    // Never replay a paid request merely to recover from a streaming error.
+                    bool clientStreaming=input["stream"]?.GetValue<bool>() ?? (path!="/v1/chat/completions");
+                    if (cfg.CloudNativeStreamingEnabled && model.SupportsStreaming &&
+                        (path != "/v1/chat/completions" || !clientStreaming && CanAggregateOpenAi(input))) {
+                        payload["stream"]=true;
+                        if(model.SupportsStreamUsage) payload["stream_options"]=new JsonObject{["include_usage"]=true};
+                    }
+                    // A non-streaming provider can still serve the standard SSE client
+                    // contract by emitting a validated buffered answer as a single delta.
+                    if(path=="/v1/chat/completions" && clientStreaming && !model.SupportsStreaming && CanAggregateOpenAi(input)) {
+                        payload["stream"]=false; payload.Remove("stream_options");
+                    }
+                    if(!model.SupportsStreamUsage && payload["stream_options"] is JsonObject usageOptions && usageOptions.All(x=>x.Key=="include_usage")) payload.Remove("stream_options");
                     if (!Compatible(payload, model)) continue;
                     if (model.ReasoningEffort is not null) payload["reasoning_effort"] = model.ReasoningEffort;
                     if (model.Temperature is double temperature) payload["temperature"] = temperature;
@@ -202,6 +238,7 @@ public sealed class HybridRouter
                 long? inputTokens = null, outputTokens = null;
                 var started = Stopwatch.GetTimestamp();
                 var observation=RequestObservation.Get(ctx);
+                CloudStreamCapture? capture=null;
                 observation?.Dispatch("cloud",provider.Id,model.Model,reason);
                 cloudRequests[id] = new { id, profile = policy.Name, privacy = "cloud_allowed", stage = "cloud", reason, provider = provider.Id, model = model.Id, startedAt = DateTimeOffset.UtcNow };
                 try {
@@ -215,24 +252,87 @@ public sealed class HybridRouter
                     ctx.Response.Headers["X-Gateway-Route"] = "cloud";
                     ctx.Response.Headers["X-Gateway-Provider"] = provider.Id;
                     ctx.Response.Headers["X-Gateway-Cloud-Model"] = model.Id;
-                    if (path == "/v1/chat/completions") {
+                    bool openAi=path=="/v1/chat/completions";
+                    bool upstreamStream=response.Content.Headers.ContentType?.MediaType=="text/event-stream";
+                    // The isolated adapter can receive a stream even when the real
+                    // client wants buffered JSON. It alone performs final assembly.
+                    bool stream=(input["stream"]?.GetValue<bool>() ?? !openAi) || relaySpeculativeStream && upstreamStream;
+                    if (openAi && (upstreamStream && stream || !upstreamStream && !stream)) {
                         ctx.Response.ContentType = response.Content.Headers.ContentType?.ToString() ?? "application/json";
-                        (inputTokens, outputTokens) = await CopyWithUsage(response, ctx, timeout.Token);
+                        (inputTokens, outputTokens) = await CopyWithUsage(response, ctx, timeout.Token,started);
                         success = true; return;
                     }
-                    using var bounded=new BoundedResponseBuffer(NativeChatCandidate.MaxBytes);
-                    await response.Content.CopyToAsync(bounded,timeout.Token);
-                    var json = JsonNode.Parse(bounded.ToArray());
+                    JsonNode? json;
+                    // Only ordinary native text can be translated and exposed early.
+                    // Tool/structured output is withheld until complete validation.
+                    bool relayNative=!openAi && stream && upstreamStream && input["format"] is null && input["tools"] is not JsonArray {Count:>0};
+                    var relayedText=new StringBuilder();
+                    if(upstreamStream) {
+                        capture=new CloudStreamCapture();
+                        if(relayNative) {
+                            ctx.Response.ContentType="application/x-ndjson";
+                            ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
+                        }
+                        await using var source=await response.Content.ReadAsStreamAsync(timeout.Token);
+                        var bytes=new byte[16384]; int read;
+                        while((read=await source.ReadAsync(bytes.AsMemory(),timeout.Token))!=0) {
+                            observation?.FirstByte(); capture.Feed(bytes.AsSpan(0,read));
+                            var text=capture.TakeText();
+                            if(relayNative) {
+                                if(capture.HasCalls) throw new IOException("Unexpected tool call in plain cloud stream.");
+                                if(text.Length>0) {
+                                    relayedText.Append(text);
+                                    await WriteNativeFrame(ctx,NativeTextFrame(path,alias,text),true,timeout.Token);
+                                }
+                            }
+                        }
+                        json=capture.Complete();
+                        (inputTokens,outputTokens)=UsageLedger.ReadUsage(json);
+                        observation?.ObserveCloudStream(capture,started);
+                    } else {
+                        using var bounded=new BoundedResponseBuffer(NativeChatCandidate.MaxBytes);
+                        await response.Content.CopyToAsync(bounded,timeout.Token);
+                        json=JsonNode.Parse(bounded.ToArray());
+                    }
                     (inputTokens, outputTokens) = UsageLedger.ReadUsage(json);
+                    if(openAi) {
+                        if(json is not JsonObject complete || OpenAiChatCandidate.Parse(Encoding.UTF8.GetBytes(complete.ToJsonString()),false) is not {} candidate || !candidate.ValidFor(input)) throw new IOException("Invalid assembled cloud response.");
+                        observation?.ObserveAnswer(candidate.Assistant);
+                        if(stream) {
+                            if(!CanAggregateOpenAi(input)) throw new IOException("Cannot translate non-streaming advanced completion to SSE.");
+                            var wire=OpenAiChatCandidate.AsStreamingResponse(complete,input["stream_options"]?["include_usage"]?.GetValue<bool>()==true);
+                            ctx.Response.ContentType="text/event-stream";
+                            await ctx.Response.WriteAsync(wire,timeout.Token); await ctx.Response.Body.FlushAsync(timeout.Token);
+                        } else {
+                            ctx.Response.ContentType="application/json";
+                            await ctx.Response.WriteAsync(complete.ToJsonString(),timeout.Token);
+                        }
+                        success=true; return;
+                    }
                     var result = NativeResponse(path, alias, json!);
-                    bool stream = input["stream"]?.GetValue<bool>() ?? true;
-                    ctx.Response.ContentType = stream ? "application/x-ndjson" : "application/json";
+                    var assistant=path=="/api/generate"?new JsonObject{["role"]="assistant",["content"]=result["response"]?.DeepClone()}:result["message"]?.AsObject();
+                    if(upstreamStream && (assistant is null || !new NativeChatCandidate(ReadOnlyMemory<byte>.Empty,assistant,false).ValidFor(input))) throw new IOException("Cloud stream failed output validation.");
+                    if(!relayNative) ctx.Response.ContentType = stream ? "application/x-ndjson" : "application/json";
                     observation?.FirstByte();
-                    await ctx.Response.WriteAsync(result.ToJsonString() + (stream ? "\n" : ""), timeout.Token); success = true;
-                    if(result["message"] is JsonObject message) observation?.ObserveAnswer(message);
-                    else if(path=="/api/generate") observation?.ObserveAnswer(new JsonObject{["content"]=result["response"]?.DeepClone()});
+                    if(assistant is not null) observation?.ObserveAnswer(assistant);
+                    if(relayNative) {
+                        // The terminal frame carries usage and any remaining content,
+                        // never a duplicate of text already sent to the client.
+                        var content=assistant?["content"]?.GetValue<string>()??"";
+                        var prefix=relayedText.ToString();
+                        if(!content.StartsWith(prefix,StringComparison.Ordinal)) throw new IOException("Cloud stream content mismatch.");
+                        if(path=="/api/generate") result["response"]=content[prefix.Length..];
+                        else result["message"]!["content"]=content[prefix.Length..];
+                    }
+                    await WriteNativeFrame(ctx,result,stream,timeout.Token); success = true;
                     return;
                 } finally {
+                    // A losing/cancelled stream can have received usage already.
+                    if(capture is not null) {
+                        var reported=UsageLedger.ReadUsage(new JsonObject{["usage"]=capture.Usage?.DeepClone()});
+                        inputTokens??=reported.Input; outputTokens??=reported.Output;
+                        observation?.ObserveCloudStream(capture,started);
+                    }
                     decimal? estimated = rejected ? 0m : inputTokens is >=0 && outputTokens is >=0 && model.InputUsdPerMillion is decimal ip && model.OutputUsdPerMillion is decimal op ? (inputTokens.Value*ip+outputTokens.Value*op)/1_000_000m : null;
                     observation?.FinishDispatch(success,inputTokens,outputTokens,estimated);
                     try { usage.Finish(cfg, ticket!, model, success, rejected, inputTokens, outputTokens, Stopwatch.GetElapsedTime(started).TotalSeconds); }
@@ -246,18 +346,21 @@ public sealed class HybridRouter
         } finally { cloudSlots.Release(); }
     }
     // Forward exact upstream bytes; capture only a bounded transient prefix for usage accounting.
-    private static async Task<(long? Input,long? Output)> CopyWithUsage(HttpResponseMessage response, HttpContext ctx, CancellationToken ct)
+    private static async Task<(long? Input,long? Output)> CopyWithUsage(HttpResponseMessage response, HttpContext ctx, CancellationToken ct,long started)
     {
         const int cap = 4 * 1024 * 1024;
         using var sample = new MemoryStream(); bool overflow = false;
+        CloudStreamCapture? capture=response.Content.Headers.ContentType?.MediaType=="text/event-stream"?new():null;
         await using var source = await response.Content.ReadAsStreamAsync(ct);
         var buffer = new byte[16384]; int read;
         while ((read = await source.ReadAsync(buffer.AsMemory(),ct)) != 0) {
             if (!overflow && sample.Length + read <= cap) sample.Write(buffer,0,read); else overflow = true;
             RequestObservation.Get(ctx)?.FirstByte();
+            if(capture is not null) try {capture.Feed(buffer.AsSpan(0,read));} catch(Exception e) when(e is IOException or JsonException or InvalidOperationException or ArgumentException or FormatException or OverflowException) {capture=null;}
             await ctx.Response.Body.WriteAsync(buffer.AsMemory(0,read),ct);
             await ctx.Response.Body.FlushAsync(ct);
         }
+        if(capture is not null) try {capture.Complete(); RequestObservation.Get(ctx)?.ObserveCloudStream(capture,started);} catch(Exception e) when(e is IOException or JsonException or InvalidOperationException or ArgumentException or FormatException or OverflowException) { }
         if (overflow) return (null,null);
         if(RequestObservation.Get(ctx) is {} observed && OpenAiChatCandidate.Parse(sample.ToArray(),response.Content.Headers.ContentType?.MediaType=="text/event-stream") is {} accepted) observed.ObserveAnswer(accepted.Assistant);
         try {
@@ -274,6 +377,23 @@ public sealed class HybridRouter
             }
             return UsageLedger.ReadUsage(JsonNode.Parse(sample.ToArray()));
         } catch (JsonException) { return (null,null); }
+    }
+    public static bool CanAggregateOpenAi(JsonObject input) {
+        // Do not transform advanced provider-specific response shapes, stateful
+        // requests, multimodal output or multi-choice/logprob requests.
+        var fields=new HashSet<string>(StringComparer.Ordinal){"model","messages","stream","temperature","top_p","max_tokens","max_completion_tokens","stop","seed","frequency_penalty","presence_penalty","response_format","tools","tool_choice","parallel_tool_calls","reasoning_effort","n","user","stream_options"};
+        return input.All(x=>fields.Contains(x.Key)) && (input["n"] is null || input["n"] is JsonValue v && v.TryGetValue<int>(out var n) && n==1) &&
+            (input["stream_options"] is null || input["stream_options"] is JsonObject opts && opts.All(x=>x.Key=="include_usage" && x.Value is JsonValue b && b.TryGetValue<bool>(out _)));
+    }
+    private static JsonObject NativeTextFrame(string path,string alias,string text) {
+        var frame=new JsonObject{["model"]=alias,["created_at"]=DateTimeOffset.UtcNow.ToString("O"),["done"]=false};
+        if(path=="/api/generate") frame["response"]=text;
+        else frame["message"]=new JsonObject{["role"]="assistant",["content"]=text};
+        return frame;
+    }
+    private static async Task WriteNativeFrame(HttpContext ctx,JsonObject frame,bool stream,CancellationToken ct) {
+        await ctx.Response.WriteAsync(frame.ToJsonString()+(stream?"\n":""),ct);
+        if(stream) await ctx.Response.Body.FlushAsync(ct);
     }
     private static bool Compatible(JsonObject payload, CloudModel model)
     {

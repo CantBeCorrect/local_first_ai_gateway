@@ -24,7 +24,9 @@ class GatewaySensor(GatewayEntity, SensorEntity):
 
 def queue_attributes(doc):
     return {"queue_limit": doc["queueLimit"], "active": doc["active"], "active_request": doc["activeRequest"],
-            "waiting": doc["waiting"], "cloud_active": doc["cloudActive"], "cloud_requests": doc["cloudRequests"]}
+            "instant_queue_reserve": doc.get("instantQueueReserve"), "instant_displacements": doc.get("instantDisplacements"),
+            "instant_rejections": doc.get("instantRejections"), "ready_queue": doc.get("readyQueue"),
+            "displaced_queue": doc.get("displacedQueue"), "durable_queue": doc.get("durableQueue"), "voice_hold_remaining_seconds": doc.get("voiceHoldRemainingSeconds"), "voice_session_count": doc.get("voiceSessionCount"), "desktop_work_active": doc.get("desktopWorkActive"), "instant_restorations": doc.get("instantRestorations"), "waiting": doc["waiting"], "cloud_active": doc["cloudActive"], "cloud_requests": doc["cloudRequests"]}
 
 
 def provider_attributes(doc):
@@ -36,7 +38,7 @@ def provider_attributes(doc):
                  for p in doc["settings"]["providers"]]
     profiles = {name: {"priority": p["priority"], "local_wait_seconds": p["localWaitSeconds"],
                        "allow_cloud": p["allowCloud"], "model_order": p["modelOrder"], "selection_strategy": p.get("selectionStrategy")}
-                for name, p in doc["settings"]["profiles"].items() if name in PROFILE_NAMES}
+                for name, p in doc["settings"]["profiles"].items() if name in (*PROFILE_NAMES, "balanced")}
     return {"providers": providers, "profiles": profiles}
 
 def usage_value(period, route, key):
@@ -61,6 +63,12 @@ async def async_setup_entry(hass, entry, async_add_entities):
             lambda d, key=key: d.get("deferred", {}).get(key),
             (lambda d: {"jobs": d.get("deferred", {}).get("jobs", [])}) if key == "waiting" else None))
     async_add_entities(stats + [
+        GatewaySensor(entry, "status", "gaming_eviction_state", "Gaming eviction state", lambda d: d.get("gamingEviction", {}).get("state"), lambda d: d.get("gamingEviction", {})),
+        GatewaySensor(entry, "status", "desktop_protection_state", "Desktop protection state", lambda d: d.get("desktopProtection", {}).get("state"), lambda d: d.get("desktopProtection", {})),
+        GatewaySensor(entry, "status", "external_gpu_utilization_percent", "External GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("externalPercent"), unit="%"),
+        GatewaySensor(entry, "status", "managed_ollama_gpu_utilization_percent", "Managed Ollama GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("managedOllamaPercent"), unit="%"),
+        GatewaySensor(entry, "status", "gpu_attribution_age_seconds", "GPU attribution age seconds", lambda d: d.get("desktopProtection", {}).get("ageSeconds"), unit="s"),
+        GatewaySensor(entry, "status", "pool_vram_free_mib", "Pool VRAM free MiB", lambda d: (d["desktopProtection"]["vramTotalBytes"]-d["desktopProtection"]["vramUsedBytes"])/1048576 if d.get("desktopProtection", {}).get("vramTotalBytes") is not None and d.get("desktopProtection", {}).get("vramUsedBytes") is not None else None, unit="MiB"),
         GatewaySensor(entry, "status", "pricing_unknown_models", "Pricing unknown models", lambda d: sum(m.get("quote", {}).get("input") is None or m.get("quote", {}).get("output") is None for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, lambda d: {"models": d.get("pricing", {}).get("models", []), "sources": d.get("pricing", {}).get("sources", [])}),
         GatewaySensor(entry, "status", "pricing_stale_models", "Pricing stale models", lambda d: sum(m.get("quote", {}).get("stale") is True for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None),
         GatewaySensor(entry, "status", "system_health", "System health", lambda d: assess(d)[0]),
@@ -86,6 +94,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "status", "last_update_check", "Last update check", lambda d: d.get("deployment", {}).get("lastCheckUtc")),
         GatewaySensor(entry, "status", "maintenance_remaining_seconds", "Maintenance remaining seconds", lambda d: d.get("deployment", {}).get("maintenanceRemainingSeconds"), unit="s"),
         GatewaySensor(entry, "queue", "queue", "Queue", lambda d: d["queue"], queue_attributes),
+        GatewaySensor(entry, "queue", "voice_hold_remaining_seconds", "Voice hold remaining seconds", lambda d: d.get("voiceHoldRemainingSeconds")),
+        GatewaySensor(entry, "queue", "voice_session_count", "Voice session count", lambda d: d.get("voiceSessionCount")),
+        GatewaySensor(entry, "status", "runner_cancellation_evidence", "Runner cancellation evidence", lambda d: d.get("cancellationEvidence", {}).get("state"), lambda d: d.get("cancellationEvidence", {})),
         GatewaySensor(entry, "queue", "queue_capacity", "Queue capacity", lambda d: d["queueLimit"]),
         GatewaySensor(entry, "queue", "cloud_active", "Cloud active", lambda d: d["cloudActive"]),
         GatewaySensor(entry, "queue", "warmup_stage", "Warmup stage", lambda d: d["warmupStage"]),

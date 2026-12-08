@@ -6,7 +6,7 @@ namespace LocalFirstAiGateway.Routing;
 
 /// <summary>Validate a complete bounded Ollama chat response without executing tools or
 /// changing conversation state. The original response bytes are preserved for delivery.
-/// A future streaming adapter must select at a validated frame boundary instead.</summary>
+/// Ordinary text streaming may select at a validated first-content frame boundary.</summary>
 public sealed record NativeChatCandidate(ReadOnlyMemory<byte> Body, JsonObject Assistant, bool Streaming)
 {
     public const int MaxBytes = 4 * 1024 * 1024;

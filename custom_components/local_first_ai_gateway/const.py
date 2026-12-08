@@ -8,5 +8,5 @@ CONF_STATUS_INTERVAL = "status_interval"
 DEFAULT_QUEUE_INTERVAL = 5
 DEFAULT_SETTINGS_INTERVAL = 15
 DEFAULT_STATUS_INTERVAL = 15
-PROFILE_NAMES = ("instant", "balanced", "background", "private", "private-interactive")
-PRIORITIES = ("background", "normal", "interactive")
+PROFILE_NAMES = ("instant", "interactive", "background", "eventually", "private", "private-interactive")
+PRIORITIES = ("background", "normal", "interactive", "instant")

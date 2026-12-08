@@ -85,7 +85,8 @@
           "delete_model": "Remove model",
           "profile_order": "Edit profile cloud model order",
           "queue_control": "Cancel or reprioritize a waiting request",
-          "clear_queue": "Clear waiting requests"
+          "clear_queue": "Clear waiting requests",
+          "voice_satellites": "Voice satellites"
         }
       },
       "polling": {
@@ -132,6 +133,7 @@
           "supports_tools": "Supports tools",
           "supports_json": "Supports JSON/structured outputs",
           "supports_streaming": "Supports streaming",
+          "supports_stream_usage": "Supports streaming usage reports (stream_options)",
           "reasoning_effort": "Reasoning effort",
           "temperature": "Temperature (blank = default)",
           "max_completion_tokens": "Maximum completion tokens (blank = default)",
@@ -175,6 +177,14 @@
         "description": "Cancel all currently waiting local requests. Active requests and cloud requests will continue.",
         "data": {
           "confirm": "Confirm cancellation of all waiting requests"
+        }
+      },
+      "voice_satellites": {
+        "title": "Playback-aware voice hold",
+        "description": "Comma-separated assist_satellite entity IDs that actually use this gateway. Leave empty to disable session tracking.",
+        "data": {
+          "voice_satellites": "Voice satellite entity IDs",
+          "voice_estimate_only": "Satellites with unreliable playback completion (optional comma-separated subset)"
         }
       }
     },

@@ -1,14 +1,14 @@
 name: Build and release gateway
 on:
   push:
-    branches: [main]
+    branches: [main, release-validation/v1.5.0]
     tags: ['v*']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-validation/v1.5.0'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -19,7 +19,10 @@ jobs:
         run: |
           python3 tests/release/test_signatures.py
           python3 tests/release/test_release_promotion.py
+      - name: Release validation isolation
+        run: python3 tests/release/test_validation_workflow.py
       - name: Scheduler regression tests
+        timeout-minutes: 2
         run: dotnet run --project tests/SchedulerTests/SchedulerTests.csproj -c Release
       - name: Usage ledger and budget regression tests
         run: dotnet run --project tests/UsageTests/UsageTests.csproj -c Release
@@ -40,10 +43,28 @@ jobs:
           dotnet publish LocalFirstAiGateway.csproj -c Release -r linux-x64 --self-contained true -o "$RUNNER_TEMP/gateway-publish"
       - name: HTTP regression tests
         run: python3 tests/http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
+      - name: Instant queue displacement and restoration HTTP tests
+        timeout-minutes: 3
+        run: python3 tests/queue_displacement_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Hybrid routing regression tests
         run: python3 tests/hybrid_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Speculative handover HTTP regression tests
         run: python3 tests/handover_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
+      - name: Resource protection and resident model HTTP tests
+        timeout-minutes: 3
+        run: python3 tests/resource_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
+      - name: Proactive gaming eviction HTTP regression
+        timeout-minutes: 3
+        run: python3 tests/gaming_eviction_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
+      - name: Calibrated allocation and synchronous preemption HTTP tests
+        timeout-minutes: 3
+        run: python3 tests/allocation_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
+      - name: Voice hold and VRAM calibration HTTP tests
+        timeout-minutes: 3
+        run: python3 tests/voice_calibration_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
+      - name: Cloud streaming and first-content arbitration HTTP tests
+        timeout-minutes: 3
+        run: python3 tests/cloud_stream_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Model library HTTP regression tests
         run: python3 tests/model_library_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Conversation and history HTTP regression tests
@@ -58,6 +79,9 @@ jobs:
         run: python3 tests/operations_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Deferred job HTTP regression tests
         run: python3 tests/deferred_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
+      - name: Persistent Eventually lifecycle and alias HTTP regression tests
+        timeout-minutes: 5
+        run: python3 tests/eventually_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Smoke test published application
         shell: bash
         run: |
@@ -91,7 +115,7 @@ jobs:
           tar -czf local-first-ai-gateway-linux-x64.tar.gz -C "$RUNNER_TEMP/gateway-publish" .
           sha256sum local-first-ai-gateway-linux-x64.tar.gz > local-first-ai-gateway-linux-x64.tar.gz.sha256
           cd "$GITHUB_WORKSPACE"
-          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md docs/home-assistant-acceptance.md docs/v1.1-development.md docs/v1.1-upgrade.md docs/v1.1.1-upgrade.md docs/v1.1.2-upgrade.md docs/v1.2-upgrade.md docs/v1.3-signed-releases.md docs/v1.3.1-upgrade.md docs/v1.3.2-upgrade.md tools/merge_dashboard.py tools/gateway_preflight.py -x "*/__pycache__/*" "*.pyc"
+          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md docs/home-assistant-acceptance.md docs/v1.1-development.md docs/v1.1-upgrade.md docs/v1.1.1-upgrade.md docs/v1.1.2-upgrade.md docs/v1.2-upgrade.md docs/v1.3-signed-releases.md docs/v1.3.1-upgrade.md docs/v1.3.2-upgrade.md docs/v1.5-upgrade.md tools/merge_dashboard.py tools/gateway_preflight.py -x "*/__pycache__/*" "*.pyc"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gateway-release
@@ -101,7 +125,7 @@ jobs:
           overwrite: true
           compression-level: 0
   home_assistant:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-validation/v1.5.0'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -109,11 +133,12 @@ jobs:
         run: |
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/release/test_hacs_release.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_client.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_voice_sessions.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_health.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/ha_smoke.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_delivery.py
   frontend:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-validation/v1.5.0'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -135,7 +160,7 @@ jobs:
           python tests/ha/test_history_card.py
           python tests/ha/test_models_card.py
   windows_agent:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-validation/v1.5.0'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -172,6 +197,7 @@ jobs:
           Copy-Item docs/v1.2-upgrade.md $root
           Copy-Item docs/v1.3-signed-releases.md $root
           Copy-Item docs/v1.3.1-upgrade.md $root
+          Copy-Item docs/v1.5-upgrade.md $root
           Copy-Item LICENSE $root
           $assets=Join-Path $env:RUNNER_TEMP 'windows-assets'
           New-Item -ItemType Directory -Path $assets | Out-Null

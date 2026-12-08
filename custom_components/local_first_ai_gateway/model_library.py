@@ -13,7 +13,7 @@ from .api import GatewayError
     vol.Optional("provider"): str,
     vol.Optional("model"): str,
     vol.Optional("api_key"): str,
-    vol.Optional("kind"): vol.In(("select", "pull", "benchmark", "delete")),
+    vol.Optional("kind"): vol.In(("select", "pull", "benchmark", "delete", "calibrate")),
     vol.Optional("confirm", default=False): bool,
     vol.Optional("wake", default=False): bool,
     vol.Optional("job_id"): str,
@@ -23,6 +23,9 @@ from .api import GatewayError
     vol.Optional("supports_tools"): bool,
     vol.Optional("supports_json"): bool,
     vol.Optional("benchmark", default=False): bool,
+    vol.Optional("calibration_context"): vol.All(int, vol.Range(min=128, max=65536)),
+    vol.Optional("calibration_budget_mib"): vol.All(int, vol.Range(min=1, max=131072)),
+    vol.Optional("apply_calibration", default=False): bool,
     vol.Optional("scenario", default="simple"): vol.In(("simple", "json", "tool", "context")),
 })
 @websocket_api.require_admin
@@ -57,7 +60,7 @@ async def async_models(hass, connection, msg):
         elif op == "detail":
             result = await api.request("/gateway/manage/models/detail", method="POST", data={"model": msg.get("model")}, timeout=15)
         elif op == "job":
-            result = await api.request("/gateway/manage/models/job", method="POST", data={"model": msg.get("model"), "kind": msg.get("kind"), "confirm": msg["confirm"], "wake": msg["wake"], "benchmark": msg["benchmark"], "scenario": msg["scenario"]})
+            result = await api.request("/gateway/manage/models/job", method="POST", data={"model": msg.get("model"), "kind": msg.get("kind"), "confirm": msg["confirm"], "wake": msg["wake"], "benchmark": msg["benchmark"], "scenario": msg["scenario"], "calibrationContext": msg.get("calibration_context"), "calibrationBudgetMiB": msg.get("calibration_budget_mib"), "applyCalibration": msg["apply_calibration"]})
         else:
             job = api.deferred_id(msg.get("job_id"))
             result = await api.request("/gateway/manage/models/job/" + job + "/cancel", method="POST")

@@ -3,6 +3,7 @@
   <ItemGroup>
     <Compile Include="../../Routing/SpeculativeHandover.cs" Link="SpeculativeHandover.cs" />
     <Compile Include="../../Routing/NativeChatCandidate.cs" Link="NativeChatCandidate.cs" />
+    <Compile Include="../../Routing/CloudStreamCapture.cs" Link="CloudStreamCapture.cs" />
     <Compile Include="../../Routing/OpenAiChatCandidate.cs" Link="OpenAiChatCandidate.cs" />
     <Compile Include="../../Statistics/ConversationTracker.cs" Link="ConversationTracker.cs" />
   </ItemGroup>

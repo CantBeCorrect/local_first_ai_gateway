@@ -44,6 +44,7 @@ def assess(status, now=None):
 def diagnostics(status):
     # Explicit safe field allowlists; exclude conversations, requests, credentials, IPs, provider IDs and transition IDs.
     sections = {
+        "desktopProtection": ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"),
         "power": ("agentConfigured", "agentOnline", "agentProtocolVersion", "agentProtocolCompatibility", "agentVersion", "agentSafetyState", "agentSafetyReason", "ownershipState", "ownershipReason", "restoreBlockReason", "restoreEligibleAction", "restoreCountdownSeconds", "previousState"),
         "deployment": ("installedVersion", "availableVersion", "failedVersion", "updateState", "lastCheckUtc", "windowsInstalledVersion", "windowsTargetVersion", "windowsUpdateState", "windowsLastCheckUtc", "windowsUpdateActive", "windowsLastVerifiedVersion", "linuxLastVerifiedVersion", "linuxCertificateFingerprint", "windowsCertificateFingerprint", "linuxCertificateExpiry", "windowsCertificateExpiry", "windowsUpdaterRuntimeVersion", "windowsFailureStage", "deploymentActive", "maintenanceActive"),
     }

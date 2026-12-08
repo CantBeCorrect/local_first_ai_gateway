@@ -100,7 +100,10 @@ def register_services(hass):
                 await runtime.queue.async_request_refresh()
                 return result
             if call.service == "submit_deferred":
-                return await api.deferred_submit(call.data["prompt"], call.data.get("system"), call.data.get("wait_seconds"), call.data.get("delay_seconds", 0), call.data.get("job_id"))
+                return await api.deferred_submit(call.data["prompt"], call.data.get("system"), call.data.get("wait_seconds"), call.data.get("delay_seconds", 0), call.data.get("job_id"),
+                    policy=call.data.get("policy"), allow_cloud=call.data.get("allow_cloud", False),
+                    wake_at_deadline=call.data.get("wake_at_deadline"), local_grace_seconds=call.data.get("local_grace_seconds"),
+                    hard_wait_seconds=call.data.get("hard_wait_seconds"))
             if call.service == "list_deferred":
                 return await api.deferred_list()
             if call.service == "get_deferred_result":
@@ -109,17 +112,17 @@ def register_services(hass):
                 return await api.deferred_mutate(call.data["job_id"], "cancel" if call.service == "cancel_deferred" else "delete")
             raise HomeAssistantError("Unknown deferred job action.")
         except GatewayError as exc:
-            raise HomeAssistantError("Gateway action failed: " + exc.code.replace("_", " ") if call.service == "desktop_power" else "Gateway action failed: " + exc.code) from None
+            raise HomeAssistantError("Gateway action failed: " + exc.code) from None
 
     base = {vol.Optional("config_entry_id"): cv.string}
     by_id = vol.Schema(base | {vol.Required("job_id"): cv.string})
     schemas = {
         "revalidate_metadata": vol.Schema(base),
         "get_history_content": vol.Schema(base | {vol.Required("request_id"): cv.string, vol.Required("confirm"): cv.boolean}),
-        "desktop_power": vol.Schema(base | {vol.Required("operation"): vol.In(["wake", "sleep", "shutdown", "manual_sleep", "manual_shutdown"]), vol.Required("confirm"): cv.boolean}),
+        "desktop_power": vol.Schema(base | {vol.Required("operation"): vol.In(["wake", "sleep", "shutdown"]), vol.Required("confirm"): cv.boolean}),
         "list_provider_configuration": vol.Schema(base),
         "set_cloud_target_enabled": vol.Schema(base | {vol.Required("provider_id"): cv.string, vol.Optional("model_id"): cv.string, vol.Required("enabled"): cv.boolean, vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
-        "set_profile_model_order": vol.Schema(base | {vol.Required("profile"): vol.In(["instant", "balanced", "background"]), vol.Required("model_order"): [cv.string], vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
+        "set_profile_model_order": vol.Schema(base | {vol.Required("profile"): vol.In(["instant", "interactive", "balanced", "background", "eventually"]), vol.Required("model_order"): [cv.string], vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
         "test_ai_task": vol.Schema(base | {vol.Required("entity_id"): cv.entity_id, vol.Required("confirm"): cv.boolean}),
         "test_conversation": vol.Schema(base | {vol.Required("entity_id"): cv.entity_id, vol.Required("confirm"): cv.boolean}),
         "list_history": vol.Schema(base | {vol.Optional("limit", default=50): vol.All(vol.Coerce(int), vol.Range(min=1,max=200)),
@@ -131,7 +134,10 @@ def register_services(hass):
         "submit_deferred": vol.Schema(base | {vol.Required("prompt"): cv.string, vol.Optional("system"): cv.string,
             vol.Optional("wait_seconds"): vol.All(vol.Coerce(int), vol.Range(min=1, max=604800)),
             vol.Optional("delay_seconds", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=604799)),
-            vol.Optional("job_id"): cv.string}),
+            vol.Optional("job_id"): cv.string, vol.Optional("policy"): vol.In(["eventually", "legacy"]),
+            vol.Optional("allow_cloud", default=False): cv.boolean, vol.Optional("wake_at_deadline"): cv.boolean,
+            vol.Optional("local_grace_seconds"): vol.All(vol.Coerce(int), vol.Range(min=1,max=3600)),
+            vol.Optional("hard_wait_seconds"): vol.All(vol.Coerce(int), vol.Range(min=2,max=612000))}),
         "list_deferred": vol.Schema(base), "get_deferred_result": by_id,
         "cancel_deferred": by_id, "delete_deferred": by_id,
     }

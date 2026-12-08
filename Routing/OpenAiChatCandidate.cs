@@ -10,6 +10,26 @@ namespace LocalFirstAiGateway.Routing;
 public static class OpenAiChatCandidate
 {
     private static readonly UTF8Encoding StrictUtf8=new(false,true);
+    // Only for the validated, stateless single-choice response shape. This is
+    // format adaptation, not a claim that the upstream generated in real time.
+    public static string AsStreamingResponse(JsonObject complete,bool includeUsage) {
+        if(Parse(Encoding.UTF8.GetBytes(complete.ToJsonString()),false) is null) throw new IOException("Invalid buffered chat response.");
+        var choice=complete["choices"]![0]!.AsObject();
+        var delta=(JsonObject)choice["message"]!.DeepClone();
+        if(delta["tool_calls"] is JsonArray calls) for(int i=0;i<calls.Count;i++) calls[i]!["index"]=i;
+        JsonObject Frame(JsonArray choices) {
+            var frame=new JsonObject{["object"]="chat.completion.chunk",["choices"]=choices};
+            foreach(var key in new[]{"id","model","created","system_fingerprint","service_tier"}) if(complete[key] is JsonValue value) frame[key]=value.DeepClone();
+            return frame;
+        }
+        var text=new StringBuilder();
+        void Append(JsonObject frame)=>text.Append("data: ").Append(frame.ToJsonString()).Append("\n\n");
+        Append(Frame(new JsonArray(new JsonObject{["index"]=0,["delta"]=delta,["finish_reason"]=null})));
+        Append(Frame(new JsonArray(new JsonObject{["index"]=0,["delta"]=new JsonObject(),["finish_reason"]=choice["finish_reason"]!.DeepClone()})));
+        if(includeUsage && complete["usage"] is JsonObject usage) { var frame=Frame(new JsonArray()); frame["usage"]=usage.DeepClone(); Append(frame); }
+        text.Append("data: [DONE]\n\n"); return text.ToString();
+    }
+
     public static NativeChatCandidate? Parse(ReadOnlyMemory<byte> body,bool streaming) {
         if(body.IsEmpty || body.Length>NativeChatCandidate.MaxBytes) return null;
         try {

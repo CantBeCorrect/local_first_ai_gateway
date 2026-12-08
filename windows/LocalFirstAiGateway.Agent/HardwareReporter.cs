@@ -34,6 +34,23 @@ static class HardwareReporter
             }
         } catch(OperationCanceledException) when(stopping.IsCancellationRequested) { }
     }
+    public static async Task RunAttribution(AgentConfig cfg,CancellationToken stopping) {
+        using var sampler=new GpuEngineSampler();
+        using var http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseProxy=false,UseCookies=false }) {Timeout=TimeSpan.FromSeconds(2)};
+        try { while(!stopping.IsCancellationRequested) {
+            try {
+                var observedAt=Stopwatch.GetTimestamp();
+                var sample=sampler.Sample();
+                var gpus=await Nvidia(stopping);
+                if(gpus is [{VramTotalBytes:long total,VramUsedBytes:long used}] && total>0 && used>=0 && used<=total) sample=sample with {VramTotalBytes=total,VramUsedBytes=used};
+                sample=sample with {CollectionMilliseconds=(int)Math.Min(10001,Stopwatch.GetElapsedTime(observedAt).TotalMilliseconds)};
+                using var request=new HttpRequestMessage(HttpMethod.Post,cfg.GatewayUrl.TrimEnd('/')+"/gateway/agent/gpu-attribution") {Content=JsonContent.Create(sample)};
+                request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",cfg.Token);
+                using var response=await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,stopping);
+            } catch(Exception e) when(e is not OperationCanceledException || !stopping.IsCancellationRequested) { }
+            await Task.Delay(TimeSpan.FromSeconds(2),stopping);
+        } } catch(OperationCanceledException) when(stopping.IsCancellationRequested) { }
+    }
     private static async Task<Sample> Collect(CancellationToken ct) {
         long? totalRam=null,freeRam=null,totalDisk=null,freeDisk=null;
         var mem=new MemoryStatus {Length=(uint)Marshal.SizeOf<MemoryStatus>()};

@@ -1,6 +1,8 @@
 """Management companion to Home Assistant's official Ollama integration."""
 from dataclasses import dataclass
 from homeassistant.const import Platform
+from homeassistant.core import callback
+from .deferred_events import DeferredTerminalEvents
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .api import GatewayApi
 from .const import (CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INTERVAL,
@@ -41,6 +43,21 @@ async def async_setup_entry(hass, entry):
     await runtime.queue.async_config_entry_first_refresh()
     await runtime.status.async_config_entry_first_refresh()
     entry.runtime_data = runtime
+    tracker = DeferredTerminalEvents(entry.entry_id)
+    tracker.observe(runtime.status.data)  # establish a baseline, never replay retained old results
+
+    @callback
+    def deferred_status_updated():
+        if runtime.status.last_update_success:
+            for event in tracker.observe(runtime.status.data):
+                hass.bus.async_fire("local_first_ai_gateway_deferred_finished", event)
+
+    entry.async_on_unload(runtime.status.async_add_listener(deferred_status_updated))
+    from .voice_sessions import VoiceSessionBridge
+    satellites = entry.options.get("voice_satellites", "").split(",")
+    satellites = [s.strip() for s in satellites if s.strip().startswith("assist_satellite.")]
+    if satellites:
+        VoiceSessionBridge(hass, entry, api, satellites, entry.options.get("voice_estimate_only", "").split(",")).start()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     from .repairs import register_repairs
     register_repairs(hass, entry)

@@ -157,11 +157,13 @@ public sealed class SpeculativeHandover(TimeProvider? timeProvider = null)
 
     // Stamp the validated response at completion, not when the race loop happens to observe it.
     public async Task<HandoverCandidate<T>?> AttemptAsync<T>(HandoverRoute route,
-        Func<CancellationToken, Task<T?>> attempt, CancellationToken ct) where T : class {
+        Func<CancellationToken, Task<T?>> attempt, CancellationToken ct, Func<T,long?>? readyTimestamp=null) where T : class {
         ct.ThrowIfCancellationRequested();
         var started = clock.GetTimestamp();
         var value = await attempt(ct);
         ct.ThrowIfCancellationRequested();
-        return value is null ? null : new(route, value, started, clock.GetTimestamp());
+        // For streaming adapters, timestamp first validated content at the source,
+        // not when an asynchronously scheduled continuation happens to resume.
+        return value is null ? null : new(route, value, started, Math.Max(started,readyTimestamp?.Invoke(value)??clock.GetTimestamp()));
     }
 }

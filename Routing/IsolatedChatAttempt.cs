@@ -15,8 +15,19 @@ public sealed class IsolatedChatAttempt : IDisposable
     private readonly JsonObject input;
     private readonly bool earlyText;
     private readonly bool openAi;
-    private readonly CandidateBuffer buffer;
-    private long firstProgress, lastProgress, dispatchStarted;
+    private CandidateBuffer buffer;
+    public Func<bool>? BeforeEarlyOffer { get; set; }
+    public void ResetUnpublishedAttempt() {
+        if(Early || offered.Task.IsCompleted) throw new InvalidOperationException("Cannot retry offered candidate.");
+        buffer.Dispose(); buffer=new CandidateBuffer(this); Context.Response.Body=buffer; Context.Response.Headers.Clear(); Context.Response.StatusCode=200;
+        Interlocked.Exchange(ref firstProgress,0); Interlocked.Exchange(ref lastProgress,0); Interlocked.Exchange(ref dispatchStarted,0);
+    }
+    private long firstProgress, lastProgress, dispatchStarted, readyAt;
+    public long? ReadyAt { get { var t=Interlocked.Read(ref readyAt); return t==0?null:t; } }
+    private void Offer() {
+        Interlocked.CompareExchange(ref readyAt,System.Diagnostics.Stopwatch.GetTimestamp(),0);
+        offered.TrySetResult(this);
+    }
     private readonly long created=System.Diagnostics.Stopwatch.GetTimestamp();
     public long? LastProgress { get { var t=Interlocked.Read(ref lastProgress); return t==0?null:t; } }
     public long? DispatchStarted { get { var t=Interlocked.Read(ref dispatchStarted); return t==0?null:t; } }
@@ -40,7 +51,7 @@ public sealed class IsolatedChatAttempt : IDisposable
         this.input=input;
         openAi=parent.Request.Path=="/v1/chat/completions";
         clientStreams=input["stream"]?.GetValue<bool>() ?? !openAi;
-        earlyText=allowEarlyText && clientStreams && input["format"] is null &&
+        earlyText=allowEarlyText && input["format"] is null &&
             input["response_format"] is null && input["tools"] is not JsonArray {Count:>0};
         Context.RequestServices=services;
         Context.Request.Method=parent.Request.Method;
@@ -69,9 +80,14 @@ public sealed class IsolatedChatAttempt : IDisposable
             // Validate every byte, including terminal frame, before committing affinity.
             if(Status is >=200 and <300) Answer=openAi?OpenAiChatCandidate.Parse(buffer.ToArray(),SseStream):NativeChatCandidate.Parse(buffer.ToArray(),NativeStream);
             if(Answer is not null && !Answer.ValidFor(input)) Answer=null;
-            if(Answer is not null && !openAi && !clientStreams && Answer.Streaming) Answer=Answer.AsNonStreamingNative();
+            if(Answer is not null && !clientStreams && Answer.Streaming) {
+                if(openAi) {
+                    var capture=new CloudStreamCapture(); capture.Feed(Answer.Body.Span);
+                    Answer=new NativeChatCandidate(System.Text.Encoding.UTF8.GetBytes(capture.Complete().ToJsonString()),Answer.Assistant,false);
+                } else Answer=Answer.AsNonStreamingNative();
+            }
             Outcome=Answer is not null?"valid":"invalid_or_failed";
-            offered.TrySetResult(Answer is null?null:this);
+            if(Answer is null) offered.TrySetResult(null); else Offer();
         } catch(Exception) when(ct.IsCancellationRequested) {
             Outcome="cancelled"; offered.TrySetCanceled(ct);
         } catch(Exception e) {
@@ -85,7 +101,7 @@ public sealed class IsolatedChatAttempt : IDisposable
         real.Response.Headers["X-Gateway-Route"]=Observation.Route??"local";
         foreach(var name in new[]{"X-Gateway-Provider","X-Gateway-Cloud-Model"}) if(Context.Response.Headers.TryGetValue(name,out var values)) real.Response.Headers[name]=values;
         real.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
-        if(Early) {
+        if(Early && clientStreams) {
             selected.TrySetResult(real.Response);
             await Completion.WaitAsync(ct);
             if(Answer is null) throw new IOException("Selected stream ended without a valid complete response.");
@@ -115,7 +131,10 @@ public sealed class IsolatedChatAttempt : IDisposable
             if(!owner.earlyText) return;
             ScanFrames();
             if(!usable) return;
-            if(!owner.Early) { owner.Early=true; owner.offered.TrySetResult(owner); }
+            if(!owner.Early) { if(owner.BeforeEarlyOffer is {} guard && !guard()) throw new OperationCanceledException(ct); owner.Early=true; owner.Offer(); }
+            // Buffered clients still arbitrate at first content, but keep collecting
+            // the selected stream to construct one complete JSON response.
+            if(!owner.clientStreams) return;
             // No client bytes have been written yet. Block only this attempt until
             // arbitration attaches the actual response or cancels the loser.
             var target=await owner.selected.Task.WaitAsync(ct);

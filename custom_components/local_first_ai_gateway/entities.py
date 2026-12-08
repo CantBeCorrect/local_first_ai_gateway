@@ -23,6 +23,22 @@ def number(key, name, field, minimum, maximum, unit="s"):
 
 
 SETTINGS = [
+    Setting("desktop_protection_enabled", "Desktop protection enabled", ("desktopProtectionEnabled",), "switch"),
+    number("external_gpu_threshold_percent", "External GPU threshold percent", "externalGpuThresholdPercent", 1, 100, "%"),
+    number("gpu_attribution_max_age_seconds", "GPU attribution max age seconds", "gpuAttributionMaxAgeSeconds", 3, 60),
+    number("desktop_recovery_seconds", "Desktop recovery seconds", "desktopRecoverySeconds", 0, 120),
+    number("local_pool_headroom_mib", "Local pool headroom MiB", "localPoolHeadroomMiB", 0, 131072, "MiB"),
+    Setting("local_pool_cold_load_plans", "Local pool cold load plans", ("localPoolColdLoadPlans",), "text"),
+    Setting("exclusive_ollama_model_management", "Exclusive Ollama model management", ("exclusiveOllamaModelManagement",), "switch"),
+    Setting("local_pool_idle_eviction_enabled", "Local pool idle eviction enabled", ("localPoolIdleEvictionEnabled",), "switch"),
+    Setting("gaming_model_eviction_enabled", "Gaming model eviction enabled", ("gamingModelEvictionEnabled",), "switch"),
+    number("voice_conversation_hold_seconds", "Voice conversation hold seconds", "voiceConversationHoldSeconds", 0, 120),
+    number("voice_session_max_seconds", "Voice session max seconds", "voiceSessionMaxSeconds", 30, 900),
+    number("instant_model_residency_seconds", "Instant model residency seconds", "instantModelResidencySeconds", 0, 3600),
+    Setting("preempt_buffered_for_instant", "Preempt buffered for instant", ("preemptBufferedForInstant",), "switch"),
+    number("instant_queue_reserve", "Instant queue reserve", "instantQueueReserve", 0, 32, None),
+    number("buffered_preemption_retry_limit", "Buffered preemption retry limit", "bufferedPreemptionRetryLimit", 0, 20, None),
+    Setting("preempt_deferred_for_instant", "Preempt deferred for instant", ("preemptDeferredForInstant",), "switch"),
     Setting("speculative_handover_enabled", "Speculative handover enabled", ("speculativeHandoverEnabled",), "switch"),
     Setting("conversation_affinity_enabled", "Conversation affinity enabled", ("conversationAffinityEnabled",), "switch"),
     number("cloud_penalty_percent", "Cloud penalty percent", "cloudPenaltyPercent", 0, 100, "%"),
@@ -63,6 +79,7 @@ SETTINGS = [
     number("wake_poll_seconds", "Wake poll seconds", "wakePollSeconds", 1, 60),
     Setting("local_model", "Local model", ("localModel",), "text"),
     Setting("cloud_enabled", "Cloud enabled", ("cloudEnabled",), "switch"),
+    Setting("cloud_native_streaming_enabled", "Cloud native streaming enabled", ("cloudNativeStreamingEnabled",), "switch"),
     number("keep_alive_seconds", "Keep alive seconds", "keepAliveSeconds", 1, 3600),
     number("warmup_timeout_seconds", "Warmup timeout seconds", "warmupTimeoutSeconds", 1, 1800),
     number("warmup_cooldown_seconds", "Warmup cooldown seconds", "warmupCooldownSeconds", 0, 3600),
@@ -92,12 +109,31 @@ SETTINGS = [
     number("power_transition_seconds", "Power transition seconds", "powerTransitionSeconds", 10, 120),
 ]
 for profile in PROFILE_NAMES:
-    key = profile.replace("-", "_")
-    name = profile.replace("-", " ").capitalize()
-    SETTINGS.extend([
-        Setting(f"{key}_priority", f"{name} priority", ("profiles", profile, "priority"), "select", choices=PRIORITIES),
-        Setting(f"{key}_local_wait_seconds", f"{name} local wait seconds", ("profiles", profile, "localWaitSeconds"), "number", 1 if profile.startswith("private") else 0, 1800, "s"),
-    ])
+    # Preserve registered Balanced entity IDs/unique IDs across migration.
+    legacy_name = "balanced" if profile == "interactive" else profile
+    key = legacy_name.replace("-", "_")
+    name = legacy_name.replace("-", " ").capitalize()
+    if profile == "eventually":
+        SETTINGS.extend([
+            Setting("eventually_passive_seconds", "Eventually passive seconds", ("profiles", profile, "eventuallyPassiveSeconds"), "number", 0, 604800, "s"),
+            Setting("eventually_grace_seconds", "Eventually grace seconds", ("profiles", profile, "eventuallyGraceSeconds"), "number", 0, 3600, "s"),
+            Setting("eventually_completion_seconds", "Eventually completion seconds", ("profiles", profile, "eventuallyCompletionSeconds"), "number", 0, 3600, "s"),
+            Setting("eventually_wake", "Eventually wake", ("profiles", profile, "eventuallyWake"), "select", choices=("inherit", "enabled", "disabled")),
+        ])
+    if profile != "eventually":
+        SETTINGS.extend([
+            Setting(f"{key}_local_pool", f"{name} local pool", ("profiles", profile, "localPool"), "text"),
+            Setting(f"{key}_priority", f"{name} priority", ("profiles", profile, "priority"), "select", choices=("instant",) if profile == "instant" else PRIORITIES),
+            Setting(f"{key}_local_wait_seconds", f"{name} local wait seconds", ("profiles", profile, "localWaitSeconds"), "number", 1 if profile.startswith("private") else 0, 1800, "s"),
+        ])
+    if profile in ("instant", "interactive"):
+        SETTINGS.extend([
+            Setting(f"{key}_cloud_penalty_percent", f"{name} cloud penalty percent", ("profiles", profile, "cloudPenaltyPercent"), "number", -1, 100, "%"),
+            Setting(f"{key}_max_cloud_grace_milliseconds", f"{name} max cloud grace milliseconds", ("profiles", profile, "maxCloudGraceMilliseconds"), "number", -1, 10000, "ms"),
+            Setting(f"{key}_handover_queue_wait_milliseconds", f"{name} handover queue wait milliseconds", ("profiles", profile, "handoverQueueWaitMilliseconds"), "number", -1, 60000, "ms"),
+            Setting(f"{key}_local_fallback_milliseconds", f"{name} local fallback milliseconds", ("profiles", profile, "localFallbackMilliseconds"), "number", -1, 60000, "ms"),
+            Setting(f"{key}_queue_first", f"{name} queue first", ("profiles", profile, "queueFirst"), "switch"),
+        ])
     if not profile.startswith("private"):
         SETTINGS.append(Setting(f"{key}_allow_cloud", f"{name} allow cloud", ("profiles", profile, "allowCloud"), "switch"))
         SETTINGS.append(Setting(f"{key}_selection_strategy", f"{name} selection strategy", ("profiles", profile, "selectionStrategy"), "select", choices=("ordered", "cheapest", "fastest")))
@@ -121,9 +157,16 @@ class SettingEntity(GatewayEntity):
         self.spec = spec
 
     @property
+    def setting_path(self):
+        profiles = (self.coordinator.data or {}).get("settings", {}).get("profiles", {})
+        if self.spec.path[:2] == ("profiles", "interactive") and "interactive" not in profiles and "balanced" in profiles:
+            return ("profiles", "balanced", *self.spec.path[2:])
+        return self.spec.path
+
+    @property
     def value(self):
         value = (self.coordinator.data or {}).get("settings", {})
-        for part in self.spec.path:
+        for part in self.setting_path:
             if not isinstance(value, dict) or part not in value:
                 return None
             value = value[part]
@@ -135,4 +178,4 @@ class SettingEntity(GatewayEntity):
         return super().available and self.value is not None
 
     async def set_value(self, value):
-        await self.coordinator.set_field(self.spec.path, value)
+        await self.coordinator.set_field(self.setting_path, value)

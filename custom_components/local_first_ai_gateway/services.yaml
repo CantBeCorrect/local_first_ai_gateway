@@ -1,6 +1,6 @@
 submit_deferred:
-  name: Submit deferred local job
-  description: Store a local-only text generation job and return its ID immediately. Prompts are persisted on the gateway; avoid sensitive data in HA automation traces.
+  name: Submit deferred job
+  description: Store a text generation job and return its ID immediately. Eventually and local-only by default; explicitly choose Eventually and allow_cloud to opt into cloud. Prompts are persisted on the gateway; avoid sensitive data in HA automation traces.
   fields:
     prompt:
       required: true
@@ -12,7 +12,7 @@ submit_deferred:
         text:
           multiline: true
     wait_seconds:
-      description: Waiting budget before expiration or optional wake grace. Blank uses gateway default.
+      description: Passive waiting budget before optional wake. Blank uses the Eventually profile or inherited gateway default.
       selector:
         number:
           min: 1
@@ -26,6 +26,36 @@ submit_deferred:
         number:
           min: 0
           max: 604799
+          mode: box
+          unit_of_measurement: s
+    policy:
+      description: Eventually is the default, with immediate execution when available. Choose legacy to retain the warm-model-only behavior.
+      selector:
+        select:
+          options: [eventually, legacy]
+    allow_cloud:
+      description: Explicitly permit this Eventually job to use cloud after local grace. Never enabled by default.
+      default: false
+      selector:
+        boolean:
+    wake_at_deadline:
+      description: Override the Eventually profile deadline wake default for an Eventually job.
+      selector:
+        boolean:
+    local_grace_seconds:
+      description: Eventually time after the passive deadline before cloud becomes eligible. Blank uses the Eventually profile or inherited gateway default.
+      selector:
+        number:
+          min: 1
+          max: 3600
+          mode: box
+          unit_of_measurement: s
+    hard_wait_seconds:
+      description: Total Eventually lifetime from submission. Must exceed passive wait plus local grace.
+      selector:
+        number:
+          min: 2
+          max: 612000
           mode: box
           unit_of_measurement: s
     job_id:
@@ -179,13 +209,13 @@ get_history_content:
         text:
 desktop_power:
   name: Request desktop power action
-  description: Wake manually, expedite a gateway-owned restoration, or explicitly request independent sleep/shutdown. Independent actions can affect an unlocked PC; save work first. All require administrator confirmation and an idle gateway.
+  description: Wake manually, or expedite safe restoration of a gateway-owned wake. Never forces sleep or shutdown of a manually used PC.
   fields:
     operation:
       required: true
       selector:
         select:
-          options: [wake, sleep, shutdown, manual_sleep, manual_shutdown]
+          options: [wake, sleep, shutdown]
     confirm:
       required: true
       default: false
@@ -239,7 +269,7 @@ set_profile_model_order:
       required: true
       selector:
         select:
-          options: [instant, balanced, background]
+          options: [instant, interactive, balanced, background, eventually]
     model_order:
       required: true
       selector:

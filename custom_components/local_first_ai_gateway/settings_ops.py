@@ -47,7 +47,14 @@ def remove_model(settings, provider_id, model_id):
 
 
 def set_model_order(settings, profile, order):
-    if not settings["profiles"][profile]["allowCloud"] and order:
+    profiles = settings["profiles"]
+    if profile == "balanced" and "interactive" in profiles:
+        profile = "interactive"
+    elif profile == "interactive" and "interactive" not in profiles and "balanced" in profiles:
+        profile = "balanced"
+    if profile not in profiles:
+        raise GatewayError("not_found")
+    if not profiles[profile]["allowCloud"] and order:
         raise GatewayError("private_profile")
     valid = {f'{p["id"]}/{m["id"]}' for p in settings["providers"] for m in p["models"]}
     if len(order) != len(set(order)) or any(ref not in valid for ref in order):

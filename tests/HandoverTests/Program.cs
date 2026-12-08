@@ -198,3 +198,41 @@ retainedTracker.Finish(retainedNext,new JsonObject{["role"]="assistant",["conten
 retainedTracker.Finish(retainedNext,"discarded local answer",true);
 var retainedThird=retainedTracker.Begin(Chat(("user","Start"),("assistant","local answer"),("user","Long poem"),("assistant","accepted cloud answer"),("user","Continue")),"scope")!;
 Check(retainedThird.Id==retainedStart.Id && retainedThird.LocalAffinity && retainedThird.Failures==1,"accepted cloud history can preserve local affinity and failure count");
+
+// The first validated output frame is the arbitration candidate. A long total
+// generation time is deliberately not consulted after a winner is chosen.
+var streamClock=new StreamTestClock(); var streamRace=new SpeculativeHandover(streamClock);
+var cloudOffer=new HandoverCandidate<string>(HandoverRoute.Cloud,"first cloud content",0,TimeSpan.FromSeconds(1).Ticks);
+var localOffer=new HandoverCandidate<string>(HandoverRoute.Local,"first local content",0,TimeSpan.FromMilliseconds(1050).Ticks);
+streamClock.Advance(TimeSpan.FromMilliseconds(1050));
+Check((await streamRace.SelectAsync(Done(localOffer),()=>Done(cloudOffer),false,new(10,500,500),ct))?.Route==HandoverRoute.Local,"local first content within grace wins regardless of full generation duration");
+var stamp=streamClock.GetTimestamp();
+var timed=await streamRace.AttemptAsync(HandoverRoute.Local,_=>{streamClock.Advance(TimeSpan.FromSeconds(2));return Task.FromResult<string?>("frame");},ct,_=>stamp);
+Check(timed?.Completed==stamp,"candidate preserves actual content timestamp rather than continuation time");
+
+// Fragmented reads do not release partial SSE events, and the final provider
+// usage remains authoritative after assembling the non-streaming response.
+var captureClock=new StreamTestClock(); var capture=new CloudStreamCapture(captureClock);
+void Feed(string s)=>capture.Feed(System.Text.Encoding.UTF8.GetBytes(s));
+Feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Ber");
+Check(capture.TakeText()=="","partial cloud frame is not exposed");
+Feed("\"},\"finish_reason\":null}]}\n");
+Check(capture.TakeText()=="","SSE event is not exposed before its blank separator");
+Feed("\n"); Check(capture.TakeText()=="Ber","completed cloud event is available immediately");
+captureClock.Advance(TimeSpan.FromMilliseconds(500));
+Feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lin\"},\"finish_reason\":null}]}\n\n");
+Check(capture.TakeText()=="lin","subsequent cloud event is incremental");
+Feed("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n");
+var completeCloud=capture.Complete();
+Check(completeCloud["choices"]?[0]?["message"]?["content"]?.ToString()=="Berlin" && completeCloud["usage"]?["completion_tokens"]?.GetValue<int>()==2 && capture.OutputWindowSeconds==.5,"stream assembly preserves output and provider usage with observed timing");
+
+var bufferedCloud=JsonNode.Parse("""{"id":"mock","model":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"Berlin"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}""")!.AsObject();
+var adapted=OpenAiChatCandidate.AsStreamingResponse(bufferedCloud,true);
+Check(ParseOpenAi(adapted,true)?.Assistant["content"]?.ToString()=="Berlin" && adapted.Contains("completion_tokens"),"nonstreaming cloud response can be adapted to a complete SSE contract");
+
+sealed class StreamTestClock : TimeProvider {
+    private long ticks;
+    public override long TimestampFrequency=>TimeSpan.TicksPerSecond;
+    public override long GetTimestamp()=>ticks;
+    public void Advance(TimeSpan span)=>ticks+=span.Ticks;
+}

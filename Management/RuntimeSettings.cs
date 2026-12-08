@@ -4,14 +4,33 @@ using LocalFirstAiGateway.Scheduling;
 
 namespace LocalFirstAiGateway.Management;
 
-public sealed record ProfileSettings(string Priority, int LocalWaitSeconds, bool AllowCloud, string[] ModelOrder, string SelectionStrategy = "ordered");
+public sealed record ProfileSettings(string Priority, int LocalWaitSeconds, bool AllowCloud, string[] ModelOrder, string SelectionStrategy = "ordered", int CloudPenaltyPercent = -1, int MaxCloudGraceMilliseconds = -1, int HandoverQueueWaitMilliseconds = -1, int LocalFallbackMilliseconds = -1, bool QueueFirst = false, string LocalPool = "", int EventuallyPassiveSeconds = 0, int EventuallyGraceSeconds = 0, int EventuallyCompletionSeconds = 0, string EventuallyWake = "inherit");
 public sealed record CloudModel(string Id, string Model, bool Enabled = true, bool SupportsTools = true,
     bool SupportsJson = true, bool SupportsStreaming = true, string? ReasoningEffort = null,
     double? Temperature = null, int? MaxCompletionTokens = null, decimal? InputUsdPerMillion = null, decimal? OutputUsdPerMillion = null,
-    int DailyBudgetCents = 0, int MonthlyBudgetCents = 0);
+    int DailyBudgetCents = 0, int MonthlyBudgetCents = 0, bool SupportsStreamUsage = true);
 public sealed record CloudProvider(string Id, string Endpoint, string? ApiKey, bool Enabled, int Concurrency, CloudModel[] Models, int DailyBudgetCents = 0, int MonthlyBudgetCents = 0);
 public sealed record RuntimeSettings
 {
+    public bool CloudNativeStreamingEnabled { get; init; } = true;
+    public bool DesktopProtectionEnabled { get; init; } = false;
+    public int ExternalGpuThresholdPercent { get; init; } = 70;
+    public int GpuAttributionMaxAgeSeconds { get; init; } = 8;
+    public int DesktopRecoverySeconds { get; init; } = 15;
+    public int LocalPoolHeadroomMiB { get; init; } = 2048;
+    // A cold-load plan is bound to an exact installed digest, allocated context,
+    // and administrator-measured conservative peak VRAM (MiB).
+    public string LocalPoolColdLoadPlans { get; init; } = "";
+    public bool ExclusiveOllamaModelManagement { get; init; } = false;
+    public bool LocalPoolIdleEvictionEnabled { get; init; } = false;
+    public bool GamingModelEvictionEnabled { get; init; } = false;
+    public int InstantModelResidencySeconds { get; init; } = 60;
+    public int VoiceConversationHoldSeconds { get; init; } = 0;
+    public int VoiceSessionMaxSeconds { get; init; } = 180;
+    public bool PreemptBufferedForInstant { get; init; } = false;
+    public int InstantQueueReserve { get; init; } = 3;
+    public int BufferedPreemptionRetryLimit { get; init; } = 3;
+    public bool PreemptDeferredForInstant { get; init; } = false;
     public int QueueLimit { get; init; } = 16;
     public int PriorityAgingSeconds { get; init; } = 30;
     public string DefaultPriority { get; init; } = "normal";
@@ -82,33 +101,63 @@ public sealed record RuntimeSettings
     public Dictionary<string, ProfileSettings> Profiles { get; init; } = Defaults();
     public CloudProvider[] Providers { get; init; } = [];
     public static Dictionary<string, ProfileSettings> Defaults() => new(StringComparer.Ordinal) {
-        ["instant"] = new("interactive", 0, true, []), ["balanced"] = new("normal", 5, true, []),
+        ["instant"] = new("instant", 0, true, [], QueueFirst:true), ["interactive"] = new("interactive", 5, true, [], QueueFirst:true),
+        ["eventually"] = new("background", 0, true, []),
         ["background"] = new("background", 120, true, []), ["private"] = new("background", 180, false, []),
         ["private-interactive"] = new("interactive", 180, false, [])
     };
+    public static string CanonicalProfile(string name) => name=="balanced" ? "interactive" : name;
+    // Only the exact historical schema is migrated. Unknown/mixed profiles fail validation.
+    // Copy the old Background allowlist, not a broader provider set, for new Eventually jobs.
+    public RuntimeSettings MigrateProfiles() {
+        if(Profiles is null || !Profiles.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(new[]{"instant","balanced","background","private","private-interactive"})) return this;
+        if(Profiles.Values.Any(p=>p is null)) throw new SettingsException("Invalid legacy profile.");
+        var migrated=new Dictionary<string,ProfileSettings>(Profiles,StringComparer.Ordinal);
+        migrated["interactive"]=migrated["balanced"]; migrated.Remove("balanced");
+        var background=migrated["background"];
+        migrated["eventually"]=new("background",0,background.AllowCloud,background.ModelOrder,background.SelectionStrategy);
+        return this with {Profiles=migrated};
+    }
+    // Instant is an absolute priority; keep the persisted/UI value consistent with
+    // the effective router priority without changing other legacy profile settings.
+    public RuntimeSettings NormalizeInstantPriority() {
+        if(Profiles["instant"].Priority=="instant") return this;
+        var profiles=new Dictionary<string,ProfileSettings>(Profiles,StringComparer.Ordinal);
+        profiles["instant"]=profiles["instant"] with {Priority="instant"};
+        return this with {Profiles=profiles};
+    }
     public static RuntimeSettings FromLegacy(IConfiguration config)
     {
         var g = config.GetSection("Gateway"); var r = config.GetSection("Routing");
         var profiles = Defaults();
         foreach (var name in profiles.Keys.ToArray()) {
             var p = profiles[name];
-            profiles[name] = p with { LocalWaitSeconds = r.GetValue($"Profiles:{name}:LocalWaitSeconds", p.LocalWaitSeconds) };
+            var legacyWait=name=="interactive" ? r.GetValue("Profiles:balanced:LocalWaitSeconds",p.LocalWaitSeconds) : p.LocalWaitSeconds;
+            profiles[name] = p with { LocalWaitSeconds = name=="eventually" ? 0 : r.GetValue($"Profiles:{name}:LocalWaitSeconds", legacyWait) };
         }
         var model = r["CloudModel"] ?? "";
         CloudProvider[] providers = string.IsNullOrWhiteSpace(model) ? [] : [new("legacy", r["CloudEndpoint"] ?? "https://api.openai.com/v1/chat/completions", r["CloudApiKey"], true, r.GetValue("CloudConcurrency",4), [new("default", model)])];
-        return new RuntimeSettings { QueueLimit = g.GetValue("QueueLimit",16), PriorityAgingSeconds = g.GetValue("PriorityAgingSeconds",30),
+        return new RuntimeSettings { CloudNativeStreamingEnabled = r.GetValue("CloudNativeStreamingEnabled",true), QueueLimit = g.GetValue("QueueLimit",16), PriorityAgingSeconds = g.GetValue("PriorityAgingSeconds",30),
             DefaultPriority = (g["DefaultPriority"] ?? "normal").Trim().ToLowerInvariant(), WakeTimeoutSeconds = g.GetValue("WakeTimeoutSeconds",120),
             InferenceEnabled = g.GetValue("InferenceEnabled",true), WakeEnabled = g.GetValue("WakeEnabled",true), WakeRetrySeconds = g.GetValue("WakeRetrySeconds",5), WakePollSeconds = g.GetValue("WakePollSeconds",1),
             MetadataCacheSeconds = g.GetValue("MetadataCacheSeconds",60), ProbeTimeoutSeconds = g.GetValue("ProbeTimeoutSeconds",2), MetadataTimeoutSeconds = g.GetValue("MetadataTimeoutSeconds",3),
             LocalModel = (r["LocalModel"] ?? "").Trim(), CloudEnabled = r.GetValue("CloudEnabled",false), KeepAliveSeconds = r.GetValue("KeepAliveSeconds",60),
             WarmupTimeoutSeconds = r.GetValue("WarmupTimeoutSeconds",180), WarmupCooldownSeconds = r.GetValue("WarmupCooldownSeconds",10), ReadinessPollSeconds = r.GetValue("ReadinessPollSeconds",2), CloudTimeoutSeconds = r.GetValue("CloudTimeoutSeconds",90), CloudConcurrency = r.GetValue("CloudConcurrency",4), SpeculativeHandoverEnabled = r.GetValue("SpeculativeHandoverEnabled",true), Profiles = profiles, Providers = providers };
     }
-    public static InferencePriority Priority(string s) => s switch { "background" => InferencePriority.Background, "normal" => InferencePriority.Normal, "interactive" => InferencePriority.Interactive, _ => throw new SettingsException("Invalid priority.") };
+    public static InferencePriority Priority(string s) => s switch { "background" => InferencePriority.Background, "normal" => InferencePriority.Normal, "interactive" => InferencePriority.Interactive, "instant" => InferencePriority.Instant, _ => throw new SettingsException("Invalid priority.") };
     public static void Validate(RuntimeSettings s)
     {
         static void Range(int v,int min,int max,string name) { if(v<min || v>max) throw new SettingsException($"{name} must be {min}–{max}."); }
         static bool Id(string? id) => id is { Length: >0 and <=64 } && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
         static bool Text(string? v,int max) => !string.IsNullOrWhiteSpace(v) && v.Length <= max && !v.Any(char.IsControl);
+        Range(s.ExternalGpuThresholdPercent,1,100,nameof(s.ExternalGpuThresholdPercent)); Range(s.GpuAttributionMaxAgeSeconds,3,60,nameof(s.GpuAttributionMaxAgeSeconds)); Range(s.DesktopRecoverySeconds,0,120,nameof(s.DesktopRecoverySeconds));
+        Range(s.LocalPoolHeadroomMiB,0,131072,nameof(s.LocalPoolHeadroomMiB));
+        Range(s.InstantModelResidencySeconds,0,3600,nameof(s.InstantModelResidencySeconds));
+        Range(s.VoiceConversationHoldSeconds,0,120,nameof(s.VoiceConversationHoldSeconds)); Range(s.VoiceSessionMaxSeconds,30,900,nameof(s.VoiceSessionMaxSeconds));
+        _ = ColdLoadPlan.Parse(s.LocalPoolColdLoadPlans);
+        if(s.LocalPoolIdleEvictionEnabled && !s.ExclusiveOllamaModelManagement) throw new SettingsException("Idle eviction requires exclusive Ollama model management.");
+        if(s.GamingModelEvictionEnabled && (!s.ExclusiveOllamaModelManagement || !s.DesktopProtectionEnabled)) throw new SettingsException("Gaming eviction requires exclusive Ollama management and desktop protection.");
+        Range(s.InstantQueueReserve,0,32,nameof(s.InstantQueueReserve)); Range(s.BufferedPreemptionRetryLimit,0,20,nameof(s.BufferedPreemptionRetryLimit));
         Range(s.QueueLimit,0,1024,nameof(s.QueueLimit)); Range(s.PriorityAgingSeconds,1,3600,nameof(s.PriorityAgingSeconds)); _ = Priority(s.DefaultPriority);
         Range(s.MetadataCacheSeconds,0,86400,nameof(s.MetadataCacheSeconds)); Range(s.ProbeTimeoutSeconds,1,60,nameof(s.ProbeTimeoutSeconds)); Range(s.MetadataTimeoutSeconds,1,60,nameof(s.MetadataTimeoutSeconds));
         Range(s.WakeTimeoutSeconds,1,1800,nameof(s.WakeTimeoutSeconds)); Range(s.WakeRetrySeconds,1,120,nameof(s.WakeRetrySeconds)); Range(s.WakePollSeconds,1,60,nameof(s.WakePollSeconds));
@@ -155,15 +204,33 @@ public sealed record RuntimeSettings
             }
         }
         if(s.CloudEnabled && (!enabled || string.IsNullOrWhiteSpace(s.LocalModel))) throw new SettingsException("Cloud routing requires a local model and an enabled cloud model.");
-        if(s.Profiles is null || !s.Profiles.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(Defaults().Keys)) throw new SettingsException("Exactly the five routing profiles are required.");
+        if(s.Profiles is null || !s.Profiles.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(Defaults().Keys)) throw new SettingsException("Exactly the six canonical routing profiles are required. Balanced is a model alias for Interactive.");
         foreach(var (name,p) in s.Profiles) {
             if(p is null) throw new SettingsException("Invalid profile.");
+            if(p.LocalPool is null || p.LocalPool.Length>255) throw new SettingsException("Local pool must be a comma-separated model list of at most 255 characters.");
+            var rawPool=p.LocalPool.Split(',',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries);
+            if(rawPool.Length>16 || rawPool.Any(m=>!ModelLibrary.ValidModel(m)) || rawPool.Select(ModelLibrary.Canonical).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=rawPool.Length || p.LocalPool.Length>0 && rawPool.Length==0) throw new SettingsException("Invalid or duplicate local pool model.");
             if(p.SelectionStrategy is not ("ordered" or "cheapest" or "fastest")) throw new SettingsException("Invalid model selection strategy.");
             _ = Priority(p.Priority); Range(p.LocalWaitSeconds,0,1800,"Local wait budget");
+            Range(p.CloudPenaltyPercent,-1,100,"Profile cloud penalty"); Range(p.MaxCloudGraceMilliseconds,-1,10000,"Profile cloud grace");
+            Range(p.HandoverQueueWaitMilliseconds,-1,60000,"Profile handover queue wait"); Range(p.LocalFallbackMilliseconds,-1,60000,"Profile first-content wait");
+            Range(p.EventuallyPassiveSeconds,0,604800,"Eventually passive wait (0 inherits)");
+            Range(p.EventuallyGraceSeconds,0,3600,"Eventually local grace (0 inherits)");
+            Range(p.EventuallyCompletionSeconds,0,3600,"Eventually completion budget (0 inherits)");
+            if(p.EventuallyWake is not ("inherit" or "enabled" or "disabled")) throw new SettingsException("Invalid Eventually wake policy.");
+            if(name!="eventually" && (p.EventuallyPassiveSeconds!=0 || p.EventuallyGraceSeconds!=0 || p.EventuallyCompletionSeconds!=0 || p.EventuallyWake!="inherit")) throw new SettingsException("Eventually timing is only valid on the Eventually profile.");
+            if(name=="eventually" && (p.Priority!="background" || p.LocalWaitSeconds!=0 || p.LocalPool.Length!=0 || p.QueueFirst || p.CloudPenaltyPercent!=-1 || p.MaxCloudGraceMilliseconds!=-1 || p.HandoverQueueWaitMilliseconds!=-1 || p.LocalFallbackMilliseconds!=-1)) throw new SettingsException("Eventually uses durable deadline settings and the captured default local model; only its cloud policy and durable timing are configurable here.");
             if(name.StartsWith("private",StringComparison.Ordinal) && (p.AllowCloud || p.LocalWaitSeconds==0)) throw new SettingsException("Private profiles must prohibit cloud and have a positive wait budget.");
             if(p.ModelOrder is null || p.ModelOrder.Length>4096 || p.ModelOrder.Distinct(StringComparer.Ordinal).Count()!=p.ModelOrder.Length || p.ModelOrder.Any(x=>x is null || !models.Contains(x))) throw new SettingsException("Profile model order contains invalid or duplicate model IDs.");
             if(!p.AllowCloud && p.ModelOrder.Length>0) throw new SettingsException("Local-only profiles cannot specify cloud model order.");
         }
+    }
+    public Routing.HandoverPolicy HandoverPolicyFor(string profile) {
+        var p=Profiles[CanonicalProfile(profile)];
+        return new(p.CloudPenaltyPercent<0?CloudPenaltyPercent:p.CloudPenaltyPercent,
+            p.MaxCloudGraceMilliseconds<0?MaxCloudGraceMilliseconds:p.MaxCloudGraceMilliseconds,
+            p.LocalFallbackMilliseconds<0?LocalFallbackMilliseconds:p.LocalFallbackMilliseconds,
+            LocalGenerationStallSeconds,p.HandoverQueueWaitMilliseconds<0?HandoverQueueWaitMilliseconds:p.HandoverQueueWaitMilliseconds);
     }
     public RuntimeSettings Redacted() => this with { Providers = Providers.Select(p=>p with { ApiKey=null }).ToArray() };
     public RuntimeSettings PreserveKeys(RuntimeSettings previous) => this with { Providers = Providers.Select(p=> {
@@ -184,14 +251,16 @@ public sealed class SettingsStore
         this.path=path;
         Current=File.Exists(path) ? JsonSerializer.Deserialize<SettingsDocument>(EncryptedSettings.Open(path,File.ReadAllBytes(path)),Json) ?? throw new SettingsException("Invalid saved settings.") : new(0,legacy);
         if(Current.Revision < 0 || Current.Settings is null) throw new SettingsException("Invalid saved settings document.");
+        Current=Current with {Settings=Current.Settings.MigrateProfiles()};
         RuntimeSettings.Validate(Current.Settings);
+        Current=Current with {Settings=Current.Settings.NormalizeInstantPriority()};
     }
     public SettingsDocument Prepare(SettingsDocument submitted) {
         if(submitted.Settings is null) throw new SettingsException("Missing settings.");
         // Validate shape before key preservation; keys may intentionally be null.
         if(submitted.Settings.Providers is null || submitted.Settings.Providers.Any(p=>p is null)) throw new SettingsException("Invalid providers.");
         var settings=submitted.Settings.PreserveKeys(Current.Settings); RuntimeSettings.Validate(settings);
-        return new(checked(Current.Revision+1),settings);
+        return new(checked(Current.Revision+1),settings.NormalizeInstantPriority());
     }
     public void Commit(SettingsDocument doc) {
         var dir=Path.GetDirectoryName(Path.GetFullPath(path))!; Directory.CreateDirectory(dir);

@@ -170,8 +170,12 @@ class GatewayApi:
     def deferred_metadata(value):
         if not isinstance(value, dict):
             raise GatewayError("invalid_response")
-        keys = ("id", "model", "state", "createdAt", "notBefore", "deadline", "expiresAt", "startedAt", "finishedAt", "error", "privacy")
-        return {k: value[k] for k in keys if k in value and isinstance(value[k], (str, type(None)))}
+        keys = ("id", "model", "state", "createdAt", "notBefore", "deadline", "expiresAt", "startedAt", "finishedAt", "error", "privacy", "policy", "cloudEligibleAt", "cloudRetryAt", "winner", "cloudProfile", "finishReason")
+        safe = {k: value[k] for k in keys if k in value and isinstance(value[k], (str, type(None)))}
+        safe.update({k: value[k] for k in ("wakeAtDeadline", "localActive", "cloudActive", "localDone", "cloudDone") if type(value.get(k)) is bool})
+        if type(value.get("preemptions")) is int:
+            safe["preemptions"] = value["preemptions"]
+        return safe
 
     @classmethod
     def deferred_summary(cls, value):
@@ -189,9 +193,14 @@ class GatewayApi:
         except (ValueError, TypeError, AttributeError):
             raise GatewayError("invalid_value") from None
 
-    async def deferred_submit(self, prompt, system=None, wait_seconds=None, delay_seconds=0, job_id=None):
+    async def deferred_submit(self, prompt, system=None, wait_seconds=None, delay_seconds=0, job_id=None, *, policy=None, allow_cloud=False, wake_at_deadline=None, local_grace_seconds=None, hard_wait_seconds=None):
         data = {"prompt": prompt, "system": system, "waitSeconds": wait_seconds, "delaySeconds": delay_seconds,
                 "id": self.deferred_id(job_id) if job_id is not None else str(uuid.uuid4())}
+        if policy is not None or allow_cloud or wake_at_deadline is not None or local_grace_seconds is not None or hard_wait_seconds is not None:
+            if policy not in ("eventually", "legacy") or type(allow_cloud) is not bool or (wake_at_deadline is not None and type(wake_at_deadline) is not bool) or (policy == "legacy" and (allow_cloud or wake_at_deadline is not None or local_grace_seconds is not None or hard_wait_seconds is not None)):
+                raise GatewayError("invalid_value")
+            data.update({"policy": policy, "allowCloud": allow_cloud, "wakeAtDeadline": wake_at_deadline,
+                         "localGraceSeconds": local_grace_seconds, "hardWaitSeconds": hard_wait_seconds})
         return self.deferred_metadata(await self.request("/gateway/manage/deferred", method="POST", data=data))
 
     async def deferred_list(self):
@@ -226,7 +235,7 @@ class GatewayApi:
                   "waitSeconds", "profile", "allowCloud", "remainingLocalWaitSeconds", "privacy", "reason", "provider", "model")
         def entry(value):
             return {k: value[k] for k in fields if k in value and isinstance(value[k], (str, int, float, bool, type(None)))} if isinstance(value, dict) else None
-        return {k: doc.get(k) for k in ("queue", "active", "queueLimit", "cloudActive", "localModelReady", "warmupStage")} | {
+        return {k: doc.get(k) for k in ("queue", "active", "queueLimit", "instantQueueReserve", "instantDisplacements", "instantRejections", "readyQueue", "displacedQueue", "instantRestorations", "durableQueue", "voiceHoldRemainingSeconds", "voiceSessionCount", "desktopWorkActive", "cloudActive", "localModelReady", "warmupStage")} | {
             "activeRequest": entry(doc.get("activeRequest")),
             "waiting": [entry(v) for v in doc["waiting"] if isinstance(v, dict)],
             "cloudRequests": [entry(v) for v in (doc.get("cloudRequests") or []) if isinstance(v, dict)]}
@@ -269,4 +278,4 @@ class GatewayApi:
         deployment = fields(doc.get("deployment"), ("maintenanceActive", "maintenanceRemainingSeconds", "deploymentActive", "deploymentRemainingSeconds", "installedVersion", "availableVersion", "failedVersion", "updateState", "lastCheckUtc", "checkRequested", "windowsUpdateActive", "windowsInstalledVersion", "windowsTargetVersion", "windowsUpdateState", "windowsLastCheckUtc", "windowsCheckRequested", "windowsLastVerifiedVersion", "windowsCertificateFingerprint", "windowsCertificateExpiry", "linuxLastVerifiedVersion", "linuxCertificateFingerprint", "linuxCertificateExpiry", "windowsUpdaterRuntimeVersion", "windowsFailureStage"))
         raw_events = doc.get("deployment", {}).get("updateEvents", []) if isinstance(doc.get("deployment"), dict) else []
         deployment["updateEvents"] = [fields(v, ("timestamp", "component", "state", "version")) for v in raw_events[:100] if isinstance(v, dict)] if isinstance(raw_events, list) else []
-        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled", "inferenceAuthRequired")} | {"power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": fields(doc.get("modelHealth"), ("activeModelMissing", "jobFailed", "inventoryFresh"))}
+        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": fields(doc.get("modelHealth"), ("activeModelMissing", "jobFailed", "inventoryFresh")), "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}

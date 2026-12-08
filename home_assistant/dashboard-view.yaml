@@ -64,6 +64,9 @@ views:
       - binary_sensor.local_first_ai_gateway_active
       - sensor.local_first_ai_gateway_queue
       - sensor.local_first_ai_gateway_queue_capacity
+      - sensor.local_first_ai_gateway_voice_hold_remaining_seconds
+      - sensor.local_first_ai_gateway_voice_session_count
+      - sensor.local_first_ai_gateway_runner_cancellation_evidence
       - sensor.local_first_ai_gateway_cloud_active
       - sensor.local_first_ai_gateway_warmup_stage
       - sensor.local_first_ai_gateway_execution_route
@@ -372,8 +375,8 @@ views:
         \ = state_attr(entity, 'waiting') or [] %}\n{% set cloud = state_attr(entity, 'cloud_requests') or [] %}\n**Local\
         \ active**\n{% if active %}\n- {{ active.profile | e }} · {{ active.effectivePriority | e }} · {{ active.stage | e\
         \ }}\n- Privacy: {{ 'Cloud allowed' if active.allowCloud else 'Local only' }} · ID: `{{ active.id | e }}`\n{% else\
-        \ %}\nNo active local request.\n{% endif %}\n\n**Local queue ({{ waiting | length }})**\n{% for r in waiting %}\n\
-        {{ loop.index }}. {{ r.profile | e }} · {{ r.priority | e }} → {{ r.effectivePriority | e }} · waited {{ r.waitSeconds\
+        \ %}\nNo active local request.\n{% endif %}\n\n**Local queue ({{ waiting | length }} total; {{ state_attr(entity, 'displaced_queue') or 0 }} temporarily displaced; {{ state_attr(entity, 'durable_queue') or 0 }} durable)**\n{% for r in waiting %}\n\
+        {{ loop.index }}. {{ r.profile | e }} · {{ r.priority | e }} → {{ r.effectivePriority | e }}{% if r.stage == 'displaced_waiting' %} · parked, auto-rejoin{% endif %} · waited {{ r.waitSeconds\
         \ | round(1) }} s · {{ 'Cloud allowed' if r.allowCloud else 'Local only' }}{% if r.remainingLocalWaitSeconds is not\
         \ none %} · {{ r.remainingLocalWaitSeconds | round(1) }} s remaining{% endif %}\n   `{{ r.id | e }}`\n{% else %}\n\
         No waiting requests.\n{% endfor %}\n\n**Cloud active ({{ cloud | length }})**\n{% for r in cloud %}\n- {{ r.profile\
@@ -431,10 +434,12 @@ views:
         columns: 12
         rows: auto
     - type: markdown
-      title: Deferred job queue (local only)
+      title: Deferred / Eventually jobs
       content: '{% for j in state_attr(''sensor.local_first_ai_gateway_deferred_waiting'', ''jobs'') or [] %}
 
-        - `{{ j.id | e }}` · **{{ j.state | e }}** · {{ j.model | e }} · deadline {{ j.deadline | e }}{% if j.error %} · {{
+        - `{{ j.id | e }}` · **{{ j.state | e }}** · {{ j.model | e }} · {{ j.privacy | default(''local-only'') | e }} · passive deadline {{ j.deadline | e }}{% if j.cloudEligibleAt and j.privacy == ''cloud-allowed'' %}
+        · cloud eligible {{ j.cloudEligibleAt | e }}{% endif %} · expires {{ j.expiresAt | e }}{% if j.localActive %} · local running{% endif %}{% if j.cloudActive %}
+        · cloud running{% endif %}{% if j.winner %} · winner {{ j.winner | e }}{% endif %}{% if j.error %} · {{
         j.error | e }}{% endif %}
 
         {% else %}
@@ -451,7 +456,7 @@ views:
     - type: markdown
       content: 'Deferred actions: `submit_deferred`, `list_deferred`, `get_deferred_result`, `cancel_deferred`, `delete_deferred`
         in `local_first_ai_gateway`. Waiting requests can be cancelled; active work is not interrupted. Deferred prompts and
-        results are stored locally.'
+        results are stored locally. Automations can listen for `local_first_ai_gateway_deferred_finished` and retrieve the result by job ID.'
       grid_options:
         columns: 12
         rows: auto
@@ -844,8 +849,34 @@ views:
       show_header_toggle: false
       entities:
       - switch.local_first_ai_gateway_cloud_enabled
+      - switch.local_first_ai_gateway_cloud_native_streaming_enabled
       - number.local_first_ai_gateway_cloud_timeout_seconds
       - number.local_first_ai_gateway_cloud_concurrency
+      grid_options:
+        columns: 12
+        rows: auto
+    - type: entities
+      title: Experimental desktop protection and resident pools
+      show_header_toggle: false
+      entities:
+      - sensor.local_first_ai_gateway_desktop_protection_state
+      - sensor.local_first_ai_gateway_external_gpu_utilization_percent
+      - sensor.local_first_ai_gateway_managed_ollama_gpu_utilization_percent
+      - sensor.local_first_ai_gateway_gpu_attribution_age_seconds
+      - sensor.local_first_ai_gateway_pool_vram_free_mib
+      - switch.local_first_ai_gateway_desktop_protection_enabled
+      - number.local_first_ai_gateway_external_gpu_threshold_percent
+      - number.local_first_ai_gateway_gpu_attribution_max_age_seconds
+      - number.local_first_ai_gateway_desktop_recovery_seconds
+      - number.local_first_ai_gateway_local_pool_headroom_mib
+      - text.local_first_ai_gateway_local_pool_cold_load_plans
+      - switch.local_first_ai_gateway_exclusive_ollama_model_management
+      - switch.local_first_ai_gateway_local_pool_idle_eviction_enabled
+      - switch.local_first_ai_gateway_gaming_model_eviction_enabled
+      - sensor.local_first_ai_gateway_gaming_eviction_state
+      - number.local_first_ai_gateway_instant_model_residency_seconds
+      - number.local_first_ai_gateway_voice_conversation_hold_seconds
+      - number.local_first_ai_gateway_voice_session_max_seconds
       grid_options:
         columns: 12
         rows: auto
@@ -853,6 +884,10 @@ views:
       title: Intelligent handover
       show_header_toggle: false
       entities:
+      - switch.local_first_ai_gateway_preempt_deferred_for_instant
+      - switch.local_first_ai_gateway_preempt_buffered_for_instant
+      - number.local_first_ai_gateway_instant_queue_reserve
+      - number.local_first_ai_gateway_buffered_preemption_retry_limit
       - switch.local_first_ai_gateway_speculative_handover_enabled
       - switch.local_first_ai_gateway_conversation_affinity_enabled
       - number.local_first_ai_gateway_cloud_penalty_percent
@@ -874,19 +909,31 @@ views:
       title: Instant
       show_header_toggle: false
       entities:
+      - text.local_first_ai_gateway_instant_local_pool
       - select.local_first_ai_gateway_instant_priority
       - number.local_first_ai_gateway_instant_local_wait_seconds
       - switch.local_first_ai_gateway_instant_allow_cloud
+      - number.local_first_ai_gateway_instant_cloud_penalty_percent
+      - number.local_first_ai_gateway_instant_max_cloud_grace_milliseconds
+      - number.local_first_ai_gateway_instant_handover_queue_wait_milliseconds
+      - number.local_first_ai_gateway_instant_local_fallback_milliseconds
+      - switch.local_first_ai_gateway_instant_queue_first
       grid_options:
         columns: 12
         rows: auto
     - type: entities
-      title: Balanced
+      title: Interactive (Balanced compatibility)
       show_header_toggle: false
       entities:
+      - text.local_first_ai_gateway_balanced_local_pool
       - select.local_first_ai_gateway_balanced_priority
       - number.local_first_ai_gateway_balanced_local_wait_seconds
       - switch.local_first_ai_gateway_balanced_allow_cloud
+      - number.local_first_ai_gateway_balanced_cloud_penalty_percent
+      - number.local_first_ai_gateway_balanced_max_cloud_grace_milliseconds
+      - number.local_first_ai_gateway_balanced_handover_queue_wait_milliseconds
+      - number.local_first_ai_gateway_balanced_local_fallback_milliseconds
+      - switch.local_first_ai_gateway_balanced_queue_first
       grid_options:
         columns: 12
         rows: auto
@@ -894,6 +941,7 @@ views:
       title: Background
       show_header_toggle: false
       entities:
+      - text.local_first_ai_gateway_background_local_pool
       - select.local_first_ai_gateway_background_priority
       - number.local_first_ai_gateway_background_local_wait_seconds
       - switch.local_first_ai_gateway_background_allow_cloud
@@ -901,9 +949,22 @@ views:
         columns: 12
         rows: auto
     - type: entities
+      title: Eventually — durable policy
+      show_header_toggle: false
+      entities:
+      - switch.local_first_ai_gateway_eventually_allow_cloud
+      - number.local_first_ai_gateway_eventually_passive_seconds
+      - number.local_first_ai_gateway_eventually_grace_seconds
+      - number.local_first_ai_gateway_eventually_completion_seconds
+      - select.local_first_ai_gateway_eventually_wake
+      grid_options:
+        columns: 12
+        rows: auto
+    - type: entities
       title: Private — local only
       show_header_toggle: false
       entities:
+      - text.local_first_ai_gateway_private_local_pool
       - select.local_first_ai_gateway_private_priority
       - number.local_first_ai_gateway_private_local_wait_seconds
       grid_options:
@@ -913,6 +974,7 @@ views:
       title: Private Interactive — local only
       show_header_toggle: false
       entities:
+      - text.local_first_ai_gateway_private_interactive_local_pool
       - select.local_first_ai_gateway_private_interactive_priority
       - number.local_first_ai_gateway_private_interactive_local_wait_seconds
       grid_options:
@@ -929,6 +991,7 @@ views:
       - select.local_first_ai_gateway_instant_selection_strategy
       - select.local_first_ai_gateway_balanced_selection_strategy
       - select.local_first_ai_gateway_background_selection_strategy
+      - select.local_first_ai_gateway_eventually_selection_strategy
       grid_options:
         columns: 12
         rows: auto
