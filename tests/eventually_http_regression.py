@@ -20,6 +20,7 @@ online = threading.Event()
 ready = threading.Event()
 local_hold = threading.Event()
 local_release = threading.Event()
+local_race_finished = threading.Event()
 cloud_hold = threading.Event()
 cloud_release = threading.Event()
 local_calls = []
@@ -28,15 +29,18 @@ local_chats = []
 cloud_chats = []
 
 class Local(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def log_message(self, *_): pass
     def reply(self, body, status=200):
         data = json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header('Content-Type','application/json')
-        self.send_header('Content-Length',str(len(data)))
-        self.end_headers()
-        try: self.wfile.write(data)
-        except (BrokenPipeError,ConnectionResetError): pass
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError,ConnectionResetError):
+            self.close_connection = True
     def do_GET(self):
         if not online.is_set(): self.reply({'error':'offline'},503); return
         self.reply({'models':[{'name':'fake:latest'}] if ready.is_set() else []} if self.path=='/api/ps' else {'version':'fake'})
@@ -48,10 +52,15 @@ class Local(http.server.BaseHTTPRequestHandler):
             local_chats.append(doc['messages']); ready.set()
             self.reply({'done':True,'done_reason':'length','message':{'role':'assistant','content':'local chat: '+doc['messages'][-1]['content']}}); return
         prompt=doc['prompt']; local_calls.append(prompt)
-        if prompt in ('instant hold','local race'):
-            local_hold.set(); local_release.wait(35)
-        ready.set()
-        self.reply({'done':True,'response':'local: '+prompt})
+        try:
+            if prompt in ('instant hold','local race'):
+                local_hold.set()
+                assert local_release.wait(35), ('mock local release timeout', prompt)
+            ready.set()
+            self.reply({'done':True,'response':'local: '+prompt})
+        finally:
+            if prompt == 'local race':
+                local_race_finished.set()
 
 class Cloud(Local):
     def do_POST(self):
@@ -153,13 +162,14 @@ def main():
                 until(lambda: state(private)=='completed');assert get(private)['job']['winner']=='local'
                 until(lambda: not call('/gateway/queue')[1]['active'])
                 # Cloud beats an active deferred local attempt; late local output is discarded.
-                local_hold.clear();local_release.clear()
+                local_hold.clear();local_release.clear();local_race_finished.clear()
                 try:
                     race=submit('local race',allow=True,wait=2,grace=2,hard=30)
                     assert local_hold.wait(5)
                     until(lambda: state(race)=='completed',timeout=15)
                     assert get(race)['job']['winner']=='cloud'
                 finally: local_release.set()
+                assert local_race_finished.wait(5), 'Previous local mock handler did not finish'
                 until(lambda: not call('/gateway/queue')[1]['active'])
                 assert get(race)['result']=='cloud: local race'
                 # Cloud is in flight, then the local slot opens and local commits first.
@@ -171,8 +181,17 @@ def main():
                         localwinner=submit('local winner',allow=True,wait=2,grace=2,hard=30)
                         assert cloud_hold.wait(15)
                         local_release.set();assert task.result(timeout=15)[0]==200
-                        until(lambda: state(localwinner)=='completed',timeout=15)
-                        assert get(localwinner)['job']['winner']=='local'
+                        def local_won():
+                            doc=get(localwinner)['job']
+                            if doc['state']=='completed':
+                                assert doc['winner']=='local', doc
+                                return True
+                            assert doc['state'] in ('waiting','running') and not doc['localDone'], (doc, list(local_calls), list(cloud_calls))
+                            return False
+                        try:
+                            until(local_won,timeout=15)
+                        except AssertionError as exc:
+                            raise AssertionError(('local winner failed',get(localwinner),list(local_calls),list(cloud_calls))) from exc
                     finally: local_release.set();cloud_release.set()
                 until(lambda: not call('/gateway/queue')[1]['active'])
                 assert get(localwinner)['result']=='local: local winner'

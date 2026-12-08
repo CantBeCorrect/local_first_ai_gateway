@@ -1,16 +1,18 @@
 """Serve the bundled Lovelace card through Home Assistant, not the gateway."""
+import json
 from pathlib import Path
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
 from .const import DOMAIN
 
 URL = "/local_first_ai_gateway/frontend/history-card.js"
-# Update this revision whenever the bundled module changes. No manual resource is needed.
-MODULE_URL = URL + "?v=1.4.2"
+# Derive the cache-busting version from the integration release manifest.
+_VERSION = json.loads(Path(__file__).with_name("manifest.json").read_text(encoding="utf-8"))["version"]
+MODULE_URL = URL + "?v=" + _VERSION
 PROVIDERS_URL = "/local_first_ai_gateway/frontend/providers-card.js"
-PROVIDERS_MODULE_URL = PROVIDERS_URL + "?v=1.4.2"
+PROVIDERS_MODULE_URL = PROVIDERS_URL + "?v=" + _VERSION
 MODELS_URL = "/local_first_ai_gateway/frontend/models-card.js"
-MODELS_MODULE_URL = MODELS_URL + "?v=1.4.2"
+MODELS_MODULE_URL = MODELS_URL + "?v=" + _VERSION
 
 
 async def async_register_frontend(hass):
