@@ -46,6 +46,7 @@ def register_repairs(hass, entry):
             if monotonic() - mismatch_since < 900: wanted.discard("version_mismatch")
         else: mismatch_since = None
         # An update recheck is not evidence that an earlier security failure is resolved.
+        if "active_model_missing" in active and (coordinator.data or {}).get("modelHealth", {}).get("inventoryFresh") is not True: wanted.add("active_model_missing")
         deployment = (coordinator.data or {}).get("deployment", {})
         pending = {None, "checking", "downloading", "deferred", "installing", "disabled", "skipped"}
         if "linux_update_failed" in active and deployment.get("updateState") in pending: wanted.add("linux_update_failed")

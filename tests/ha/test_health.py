@@ -27,6 +27,11 @@ class HealthTests(unittest.TestCase):
     def test_diagnostics_allowlist(self):
         data={'power':{'agentOnline':True,'transitionId':'secret-id'},'deployment':{'installedVersion':'v1.3.1','reservationId':'secret-reservation','updateEvents':[{'component':'windows','state':'installed','prompt':'secret-prompt'}]},'usage':{'provider':'secret-provider'},'token':'secret-token'}
         diag=health.diagnostics(data); self.assertNotIn('secret',repr(diag)); self.assertEqual(diag['deployment']['installedVersion'],'v1.3.1')
+    def test_model_repairs(self):
+        data={'ollamaReachable':True,'modelHealth':{'activeModelMissing':True,'jobFailed':True,'inventoryFresh':True}}
+        self.assertEqual(health.assess(data),('degraded',{'active_model_missing','model_job_failed'}))
+        data['modelHealth']={'inventoryFresh':False};data['ollamaReachable']=False
+        self.assertEqual(health.assess(data),('local_standby',set()))
     def test_repair_lifecycle(self):
         # Import using real HA helpers in CI; patch only the issue/timer functions.
         try: import homeassistant.helpers.issue_registry

@@ -175,7 +175,7 @@ public sealed class SettingsStore
     public SettingsDocument Current { get; private set; }
     public SettingsStore(string path, RuntimeSettings legacy) {
         this.path=path;
-        Current=File.Exists(path) ? JsonSerializer.Deserialize<SettingsDocument>(File.ReadAllText(path),Json) ?? throw new SettingsException("Invalid saved settings.") : new(0,legacy);
+        Current=File.Exists(path) ? JsonSerializer.Deserialize<SettingsDocument>(EncryptedSettings.Open(path,File.ReadAllBytes(path)),Json) ?? throw new SettingsException("Invalid saved settings.") : new(0,legacy);
         if(Current.Revision < 0 || Current.Settings is null) throw new SettingsException("Invalid saved settings document.");
         RuntimeSettings.Validate(Current.Settings);
     }
@@ -192,7 +192,7 @@ public sealed class SettingsStore
         try {
             var options=new FileStreamOptions { Mode=FileMode.CreateNew, Access=FileAccess.Write, Share=FileShare.None };
             if(!OperatingSystem.IsWindows()) options.UnixCreateMode=UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            using(var file=new FileStream(temp,options)) { JsonSerializer.Serialize(file,doc,Json); file.Flush(true); }
+            using(var file=new FileStream(temp,options)) { file.Write(EncryptedSettings.Seal(path,JsonSerializer.SerializeToUtf8Bytes(doc,Json))); file.Flush(true); }
             File.Move(temp,path,true); Current=doc;
         } finally { File.Delete(temp); }
     }

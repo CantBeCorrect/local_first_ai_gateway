@@ -259,6 +259,14 @@
     "version_mismatch": {
       "title": "Windows and Linux versions remain different",
       "description": "The Windows agent has been online with a different version for at least 15 minutes. Check the updater state, automatic-update switch and scheduled task."
+    },
+    "active_model_missing": {
+      "title": "Configured local model missing",
+      "description": "The reachable desktop reported that the configured model is not installed as a local model. Use Model Library to install or select a compatible model."
+    },
+    "model_job_failed": {
+      "title": "Model operation needs attention",
+      "description": "The latest model operation failed, was interrupted, or could not activate the downloaded model. Review the Model Library job history and retry if appropriate."
     }
   }
 }

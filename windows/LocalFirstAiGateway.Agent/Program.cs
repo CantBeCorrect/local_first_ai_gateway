@@ -38,6 +38,7 @@ sealed class DesktopService : ServiceBase
     private string unsafeReason="service_started", lastSafety="";
     private readonly object logSync=new();
     private Thread? worker;
+    private Task? hardwareWorker;
     private AgentConfig cfg = null!;
     private string? releaseVersion;
     private long? lastUpdateTrigger;
@@ -74,6 +75,7 @@ sealed class DesktopService : ServiceBase
         } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { disarmed = true; }
         Log($"Agent started; previous={previous}; transition={transition}");
         worker = new Thread(Loop) { IsBackground = true, Name = "Gateway power lease" }; worker.Start();
+        hardwareWorker=Task.Run(()=>HardwareReporter.Run(cfg,cancellation.Token));
     }
     protected override void OnStop() => StopWorker();
     protected override void OnShutdown() {
@@ -83,6 +85,7 @@ sealed class DesktopService : ServiceBase
     }
     private void StopWorker() {
         stop.Set(); cancellation.Cancel(); worker?.Join(TimeSpan.FromSeconds(10));
+        try { hardwareWorker?.Wait(TimeSpan.FromSeconds(5)); } catch(AggregateException) { }
     }
     private void Disarm(string reason) {
         if(!disarmed || unsafeReason!=reason) Log($"Automatic restore disarmed: {reason}; transition={transition}");

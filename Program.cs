@@ -14,6 +14,10 @@ using LocalFirstAiGateway.Scheduling;
 using LocalFirstAiGateway.Power;
 using Microsoft.AspNetCore.Http.Features;
 
+// Explicit offline recovery command: never print or overwrite plaintext credentials.
+if(args.Length==3 && args[0]=="--export-rollback-settings") {
+    EncryptedSettings.ExportForRollback(args[1],args[2]); return;
+}
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 64 * 1024 * 1024);
 var config = builder.Configuration.GetSection("Gateway");
@@ -40,6 +44,8 @@ using var client = new HttpClient(new SocketsHttpHandler {
 }) { Timeout = Timeout.InfiniteTimeSpan };
 var store = new SettingsStore(builder.Configuration["Management:StateFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".settings.json", RuntimeSettings.FromLegacy(builder.Configuration));
 var settings = store.Current.Settings;
+var models = new ModelLibrary(client,upstream,Path.TrimEndingDirectorySeparator(cacheDir)+".model-jobs.json");
+Task? modelWork=null;
 var scheduler = new InferenceScheduler(settings.QueueLimit, TimeSpan.FromSeconds(settings.PriorityAgingSeconds));
 var defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
 var admission = new object();
@@ -192,6 +198,9 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
         submitted = JsonSerializer.Deserialize<SettingsDocument>(buffer.ToArray(),SettingsStore.Json);
     } catch (JsonException) { return Results.Json(new { error="Invalid settings JSON." },statusCode:400); }
     if (submitted is null) return Results.BadRequest(new { error="Settings document required." });
+    return ApplySettings(submitted);
+});
+IResult ApplySettings(SettingsDocument submitted) {
     lock (admission) {
         if (submitted.Revision != store.Current.Revision) return Results.Conflict(new { error="Configuration revision changed; reload settings." });
         if (operations.DeploymentActive || operations.WindowsUpdateActive || power.Pending || admitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active) return Results.Conflict(new { error="Gateway busy; retry when idle." });
@@ -202,7 +211,7 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
         var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition);
         var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds));
         try { store.Commit(updated); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
         var oldLifetime = pollLifetime; var oldPoll = readinessPoll;
         if (!updated.Settings.PowerManagementEnabled) power.Disable();
         conversations.Clear(); // Settings changes invalidate routing affinity and prior correlation.
@@ -213,7 +222,131 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
         oldLifetime.Cancel(); _ = oldPoll.ContinueWith(_ => oldLifetime.Dispose(), TaskScheduler.Default);
         return Results.Json(store.Public());
     }
+}
+// Administrator-only model library. No discovery or job endpoint is exposed on the inference API.
+app.MapGet("/gateway/manage/models", async (CancellationToken ct) => {
+    var cfg=CurrentSettings(); ModelLibrary.Model[] local=[]; bool online=false;
+    try { local=await models.Local(ct); online=true; } catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { }
+    return Results.Json(new {online,local=online?local:models.CachedInventory,activeModel=cfg.LocalModel,jobs=models.Jobs,
+        providers=ModelLibrary.Providers.Select(p=>new {p.Id,p.Name,keyConfigured=cfg.Providers.Any(x=>x.Endpoint==p.Endpoint && ModelLibrary.ValidKey(x.ApiKey))}),
+        configured=cfg.Providers.SelectMany(p=>p.Models.Select(m=>new {provider=p.Id,providerPreset=ModelLibrary.Providers.FirstOrDefault(x=>x.Endpoint==p.Endpoint)?.Id,model=m.Model,m.Enabled,price=pricing.Quote(cfg,p,m)})),
+        performance=history.ModelPerformance(),hardware=models.Hardware()});
 });
+app.MapPost("/gateway/manage/models/discover", async (ModelDiscoveryRequest request,CancellationToken ct) => {
+    var provider=ModelLibrary.Providers.FirstOrDefault(p=>p.Id==request.Provider);
+    if(provider is null) return Results.BadRequest(new {error="Unknown provider."});
+    var cfg=CurrentSettings(); var key=request.ApiKey??cfg.Providers.FirstOrDefault(p=>p.Endpoint==provider.Endpoint)?.ApiKey;
+    if(!ModelLibrary.ValidKey(key)) return Results.BadRequest(new {error="Provider key required."});
+    try {
+        var discovered=await models.Discover(provider,key!,ct);
+        var target=cfg.Providers.FirstOrDefault(p=>p.Endpoint==provider.Endpoint)??new CloudProvider(provider.Id,provider.Endpoint,null,false,1,[]);
+        return Results.Json(new {models=discovered.Select(m=> {
+            var quote=pricing.Quote(cfg,target,new CloudModel("catalog",m.Id));
+            return m with {InputPrice=m.InputPrice??quote.Input,OutputPrice=m.OutputPrice??quote.Output,PriceSource=m.PriceSource??quote.Source};
+        })});
+    }
+    catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { return Results.Json(new {error="Provider discovery failed."},statusCode:502); }
+});
+app.MapPost("/gateway/manage/models/cloud", async (ModelAddRequest request,CancellationToken ct) => {
+    var provider=ModelLibrary.Providers.FirstOrDefault(p=>p.Id==request.Provider);
+    if(provider is null || request.Model is not {Length:>0 and <=256} || !request.Confirm) return Results.BadRequest(new {error="Confirm provider/model selection."});
+    SettingsDocument snapshot; lock(admission) snapshot=store.Current;
+    var cfg=snapshot.Settings; var existing=cfg.Providers.FirstOrDefault(p=>p.Endpoint==provider.Endpoint);
+    var key=request.ApiKey??existing?.ApiKey;
+    if(!ModelLibrary.ValidKey(key)) return Results.BadRequest(new {error="Provider key required."});
+    ModelLibrary.Model? model;
+    try { model=(await models.Discover(provider,key!,ct)).FirstOrDefault(m=>m.Id==request.Model); }
+    catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { return Results.Json(new {error="Provider validation failed."},statusCode:502); }
+    if(model is null) return Results.BadRequest(new {error="Model is not in provider catalog."});
+    if(existing?.Models.Any(m=>m.Model==model.Id)==true) return Results.Conflict(new {error="Model already configured."});
+    var id=existing?.Id??provider.Id;
+    if(existing is null && cfg.Providers.Any(p=>p.Id==id)) return Results.Conflict(new {error="Provider ID already in use."});
+    var mid="model-"+Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(model.Id)))[..16].ToLowerInvariant();
+    // Catalog inclusion alone is not consent to spend. Enable only on explicit request.
+    if(request.Enable && existing is {Enabled:false} && existing.Models.Any(m=>m.Enabled)) return Results.Conflict(new {error="Review disabled provider before enabling additional models."});
+    var added=new CloudModel(mid,model.Id,request.Enable,request.SupportsTools??(model.Capabilities?.Contains("tools")==true),request.SupportsJson??(model.Capabilities?.Contains("json")==true),true);
+    var target=existing is null?new CloudProvider(id,provider.Endpoint,key,request.Enable,2,[added]):existing with {ApiKey=key,Enabled=existing.Enabled||request.Enable,Models=[..existing.Models,added]};
+    CloudProvider[] nextProviders=existing is null?[..cfg.Providers,target]:cfg.Providers.Select(p=>p.Id==id?target:p).ToArray();
+    return ApplySettings(new SettingsDocument(snapshot.Revision,cfg with {Providers=nextProviders}));
+});
+app.MapPost("/gateway/manage/models/browse", async (ModelBrowseRequest request,CancellationToken ct) => {
+    try { return Results.Json(new {models=await models.Browse(request.Query,request.Family,ct)}); }
+    catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException or System.Text.RegularExpressions.RegexMatchTimeoutException) { return Results.Json(new {error="Public Ollama catalog unavailable; enter exact tag."},statusCode:502); }
+});
+app.MapPost("/gateway/manage/models/remote-size", async (ModelDetailRequest request,CancellationToken ct) => {
+    try { return Results.Json(await models.RemoteSize(request.Model,ct)); }
+    catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { return Results.Json(new ModelLibrary.Model(request.Model,Source:"unknown")); }
+});
+app.MapPost("/gateway/manage/models/detail", async (ModelDetailRequest request,CancellationToken ct) => {
+    try { return Results.Json(await models.Detail(request.Model,ct)); }
+    catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { return Results.BadRequest(new {error="Model details unavailable."}); }
+});
+app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
+    if(!request.Confirm || !ModelLibrary.ValidModel(request.Model) || request.Kind is not ("select" or "pull" or "benchmark" or "delete")) return Results.BadRequest(new {error="Confirm valid model operation."});
+    lock(admission) {
+        if(modelWork is {IsCompleted:false}) return Results.Conflict(new {error="Another model job is pending."});
+        bool IsActiveModel()=>!string.IsNullOrEmpty(settings.LocalModel) && ModelLibrary.Canonical(settings.LocalModel).Equals(ModelLibrary.Canonical(request.Model),StringComparison.OrdinalIgnoreCase);
+        if(request.Kind=="delete" && (IsActiveModel() || deferred.HasPendingModel(request.Model))) return Results.Conflict(new {error="Active or deferred model cannot be deleted."});
+        ModelLibrary.Job job; CancellationToken token;
+        try { job=models.Begin(request.Model,request.Kind,request.Scenario,app.Lifetime.ApplicationStopping,out token); }
+        catch(Exception e) when(e is SettingsException or IOException or UnauthorizedAccessException) { return Results.Conflict(new {error="Unable to start model operation."}); }
+        var previous=settings.LocalModel;
+        modelWork=Task.Run(async()=>{
+            var result=job; bool held=false;
+            try {
+                // Waiting jobs do not inhibit sleep or reserve the inference slot.
+                while(!token.IsCancellationRequested) {
+                    bool reachable=request.Wake||await Probe(token);
+                    if(reachable) lock(admission) {
+                        if(request.Kind=="delete" && (IsActiveModel()||deferred.HasPendingModel(request.Model))) throw new SettingsException("Model in use.");
+                        if(!operations.Blocked && !power.Pending && admitted==0 && !PowerBusy() && localGate.Wait(0)) {
+                            held=true; admitted++; inferenceAdmitted++; power.ObserveWork(true);
+                        }
+                    }
+                    if(held) break;
+                    await Task.Delay(TimeSpan.FromSeconds(5),token);
+                }
+                token.ThrowIfCancellationRequested();
+                job=models.Running(job);
+                if(!(request.Wake?await EnsureAwake(token,null):await Probe(token))) throw new SettingsException("Desktop unavailable.");
+                if(job.Kind is "select" or "pull") await models.CheckDiskSpace(job.Model,token);
+                result=await models.Execute(job,token);
+                if(job.Kind=="select") {
+                    var details=await models.Detail(job.Model,token);
+                    if(details.Capabilities is {Length:>0} caps && !caps.Contains("completion")) throw new SettingsException("Selected model does not advertise completion capability.");
+                    if(request.Benchmark) {
+                        var benchmark=await models.Execute(job with {Kind="benchmark"},token);
+                        result=result with {Seconds=benchmark.Seconds,TokensPerSecond=benchmark.TokensPerSecond,LoadSeconds=benchmark.LoadSeconds,PromptSeconds=benchmark.PromptSeconds,CheckPassed=benchmark.CheckPassed};
+                        if(benchmark.CheckPassed==false) result=result with {State="installed_not_selected",Error="benchmark_check_failed"};
+                    }
+                }
+            } catch(OperationCanceledException) { result=job with {State="cancelled",Error="cancelled_or_timed_out"}; }
+            catch(SettingsException e) { result=job with {State="failed",Error=e.Message}; }
+            catch(Exception e) { log.LogWarning("Model operation failed ({Type})",e.GetType().Name); result=job with {State="failed",Error="model_operation_failed"}; }
+            finally { if(held) lock(admission) { localGate.Release(); admitted--; inferenceAdmitted--; power.ObserveWork(PowerBusy()); Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks); } }
+            try {
+                if(job.Kind=="select" && result.State=="completed") {
+                    bool selected=false;
+                    for(int i=0;i<120 && !token.IsCancellationRequested;i++) {
+                        lock(admission) {
+                            if(token.IsCancellationRequested || settings.LocalModel!=previous || (previous!=job.Model && deferred.HasPendingModel(previous))) break;
+                            if(!operations.Blocked && !power.Pending && admitted==0 && !PowerBusy()) {
+                                var applied=ApplySettings(new SettingsDocument(store.Current.Revision,settings with {LocalModel=job.Model}));
+                                selected=applied is IStatusCodeHttpResult code && (code.StatusCode??200)==200;
+                                break;
+                            }
+                        }
+                        await Task.Delay(500,app.Lifetime.ApplicationStopping);
+                    }
+                    if(!selected) result=result with {State="installed_not_selected",Error="activation_busy_or_settings_changed"};
+                }
+            } catch(Exception e) { log.LogWarning("Model activation failed ({Type})",e.GetType().Name); result=result with {State="installed_not_selected",Error="activation_failed"}; }
+            finally { try { models.Finish(result); } catch(Exception e) { log.LogWarning("Model job state persistence failed ({Type})",e.GetType().Name); } }
+        });
+        return Results.Json(job);
+    }
+});
+app.MapPost("/gateway/manage/models/job/{id:guid}/cancel", (Guid id) => models.Cancel(id)?Results.Json(new {cancelled=true}):Results.Conflict(new {error="Job no longer running."}));
 // Waiting requests only: active local/cloud work is never interrupted by these controls.
 app.MapPost("/gateway/manage/queue/{id:guid}/cancel", (Guid id) => {
     lock(admission) return scheduler.Cancel(id) ? Results.Json(new {cancelled=true}) : Results.Conflict(new {error="Request is no longer waiting."});
@@ -353,6 +486,7 @@ app.MapPost("/gateway/agent/update/release/{id:guid}", (Guid id) => {
 });
 app.MapGet("/gateway/manage/windows-update", () => { lock(admission) return Results.Json(new {reservationId=operations.WindowsLease}); });
 app.MapPost("/gateway/manage/windows-update/release/{id:guid}", (Guid id) => { lock(admission) return Results.Json(new {released=operations.EndWindowsUpdate(id)}); });
+app.MapPost("/gateway/agent/hardware", (AgentHardware sample) => models.ReportHardware(sample)?Results.Json(new {received=true}):Results.BadRequest(new {error="Invalid hardware sample."}));
 app.MapPost("/gateway/agent/heartbeat",
     (Func<HttpContext, Task<IResult>>)(ctx => AgentEndpoint(ctx, false)));
 
@@ -362,19 +496,20 @@ app.MapGet("/", () => Results.Text("Ollama is running"));
 app.MapGet("/health", () => Results.Json(new { status = "ok", service = "local-first-ai-gateway" }));
 app.MapGet("/gateway/status", async (CancellationToken ct) => {
     var reachable = await Probe(ct);
+    await models.RefreshInventory(reachable,ct);
     var snapshot = scheduler.Snapshot();
     object powerStatus, deploymentStatus, deferredStatus; bool powerPending, workActive; RuntimeSettings observed;
     lock (admission) { observed=settings; powerStatus = power.Status(settings,PowerBusy() || operations.Blocked,operations.DelayForWindowsUpdate(settings,installedVersion)); powerPending = power.Pending; workActive=PowerBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); deferredStatus=deferred.Status(settings); }
     return Results.Json(new { ollamaReachable = reachable, queue = snapshot.Queue,
         active = workActive || powerPending,
         localModelReady = router.Ready, warmupStage = router.WarmupStage,
-        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed), deployment=deploymentStatus, deferred=deferredStatus });
+        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel) });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {
     ctx.Response.Headers.CacheControl = "no-store";
     var snap = scheduler.Snapshot();
-    return Results.Json(new { snap.Queue, active = snap.Active || router.Warming || router.CloudActive > 0,
+    return Results.Json(new { snap.Queue, active = snap.Active || router.Warming || router.CloudActive > 0 || models.Jobs.FirstOrDefault()?.State=="running",
         snap.QueueLimit, snap.ActiveRequest, snap.Waiting, cloudActive = router.CloudActive,
         cloudRequests = router.CloudRequests, localModelReady = router.Ready, warmupStage = router.WarmupStage });
 });
@@ -632,6 +767,7 @@ var historyPoll=HistoryLoopAsync(app.Lifetime.ApplicationStopping);
 await app.RunAsync();
 Task[] remainingWarmups; lock(admission) remainingWarmups=detachedWarmups.ToArray();
 await Task.WhenAll(remainingWarmups);
+if(modelWork is not null) await modelWork;
 await deferredPoll;
 await historyPoll;
 await readinessPoll;

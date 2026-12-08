@@ -246,3 +246,7 @@ See [v1.3.1 upgrade and signing guide](docs/v1.3.1-upgrade.md). The independentl
 ## v1.3.2 intelligent handover
 
 See [v1.3.2 upgrade and acceptance guide](docs/v1.3.2-upgrade.md). Cloud-enabled instant/balanced chat uses real speculative local/cloud inference, percentage-weighted local preference, accepted-transcript affinity and bounded, preemptible discarded-local warm-up. Ordinary text streams can be selected before completion; tool and JSON responses are buffered and validated. Private and other noneligible requests retain original routing. All cloud usage is accounted for, including discarded candidates; losing responses never become conversation history. The HA configuration exposes eight new handover settings and request history shows candidate latency, affinity and outcomes. Disable speculative handover to revert to the prior routing policy.
+
+### Model Library (v1.4.1)
+
+The combined catalog and benchmark release adds an administrator-only Home Assistant Models view, cloud discovery, local selection/download jobs, protected settings, hardware metrics and comparison. See [Model Library, deployment and recovery](docs/v1.4.1-model-library.md). Multiple local models and capability-aware routing are intentionally deferred; see [v1.5.0 planned scope](docs/v1.5-planned.md).

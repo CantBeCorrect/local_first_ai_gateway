@@ -1,5 +1,4 @@
-# v1.1 gateway views. Merge with tools/merge_dashboard.py; do not overwrite unrelated views.
-# Default entity IDs; check live entity registry if names were changed.
+# Gateway dashboard. Merge with tools/merge_dashboard.py.
 views:
 - title: AI Gateway
   path: ai-gateway
@@ -41,6 +40,12 @@ views:
         tap_action:
           action: navigate
           navigation_path: ai-gateway-configuration
+      - type: button
+        name: Models
+        icon: mdi:brain
+        tap_action:
+          action: navigate
+          navigation_path: ai-gateway-models
       grid_options:
         columns: 12
         rows: auto
@@ -162,7 +167,8 @@ views:
               operation: manual_shutdown
               confirm: true
             confirmation:
-              text: Shut down the desktop even if it was manually started? Save your work first. Windows may block shutdown for unsaved work.
+              text: Shut down the desktop even if it was manually started? Save your work first. Windows may block shutdown
+                for unsaved work.
       grid_options:
         columns: 12
         rows: auto
@@ -345,6 +351,12 @@ views:
         tap_action:
           action: navigate
           navigation_path: ai-gateway-configuration
+      - type: button
+        name: Models
+        icon: mdi:brain
+        tap_action:
+          action: navigate
+          navigation_path: ai-gateway-models
       grid_options:
         columns: 12
         rows: auto
@@ -355,37 +367,18 @@ views:
       heading_style: title
     - type: markdown
       title: Live local and cloud requests
-      content: |-
-        {% set entity = 'sensor.local_first_ai_gateway_queue' %}
-        {% if states(entity) in ['unknown','unavailable'] %}
-        Gateway queue unavailable.
-        {% else %}
-        {% set active = state_attr(entity, 'active_request') %}
-        {% set waiting = state_attr(entity, 'waiting') or [] %}
-        {% set cloud = state_attr(entity, 'cloud_requests') or [] %}
-        **Local active**
-        {% if active %}
-        - {{ active.profile | e }} · {{ active.effectivePriority | e }} · {{ active.stage | e }}
-        - Privacy: {{ 'Cloud allowed' if active.allowCloud else 'Local only' }} · ID: `{{ active.id | e }}`
-        {% else %}
-        No active local request.
-        {% endif %}
-
-        **Local queue ({{ waiting | length }})**
-        {% for r in waiting %}
-        {{ loop.index }}. {{ r.profile | e }} · {{ r.priority | e }} → {{ r.effectivePriority | e }} · waited {{ r.waitSeconds | round(1) }} s · {{ 'Cloud allowed' if r.allowCloud else 'Local only' }}{% if r.remainingLocalWaitSeconds is not none %} · {{ r.remainingLocalWaitSeconds | round(1) }} s remaining{% endif %}
-           `{{ r.id | e }}`
-        {% else %}
-        No waiting requests.
-        {% endfor %}
-
-        **Cloud active ({{ cloud | length }})**
-        {% for r in cloud %}
-        - {{ r.profile | e }} · {{ r.provider | e }}/{{ r.model | e }} · {{ r.reason | e }} · `{{ r.id | e }}`
-        {% else %}
-        No active cloud requests.
-        {% endfor %}
-        {% endif %}
+      content: "{% set entity = 'sensor.local_first_ai_gateway_queue' %}\n{% if states(entity) in ['unknown','unavailable']\
+        \ %}\nGateway queue unavailable.\n{% else %}\n{% set active = state_attr(entity, 'active_request') %}\n{% set waiting\
+        \ = state_attr(entity, 'waiting') or [] %}\n{% set cloud = state_attr(entity, 'cloud_requests') or [] %}\n**Local\
+        \ active**\n{% if active %}\n- {{ active.profile | e }} · {{ active.effectivePriority | e }} · {{ active.stage | e\
+        \ }}\n- Privacy: {{ 'Cloud allowed' if active.allowCloud else 'Local only' }} · ID: `{{ active.id | e }}`\n{% else\
+        \ %}\nNo active local request.\n{% endif %}\n\n**Local queue ({{ waiting | length }})**\n{% for r in waiting %}\n\
+        {{ loop.index }}. {{ r.profile | e }} · {{ r.priority | e }} → {{ r.effectivePriority | e }} · waited {{ r.waitSeconds\
+        \ | round(1) }} s · {{ 'Cloud allowed' if r.allowCloud else 'Local only' }}{% if r.remainingLocalWaitSeconds is not\
+        \ none %} · {{ r.remainingLocalWaitSeconds | round(1) }} s remaining{% endif %}\n   `{{ r.id | e }}`\n{% else %}\n\
+        No waiting requests.\n{% endfor %}\n\n**Cloud active ({{ cloud | length }})**\n{% for r in cloud %}\n- {{ r.profile\
+        \ | e }} · {{ r.provider | e }}/{{ r.model | e }} · {{ r.reason | e }} · `{{ r.id | e }}`\n{% else %}\nNo active cloud\
+        \ requests.\n{% endfor %}\n{% endif %}"
       grid_options:
         columns: 12
         rows: auto
@@ -408,18 +401,14 @@ views:
       card_param: cards
       show_empty: false
       filter:
-        template: |-
-          {% set ns = namespace(cards=[]) %}
-          {% for r in state_attr('sensor.local_first_ai_gateway_queue','waiting') or [] %}
-            {% set buttons = namespace(items=[]) %}
-            {% for op, label, icon in [('background','Background','mdi:arrow-down'),('normal','Normal','mdi:minus'),('interactive','Interactive','mdi:arrow-up'),('cancel','Cancel','mdi:close')] %}
-              {% set tap = {'action':'perform-action','perform_action':'local_first_ai_gateway.manage_waiting_request','data':{'request_id':r.id,'operation':op,'confirm':true}} %}
-              {% if op == 'cancel' %}{% set tap = dict(tap, confirmation={'text':'Cancel this waiting request?'}) %}{% endif %}
-              {% set buttons.items = buttons.items + [{'type':'button','name':label,'icon':icon,'tap_action':tap,'show_state':false}] %}
-            {% endfor %}
-            {% set ns.cards = ns.cards + [{'type':'markdown','content':'**' ~ (r.profile | e) ~ '** · ' ~ (r.priority | e) ~ ' · ' ~ ('Cloud allowed' if r.allowCloud else 'Local only') ~ '\n\n`' ~ (r.id | e) ~ '`'}, {'type':'horizontal-stack','cards':buttons.items}] %}
-          {% endfor %}
-          {{ ns.cards | to_json }}
+        template: "{% set ns = namespace(cards=[]) %}\n{% for r in state_attr('sensor.local_first_ai_gateway_queue','waiting')\
+          \ or [] %}\n  {% set buttons = namespace(items=[]) %}\n  {% for op, label, icon in [('background','Background','mdi:arrow-down'),('normal','Normal','mdi:minus'),('interactive','Interactive','mdi:arrow-up'),('cancel','Cancel','mdi:close')]\
+          \ %}\n    {% set tap = {'action':'perform-action','perform_action':'local_first_ai_gateway.manage_waiting_request','data':{'request_id':r.id,'operation':op,'confirm':true}}\
+          \ %}\n    {% if op == 'cancel' %}{% set tap = dict(tap, confirmation={'text':'Cancel this waiting request?'}) %}{%\
+          \ endif %}\n    {% set buttons.items = buttons.items + [{'type':'button','name':label,'icon':icon,'tap_action':tap,'show_state':false}]\
+          \ %}\n  {% endfor %}\n  {% set ns.cards = ns.cards + [{'type':'markdown','content':'**' ~ (r.profile | e) ~ '**\
+          \ · ' ~ (r.priority | e) ~ ' · ' ~ ('Cloud allowed' if r.allowCloud else 'Local only') ~ '\\n\\n`' ~ (r.id | e)\
+          \ ~ '`'}, {'type':'horizontal-stack','cards':buttons.items}] %}\n{% endfor %}\n{{ ns.cards | to_json }}"
       grid_options:
         columns: 12
         rows: auto
@@ -443,13 +432,19 @@ views:
         rows: auto
     - type: markdown
       title: Deferred job queue (local only)
-      content: |-
-        {% for j in state_attr('sensor.local_first_ai_gateway_deferred_waiting', 'jobs') or [] %}
-        - `{{ j.id | e }}` · **{{ j.state | e }}** · {{ j.model | e }} · deadline {{ j.deadline | e }}{% if j.error %} · {{ j.error | e }}{% endif %}
+      content: '{% for j in state_attr(''sensor.local_first_ai_gateway_deferred_waiting'', ''jobs'') or [] %}
+
+        - `{{ j.id | e }}` · **{{ j.state | e }}** · {{ j.model | e }} · deadline {{ j.deadline | e }}{% if j.error %} · {{
+        j.error | e }}{% endif %}
+
         {% else %}
+
         No deferred jobs.
+
         {% endfor %}
-        Submit, retrieve, cancel or delete using the integration's actions in Tools / Developer Tools. Results and prompts are never displayed here.
+
+        Submit, retrieve, cancel or delete using the integration''s actions in Tools / Developer Tools. Results and prompts
+        are never displayed here.'
       grid_options:
         columns: 12
         rows: auto
@@ -501,6 +496,12 @@ views:
         tap_action:
           action: navigate
           navigation_path: ai-gateway-configuration
+      - type: button
+        name: Models
+        icon: mdi:brain
+        tap_action:
+          action: navigate
+          navigation_path: ai-gateway-models
       grid_options:
         columns: 12
         rows: auto
@@ -582,6 +583,12 @@ views:
         tap_action:
           action: navigate
           navigation_path: ai-gateway-configuration
+      - type: button
+        name: Models
+        icon: mdi:brain
+        tap_action:
+          action: navigate
+          navigation_path: ai-gateway-models
       grid_options:
         columns: 12
         rows: auto
@@ -687,16 +694,26 @@ views:
         rows: auto
     - type: markdown
       title: Effective model prices (USD per million tokens)
-      content: |-
-        {% set entity = 'sensor.local_first_ai_gateway_pricing_unknown_models' %}
-        {% for m in state_attr(entity, 'models') or [] %}
-        - {{ m.provider | e }}/{{ m.model | e }}: {% if m.quote.input is not none and m.quote.output is not none %}${{ m.quote.input }} / ${{ m.quote.output }}{% else %}Unknown{% endif %} · {{ m.quote.source | e }}{% if m.quote.stale %} · stale{% endif %}
+      content: '{% set entity = ''sensor.local_first_ai_gateway_pricing_unknown_models'' %}
+
+        {% for m in state_attr(entity, ''models'') or [] %}
+
+        - {{ m.provider | e }}/{{ m.model | e }}: {% if m.quote.input is not none and m.quote.output is not none %}${{ m.quote.input
+        }} / ${{ m.quote.output }}{% else %}Unknown{% endif %} · {{ m.quote.source | e }}{% if m.quote.stale %} · stale{%
+        endif %}
+
         {% else %}
+
         No pricing data available.
+
         {% endfor %}
-        {% for s in state_attr(entity, 'sources') or [] %}
-        - {{ s.source | e }}: last successful refresh {{ s.lastSuccess or 'never' }}{% if s.error %} · refresh failed{% endif %}
-        {% endfor %}
+
+        {% for s in state_attr(entity, ''sources'') or [] %}
+
+        - {{ s.source | e }}: last successful refresh {{ s.lastSuccess or ''never'' }}{% if s.error %} · refresh failed{%
+        endif %}
+
+        {% endfor %}'
       grid_options:
         columns: 12
         rows: auto
@@ -747,6 +764,12 @@ views:
         tap_action:
           action: navigate
           navigation_path: ai-gateway-statistics
+      - type: button
+        name: Models
+        icon: mdi:brain
+        tap_action:
+          action: navigate
+          navigation_path: ai-gateway-models
       grid_options:
         columns: 12
         rows: auto
@@ -981,3 +1004,59 @@ views:
         columns: 12
         rows: auto
     column_span: 2
+- title: AI Gateway · Models
+  path: ai-gateway-models
+  icon: mdi:brain
+  subview: true
+  type: sections
+  max_columns: 2
+  sections:
+  - type: grid
+    cards:
+    - type: heading
+      heading: Model Library
+      heading_style: title
+    - type: grid
+      columns: 3
+      square: false
+      cards:
+      - type: button
+        name: Overview
+        icon: mdi:server-network
+        tap_action:
+          action: navigate
+          navigation_path: ai-gateway
+      - type: button
+        name: Queue
+        icon: mdi:format-list-bulleted
+        tap_action:
+          action: navigate
+          navigation_path: ai-gateway-queue
+      - type: button
+        name: History
+        icon: mdi:history
+        tap_action:
+          action: navigate
+          navigation_path: ai-gateway-history
+      - type: button
+        name: Statistics
+        icon: mdi:chart-line
+        tap_action:
+          action: navigate
+          navigation_path: ai-gateway-statistics
+      - type: button
+        name: Configuration
+        icon: mdi:cog
+        tap_action:
+          action: navigate
+          navigation_path: ai-gateway-configuration
+      grid_options:
+        columns: 12
+        rows: auto
+  - type: grid
+    cards:
+    - type: custom:local-first-ai-gateway-models
+      title: Models and benchmarks
+      grid_options:
+        columns: 12
+        rows: auto

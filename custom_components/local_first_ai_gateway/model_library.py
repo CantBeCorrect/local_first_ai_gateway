@@ -1,0 +1,70 @@
+"""Admin-only WebSocket bridge. API keys do not pass through HA service events."""
+import voluptuous as vol
+from homeassistant.components import websocket_api
+from homeassistant.config_entries import ConfigEntryState
+from .const import DOMAIN
+from .api import GatewayError
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): DOMAIN + "/models",
+    vol.Required("operation"): vol.In(("list", "discover", "add", "detail", "job", "cancel", "browse", "remote_size")),
+    vol.Optional("config_entry_id"): str,
+    vol.Optional("provider"): str,
+    vol.Optional("model"): str,
+    vol.Optional("api_key"): str,
+    vol.Optional("kind"): vol.In(("select", "pull", "benchmark", "delete")),
+    vol.Optional("confirm", default=False): bool,
+    vol.Optional("wake", default=False): bool,
+    vol.Optional("job_id"): str,
+    vol.Optional("query"): str,
+    vol.Optional("family"): str,
+    vol.Optional("enable", default=False): bool,
+    vol.Optional("supports_tools"): bool,
+    vol.Optional("supports_json"): bool,
+    vol.Optional("benchmark", default=False): bool,
+    vol.Optional("scenario", default="simple"): vol.In(("simple", "json", "tool", "context")),
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def async_models(hass, connection, msg):
+    entries = [e for e in hass.config_entries.async_entries(DOMAIN) if e.state == ConfigEntryState.LOADED and getattr(e, "runtime_data", None)]
+    entry_id = msg.get("config_entry_id")
+    if entry_id:
+        entries = [e for e in entries if e.entry_id == entry_id]
+    if len(entries) != 1:
+        connection.send_error(msg["id"], "invalid_entry", "Select a single loaded gateway entry.")
+        return
+    runtime = entries[0].runtime_data
+    api = runtime.settings.api
+    op = msg["operation"]
+    try:
+        if op == "list":
+            result = await api.request("/gateway/manage/models", timeout=15)
+        elif op in ("discover", "add"):
+            data = {"provider": msg.get("provider"), "apiKey": msg.get("api_key") or None}
+            if op == "add":
+                data.update(model=msg.get("model"), confirm=msg["confirm"], enable=msg["enable"], supportsTools=msg.get("supports_tools"), supportsJson=msg.get("supports_json"))
+            result = await api.request("/gateway/manage/models/" + ("discover" if op == "discover" else "cloud"), method="POST", data=data, timeout=30)
+            if op == "add":
+                # Never forward a settings document, including future fields, to the card.
+                await runtime.settings.async_request_refresh()
+                result = {"added": True}
+        elif op == "browse":
+            result = await api.request("/gateway/manage/models/browse", method="POST", data={"query": msg.get("query"), "family": msg.get("family")}, timeout=20)
+        elif op == "remote_size":
+            result = await api.request("/gateway/manage/models/remote-size", method="POST", data={"model": msg.get("model")}, timeout=15)
+        elif op == "detail":
+            result = await api.request("/gateway/manage/models/detail", method="POST", data={"model": msg.get("model")}, timeout=15)
+        elif op == "job":
+            result = await api.request("/gateway/manage/models/job", method="POST", data={"model": msg.get("model"), "kind": msg.get("kind"), "confirm": msg["confirm"], "wake": msg["wake"], "benchmark": msg["benchmark"], "scenario": msg["scenario"]})
+        else:
+            job = api.deferred_id(msg.get("job_id"))
+            result = await api.request("/gateway/manage/models/job/" + job + "/cancel", method="POST")
+        connection.send_result(msg["id"], result)
+    except GatewayError as exc:
+        connection.send_error(msg["id"], exc.code, "Model operation failed. Check credentials, model availability and gateway activity.")
+
+
+def register_model_library(hass):
+    websocket_api.async_register_command(hass, async_models)

@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 
 FAILURES = {"failed", "recovery_required", "signature_failed", "updater_refresh_failed"}
-ISSUES = ("gateway_unreachable", "linux_update_failed", "windows_update_failed", "signature_failed", "protocol_incompatible", "certificate_expiring", "certificate_mismatch", "version_mismatch")
+ISSUES = ("gateway_unreachable", "linux_update_failed", "windows_update_failed", "signature_failed", "protocol_incompatible", "certificate_expiring", "certificate_mismatch", "version_mismatch", "active_model_missing", "model_job_failed")
 
 def assess(status, now=None):
     now = now or datetime.now(timezone.utc)
@@ -19,6 +19,9 @@ def assess(status, now=None):
             if state not in {"installed", "up_to_date"} and last.get("state") in FAILURES:
                 issues.add(component + "_update_failed")
                 if last.get("state") == "signature_failed": issues.add("signature_failed")
+    model_health = status.get("modelHealth", {})
+    if model_health.get("activeModelMissing") is True: issues.add("active_model_missing")
+    if model_health.get("jobFailed") is True: issues.add("model_job_failed")
     if power.get("agentProtocolCompatibility") == "incompatible": issues.add("protocol_incompatible")
     for key in ("linuxCertificateExpiry", "windowsCertificateExpiry"):
         try:

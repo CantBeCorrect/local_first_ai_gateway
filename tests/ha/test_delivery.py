@@ -62,10 +62,10 @@ other_top_level: keep
         single = 'title: AI Gateway\npath: ai-gateway\ncards: []\n'
         self.assertEqual(yaml.safe_load(merge(original, single))['views'][-1], yaml.safe_load(single))
 
-    def test_five_views_and_native_entity_inventory(self):
+    def test_six_views_and_native_entity_inventory(self):
         views = added_views(VIEW)
         self.assertEqual({v['path'] for v in views}, GATEWAY_PATHS)
-        self.assertEqual(len(views), 5)
+        self.assertEqual(len(views), 6)
         self.assertFalse(views[0].get('subview', False))
         self.assertTrue(all(v.get('subview') for v in views[1:]))
         ids = set(inventory())

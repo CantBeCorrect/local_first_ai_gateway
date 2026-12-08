@@ -54,6 +54,7 @@ public sealed class DeferredStore
     }
     private static DeferredJob Terminal(DeferredJob j,string state,string? result,string? error) => j with { State=state, Prompt=null, System=null, Result=result, Error=error, FinishedAt=DateTimeOffset.UtcNow };
     private void Replace(DeferredJob j) => Save(jobs.Select(x=>x.Id==j.Id ? j : x).ToList());
+    public bool HasPendingModel(string model) => !Healthy || jobs.Any(j=>(j.State is "waiting" or "running") && ModelLibrary.Canonical(j.Model).Equals(ModelLibrary.Canonical(model),StringComparison.OrdinalIgnoreCase));
     public DeferredJob? Find(Guid id) => jobs.FirstOrDefault(j=>j.Id==id);
     public DeferredJob Submit(RuntimeSettings s, DeferredSubmission request)
     {

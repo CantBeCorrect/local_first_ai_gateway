@@ -145,6 +145,8 @@ public sealed class RequestHistory
     private readonly ILogger log;
     private readonly JsonSerializerOptions json = new(JsonSerializerDefaults.Web);
     private bool initialized;
+    private long modelPerformanceAt;
+    private object[] modelPerformanceCache=[];
     public RequestHistory(string path, ILogger log) { this.path = path; this.log = log; }
     private SqliteConnection Open() {
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = 2 }.ToString());
@@ -208,6 +210,22 @@ public sealed class RequestHistory
             return new { requests=rows.Take(limit).ToArray(), nextOffset=rows.Count>limit ? (int?)(offset+limit) : null };
         }
     }
+    public object[] ModelPerformance() {
+        lock(gate) try {
+            if(modelPerformanceAt!=0 && Stopwatch.GetElapsedTime(modelPerformanceAt).TotalSeconds<30) return modelPerformanceCache;
+            if(!File.Exists(path)) return [];
+            using var connection=Open(); using var cmd=connection.CreateCommand();
+            cmd.CommandText="SELECT payload FROM request_history WHERE outcome='completed' ORDER BY completed DESC LIMIT 2000";
+            using var reader=cmd.ExecuteReader(); var rows=new List<HistoryRow>();
+            while(reader.Read()) { var row=JsonSerializer.Deserialize<HistoryRow>(reader.GetString(0),json); if(row?.ActualModel is not null) rows.Add(row); }
+            static double? Mean(IEnumerable<double?> values) { var v=values.OfType<double>().Where(double.IsFinite).ToArray(); return v.Length>0?v.Average():null; }
+            modelPerformanceCache=rows.GroupBy(r=>new {r.Route,r.Provider,r.ActualModel}).Select(g=>(object)new {g.Key.Route,g.Key.Provider,model=g.Key.ActualModel,samples=g.Count(),
+                meanFirstByteSeconds=Mean(g.Select(r=>r.FirstByteSeconds)),meanTotalSeconds=Mean(g.Select(r=>(double?)r.TotalSeconds)),
+                meanLoadSeconds=Mean(g.Select(r=>r.ReportedLoadSeconds)),meanPromptSeconds=Mean(g.Select(r=>r.ReportedPromptEvalSeconds)),
+                meanTokensPerSecond=Mean(g.Select(r=>r.ReportedEvalSeconds>0 && r.OutputTokens.HasValue?r.OutputTokens.Value/r.ReportedEvalSeconds:null))}).ToArray();
+            modelPerformanceAt=Stopwatch.GetTimestamp(); return modelPerformanceCache;
+        } catch(Exception e) when(StorageError(e)||e is JsonException) { return []; }
+    }
     public object? Content(Guid id,int days,int maxRows) {
         lock(gate) {
             using var connection=Open(); Prune(connection,days,maxRows); using var cmd=connection.CreateCommand();
@@ -218,7 +236,7 @@ public sealed class RequestHistory
         }
     }
     public int Delete(Guid? id) {
-        lock(gate) { using var connection=Open(); using var cmd=connection.CreateCommand();
+        lock(gate) { modelPerformanceAt=0; modelPerformanceCache=[]; using var connection=Open(); using var cmd=connection.CreateCommand();
             cmd.CommandText=id is null ? "DELETE FROM request_history" : "DELETE FROM request_history WHERE id=$id";
             if(id is Guid value) Param(cmd,"$id",value.ToString()); return cmd.ExecuteNonQuery(); }
     }

@@ -6,7 +6,7 @@ import argparse
 import pathlib
 import yaml
 
-GATEWAY_PATHS = {"ai-gateway", "ai-gateway-queue", "ai-gateway-history", "ai-gateway-statistics", "ai-gateway-configuration"}
+GATEWAY_PATHS = {"ai-gateway", "ai-gateway-queue", "ai-gateway-history", "ai-gateway-statistics", "ai-gateway-configuration", "ai-gateway-models"}
 
 
 def added_views(view: str) -> list[dict]:
