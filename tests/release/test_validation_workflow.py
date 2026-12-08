@@ -24,4 +24,20 @@ class ValidationIsolation(unittest.TestCase):
         self.assertIn('--draft', jobs['release'])
         self.assertNotIn('gh release edit', jobs['release'])
 
+    def test_http_suite_continues_after_failure_without_allowing_release(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        build = workflow.split('  build:\n', 1)[1].split('  home_assistant:\n', 1)[0]
+        steps = dict(re.findall(r'^      - name: ([^\n]+)\n((?:        .*\n)*)', build, re.M))
+        self.assertIn('id: gateway_publish', steps['Build and publish'])
+        # Every independent published-binary regression and smoke step must run
+        # after a prior test failure, but never when publishing failed or CI was cancelled.
+        http_steps = [v for k, v in steps.items() if 'python3 tests/' in v and 'gateway-publish/LocalFirstAiGateway' in v]
+        self.assertEqual(len(http_steps), 17)
+        for step in http_steps + [steps['Mock HTTP framing regression tests'], steps['Smoke test published application']]:
+            self.assertIn("if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}", step)
+            self.assertNotIn('continue-on-error', step)
+            self.assertIn('timeout-minutes:', step)
+        self.assertNotIn('if:', steps['Package release'])  # implicit success() gate
+        self.assertNotIn('continue-on-error:', build)
+
 if __name__ == '__main__': unittest.main(verbosity=2)

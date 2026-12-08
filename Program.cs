@@ -757,8 +757,12 @@ app.MapFallback("{**path}", async ctx => {
         // readiness observation is stale. Never wake merely because a request is slow.
         if(observation?.LocalAffinity==true && !router.Ready && !router.ConfirmedUnavailable && !powerTransition)
             await router.RefreshReadiness(ct);
-        // Local-only callers should actively validate a recently failed probe before
-        // forwarding, rather than relying solely on the foreground hysteresis window.
+        // Local-only callers with a cached ready model should recheck an uncertain
+        // probe before starting a shared warm-up. Otherwise the zero-wait path can
+        // race its own forced warm-up for localGate and reject healthy local work.
+        // RefreshReadiness only probes /api/ps; it never wakes or loads a model.
+        if ((!profile.AllowCloud || !router.CloudEnabled) && router.Ready && router.ReadinessUncertain && !powerTransition && !ProtectionStatus().BlockLocal)
+            await router.RefreshReadiness(ct);
         var protection=ProtectionStatus();
         bool desktopProtected=protection.BlockLocal && (protection.State!="unknown" || router.Ready);
         if(desktopProtected) reason="desktop_"+protection.State;

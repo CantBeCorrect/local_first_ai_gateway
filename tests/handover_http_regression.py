@@ -206,6 +206,11 @@ def main():
 
     def success(result, route, text):
         code,body,headers=result
+        if code!=200:
+            # Include the admission reason and cleanup state in the CI log.
+            print('Failed inference queue:',call('/gateway/queue')[1],file=sys.stderr)
+            if headers.get('X-Gateway-Request-Id'):
+                print('Failed inference history:',row(headers),file=sys.stderr)
         assert code==200 and headers['X-Gateway-Route']==route and body['message']['content']==text, (code,body,dict(headers))
         return headers
 
@@ -263,9 +268,17 @@ def main():
                 other=chat(messages,source='another-client')
                 assert other[0]==200 and not row(other[2])['handover']['localAffinityBefore']
                 # Consent is per request, independent of affinity or scheduler priority.
+                # This scenario is about privacy and readiness, not competing with a
+                # detached speculative loser. Exercise the original zero-wait Instant
+                # profile after all earlier work has released its admission leases.
+                until(lambda: idle() and call('/gateway/queue')[1]['localModelReady'])
                 count=len(cloud_calls)
+                # A failed metadata probe must not make a local-only request race its
+                # own forced warm-up when the underlying model is still ready.
+                probe_failed.clear(); fail_probe.set(); assert probe_failed.wait(6)
                 success(chat([msg('user','private marker')],headers={'X-Gateway-Privacy':'local-only'}),'local','local result')
                 assert len(cloud_calls)==count
+                assert any(x['messages'][-1]['content']=='private marker' for x in local_calls)
                 # Discarded tool calls must not be delivered or become part of history.
                 tools=[{'type':'function','function':{'name':'turn_on','parameters':{'type':'object'}}}]
                 code,body,h=chat([msg('user','race tool')],tools=tools)
@@ -275,6 +288,7 @@ def main():
                 success(chat([msg('user','invalid local')]),'cloud','Berlin')
                 # Native text streaming must deliver the first useful frame without
                 # waiting for the terminal frame. The cloud loser is never exposed.
+                until(lambda: idle() and call('/gateway/queue')[1]['localModelReady'])
                 req=request('/api/chat',{'model':'gateway-instant:latest','messages':[msg('user','stream winner')],'stream':True})
                 with urllib.request.urlopen(req,timeout=10) as res:
                     assert res.headers['X-Gateway-Route']=='local'
