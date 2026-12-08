@@ -1,5 +1,6 @@
 """Durable Eventually policy: priority isolation, privacy, winner, and passive cold start."""
 import concurrent.futures
+from mock_http import read_request_body
 import http.server
 import json
 import os
@@ -40,7 +41,7 @@ class Local(http.server.BaseHTTPRequestHandler):
         if not online.is_set(): self.reply({'error':'offline'},503); return
         self.reply({'models':[{'name':'fake:latest'}] if ready.is_set() else []} if self.path=='/api/ps' else {'version':'fake'})
     def do_POST(self):
-        doc=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        doc=json.loads(read_request_body(self))
         if not online.is_set(): self.reply({'error':'offline'},503); return
         if self.path=='/api/show': self.reply({'capabilities':['completion'],'model_info':{}}); return
         if self.path=='/api/chat':
@@ -54,7 +55,7 @@ class Local(http.server.BaseHTTPRequestHandler):
 
 class Cloud(Local):
     def do_POST(self):
-        doc=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        doc=json.loads(read_request_body(self))
         prompt=doc['messages'][-1]['content']; cloud_calls.append(prompt); cloud_chats.append(doc['messages'])
         if prompt in ('local winner','cloud only hold'):
             cloud_hold.set(); cloud_release.wait(30)

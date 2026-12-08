@@ -1,6 +1,7 @@
 """Exercise runtime settings, privacy, migration and multiple mock cloud providers."""
 import copy
 import concurrent.futures
+from mock_http import read_request_body
 import http.server
 import json
 import os
@@ -33,7 +34,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         try: self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError): pass
-    def body(self): return json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+    def body(self): return json.loads(read_request_body(self))
 
 class Local(Handler):
     def do_GET(self):

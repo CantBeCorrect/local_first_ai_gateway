@@ -1,5 +1,6 @@
 """Exercise published gateway against a fake local Ollama HTTP server (no GPU/WOL)."""
 import concurrent.futures
+from mock_http import read_request_body
 import http.server
 import json
 import os
@@ -30,7 +31,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self.respond(b'{"version":"test","models":[]}')
 
     def do_POST(self):
-        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        raw = read_request_body(self)
         prompt = json.loads(raw)["prompt"]
         order.append(prompt)
         if prompt == "hold":

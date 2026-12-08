@@ -2,6 +2,7 @@
 Run against the published gateway. Only loopback mock Ollama is contacted.
 """
 import concurrent.futures
+from mock_http import read_request_body
 import http.server
 import json
 import os
@@ -46,22 +47,7 @@ class Local(http.server.BaseHTTPRequestHandler):
             self.reply({'version': 'mock'})
 
     def do_POST(self):
-        if self.headers.get('Transfer-Encoding', '').lower() == 'chunked':
-            data = bytearray()
-            while True:
-                line = self.rfile.readline(128)
-                if not line:
-                    raise IOError('unexpected end of chunked request')
-                size = int(line.split(b';', 1)[0].strip(), 16)
-                if not size:
-                    while self.rfile.readline(1024) not in (b'\r\n', b'\n', b''):
-                        pass
-                    break
-                data += self.rfile.read(size)
-                assert self.rfile.read(2) == b'\r\n'
-                assert len(data) < 1024**2
-        else:
-            data = self.rfile.read(int(self.headers['Content-Length']))
+        data = read_request_body(self)
         body = json.loads(data)
         if self.path == '/api/show':
             self.reply({'capabilities': ['completion']})

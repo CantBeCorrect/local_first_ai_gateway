@@ -1,5 +1,6 @@
 """Agent protocol authentication and a real gateway inference lease, without touching power hardware."""
 import concurrent.futures
+from mock_http import read_request_body
 import http.server
 import json
 import os
@@ -29,7 +30,7 @@ class Local(http.server.BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(data)
     def do_GET(self): self.reply({'version':'fake','models':[]})
     def do_POST(self):
-        self.rfile.read(int(self.headers['Content-Length']))
+        read_request_body(self)
         started.set()
         if finish.wait(20): self.reply({'done':True,'response':'local'})
 

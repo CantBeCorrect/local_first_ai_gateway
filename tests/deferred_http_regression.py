@@ -1,5 +1,6 @@
 """Durable local-only deferred jobs, without real cloud credentials or power hardware."""
 import concurrent.futures
+from mock_http import read_request_body
 import http.server
 import json
 import os
@@ -34,7 +35,7 @@ class Local(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.reply({'models': [{'name': 'fake:latest'}] if ready.is_set() else []} if self.path == '/api/ps' else {'version': 'fake'})
     def do_POST(self):
-        doc = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        doc = json.loads(read_request_body(self))
         if self.path == '/api/show':
             self.reply({'capabilities': ['completion'], 'model_info': {}}); return
         requests.append(doc)

@@ -1,5 +1,6 @@
 """Exercise the published gateway with two independent mock providers; no GPU/API charges."""
 import concurrent.futures
+from mock_http import read_request_body
 import http.server
 import http.client
 import json
@@ -42,7 +43,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        return json.loads(read_request_body(self))
 
     def reply(self, body, status=200):
         data = json.dumps(body).encode()

@@ -24,22 +24,6 @@ MODEL_TAGS = [
 POOL_CALLS = []
 
 class PoolLocal(Local):
-    def body(self):
-        if self.headers.get('Transfer-Encoding', '').lower() == 'chunked':
-            chunks = bytearray()
-            while True:
-                line = self.rfile.readline(128)
-                if not line: raise IOError('unexpected end of chunked request')
-                size = int(line.split(b';', 1)[0].strip(), 16)
-                if size == 0:
-                    while self.rfile.readline(1024) not in (b'\r\n', b'\n', b''): pass
-                    break
-                chunks += self.rfile.read(size)
-                assert self.rfile.read(2) == b'\r\n'
-                assert len(chunks) < 1024**2
-            return json.loads(chunks)
-        return super().body()
-
     def do_GET(self):
         if self.path == '/api/tags': self.reply({'models': MODEL_TAGS})
         elif self.path == '/api/ps':

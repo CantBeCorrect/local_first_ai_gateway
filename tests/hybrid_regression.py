@@ -1,5 +1,6 @@
 """Mock local and cloud providers; no API costs, GPU or real Wake-on-LAN target."""
 import concurrent.futures
+from mock_http import read_request_body
 import http.server
 import json
 import os
@@ -28,6 +29,7 @@ local_calls = []
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def log_message(self, *_):
         pass
 
@@ -43,7 +45,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        return json.loads(read_request_body(self))
 
 
 class Local(Handler):

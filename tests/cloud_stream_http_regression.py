@@ -1,5 +1,6 @@
 """Exercise native cloud SSE translation and first-content arbitration without real providers."""
 import concurrent.futures
+from mock_http import read_request_body
 import http.server
 import json
 import os
@@ -35,7 +36,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(data)))
         self.end_headers(); self.wfile.write(data)
-    def body(self): return json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+    def body(self): return json.loads(read_request_body(self))
     def stream(self, media):
         self.send_response(200); self.send_header('Content-Type', media); self.end_headers()
     def emit(self, data):
