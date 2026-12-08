@@ -1,68 +1,42 @@
 """Model library HTTP lifecycle, secure settings, power-safe local job activation."""
 import http.server, json, os, pathlib, socket, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
 from http_regression import until
+from mock_http import read_request_body
+from collections import deque
 
 installed = {'fake:latest'}
+inventory_lock = threading.Lock()
+wire_log = deque(maxlen=80)
 started, release = threading.Event(), threading.Event()
 class Ollama(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def log_message(self, *_): pass
     def reply(self, body, code=200, raw=False):
         data = body.encode() if raw else json.dumps(body).encode()
-        self.send_response(code); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
+        wire_log.append((self.command, self.path, code, len(data)))
+        self.send_response(code); self.send_header('Content-Type','application/x-ndjson' if raw else 'application/json'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data); self.wfile.flush()
     def do_GET(self):
-        if self.path=='/api/tags': self.reply({'models':[{'name':m,'size':1024,'details':{'parameter_size':'8B'}} for m in sorted(installed)]})
+        if self.path=='/api/tags':
+            with inventory_lock: names = sorted(installed)
+            self.reply({'models':[{'name':m,'size':1024,'details':{'parameter_size':'8B'}} for m in names]})
         elif self.path=='/api/ps': self.reply({'models':[]})
         else: self.reply({'version':'mock'})
     def read_json(self):
-        # JsonContent.Create() can send HTTP/1.1 chunked bodies instead of
-        # Content-Length. Decode both forms, including the final chunk/trailers.
-        limit = 1024 * 1024
-        transfer = self.headers.get('Transfer-Encoding', '').strip().lower()
-        length = self.headers.get('Content-Length')
-        def read_exact(count):
-            data = self.rfile.read(count)
-            if len(data) != count:
-                raise ValueError('Truncated request body')
-            return data
-        if transfer == 'chunked':
-            if length is not None:
-                raise ValueError('Ambiguous request framing')
-            data = bytearray()
-            while True:
-                line = self.rfile.readline(8192)
-                if not line.endswith(b'\r\n'):
-                    raise ValueError('Invalid chunk header')
-                size = int(line.split(b';', 1)[0].strip(), 16)
-                if size < 0 or len(data) + size > limit:
-                    raise ValueError('Request body too large')
-                if size == 0:
-                    while True:
-                        trailer = self.rfile.readline(8192)
-                        if trailer == b'\r\n':
-                            break
-                        if not trailer.endswith(b'\r\n'):
-                            raise ValueError('Invalid chunk trailer')
-                    break
-                data.extend(read_exact(size))
-                if read_exact(2) != b'\r\n':
-                    raise ValueError('Invalid chunk terminator')
-        elif not transfer and length is not None:
-            count = int(length)
-            if not 0 <= count <= limit:
-                raise ValueError('Invalid content length')
-            data = read_exact(count)
-        else:
-            raise ValueError('Unsupported request framing')
-        return json.loads(data)
+        wire_log.append((self.command, self.path, 'request', self.headers.get('Transfer-Encoding'), self.headers.get('Content-Length')))
+        return json.loads(read_request_body(self))
     def do_POST(self):
         body=self.read_json()
         if self.path=='/api/pull':
-            started.set(); assert release.wait(20); installed.add(body['model']); self.reply('{"status":"success"}\n',raw=True)
+            started.set(); assert release.wait(20)
+            with inventory_lock: installed.add(body['model'])
+            self.reply('{"status":"success"}\n',raw=True)
         elif self.path=='/api/show': self.reply({'capabilities':['completion','tools'],'model_info':{'mock.context_length':8192}})
         elif self.path=='/api/generate': self.reply({'done':True,'response':'1,2,3','eval_count':10,'eval_duration':500000000,'load_duration':10000000})
         else: self.reply({'error':'unknown path'},404)
     def do_DELETE(self):
-        body=self.read_json(); installed.discard(body['model']); self.reply({})
+        body=self.read_json()
+        with inventory_lock: installed.discard(body['model'])
+        self.reply({})
 
 def main():
     exe=pathlib.Path(sys.argv[1]).resolve(); server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Ollama); threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -111,6 +85,9 @@ def main():
                 until(lambda:next(j for j in call(base)[1]['jobs'] if j['id']==d['id'])['state']=='completed',seconds=20)
                 assert 'fake:latest' not in installed
                 print('Model library authenticated selection, download, benchmarking, encryption and deletion regression passed.')
-            except BaseException: log.seek(0); print(log.read(),file=sys.stderr); raise
+            except BaseException:
+                log.seek(0); print(log.read(),file=sys.stderr)
+                print('Recent mock HTTP exchanges (metadata only):', list(wire_log),file=sys.stderr)
+                raise
             finally: release.set(); proc.terminate(); proc.wait(timeout=10); server.shutdown(); server.server_close()
 if __name__=='__main__': main()
