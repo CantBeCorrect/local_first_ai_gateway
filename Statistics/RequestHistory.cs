@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using LocalFirstAiGateway.Routing;
+using LocalFirstAiGateway.Pricing;
 
 namespace LocalFirstAiGateway.Statistics;
 
@@ -26,6 +27,8 @@ public sealed class RequestObservation
     private int affinityMinutes=30;
     public bool LocalAffinity => affinityEnabled && match?.LocalAffinity==true;
     public bool CanTrackAffinity => affinityEnabled && match is not null;
+    public bool PreparedFor(Guid epoch) => affinityEnabled && match?.PreparedEpoch==epoch;
+    public bool MarkPrepared(Guid epoch) => affinityEnabled && match is not null && tracker?.MarkPrepared(match,epoch)==true;
     public int LocalAffinityFailures => match?.Failures??0;
     public bool? AffinityAfter {get;set;}
     public int AffinityFailuresAfter {get;set;}
@@ -155,7 +158,7 @@ public sealed record HandoverMetrics(string Mode, double? LocalSeconds, double? 
     string? FallbackTrigger=null, string? AffinityDecision=null, int? ConsecutiveLocalFailures=null,
     double? LocalFirstProgressSeconds=null,double? LocalPromptSeconds=null,double? LocalGenerationSeconds=null,long? LocalOutputTokens=null,double? CloudFirstProgressSeconds=null,
     double? LocalQueueSeconds=null,double? LocalLoadSeconds=null,double? LocalFirstByteSeconds=null,int? LocalHttpStatus=null,
-    double? CloudFirstByteSeconds=null,long? CloudOutputTokens=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,string? WinnerSelectionBasis=null);
+    double? CloudFirstByteSeconds=null,long? CloudOutputTokens=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,string? WinnerSelectionBasis=null,string? LocalFailureDetail=null,string? LocalCancellationReason=null,bool LocalPreparedBefore=false,bool LocalPreparedAfter=false);
 
 // Bounded, indexed metadata store. The existing usage ledger remains the billing authority.
 public sealed class RequestHistory
@@ -220,14 +223,14 @@ public sealed class RequestHistory
         lock(gate) try { if (File.Exists(path)) { using var connection = Open(); Prune(connection,days,maxRows); } }
         catch(Exception e) when(StorageError(e)) { log.LogWarning("Request history retention failed ({Type})",e.GetType().Name); }
     }
-    public object List(int limit,int offset,string? conversation,string? source,string? route,string? outcome,int days,int maxRows) {
+    public object List(int limit,int offset,string? conversation,string? source,string? route,string? outcome,int days,int maxRows,CurrencyView? currency=null) {
         lock(gate) {
             using var connection = Open(); Prune(connection,days,maxRows); using var cmd = connection.CreateCommand();
             cmd.CommandText = "SELECT payload FROM request_history WHERE ($conversation IS NULL OR conversation=$conversation) AND ($source IS NULL OR source=$source) AND ($route IS NULL OR route=$route) AND ($outcome IS NULL OR outcome=$outcome) ORDER BY completed DESC,id DESC LIMIT $limit OFFSET $offset";
             Param(cmd,"$conversation",conversation); Param(cmd,"$source",source); Param(cmd,"$route",route); Param(cmd,"$outcome",outcome); Param(cmd,"$limit",limit+1); Param(cmd,"$offset",offset);
             using var reader=cmd.ExecuteReader(); var rows=new List<HistoryRow>();
             while(reader.Read()) { var row=JsonSerializer.Deserialize<HistoryRow>(reader.GetString(0),json)!; rows.Add(row with { PromptText=null,ResponseText=null }); }
-            return new { requests=rows.Take(limit).ToArray(), nextOffset=rows.Count>limit ? (int?)(offset+limit) : null };
+            return new { requests=rows.Take(limit).ToArray(), nextOffset=rows.Count>limit ? (int?)(offset+limit) : null, displayCurrency=currency?.DisplayCurrency??"USD", usdToDisplay=currency is null?1m:currency.UsdToDisplay, exchangeRateDate=currency?.FixingDate };
         }
     }
     public object[] ModelPerformance() {

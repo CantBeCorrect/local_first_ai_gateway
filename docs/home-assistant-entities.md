@@ -234,6 +234,8 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `number.local_first_ai_gateway_background_local_wait_seconds`
 - `number.local_first_ai_gateway_balanced_local_wait_seconds`
 - `number.local_first_ai_gateway_cloud_concurrency`
+- `select.local_first_ai_gateway_currency`
+- `number.local_first_ai_gateway_usd_to_eur_rate_micros`
 - `number.local_first_ai_gateway_cloud_daily_budget_cents`
 - `number.local_first_ai_gateway_cloud_monthly_budget_cents`
 - `number.local_first_ai_gateway_cloud_penalty_percent`
@@ -256,6 +258,7 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `number.local_first_ai_gateway_history_retention_days`
 - `number.local_first_ai_gateway_instant_local_wait_seconds`
 - `number.local_first_ai_gateway_keep_alive_seconds`
+- `number.local_first_ai_gateway_warmup_context_tokens`
 - `number.local_first_ai_gateway_local_fallback_milliseconds`
 - `number.local_first_ai_gateway_local_generation_stall_seconds`
 - `number.local_first_ai_gateway_local_maximum_execution_seconds`
@@ -320,6 +323,7 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `sensor.local_first_ai_gateway_cloud_month_failures`
 - `sensor.local_first_ai_gateway_cloud_month_input_tokens`
 - `sensor.local_first_ai_gateway_cloud_month_known_cost_usd`
+- `sensor.local_first_ai_gateway_cloud_month_known_cost_eur`
 - `sensor.local_first_ai_gateway_cloud_month_output_tokens`
 - `sensor.local_first_ai_gateway_cloud_month_successes`
 - `sensor.local_first_ai_gateway_cloud_month_unknown_cost`
@@ -328,6 +332,8 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `sensor.local_first_ai_gateway_cloud_today_failures`
 - `sensor.local_first_ai_gateway_cloud_today_input_tokens`
 - `sensor.local_first_ai_gateway_cloud_today_known_cost_usd`
+- `sensor.local_first_ai_gateway_cloud_today_known_cost_eur`
+- `sensor.local_first_ai_gateway_usd_to_eur_rate`
 - `sensor.local_first_ai_gateway_cloud_today_output_tokens`
 - `sensor.local_first_ai_gateway_cloud_today_successes`
 - `sensor.local_first_ai_gateway_cloud_today_unknown_cost`
@@ -376,6 +382,9 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `sensor.local_first_ai_gateway_update_security_events`
 - `sensor.local_first_ai_gateway_update_state`
 - `sensor.local_first_ai_gateway_warmup_stage`
+- `sensor.local_first_ai_gateway_runner_loaded_context`
+- `sensor.local_first_ai_gateway_runner_requested_context`
+- `sensor.local_first_ai_gateway_runner_preparation_loads`
 - `sensor.local_first_ai_gateway_windows_certificate_expiry`
 - `sensor.local_first_ai_gateway_windows_certificate_fingerprint`
 - `sensor.local_first_ai_gateway_windows_failure_stage`

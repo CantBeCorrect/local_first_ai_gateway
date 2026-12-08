@@ -87,6 +87,7 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
         self.model_id = None
         self.operation = None
         self.profile = None
+        self.fx_rate = 1.0
 
     @property
     def coordinator(self):
@@ -98,6 +99,11 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
 
     async def load(self):
         self.doc = await self.coordinator.document()
+        self.fx_rate = 1.0
+        if self.settings.get("currency", "USD") == "EUR":
+            status = await self.config_entry.runtime_data.status.api.status()
+            rate = status.get("exchangeRate", {}).get("usdToDisplay")
+            self.fx_rate = float(rate) if type(rate) in (int, float) and math.isfinite(rate) and 0.01 <= rate <= 10 else None
 
     async def save(self, change):
         await self.coordinator.mutate(change, self.doc["revision"])
@@ -210,7 +216,7 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
                        vol.Required("key_action", default="keep"): vol.In(["keep", "replace", "clear"]),
                        vol.Optional("api_key"): PASSWORD})
         return self.async_show_form(step_id="provider_form", data_schema=vol.Schema(fields), errors=errors,
-                                    description_placeholders={"provider": self.provider_id or "New", "key_status": "configured" if self.provider_id in self.doc["configuredKeys"] else "not configured"})
+                                    description_placeholders={"provider": self.provider_id or "New", "key_status": "configured" if self.provider_id in self.doc["configuredKeys"] else "not configured", "currency": self.settings.get("currency", "USD")})
 
     async def async_step_choose_model(self, user_input=None):
         if user_input is not None:
@@ -222,6 +228,11 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
 
     async def async_step_model_form(self, user_input=None):
         old = model_by_id(self.settings, self.provider_id, self.model_id) if self.model_id else {"model": "", "enabled": True, "supportsTools": True, "supportsJson": True, "supportsStreaming": True, "reasoningEffort": None, "temperature": None, "maxCompletionTokens": None}
+        if self.fx_rate is None:
+            return self.async_abort(reason="currency_rate_unavailable")
+        def display_price(key):
+            value = old.get(key)
+            return "" if value is None else format(value * self.fx_rate, ".12g")
         errors = {}
         if user_input is not None:
             try:
@@ -239,9 +250,10 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
                 if maximum is not None and not 1 <= maximum <= 1000000:
                     raise ValueError
                 prices = []
-                for name in ("input_usd_per_million", "output_usd_per_million"):
+                for name, stored in (("input_usd_per_million", "inputUsdPerMillion"), ("output_usd_per_million", "outputUsdPerMillion")):
                     raw = user_input.get(name, "").strip()
-                    price = float(raw) if raw else None
+                    # Do not round/reconvert an unchanged manual USD price.
+                    price = old.get(stored) if raw == display_price(stored) else float(raw) / self.fx_rate if raw else None
                     if price is not None and (not math.isfinite(price) or not 0 <= price <= 1000000):
                         raise ValueError
                     prices.append(price)
@@ -273,12 +285,12 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
                        vol.Required("reasoning_effort", default=old["reasoningEffort"] or "provider_default"): vol.In(["provider_default", "none", "minimal", "low", "medium", "high", "xhigh"]),
                        vol.Optional("temperature", default="" if old["temperature"] is None else str(old["temperature"])): str,
                        vol.Optional("max_completion_tokens", default="" if old["maxCompletionTokens"] is None else str(old["maxCompletionTokens"])): str,
-                       vol.Optional("input_usd_per_million", default="" if old.get("inputUsdPerMillion") is None else str(old["inputUsdPerMillion"])): str,
-                       vol.Optional("output_usd_per_million", default="" if old.get("outputUsdPerMillion") is None else str(old["outputUsdPerMillion"])): str,
+                       vol.Optional("input_usd_per_million", default=display_price("inputUsdPerMillion")): str,
+                       vol.Optional("output_usd_per_million", default=display_price("outputUsdPerMillion")): str,
                        vol.Required("daily_budget_cents", default=old.get("dailyBudgetCents", 0)): vol.All(vol.Coerce(int), vol.Range(min=0, max=10000000)),
                        vol.Required("monthly_budget_cents", default=old.get("monthlyBudgetCents", 0)): vol.All(vol.Coerce(int), vol.Range(min=0, max=10000000))})
         return self.async_show_form(step_id="model_form", data_schema=vol.Schema(fields), errors=errors,
-                                    description_placeholders={"provider": self.provider_id, "model": self.model_id or "New"})
+                                    description_placeholders={"provider": self.provider_id, "model": self.model_id or "New", "currency": self.settings.get("currency", "USD")})
 
     async def async_step_confirm_delete(self, user_input=None):
         errors = {}

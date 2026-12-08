@@ -67,10 +67,14 @@ public sealed class GpuWorkTracker(TimeProvider? timeProvider=null)
     private readonly TimeProvider clock=timeProvider??TimeProvider.System;
     private readonly object gate=new();
     private int count;
-    private long? lastCompletion;
+    private long? lastCompletion, lastCancelled;
+    // Bounded residual-work attribution is permitted only with explicitly exclusive
+    // management. External process utilization is never excluded by this hint.
+    public void MarkCancelled() { lock(gate) if(count>0) lastCancelled=clock.GetTimestamp(); }
     public bool Active { get { lock(gate) return count>0; } }
-    public bool OverlappedRecentWork(TimeSpan sampleWindow) {
-        lock(gate) return count>0 || lastCompletion is long t && clock.GetElapsedTime(t)<=sampleWindow;
+    public bool OverlappedRecentWork(TimeSpan sampleWindow,bool exclusiveManagement=false) {
+        lock(gate) return count>0 || lastCompletion is long t && clock.GetElapsedTime(t)<=sampleWindow ||
+            exclusiveManagement && lastCancelled is long c && clock.GetElapsedTime(c)<=TimeSpan.FromSeconds(8);
     }
     public IDisposable Enter() { lock(gate) count++; return new Lease(this); }
     private void Leave() { lock(gate) { count--; lastCompletion=clock.GetTimestamp(); } }

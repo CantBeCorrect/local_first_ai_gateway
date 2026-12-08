@@ -492,6 +492,14 @@ static void DesktopProtectionPolicies() {
     clock.Advance(TimeSpan.FromSeconds(15));
     Check(Status().State=="unknown" && protection.Memory(8) is null,"stale samples cannot admit work");
     Check(!tracker.OverlappedRecentWork(TimeSpan.FromSeconds(3)),"old own work does not mask direct Ollama usage");
+    using(tracker.Enter()) tracker.MarkCancelled();
+    clock.Advance(TimeSpan.FromSeconds(4));
+    Check(!tracker.OverlappedRecentWork(TimeSpan.FromSeconds(3)),"nonexclusive management never extends cancellation attribution");
+    Check(tracker.OverlappedRecentWork(TimeSpan.FromSeconds(3),true),"exclusive managed residual attribution is bounded");
+    protection.Report(new(true,90,90),tracker.OverlappedRecentWork(TimeSpan.FromSeconds(3),true));
+    Check(Status().State=="external_busy","external GPU utilization still blocks");
+    clock.Advance(TimeSpan.FromSeconds(5));
+    Check(!tracker.OverlappedRecentWork(TimeSpan.FromSeconds(3),true),"residual attribution expires");
     protection.Report(new(true,0,90),tracker.Active);
     Check(Status().State=="external_busy","direct Ollama activity while idle is protected");
     clock.Advance(TimeSpan.FromSeconds(16)); protection.Report(new(true,0,0));

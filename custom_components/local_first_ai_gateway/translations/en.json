@@ -104,7 +104,7 @@
       },
       "provider_form": {
         "title": "Provider settings",
-        "description": "Provider: {provider}. API key: {key_status}. Enter a new key only when replacing it. Endpoint must be HTTPS (HTTP loopback only for broker tests). Disable global cloud routing first if removing its last usable provider.",
+        "description": "Provider: {provider}. Currency: {currency}. API key: {key_status}. Enter a new key only when replacing it. Endpoint must be HTTPS (HTTP loopback only for broker tests). Disable global cloud routing first if removing its last usable provider.",
         "data": {
           "id": "Unique provider ID",
           "endpoint": "Chat Completions endpoint",
@@ -112,8 +112,8 @@
           "concurrency": "Concurrency limit",
           "key_action": "Credential operation",
           "api_key": "New API key (write-only)",
-          "daily_budget_cents": "Daily budget (US cents; 0 = unlimited)",
-          "monthly_budget_cents": "Monthly budget (US cents; 0 = unlimited)"
+          "daily_budget_cents": "Daily budget (currency cents; 0 = unlimited)",
+          "monthly_budget_cents": "Monthly budget (currency cents; 0 = unlimited)"
         }
       },
       "choose_model": {
@@ -124,7 +124,7 @@
       },
       "model_form": {
         "title": "Model settings",
-        "description": "Provider: {provider}; model ID: {model}. Blank temperature/output limit use the provider default. Set capabilities to match the actual model.",
+        "description": "Provider: {provider}; model ID: {model}. Prices and budgets use {currency}. Blank temperature/output limit use the provider default. Set capabilities to match the actual model.",
         "data": {
           "id": "Unique model ID",
           "model": "Provider API model name",
@@ -136,10 +136,10 @@
           "reasoning_effort": "Reasoning effort",
           "temperature": "Temperature (blank = default)",
           "max_completion_tokens": "Maximum completion tokens (blank = default)",
-          "daily_budget_cents": "Daily budget (US cents; 0 = unlimited)",
-          "monthly_budget_cents": "Monthly budget (US cents; 0 = unlimited)",
-          "input_usd_per_million": "Manual input price USD per million (leave both prices blank for automatic pricing)",
-          "output_usd_per_million": "Manual output price USD per million (leave both prices blank for automatic pricing)"
+          "daily_budget_cents": "Daily budget (currency cents; 0 = unlimited)",
+          "monthly_budget_cents": "Monthly budget (currency cents; 0 = unlimited)",
+          "input_usd_per_million": "Manual input price per million (leave both prices blank for automatic pricing)",
+          "output_usd_per_million": "Manual output price per million (leave both prices blank for automatic pricing)"
         }
       },
       "confirm_delete": {
@@ -225,7 +225,8 @@
       "reauth_successful": "Authentication updated.",
       "reconfigure_successful": "Connection updated.",
       "queue_action_success": "Queue action completed.",
-      "queue_empty": "There are no waiting requests."
+      "queue_empty": "There are no waiting requests.",
+      "currency_rate_unavailable": "A valid exchange rate is required to edit manual prices. Refresh prices or configure a manual exchange rate."
     }
   },
   "issues": {

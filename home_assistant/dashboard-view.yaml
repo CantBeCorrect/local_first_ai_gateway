@@ -69,6 +69,9 @@ views:
       - sensor.local_first_ai_gateway_runner_cancellation_evidence
       - sensor.local_first_ai_gateway_cloud_active
       - sensor.local_first_ai_gateway_warmup_stage
+      - sensor.local_first_ai_gateway_runner_loaded_context
+      - sensor.local_first_ai_gateway_runner_requested_context
+      - sensor.local_first_ai_gateway_runner_preparation_loads
       - sensor.local_first_ai_gateway_execution_route
       - sensor.local_first_ai_gateway_configuration_revision
       - sensor.local_first_ai_gateway_providers
@@ -82,7 +85,18 @@ views:
       entities:
       - sensor.local_first_ai_gateway_local_today_successes
       - sensor.local_first_ai_gateway_cloud_today_successes
-      - sensor.local_first_ai_gateway_cloud_today_known_cost_usd
+      - type: conditional
+        conditions:
+        - entity: select.local_first_ai_gateway_currency
+          state: USD
+        row:
+          entity: sensor.local_first_ai_gateway_cloud_today_known_cost_usd
+      - type: conditional
+        conditions:
+        - entity: select.local_first_ai_gateway_currency
+          state: EUR
+        row:
+          entity: sensor.local_first_ai_gateway_cloud_today_known_cost_eur
       - sensor.local_first_ai_gateway_cloud_today_unknown_cost
       - sensor.local_first_ai_gateway_deferred_waiting
       grid_options:
@@ -624,7 +638,18 @@ views:
       - sensor.local_first_ai_gateway_cloud_today_successes
       - sensor.local_first_ai_gateway_cloud_today_failures
       - sensor.local_first_ai_gateway_cloud_today_average_latency_seconds
-      - sensor.local_first_ai_gateway_cloud_today_known_cost_usd
+      - type: conditional
+        conditions:
+        - entity: select.local_first_ai_gateway_currency
+          state: USD
+        row:
+          entity: sensor.local_first_ai_gateway_cloud_today_known_cost_usd
+      - type: conditional
+        conditions:
+        - entity: select.local_first_ai_gateway_currency
+          state: EUR
+        row:
+          entity: sensor.local_first_ai_gateway_cloud_today_known_cost_eur
       - sensor.local_first_ai_gateway_cloud_today_unknown_cost
       - sensor.local_first_ai_gateway_cloud_today_input_tokens
       - sensor.local_first_ai_gateway_cloud_today_output_tokens
@@ -657,7 +682,18 @@ views:
       - sensor.local_first_ai_gateway_cloud_month_successes
       - sensor.local_first_ai_gateway_cloud_month_failures
       - sensor.local_first_ai_gateway_cloud_month_average_latency_seconds
-      - sensor.local_first_ai_gateway_cloud_month_known_cost_usd
+      - type: conditional
+        conditions:
+        - entity: select.local_first_ai_gateway_currency
+          state: USD
+        row:
+          entity: sensor.local_first_ai_gateway_cloud_month_known_cost_usd
+      - type: conditional
+        conditions:
+        - entity: select.local_first_ai_gateway_currency
+          state: EUR
+        row:
+          entity: sensor.local_first_ai_gateway_cloud_month_known_cost_eur
       - sensor.local_first_ai_gateway_cloud_month_unknown_cost
       - sensor.local_first_ai_gateway_cloud_month_input_tokens
       - sensor.local_first_ai_gateway_cloud_month_output_tokens
@@ -673,6 +709,23 @@ views:
       grid_options:
         columns: 12
         rows: auto
+      visibility:
+      - condition: state
+        entity: select.local_first_ai_gateway_currency
+        state: USD
+    - type: history-graph
+      title: Estimated cloud API cost (EUR)
+      hours_to_show: 24
+      entities:
+      - sensor.local_first_ai_gateway_cloud_today_known_cost_eur
+      - sensor.local_first_ai_gateway_cloud_month_known_cost_eur
+      grid_options:
+        columns: 12
+        rows: auto
+      visibility:
+      - condition: state
+        entity: select.local_first_ai_gateway_currency
+        state: EUR
     - type: history-graph
       title: Average inference latency (seconds)
       hours_to_show: 24
@@ -693,37 +746,29 @@ views:
       entities:
       - sensor.local_first_ai_gateway_pricing_unknown_models
       - sensor.local_first_ai_gateway_pricing_stale_models
+      - sensor.local_first_ai_gateway_usd_to_eur_rate
       - button.local_first_ai_gateway_refresh_prices
       grid_options:
         columns: 12
         rows: auto
     - type: markdown
-      title: Effective model prices (USD per million tokens)
-      content: '{% set entity = ''sensor.local_first_ai_gateway_pricing_unknown_models'' %}
-
-        {% for m in state_attr(entity, ''models'') or [] %}
-
-        - {{ m.provider | e }}/{{ m.model | e }}: {% if m.quote.input is not none and m.quote.output is not none %}${{ m.quote.input
-        }} / ${{ m.quote.output }}{% else %}Unknown{% endif %} · {{ m.quote.source | e }}{% if m.quote.stale %} · stale{%
-        endif %}
-
+      title: Effective model prices per million tokens
+      content: |
+        {% set entity = 'sensor.local_first_ai_gateway_pricing_unknown_models' %}
+        {% for m in state_attr(entity, 'models') or [] %}
+        {% set q = m.displayQuote or {} %}
+        - {{ m.provider | e }}/{{ m.model | e }}: {% if q.input is defined and q.input is not none and q.output is not none %}{{ q.input | round(6) }} / {{ q.output | round(6) }} {{ q.currency | e }}{% else %}Unknown{% endif %} · {{ m.quote.source | e }}{% if m.quote.stale %} · stale{% endif %}
         {% else %}
-
         No pricing data available.
-
         {% endfor %}
-
-        {% for s in state_attr(entity, ''sources'') or [] %}
-
-        - {{ s.source | e }}: last successful refresh {{ s.lastSuccess or ''never'' }}{% if s.error %} · refresh failed{%
-        endif %}
-
-        {% endfor %}'
+        {% for src in state_attr(entity, 'sources') or [] %}
+        - {{ src.source | e }}: last successful refresh {{ src.lastSuccess or 'never' }}{% if src.error %} · refresh failed{% endif %}
+        {% endfor %}
       grid_options:
         columns: 12
         rows: auto
     - type: markdown
-      content: Cost is an API estimate at execution time, not an invoice. Unknown-cost attempts remain unknown; local electricity
+      content: Cost is an API estimate, not an invoice. EUR estimates convert the stored USD costs using the current reference rate. Unknown-cost attempts remain unknown; local electricity
         is not included. Graphs show recorder samples and may reset at UTC day/month boundaries.
       grid_options:
         columns: 12
@@ -807,6 +852,7 @@ views:
       - number.local_first_ai_gateway_wake_poll_seconds
       - text.local_first_ai_gateway_local_model
       - number.local_first_ai_gateway_keep_alive_seconds
+      - number.local_first_ai_gateway_warmup_context_tokens
       - number.local_first_ai_gateway_warmup_timeout_seconds
       - number.local_first_ai_gateway_warmup_cooldown_seconds
       - number.local_first_ai_gateway_readiness_poll_seconds
@@ -984,6 +1030,8 @@ views:
       title: Cloud spending and model selection
       show_header_toggle: false
       entities:
+      - select.local_first_ai_gateway_currency
+      - number.local_first_ai_gateway_usd_to_eur_rate_micros
       - number.local_first_ai_gateway_cloud_daily_budget_cents
       - number.local_first_ai_gateway_cloud_monthly_budget_cents
       - number.local_first_ai_gateway_usage_retention_days

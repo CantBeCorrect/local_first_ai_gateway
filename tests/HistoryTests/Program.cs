@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using LocalFirstAiGateway.Statistics;
+using LocalFirstAiGateway.Routing;
 using Microsoft.Extensions.Logging.Abstractions;
 
 var folder=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString());
@@ -60,6 +61,25 @@ try {
     var expiringFirst=expiring.Begin(Chat(("user","q")),"scope")!; expiring.Finish(expiringFirst,"a");
     manualClock.Now=manualClock.Now.AddMinutes(31);
     if(expiring.Begin(Chat(("user","q"),("assistant","a"),("user","follow")),"scope")!.Id==expiringFirst.Id) throw new Exception("Expired conversation retained");
+    var hintTracker=new ConversationTracker(); var epoch=Guid.NewGuid();
+    var hint=hintTracker.Begin(Chat(("user","cacheable")),"scope")!;
+    if(hintTracker.MarkPrepared(hint,epoch)) throw new Exception("Uncommitted prefix accepted preparation");
+    hintTracker.Finish(hint,"accepted cloud response");
+    if(!hintTracker.MarkPrepared(hint,epoch)) throw new Exception("Valid local preparation not recorded");
+    var wrong=hintTracker.Begin(Chat(("user","cacheable"),("assistant","discarded local response"),("user","follow")),"scope")!;
+    if(wrong.Id==hint.Id || wrong.PreparedEpoch is not null) throw new Exception("Discarded response became authoritative");
+    var prepared=hintTracker.Begin(Chat(("user","cacheable"),("assistant","accepted cloud response"),("user","follow")),"scope")!;
+    if(prepared.Id!=hint.Id || prepared.LocalAffinity || prepared.PreparedEpoch!=epoch) throw new Exception("Provisional preparation not propagated independently");
+    if(hintTracker.MarkPrepared(hint,Guid.NewGuid())) throw new Exception("Consumed prefix resurrected");
+    var contextPath=Path.Combine(folder,"runner-context.json");
+    var preference=new RunnerContext(contextPath,NullLogger.Instance);
+    preference.Confirm("fake:latest",16384,4096);
+    if(File.Exists(contextPath)) throw new Exception("Unverified context learned");
+    preference.Confirm("fake:latest",16384,16384);
+    if(new RunnerContext(contextPath,NullLogger.Instance).Learned("fake:latest")!=16384 || preference.Learned("different:latest") is not null) throw new Exception("Context persistence/model isolation failed");
+    if(RunnerContext.Compatible(true,4096,16384) || RunnerContext.Compatible(true,null,16384) || !RunnerContext.Compatible(true,16384,16384)) throw new Exception("Runner compatibility failed");
+    var error=UpstreamError.Classify(400,System.Text.Encoding.UTF8.GetBytes("{\"error\":\"prompt is longer than the context length; SECRET\"}"));
+    if(!error.Contains("context overflow") || error.Contains("SECRET")) throw new Exception("Unsafe or missing error classification");
     var warmup=new WarmupTrace();
     var initial=warmup.Snapshot(); if(initial.Finished || initial.LoadSeconds is not null) throw new Exception("Unfinished timing not unknown");
     warmup.Stage("waking_desktop"); warmup.Stage("loading_model"); warmup.Stage("ready");

@@ -130,7 +130,7 @@ class GatewayApi:
         fields = ("id", "submittedAt", "startedAt", "completedAt", "endpoint", "conversationId", "source",
                   "requestedModel", "profile", "priority", "cloudAllowed", "route", "provider", "actualModel", "reason",
                   "preDispatchSeconds", "executionSeconds", "totalSeconds", "inputTokens", "outputTokens", "estimatedApiCostUsd",
-                  "attempts", "httpStatus", "outcome", "conversationAttribution", "queueWaitSeconds", "localReadyWaitSeconds", "upstreamWaitSeconds", "firstByteSeconds", "reportedLoadSeconds", "reportedPromptEvalSeconds", "reportedEvalSeconds", "hasContent", "failureDetail", "upstreamStatus")
+                  "attempts", "httpStatus", "outcome", "conversationAttribution", "queueWaitSeconds", "localReadyWaitSeconds", "upstreamWaitSeconds", "firstByteSeconds", "reportedLoadSeconds", "reportedPromptEvalSeconds", "reportedEvalSeconds", "cloudFirstContentSeconds", "cloudOutputWindowSeconds", "cloudReasoningTokens", "hasContent", "failureDetail", "upstreamStatus")
         def safe_row(row):
             value = {k: row[k] for k in fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
             trace = row.get("sharedWarmup")
@@ -139,11 +139,13 @@ class GatewayApi:
                                          if k in trace and isinstance(trace[k], (str, bool, int, float, type(None)))}
             handover = row.get("handover")
             if isinstance(handover, dict):
-                value["handover"] = {k: handover[k] for k in ("mode", "localSeconds", "cloudSeconds", "cloudPenaltyPercent", "localAffinityBefore", "localAffinityAfter", "localAttempted", "cloudAttempted", "cloudCostUsd", "cloudOutcome", "localBackgroundWarmup", "localOutcome", "fallbackTrigger", "affinityDecision", "consecutiveLocalFailures", "localFirstProgressSeconds", "localPromptSeconds", "localGenerationSeconds", "localOutputTokens", "cloudFirstProgressSeconds", "localQueueSeconds", "localLoadSeconds", "localFirstByteSeconds", "localHttpStatus", "cloudFirstByteSeconds", "cloudOutputTokens")
+                value["handover"] = {k: handover[k] for k in ("mode", "localSeconds", "cloudSeconds", "cloudPenaltyPercent", "localAffinityBefore", "localAffinityAfter", "localAttempted", "cloudAttempted", "cloudCostUsd", "cloudOutcome", "localBackgroundWarmup", "localOutcome", "fallbackTrigger", "affinityDecision", "consecutiveLocalFailures", "localFirstProgressSeconds", "localPromptSeconds", "localGenerationSeconds", "localOutputTokens", "cloudFirstProgressSeconds", "localQueueSeconds", "localLoadSeconds", "localFirstByteSeconds", "localHttpStatus", "cloudFirstByteSeconds", "cloudOutputTokens", "cloudFirstContentSeconds", "cloudOutputWindowSeconds", "cloudReasoningTokens", "winnerSelectionBasis", "localFailureDetail", "localCancellationReason", "localPreparedBefore", "localPreparedAfter")
                                      if k in handover and isinstance(handover[k], (str, bool, int, float, type(None)))}
             return value
         return {"requests": [safe_row(row) for row in result["requests"] if isinstance(row, dict)],
-                "nextOffset": result.get("nextOffset") if type(result.get("nextOffset")) is int else None}
+                "nextOffset": result.get("nextOffset") if type(result.get("nextOffset")) is int else None} | {
+                    k: result[k] for k in ("displayCurrency", "usdToDisplay", "exchangeRateDate")
+                    if k in result and isinstance(result[k], (str, int, float, type(None)))}
 
     async def history_content(self, request_id):
         doc = await self.request("/gateway/manage/history/" + self.deferred_id(request_id) + "/content")
@@ -252,10 +254,10 @@ class GatewayApi:
         usage = doc.get("usage")
         safe_usage = {}
         if isinstance(usage, dict):
-            for k in ("healthy", "currency", "utcDate", "utcMonth", "dailyBudgetReached", "monthlyBudgetReached"):
+            for k in ("healthy", "currency", "displayCurrency", "budgetCurrency", "utcDate", "utcMonth", "dailyBudgetReached", "monthlyBudgetReached"):
                 if isinstance(usage.get(k), (str, bool)):
                     safe_usage[k] = usage[k]
-            totals = ("attempts", "successes", "failures", "unknownCost", "inputTokens", "outputTokens", "knownCostUsd", "averageLatencySeconds")
+            totals = ("attempts", "successes", "failures", "unknownCost", "inputTokens", "outputTokens", "knownCostUsd", "knownCostEur", "averageLatencySeconds")
             def safe_total(value):
                 return {k: value[k] for k in totals if k in value and isinstance(value[k], (int, float, type(None)))} if isinstance(value, dict) else {}
             for period in ("today", "month"):
@@ -274,8 +276,8 @@ class GatewayApi:
         if isinstance(pricing, dict):
             safe_pricing = fields(pricing, ("enabled",))
             safe_pricing["sources"] = [fields(v, ("source", "lastSuccess", "lastAttempt", "error")) for v in pricing.get("sources", []) if isinstance(v, dict)] if isinstance(pricing.get("sources"), list) else []
-            safe_pricing["models"] = [fields(v, ("provider", "model")) | {"quote": fields(v.get("quote"), ("input", "output", "source", "fetchedAt", "stale"))} for v in pricing.get("models", []) if isinstance(v, dict)] if isinstance(pricing.get("models"), list) else []
+            safe_pricing["models"] = [fields(v, ("provider", "model")) | {"quote": fields(v.get("quote"), ("input", "output", "source", "fetchedAt", "stale")), "displayQuote": fields(v.get("displayQuote"), ("input", "output", "currency"))} for v in pricing.get("models", []) if isinstance(v, dict)] if isinstance(pricing.get("models"), list) else []
         deployment = fields(doc.get("deployment"), ("maintenanceActive", "maintenanceRemainingSeconds", "deploymentActive", "deploymentRemainingSeconds", "installedVersion", "availableVersion", "failedVersion", "updateState", "lastCheckUtc", "checkRequested", "windowsUpdateActive", "windowsInstalledVersion", "windowsTargetVersion", "windowsUpdateState", "windowsLastCheckUtc", "windowsCheckRequested", "windowsLastVerifiedVersion", "windowsCertificateFingerprint", "windowsCertificateExpiry", "linuxLastVerifiedVersion", "linuxCertificateFingerprint", "linuxCertificateExpiry", "windowsUpdaterRuntimeVersion", "windowsFailureStage"))
         raw_events = doc.get("deployment", {}).get("updateEvents", []) if isinstance(doc.get("deployment"), dict) else []
         deployment["updateEvents"] = [fields(v, ("timestamp", "component", "state", "version")) for v in raw_events[:100] if isinstance(v, dict)] if isinstance(raw_events, list) else []
-        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": fields(doc.get("modelHealth"), ("activeModelMissing", "jobFailed", "inventoryFresh")), "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}
+        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "exchangeRate": fields(doc.get("exchangeRate"), ("displayCurrency", "usdToDisplay", "usdToEur", "source", "fixingDate", "fetchedAt", "stale")), "runnerContext": fields(doc.get("runnerContext"), ("requestedContext", "loadedContext", "learnedContext", "warmingContext", "contextChanges", "preparationLoads", "lastLoadReason", "compatible", "preparationActive")), "gamingEviction": fields(doc.get("gamingEviction"), ("state", "evictedCount", "model", "reason")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": fields(doc.get("modelHealth"), ("activeModelMissing", "jobFailed", "inventoryFresh")), "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}

@@ -22,7 +22,7 @@ public sealed class UsageRow
 }
 public sealed record UsageTicket(string Day, string Provider, string Model);
 public sealed record UsageTotals(long Attempts, long Successes, long Failures, long UnknownCost,
-    long InputTokens, long OutputTokens, decimal KnownCostUsd, double? AverageLatencySeconds);
+    long InputTokens, long OutputTokens, decimal KnownCostUsd, double? AverageLatencySeconds, decimal? KnownCostEur=null);
 
 public sealed class UsageLedger
 {
@@ -30,11 +30,13 @@ public sealed class UsageLedger
     private readonly string path;
     private readonly ILogger log;
     private readonly TimeProvider clock;
+    private readonly Func<RuntimeSettings,decimal?> exchangeRate;
     private List<UsageRow> rows = [];
     private bool healthy = true;
-    public UsageLedger(string path, ILogger log, TimeProvider? clock = null)
+    public UsageLedger(string path, ILogger log, TimeProvider? clock = null,Func<RuntimeSettings,decimal?>? exchangeRate=null)
     {
         this.path = path; this.log = log; this.clock = clock ?? TimeProvider.System;
+        this.exchangeRate=exchangeRate??(cfg=>cfg.UsdToEurRateMicros>0?cfg.UsdToEurRateMicros/1000000m:null);
         try {
             if (File.Exists(path)) {
                 var loaded = JsonSerializer.Deserialize<List<UsageRow>>(File.ReadAllText(path), SettingsStore.Json) ?? throw new JsonException();
@@ -81,23 +83,24 @@ public sealed class UsageLedger
             successes == 0 ? null : Math.Round(a.Sum(x => x.SuccessfulSeconds) / successes, 3));
     }
     private IEnumerable<UsageRow> Cloud => rows.Where(r => r.Provider.Length > 0);
-    private static bool Within(IEnumerable<UsageRow> scope, string prefix, int cents)
+    private static bool Within(IEnumerable<UsageRow> scope, string prefix, int cents,decimal? rate)
     {
         if (cents == 0) return true;
         var t = Total(scope.Where(r => r.Day.StartsWith(prefix, StringComparison.Ordinal)));
         // Unknown includes in-flight dispatches and ambiguous failures. Fail closed at a budgeted scope.
-        return t.UnknownCost == 0 && t.KnownCostUsd < cents / 100m;
+        return rate is decimal r && r is >=0.01m and <=10m && t.UnknownCost == 0 && t.KnownCostUsd*r < cents / 100m;
     }
     public bool TryBegin(RuntimeSettings cfg, CloudProvider p, CloudModel m, string reason, out UsageTicket? ticket)
     {
         lock (gate) {
             ticket = null; var day = Today; var month = day[..7];
+            decimal? rate=cfg.Currency=="USD"?1m:exchangeRate(cfg);
             bool budgeted = cfg.CloudDailyBudgetCents > 0 || cfg.CloudMonthlyBudgetCents > 0 || p.DailyBudgetCents > 0 || p.MonthlyBudgetCents > 0 || m.DailyBudgetCents > 0 || m.MonthlyBudgetCents > 0;
             if (budgeted && (!healthy || m.InputUsdPerMillion is null || m.OutputUsdPerMillion is null)) return false;
             var provider = Cloud.Where(r => r.Provider == p.Id); var model = provider.Where(r => r.Model == m.Id);
-            if (!Within(Cloud, day, cfg.CloudDailyBudgetCents) || !Within(Cloud, month, cfg.CloudMonthlyBudgetCents) ||
-                !Within(provider, day, p.DailyBudgetCents) || !Within(provider, month, p.MonthlyBudgetCents) ||
-                !Within(model, day, m.DailyBudgetCents) || !Within(model, month, m.MonthlyBudgetCents)) return false;
+            if (!Within(Cloud, day, cfg.CloudDailyBudgetCents,rate) || !Within(Cloud, month, cfg.CloudMonthlyBudgetCents,rate) ||
+                !Within(provider, day, p.DailyBudgetCents,rate) || !Within(provider, month, p.MonthlyBudgetCents,rate) ||
+                !Within(model, day, m.DailyBudgetCents,rate) || !Within(model, month, m.MonthlyBudgetCents,rate)) return false;
             var row = Row(day, p.Id, m.Id); row.Attempts++; row.UnknownCost++;
             row.Reasons[reason] = row.Reasons.GetValueOrDefault(reason) + 1;
             Save(cfg.UsageRetentionDays);
@@ -137,15 +140,17 @@ public sealed class UsageLedger
     {
         lock (gate) {
             var day = Today; var month = day[..7];
+            var eur=exchangeRate(cfg); decimal? rate=cfg.Currency=="USD"?1m:eur;
+            UsageTotals Display(IEnumerable<UsageRow> input) { var t=Total(input); return t with {KnownCostEur=eur is decimal e?t.KnownCostUsd*e:null}; }
             object Period(string prefix) {
                 var matching = rows.Where(r => r.Day.StartsWith(prefix,StringComparison.Ordinal)).ToArray();
-                return new { local = Total(matching.Where(r => r.Provider.Length == 0)), cloud = Total(matching.Where(r => r.Provider.Length > 0)),
+                return new { local = Display(matching.Where(r => r.Provider.Length == 0)), cloud = Display(matching.Where(r => r.Provider.Length > 0)),
                     fallbackReasons = matching.SelectMany(r => r.Reasons).GroupBy(x => x.Key).ToDictionary(g => g.Key,g => g.Sum(x => x.Value)),
-                    models = matching.Where(r => r.Provider.Length > 0).GroupBy(r => new { r.Provider,r.Model }).Select(g => new { g.Key.Provider,g.Key.Model,usage=Total(g) }).ToArray() };
+                    models = matching.Where(r => r.Provider.Length > 0).GroupBy(r => new { r.Provider,r.Model }).Select(g => new { g.Key.Provider,g.Key.Model,usage=Display(g) }).ToArray() };
             }
-            return new { healthy, currency = "USD", utcDate = day, utcMonth = month, today = Period(day), month = Period(month),
-                dailyBudgetReached = !healthy && cfg.CloudDailyBudgetCents > 0 || !Within(Cloud,day,cfg.CloudDailyBudgetCents),
-                monthlyBudgetReached = !healthy && cfg.CloudMonthlyBudgetCents > 0 || !Within(Cloud,month,cfg.CloudMonthlyBudgetCents) };
+            return new { healthy, currency = "USD", displayCurrency=cfg.Currency,budgetCurrency=cfg.Currency, utcDate = day, utcMonth = month, today = Period(day), month = Period(month),
+                dailyBudgetReached = !healthy && cfg.CloudDailyBudgetCents > 0 || !Within(Cloud,day,cfg.CloudDailyBudgetCents,rate),
+                monthlyBudgetReached = !healthy && cfg.CloudMonthlyBudgetCents > 0 || !Within(Cloud,month,cfg.CloudMonthlyBudgetCents,rate) };
         }
     }
     public static (long? Input,long? Output) ReadUsage(JsonNode? response)

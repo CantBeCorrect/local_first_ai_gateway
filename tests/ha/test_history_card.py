@@ -21,12 +21,12 @@ def main():
         page.evaluate('''() => {
           window.calls=[];
           window.records=[
-            {id:'1',hasContent:true,conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',localSeconds:1.05,cloudSeconds:1,cloudPenaltyPercent:10,localAffinityAfter:true,fallbackTrigger:"first_content_timeout",affinityDecision:"retained_after_cloud_win",localFirstProgressSeconds:0.21},sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
+            {id:'1',hasContent:true,conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',localSeconds:1.05,cloudSeconds:1,cloudPenaltyPercent:10,localAffinityAfter:true,fallbackTrigger:"first_content_timeout",affinityDecision:"retained_after_cloud_win",localFirstProgressSeconds:0.21,localPreparedAfter:true,localFailureDetail:"context_overflow"},sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
             {id:'2',conversationId:'conv1',conversationAttribution:'inferred',actualModel:'qwen4',route:'local',outcome:'completed',totalSeconds:0.5,estimatedApiCostUsd:0},
             {id:'3',route:'local',outcome:'failed'}, {id:'4',route:'local',outcome:'completed'}];
           window.hassMock={user:{id:'admin',is_admin:true},callWS:async req=>{
             window.calls.push(req); const data=req.service_data;
-            if(req.service==='list_history')return {response:{requests:window.records.filter(r=>(!data.conversation || r.conversationId===data.conversation)&&(!data.route || r.route===data.route)),nextOffset:null}};
+            if(req.service==='list_history')return {response:{requests:window.records.filter(r=>(!data.conversation || r.conversationId===data.conversation)&&(!data.route || r.route===data.route)),nextOffset:null,displayCurrency:"EUR",usdToDisplay:0.8,exchangeRateDate:"2026-12-08"}};
             if(req.service==='get_history_content')return {response:{id:data.request_id,hasContent:true,promptText:'<img src=x onerror=alert(1)>',responseText:'retained synthetic response'}};
             if(req.service==='delete_history'){window.records=data.request_id?window.records.filter(r=>r.id!==data.request_id):[];return {response:{deleted:1}};}
             throw Error('Unexpected request');
@@ -35,6 +35,7 @@ def main():
           card.setConfig({title:'History test',page_size:30});card.hass=hassMock;document.querySelector('main').append(card);
         }''')
         page.get_by_text('4 requests on this page').wait_for()
+        assert '€0.0008' in page.locator('.group').first.inner_text()
         assert page.locator('.group').count() == 3, 'Unassigned rows were incorrectly grouped'
         assert page.locator('img').count() == 0, 'Untrusted model text inserted as HTML'
         assert page.evaluate('window.calls[0].return_response') is True
@@ -45,6 +46,8 @@ def main():
         page.locator('summary').first.click()
         page.get_by_text('Shared warm-up ID', exact=True).wait_for()
         page.get_by_text('Handover mode', exact=True).wait_for()
+        page.get_by_text('Local prepared after', exact=True).wait_for()
+        page.get_by_text('context_overflow', exact=True).wait_for()
         page.get_by_text('speculative', exact=True).wait_for()
         page.get_by_text('Fallback trigger', exact=True).wait_for()
         page.get_by_text('retained_after_cloud_win', exact=True).wait_for()

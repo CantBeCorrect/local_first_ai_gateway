@@ -81,8 +81,11 @@ public sealed class PriceCatalog(string path, HttpClient http, ILogger log, Time
     public CloudModel Effective(RuntimeSettings cfg,CloudProvider p,CloudModel m) {
         var q=Quote(cfg,p,m); return m with {InputUsdPerMillion=q.Input,OutputUsdPerMillion=q.Output};
     }
-    public object Status(RuntimeSettings cfg) {
-        lock(sync) return new { enabled=cfg.AutomaticPricingEnabled, sources=Sources.Keys.Select(s=>new {source=s,lastSuccess=snapshots.GetValueOrDefault(s)?.FetchedAt,lastAttempt=attempts.TryGetValue(s,out var t)?(DateTimeOffset?)t:null,error=failures.GetValueOrDefault(s)}).ToArray(), models=cfg.Providers.SelectMany(p=>p.Models.Select(m=>new {provider=p.Id,model=m.Id,quote=Quote(cfg,p,m)})).ToArray() };
+    public object Status(RuntimeSettings cfg,CurrencyView? currency=null) {
+        lock(sync) return new { enabled=cfg.AutomaticPricingEnabled, sources=Sources.Keys.Select(s=>new {source=s,lastSuccess=snapshots.GetValueOrDefault(s)?.FetchedAt,lastAttempt=attempts.TryGetValue(s,out var t)?(DateTimeOffset?)t:null,error=failures.GetValueOrDefault(s)}).ToArray(), models=cfg.Providers.SelectMany(p=>p.Models.Select(m=>{
+            var quote=Quote(cfg,p,m); decimal? rate=currency is null?1m:currency.UsdToDisplay;
+            return new {provider=p.Id,model=m.Id,quote,displayQuote=new {input=quote.Input*rate,output=quote.Output*rate,currency=currency?.DisplayCurrency??"USD"}};
+        })).ToArray() };
     }
     public async Task RefreshAsync(RuntimeSettings cfg,bool force,CancellationToken ct) {
         if (!cfg.AutomaticPricingEnabled) return;

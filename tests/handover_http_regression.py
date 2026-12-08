@@ -29,6 +29,8 @@ preempt_finish = threading.Event()
 race_tool_started = threading.Event()
 race_tool_release = threading.Event()
 local_calls, cloud_calls = [], []
+warm_contexts = []
+resident_context = 4096
 lock = threading.Lock()
 
 
@@ -63,19 +65,24 @@ class Local(Handler):
     def do_GET(self):
         if self.path=='/api/ps' and fail_probe.is_set():
             fail_probe.clear(); self.reply({'error':'transient probe failure'},503); probe_failed.set(); return
-        self.reply({'models': [{'name': 'fake:latest'}] if ready.is_set() else [], 'version': 'mock'})
+        self.reply({'models': [{'name': 'fake:latest', 'context_length': resident_context}] if ready.is_set() else [], 'version': 'mock'})
 
     def do_POST(self):
+        global resident_context
         body = self.body()
         if self.path == '/api/generate' and body.get('prompt') == '':
+            warm_contexts.append(body.get('options', {}).get('num_ctx',4096))
             warm_started.set()
             if not allow_warm.wait(20):
                 self.reply({'error': 'warm blocked'}, 503)
                 return
+            resident_context=warm_contexts[-1]
             ready.set()
             self.reply({'done': True})
             return
         messages = body['messages']
+        if 'num_ctx' in body.get('options', {}) and body['options']['num_ctx'] != resident_context:
+            self.reply({'error':'fixture runner options mismatch'},400); return
         prompt = messages[-1]['content']
         with lock:
             local_calls.append(body)
@@ -141,6 +148,8 @@ class Local(Handler):
             except (BrokenPipeError,ConnectionResetError):
                 pass
             return
+        elif prompt == 'context overflow':
+            self.reply({'error':'the prompt is longer than the context length currently available to the model; private marker'},400); return
         elif prompt == 'invalid local':
             self.reply({'done': False, 'message':msg('assistant','unfinished')})
             return
@@ -233,6 +242,27 @@ def main():
                 assert warm_started.wait(5) and not ready.is_set()
                 allow_warm.set()
                 until(lambda:call('/gateway/queue')[1]['localModelReady'] and idle())
+                # A resident 4096 runner is incompatible with an explicit 16384
+                # request. Two cloud-winning requests must share one correct load.
+                warm_started.clear(); allow_warm.clear()
+                before_loads=len(warm_contexts)
+                requested={'num_ctx':16384}
+                success(chat([msg('user','larger context')],options=requested),'cloud','Berlin')
+                assert warm_started.wait(5) and warm_contexts[-1]==16384,warm_contexts
+                success(chat([msg('user','while context loads')],options=requested),'cloud','Berlin')
+                assert len(warm_contexts)==before_loads+1,warm_contexts
+                allow_warm.set()
+                until(lambda: call('/gateway/status')[1].get('runnerContext',{}).get('loadedContext')==16384 and idle())
+                state=call('/gateway/status')[1]['runnerContext']
+                assert state['compatible'] and state['learnedContext']==16384,state
+                assert json.loads((pathlib.Path(temp)/'cache.runner-context.json').read_text())['Context']==16384
+                # A local rejection must remain visible even after cloud success,
+                # and raw upstream text must not be copied to metadata history.
+                error_row=row(success(chat([msg('user','context overflow')],options=requested),'cloud','Berlin'))
+                assert error_row['handover']['localHttpStatus']==400,error_row
+                assert 'context overflow' in error_row['handover']['localFailureDetail'].lower(),error_row
+                assert 'private marker' not in json.dumps(error_row)
+                until(idle)
                 # Warm model, but slow first real inference: cloud answer is authoritative.
                 first_messages=[msg('user','slow divergent answer')]
                 first=row(success(chat(first_messages),'cloud','Berlin'))
@@ -308,6 +338,12 @@ def main():
                 tool_race=row(h)
                 assert tool_race['route']=='cloud' and tool_race['handover']['localAttempted'] and tool_race['handover']['cloudAttempted'],tool_race
                 assert tool_race['handover']['localOutcome']=='discarded_valid',tool_race
+                assert tool_race['handover']['localPreparedAfter'] and not tool_race['handover']['localAffinityAfter'],tool_race
+                count=len(cloud_calls)
+                prepared=row(success(chat([msg('user','race tool'),msg('assistant','no tool needed'),msg('user','prepared continuation')],tools=tools),'local','local result'))
+                assert prepared['conversationId']==tool_race['conversationId'] and prepared['handover']['localPreparedBefore'],prepared
+                assert prepared['handover']['localAffinityAfter'] and len(cloud_calls)==count,prepared
+                until(idle)
                 # Invalid local response cannot win even if it is faster.
                 success(chat([msg('user','invalid local')]),'cloud','Berlin')
                 # Native text streaming must deliver the first useful frame without
@@ -338,7 +374,7 @@ def main():
                 until(lambda:row(preempt_headers)['handover']['localOutcome']!='background_warming')
                 preempted=row(preempt_headers)
                 assert preempted['handover']['localBackgroundWarmup'] and preempted['totalSeconds']<3
-                assert preempted['handover']['localOutcome']=='cancelled', preempted
+                assert preempted['handover']['localOutcome']=='cancelled' and preempted['handover']['localCancellationReason']=='new_inference', preempted
                 preempt_finish.set(); until(idle)
                 # OpenAI-compatible SSE and exact-prefix affinity use the same
                 # selection path without mixing native and OpenAI conversations.

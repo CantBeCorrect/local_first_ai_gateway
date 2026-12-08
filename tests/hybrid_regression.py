@@ -51,7 +51,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Local(Handler):
     def do_GET(self):
         if self.path == '/api/ps':
-            self.reply({'models': [{'name': 'fake:latest'}] if ready.is_set() else []})
+            self.reply({'models': [{'name': 'fake:latest', 'context_length': 4096}] if ready.is_set() else []})
         elif self.path == '/api/tags':
             if inventory_unavailable.is_set():
                 self.close_connection = True

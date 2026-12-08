@@ -2,6 +2,7 @@ from .health import assess
 from homeassistant.components.sensor import SensorEntity
 from .entities import GatewayEntity
 from .const import PROFILE_NAMES
+from .frontend import _VERSION
 
 class GatewaySensor(GatewayEntity, SensorEntity):
     # Queue changes can be frequent; never write request lists to recorder history.
@@ -39,7 +40,7 @@ def provider_attributes(doc):
     profiles = {name: {"priority": p["priority"], "local_wait_seconds": p["localWaitSeconds"],
                        "allow_cloud": p["allowCloud"], "model_order": p["modelOrder"], "selection_strategy": p.get("selectionStrategy")}
                 for name, p in doc["settings"]["profiles"].items() if name in (*PROFILE_NAMES, "balanced")}
-    return {"providers": providers, "profiles": profiles}
+    return {"providers": providers, "profiles": profiles, "budget_currency": doc["settings"].get("currency", "USD")}
 
 def usage_value(period, route, key):
     return lambda d: d.get("usage", {}).get(period, {}).get(route, {}).get(key)
@@ -56,8 +57,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
         for route in ("local", "cloud"):
             for key, suffix, unit in (("attempts", "attempts", None), ("successes", "successes", None), ("failures", "failures", None), ("averageLatencySeconds", "average_latency_seconds", "s")):
                 stats.append(GatewaySensor(entry, "status", f"{route}_{period}_{suffix}", f"{route.capitalize()} {period} {suffix.replace('_', ' ')}", usage_value(period, route, key), unit=unit))
-        for key, suffix, unit in (("knownCostUsd", "known_cost_usd", "USD"), ("unknownCost", "unknown_cost", None), ("inputTokens", "input_tokens", None), ("outputTokens", "output_tokens", None)):
-            stats.append(GatewaySensor(entry, "status", f"cloud_{period}_{suffix}", f"Cloud {period} {suffix.replace('_', ' ')}", usage_value(period, "cloud", key), usage_attributes if period == "today" and key == "knownCostUsd" else None, unit))
+        for key, suffix, unit in (("knownCostUsd", "known_cost_usd", "USD"), ("knownCostEur", "known_cost_eur", "EUR"), ("unknownCost", "unknown_cost", None), ("inputTokens", "input_tokens", None), ("outputTokens", "output_tokens", None)):
+            stats.append(GatewaySensor(entry, "status", f"cloud_{period}_{suffix}", f"Cloud {period} {suffix.replace('_', ' ')}", usage_value(period, "cloud", key), usage_attributes if period == "today" and key in ("knownCostUsd", "knownCostEur") else None, unit))
     for key, name in (("waiting", "Waiting"), ("running", "Running"), ("completed", "Completed"), ("terminal", "Terminal")):
         stats.append(GatewaySensor(entry, "status", f"deferred_{key}", f"Deferred {name.lower()}",
             lambda d, key=key: d.get("deferred", {}).get(key),
@@ -69,10 +70,11 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "status", "managed_ollama_gpu_utilization_percent", "Managed Ollama GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("managedOllamaPercent"), unit="%"),
         GatewaySensor(entry, "status", "gpu_attribution_age_seconds", "GPU attribution age seconds", lambda d: d.get("desktopProtection", {}).get("ageSeconds"), unit="s"),
         GatewaySensor(entry, "status", "pool_vram_free_mib", "Pool VRAM free MiB", lambda d: (d["desktopProtection"]["vramTotalBytes"]-d["desktopProtection"]["vramUsedBytes"])/1048576 if d.get("desktopProtection", {}).get("vramTotalBytes") is not None and d.get("desktopProtection", {}).get("vramUsedBytes") is not None else None, unit="MiB"),
+        GatewaySensor(entry, "status", "usd_to_eur_rate", "USD to EUR rate", lambda d: d.get("exchangeRate", {}).get("usdToEur"), lambda d: d.get("exchangeRate", {})),
         GatewaySensor(entry, "status", "pricing_unknown_models", "Pricing unknown models", lambda d: sum(m.get("quote", {}).get("input") is None or m.get("quote", {}).get("output") is None for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, lambda d: {"models": d.get("pricing", {}).get("models", []), "sources": d.get("pricing", {}).get("sources", [])}),
         GatewaySensor(entry, "status", "pricing_stale_models", "Pricing stale models", lambda d: sum(m.get("quote", {}).get("stale") is True for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None),
         GatewaySensor(entry, "status", "system_health", "System health", lambda d: assess(d)[0]),
-        GatewaySensor(entry, "status", "ha_integration_version", "HA integration version", lambda d: "1.3.2"),
+        GatewaySensor(entry, "status", "ha_integration_version", "HA integration version", lambda d: _VERSION),
         GatewaySensor(entry, "status", "agent_protocol_compatibility", "Agent protocol compatibility", lambda d: d.get("power", {}).get("agentProtocolCompatibility")),
         GatewaySensor(entry, "status", "linux_last_verified_version", "Linux last verified version", lambda d: d.get("deployment", {}).get("linuxLastVerifiedVersion")),
         GatewaySensor(entry, "status", "windows_last_verified_version", "Windows last verified version", lambda d: d.get("deployment", {}).get("windowsLastVerifiedVersion")),
@@ -100,6 +102,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "queue", "queue_capacity", "Queue capacity", lambda d: d["queueLimit"]),
         GatewaySensor(entry, "queue", "cloud_active", "Cloud active", lambda d: d["cloudActive"]),
         GatewaySensor(entry, "queue", "warmup_stage", "Warmup stage", lambda d: d["warmupStage"]),
+        GatewaySensor(entry, "status", "runner_loaded_context", "Runner loaded context", lambda d: d.get("runnerContext", {}).get("loadedContext"), lambda d: d.get("runnerContext", {})),
+        GatewaySensor(entry, "status", "runner_requested_context", "Runner requested context", lambda d: d.get("runnerContext", {}).get("requestedContext")),
+        GatewaySensor(entry, "status", "runner_preparation_loads", "Runner preparation loads", lambda d: d.get("runnerContext", {}).get("preparationLoads")),
         GatewaySensor(entry, "queue", "execution_route", "Execution route", lambda d: "local and cloud" if d["activeRequest"] and d["cloudActive"] else "local" if d["activeRequest"] else "cloud" if d["cloudActive"] else "warming" if d["active"] else "idle"),
         GatewaySensor(entry, "settings", "configuration_revision", "Configuration revision", lambda d: d["revision"]),
         GatewaySensor(entry, "settings", "providers", "Providers", lambda d: len(d["settings"]["providers"]), provider_attributes),

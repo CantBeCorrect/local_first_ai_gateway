@@ -45,6 +45,7 @@ public sealed record RuntimeSettings
     public string LocalModel { get; init; } = "";
     public bool CloudEnabled { get; init; }
     public int KeepAliveSeconds { get; init; } = 60;
+    public int WarmupContextTokens { get; init; } = 0;
     public int WarmupTimeoutSeconds { get; init; } = 180;
     public int WarmupCooldownSeconds { get; init; } = 10;
     public int ReadinessPollSeconds { get; init; } = 2;
@@ -63,6 +64,8 @@ public sealed record RuntimeSettings
     public int HandoverQueueWaitMilliseconds { get; init; } = 2000;
     public int ConversationAffinityMinutes { get; init; } = 30;
     public int HandoverLoserWarmupMilliseconds { get; init; } = 20000;
+    public string Currency { get; init; } = "USD";
+    public int UsdToEurRateMicros { get; init; }
     public int CloudDailyBudgetCents { get; init; }
     public int CloudMonthlyBudgetCents { get; init; }
     public int UsageRetentionDays { get; init; } = 90;
@@ -141,7 +144,7 @@ public sealed record RuntimeSettings
             DefaultPriority = (g["DefaultPriority"] ?? "normal").Trim().ToLowerInvariant(), WakeTimeoutSeconds = g.GetValue("WakeTimeoutSeconds",120),
             InferenceEnabled = g.GetValue("InferenceEnabled",true), WakeEnabled = g.GetValue("WakeEnabled",true), WakeRetrySeconds = g.GetValue("WakeRetrySeconds",5), WakePollSeconds = g.GetValue("WakePollSeconds",1),
             MetadataCacheSeconds = g.GetValue("MetadataCacheSeconds",60), ProbeTimeoutSeconds = g.GetValue("ProbeTimeoutSeconds",2), MetadataTimeoutSeconds = g.GetValue("MetadataTimeoutSeconds",3),
-            LocalModel = (r["LocalModel"] ?? "").Trim(), CloudEnabled = r.GetValue("CloudEnabled",false), KeepAliveSeconds = r.GetValue("KeepAliveSeconds",60),
+            LocalModel = (r["LocalModel"] ?? "").Trim(), CloudEnabled = r.GetValue("CloudEnabled",false), KeepAliveSeconds = r.GetValue("KeepAliveSeconds",60), WarmupContextTokens=r.GetValue("WarmupContextTokens",0),
             WarmupTimeoutSeconds = r.GetValue("WarmupTimeoutSeconds",180), WarmupCooldownSeconds = r.GetValue("WarmupCooldownSeconds",10), ReadinessPollSeconds = r.GetValue("ReadinessPollSeconds",2), CloudTimeoutSeconds = r.GetValue("CloudTimeoutSeconds",90), CloudConcurrency = r.GetValue("CloudConcurrency",4), SpeculativeHandoverEnabled = r.GetValue("SpeculativeHandoverEnabled",true), Profiles = profiles, Providers = providers };
     }
     public static InferencePriority Priority(string s) => s switch { "background" => InferencePriority.Background, "normal" => InferencePriority.Normal, "interactive" => InferencePriority.Interactive, "instant" => InferencePriority.Instant, _ => throw new SettingsException("Invalid priority.") };
@@ -161,7 +164,7 @@ public sealed record RuntimeSettings
         Range(s.QueueLimit,0,1024,nameof(s.QueueLimit)); Range(s.PriorityAgingSeconds,1,3600,nameof(s.PriorityAgingSeconds)); _ = Priority(s.DefaultPriority);
         Range(s.MetadataCacheSeconds,0,86400,nameof(s.MetadataCacheSeconds)); Range(s.ProbeTimeoutSeconds,1,60,nameof(s.ProbeTimeoutSeconds)); Range(s.MetadataTimeoutSeconds,1,60,nameof(s.MetadataTimeoutSeconds));
         Range(s.WakeTimeoutSeconds,1,1800,nameof(s.WakeTimeoutSeconds)); Range(s.WakeRetrySeconds,1,120,nameof(s.WakeRetrySeconds)); Range(s.WakePollSeconds,1,60,nameof(s.WakePollSeconds));
-        Range(s.KeepAliveSeconds,1,3600,nameof(s.KeepAliveSeconds)); Range(s.WarmupTimeoutSeconds,1,1800,nameof(s.WarmupTimeoutSeconds)); Range(s.WarmupCooldownSeconds,0,3600,nameof(s.WarmupCooldownSeconds));
+        Range(s.WarmupContextTokens,0,2097152,nameof(s.WarmupContextTokens)); Range(s.KeepAliveSeconds,1,3600,nameof(s.KeepAliveSeconds)); Range(s.WarmupTimeoutSeconds,1,1800,nameof(s.WarmupTimeoutSeconds)); Range(s.WarmupCooldownSeconds,0,3600,nameof(s.WarmupCooldownSeconds));
         Range(s.ReadinessPollSeconds,1,60,nameof(s.ReadinessPollSeconds)); Range(s.CloudTimeoutSeconds,1,600,nameof(s.CloudTimeoutSeconds)); Range(s.CloudConcurrency,1,64,nameof(s.CloudConcurrency));
         Range(s.CloudPenaltyPercent,0,100,nameof(s.CloudPenaltyPercent)); Range(s.MaxCloudGraceMilliseconds,0,10000,nameof(s.MaxCloudGraceMilliseconds));
         Range(s.LocalGenerationStallSeconds,1,120,nameof(s.LocalGenerationStallSeconds)); Range(s.LocalMaximumExecutionSeconds,1,1800,nameof(s.LocalMaximumExecutionSeconds));
@@ -172,6 +175,8 @@ public sealed record RuntimeSettings
         Range(s.PowerWakeClaimSeconds,30,1800,nameof(s.PowerWakeClaimSeconds)); Range(s.PowerTransitionSeconds,10,120,nameof(s.PowerTransitionSeconds));
         if(s.PowerLeaseSeconds < 3*s.PowerAgentPollSeconds + 5) throw new SettingsException("Power lease must be at least three agent polling intervals plus five seconds.");
         if(s.PowerRestorePolicy is not ("never" or "restore_sleep_only" or "restore_previous")) throw new SettingsException("Invalid power restoration policy.");
+        if(s.Currency is not ("USD" or "EUR")) throw new SettingsException("Currency must be USD or EUR.");
+        if(s.UsdToEurRateMicros!=0 && (s.UsdToEurRateMicros is <10000 or >10000000)) throw new SettingsException("USD to EUR rate override must be zero or 10000–10000000 millionths.");
         Range(s.CloudDailyBudgetCents,0,10000000,nameof(s.CloudDailyBudgetCents)); Range(s.CloudMonthlyBudgetCents,0,10000000,nameof(s.CloudMonthlyBudgetCents));
         Range(s.UsageRetentionDays,32,366,nameof(s.UsageRetentionDays)); Range(s.CostInputWeight,1,100,nameof(s.CostInputWeight));
         Range(s.PricingRefreshHours,1,168,nameof(s.PricingRefreshHours)); Range(s.PricingMaxAgeHours,1,720,nameof(s.PricingMaxAgeHours));

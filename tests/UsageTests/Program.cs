@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using LocalFirstAiGateway.Management;
+using LocalFirstAiGateway.Pricing;
 using LocalFirstAiGateway.Statistics;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -46,6 +47,21 @@ try {
     Check(!new UsageLedger(path,NullLogger.Instance,clock).TryBegin(cfg,p,m,"cold",out _),"Crash-safe admission");
     File.WriteAllText(path,"invalid");
     Check(!new UsageLedger(path,NullLogger.Instance,clock).TryBegin(cfg,p,m,"cold",out _),"Corrupt ledger fails closed for budgeted traffic");
+    using var xml=new MemoryStream(System.Text.Encoding.UTF8.GetBytes("<Envelope><Cube time=\"2026-12-01\"><Cube currency=\"USD\" rate=\"1.25\"/></Cube></Envelope>"));
+    Check(ExchangeRates.Parse(xml,new DateTimeOffset(2026,12,1,12,0,0,TimeSpan.Zero)).UsdToEur==0.8m,"ECB quote inverted to USD/EUR");
+    var usd=new RuntimeSettings { CloudDailyBudgetCents=100, CloudMonthlyBudgetCents=500, Providers=[p with {DailyBudgetCents=50,Models=[m with {MonthlyBudgetCents=25}]}] };
+    var eur=CurrencyBudget.Migrate(usd,usd with {Currency="EUR"},0.8m);
+    Check(eur.CloudDailyBudgetCents==80 && eur.CloudMonthlyBudgetCents==400 && eur.Providers[0].DailyBudgetCents==40 && eur.Providers[0].Models[0].MonthlyBudgetCents==20,"Convert all budget scopes");
+    try { CurrencyBudget.Migrate(usd,usd with {Currency="EUR"},null); throw new Exception("Missing FX accepted"); } catch(SettingsException) { }
+    try { CurrencyBudget.Migrate(usd,usd with {Currency="EUR",CloudDailyBudgetCents=12},0.8m); throw new Exception("Simultaneous budget edit accepted"); } catch(SettingsException) { }
+    var euroLedger=new UsageLedger(Path.Combine(dir,"eur.json"),NullLogger.Instance,clock);
+    var euroCfg=new RuntimeSettings {Currency="EUR",CloudDailyBudgetCents=1,UsdToEurRateMicros=800000};
+    Check(!euroLedger.TryBegin(euroCfg with {UsdToEurRateMicros=0},p,m,"test",out _),"Missing rate blocks budgeted EUR");
+    Check(euroLedger.TryBegin(euroCfg,p,m,"test",out var euroTicket),"Fresh manual rate admits EUR budget");
+    euroLedger.Finish(euroCfg,euroTicket!,m,true,false,12500,0,1);
+    Check(!euroLedger.TryBegin(euroCfg,p,m,"test",out _),"Converted EUR budget reached");
+    var euroSnap=JsonSerializer.SerializeToNode(euroLedger.Snapshot(euroCfg),SettingsStore.Json)!;
+    Check(euroSnap["today"]!["cloud"]!["knownCostUsd"]!.GetValue<decimal>()==0.0125m && euroSnap["today"]!["cloud"]!["knownCostEur"]!.GetValue<decimal>()==0.01m,"USD records preserved and EUR displayed");
     Console.WriteLine("Usage and budget regression tests passed.");
 } finally { Directory.Delete(dir,true); }
 sealed class FakeClock : TimeProvider {

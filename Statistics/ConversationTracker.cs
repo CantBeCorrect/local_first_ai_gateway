@@ -14,9 +14,10 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
     private readonly object gate = new();
     private readonly Dictionary<string, Candidate> candidates = new(StringComparer.Ordinal);
     private const int Capacity = 4096, MaxBytes=256*1024;
-    private sealed record Candidate(string? Id, DateTimeOffset Expires, DateTimeOffset AffinityExpires, bool LocalAffinity, int Failures);
-    public sealed record Match(string Id, string Fingerprint, bool LocalAffinity = false, int Failures = 0) {
+    private sealed record Candidate(string? Id, DateTimeOffset Expires, DateTimeOffset AffinityExpires, bool LocalAffinity, int Failures, Guid? PreparedEpoch=null);
+    public sealed record Match(string Id, string Fingerprint, bool LocalAffinity = false, int Failures = 0, Guid? PreparedEpoch=null) {
         private int committed;
+        internal string? AcceptedFingerprint { get; set; }
         internal bool TryCommit() => Interlocked.Exchange(ref committed,1)==0;
     }
     private sealed record Message(string Role,string Text,string Calls,int CallCount);
@@ -91,7 +92,7 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
             // Consume a unique continuation only. A branch, retry, duplicate answer or
             // competing candidate must not silently join another conversation.
             if(prefix is not null && candidates.Remove(prefix,out var candidate) && candidate.Id is not null)
-                return new(candidate.Id,chain,candidate.LocalAffinity && candidate.AffinityExpires>clock.GetUtcNow(),candidate.Failures);
+                return new(candidate.Id,chain,candidate.LocalAffinity && candidate.AffinityExpires>clock.GetUtcNow(),candidate.Failures,candidate.AffinityExpires>clock.GetUtcNow()?candidate.PreparedEpoch:null);
             return new("inferred-"+Guid.NewGuid().ToString("N"),chain);
         }
     }
@@ -111,7 +112,17 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
             // Even equal text from a second independent request makes this prefix ambiguous.
             var id=candidates.ContainsKey(fingerprint) ? null : match.Id;
             if(candidates.Count>=Capacity) candidates.Remove(candidates.MinBy(p=>p.Value.Expires).Key);
+            match.AcceptedFingerprint=fingerprint;
             candidates[fingerprint]=new(id,clock.GetUtcNow()+TimeSpan.FromMinutes(Math.Max(30,affinityMinutes)),clock.GetUtcNow()+TimeSpan.FromMinutes(affinityMinutes),id is not null && localAffinity,localAffinity?failures:0);
+        }
+    }
+    // Attach preparation evidence ONLY to a uniquely committed, unconsumed accepted
+    // prefix. The discarded response itself is never normalized or recorded here.
+    public bool MarkPrepared(Match match,Guid epoch) {
+        lock(gate) {
+            Prune();
+            if(match.AcceptedFingerprint is not string fingerprint || !candidates.TryGetValue(fingerprint,out var candidate) || candidate.Id!=match.Id || candidate.AffinityExpires<=clock.GetUtcNow()) return false;
+            candidates[fingerprint]=candidate with { PreparedEpoch=epoch }; return true;
         }
     }
     public void Clear() { lock(gate) candidates.Clear(); }

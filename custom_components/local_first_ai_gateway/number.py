@@ -11,6 +11,13 @@ class GatewayNumber(SettingEntity, NumberEntity):
         self._attr_native_unit_of_measurement = spec.unit
 
     @property
+    def native_unit_of_measurement(self):
+        if self.spec.path[-1] in ("cloudDailyBudgetCents", "cloudMonthlyBudgetCents"):
+            currency = (self.coordinator.data or {}).get("settings", {}).get("currency", "USD")
+            return f"{currency} cents"
+        return self._attr_native_unit_of_measurement
+
+    @property
     def native_value(self):
         return self.value
 
