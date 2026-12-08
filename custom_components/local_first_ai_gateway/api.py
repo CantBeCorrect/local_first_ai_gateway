@@ -130,13 +130,17 @@ class GatewayApi:
         fields = ("id", "submittedAt", "startedAt", "completedAt", "endpoint", "conversationId", "source",
                   "requestedModel", "profile", "priority", "cloudAllowed", "route", "provider", "actualModel", "reason",
                   "preDispatchSeconds", "executionSeconds", "totalSeconds", "inputTokens", "outputTokens", "estimatedApiCostUsd",
-                  "attempts", "httpStatus", "outcome", "conversationAttribution", "queueWaitSeconds", "localReadyWaitSeconds", "upstreamWaitSeconds", "firstByteSeconds", "reportedLoadSeconds", "hasContent", "failureDetail", "upstreamStatus")
+                  "attempts", "httpStatus", "outcome", "conversationAttribution", "queueWaitSeconds", "localReadyWaitSeconds", "upstreamWaitSeconds", "firstByteSeconds", "reportedLoadSeconds", "reportedPromptEvalSeconds", "reportedEvalSeconds", "hasContent", "failureDetail", "upstreamStatus")
         def safe_row(row):
             value = {k: row[k] for k in fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
             trace = row.get("sharedWarmup")
             if isinstance(trace, dict):
                 value["sharedWarmup"] = {k: trace[k] for k in ("id", "stage", "gateWaitSeconds", "upstreamWaitSeconds", "loadSeconds", "elapsedSeconds", "finished")
                                          if k in trace and isinstance(trace[k], (str, bool, int, float, type(None)))}
+            handover = row.get("handover")
+            if isinstance(handover, dict):
+                value["handover"] = {k: handover[k] for k in ("mode", "localSeconds", "cloudSeconds", "cloudPenaltyPercent", "localAffinityBefore", "localAffinityAfter", "localAttempted", "cloudAttempted", "cloudCostUsd", "cloudOutcome", "localBackgroundWarmup", "localOutcome")
+                                     if k in handover and isinstance(handover[k], (str, bool, int, float, type(None)))}
             return value
         return {"requests": [safe_row(row) for row in result["requests"] if isinstance(row, dict)],
                 "nextOffset": result.get("nextOffset") if type(result.get("nextOffset")) is int else None}

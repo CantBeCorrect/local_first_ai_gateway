@@ -28,7 +28,11 @@ try {
     if(!metadata.GetProperty("hasContent").GetBoolean() || metadata.GetProperty("promptText").ValueKind!=JsonValueKind.Null || metadata.GetProperty("responseText").ValueKind!=JsonValueKind.Null) throw new Exception("History list leaked retained text");
     var storedText=JsonSerializer.SerializeToElement(reopened.Content(secretId,30,100));
     if(storedText.GetProperty("promptText").GetString()!="private marker" || storedText.GetProperty("responseText").GetString()!="private response") throw new Exception("Content retrieval failed");
-    reopened.Delete(secretId); if(reopened.Content(secretId,30,100) is not null) throw new Exception("Deleted text still accessible");
+    var raceMetrics=new HandoverMetrics("speculative",0.2,0.1,10,false,false,true,true,0.001m,"valid",true,"discarded_valid");
+    reopened.UpdateHandover(secretId,raceMetrics,2);
+    var updated=List(conversation:"secret").GetProperty("requests")[0];
+    if(updated.GetProperty("handover").GetProperty("localOutcome").GetString()!="discarded_valid" || updated.GetProperty("attempts").GetInt32()!=2) throw new Exception("Background handover metadata not updated");
+    reopened.Delete(secretId); reopened.UpdateHandover(secretId,raceMetrics,2); if(reopened.Content(secretId,30,100) is not null) throw new Exception("Deleted text still accessible");
     Console.WriteLine("History persistence, retention, filtering, deletion and capacity passed.");
     var tracker=new ConversationTracker();
     JsonObject Chat(params (string Role,string Text)[] messages) => new() { ["messages"]=new JsonArray(messages.Select(m=>(JsonNode)new JsonObject { ["role"]=m.Role,["content"]=m.Text }).ToArray()) };

@@ -14,9 +14,11 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
     private readonly object gate = new();
     private readonly Dictionary<string, Candidate> candidates = new(StringComparer.Ordinal);
     private const int Capacity = 4096, MaxBytes=256*1024;
-    private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(30);
-    private sealed record Candidate(string? Id, DateTimeOffset Expires);
-    public sealed record Match(string Id, string Fingerprint);
+    private sealed record Candidate(string? Id, DateTimeOffset Expires, DateTimeOffset AffinityExpires, bool LocalAffinity);
+    public sealed record Match(string Id, string Fingerprint, bool LocalAffinity = false) {
+        private int committed;
+        internal bool TryCommit() => Interlocked.Exchange(ref committed,1)==0;
+    }
     private sealed record Message(string Role,string Text,string Calls,int CallCount);
     private string Hash(string value) => Convert.ToHexString(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(value)));
     private string Append(string chain, Message m) => Hash($"{chain}:{m.Role.Length}:{m.Role}:{m.Text.Length}:{m.Text}:{m.Calls.Length}:{m.Calls}");
@@ -89,12 +91,13 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
             // Consume a unique continuation only. A branch, retry, duplicate answer or
             // competing candidate must not silently join another conversation.
             if(prefix is not null && candidates.Remove(prefix,out var candidate) && candidate.Id is not null)
-                return new(candidate.Id,chain);
+                return new(candidate.Id,chain,candidate.LocalAffinity && candidate.AffinityExpires>clock.GetUtcNow());
             return new("inferred-"+Guid.NewGuid().ToString("N"),chain);
         }
     }
-    public void Finish(Match match,string answer) => Finish(match,new JsonObject { ["role"]="assistant",["content"]=answer });
-    public void Finish(Match match,JsonObject message)
+    public void Finish(Match match,string answer,bool localAffinity=false) => Finish(match,new JsonObject { ["role"]="assistant",["content"]=answer },localAffinity);
+    // Only call Finish with the accepted response, never a speculative candidate.
+    public void Finish(Match match,JsonObject message,bool localAffinity=false, int affinityMinutes=30)
     {
         string fingerprint;
         try {
@@ -102,12 +105,13 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
             if(n is null || n.Role!="assistant" || Encoding.UTF8.GetByteCount(n.Text)+Encoding.UTF8.GetByteCount(n.Calls)>MaxBytes) return;
             fingerprint=Append(match.Fingerprint,n);
         } catch(Exception e) when(e is InvalidOperationException or JsonException or ArgumentException) { return; }
+        if(!match.TryCommit()) return; // A late or repeated completion cannot replace a committed response.
         lock(gate) {
             Prune();
             // Even equal text from a second independent request makes this prefix ambiguous.
             var id=candidates.ContainsKey(fingerprint) ? null : match.Id;
             if(candidates.Count>=Capacity) candidates.Remove(candidates.MinBy(p=>p.Value.Expires).Key);
-            candidates[fingerprint]=new(id,clock.GetUtcNow()+Lifetime);
+            candidates[fingerprint]=new(id,clock.GetUtcNow()+TimeSpan.FromMinutes(Math.Max(30,affinityMinutes)),clock.GetUtcNow()+TimeSpan.FromMinutes(affinityMinutes),id is not null && localAffinity);
         }
     }
     public void Clear() { lock(gate) candidates.Clear(); }

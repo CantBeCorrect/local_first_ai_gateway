@@ -64,7 +64,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "status", "pricing_unknown_models", "Pricing unknown models", lambda d: sum(m.get("quote", {}).get("input") is None or m.get("quote", {}).get("output") is None for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, lambda d: {"models": d.get("pricing", {}).get("models", []), "sources": d.get("pricing", {}).get("sources", [])}),
         GatewaySensor(entry, "status", "pricing_stale_models", "Pricing stale models", lambda d: sum(m.get("quote", {}).get("stale") is True for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None),
         GatewaySensor(entry, "status", "system_health", "System health", lambda d: assess(d)[0]),
-        GatewaySensor(entry, "status", "ha_integration_version", "HA integration version", lambda d: "1.3.1"),
+        GatewaySensor(entry, "status", "ha_integration_version", "HA integration version", lambda d: "1.3.2"),
         GatewaySensor(entry, "status", "agent_protocol_compatibility", "Agent protocol compatibility", lambda d: d.get("power", {}).get("agentProtocolCompatibility")),
         GatewaySensor(entry, "status", "linux_last_verified_version", "Linux last verified version", lambda d: d.get("deployment", {}).get("linuxLastVerifiedVersion")),
         GatewaySensor(entry, "status", "windows_last_verified_version", "Windows last verified version", lambda d: d.get("deployment", {}).get("windowsLastVerifiedVersion")),

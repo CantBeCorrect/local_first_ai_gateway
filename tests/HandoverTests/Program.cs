@@ -1,0 +1,134 @@
+using System.Text.Json.Nodes;
+using LocalFirstAiGateway.Routing;
+using LocalFirstAiGateway.Statistics;
+
+void Check(bool ok,string name) { if (!ok) throw new Exception(name); Console.WriteLine("PASS: "+name); }
+var clock=TimeProvider.System;
+var race=new SpeculativeHandover(clock);
+var policy=new HandoverPolicy(10,500,50);
+long origin=clock.GetTimestamp();
+long At(int ms)=>origin+(long)(ms/1000.0*clock.TimestampFrequency);
+HandoverCandidate<string> Local(int ms)=>new(HandoverRoute.Local,"local",origin,At(ms));
+HandoverCandidate<string> Cloud(int ms)=>new(HandoverRoute.Cloud,"cloud",origin,At(ms));
+Task<HandoverCandidate<string>?> Done(HandoverCandidate<string>? c)=>Task.FromResult(c);
+var ct=CancellationToken.None;
+Check(policy.CloudGrace(TimeSpan.FromSeconds(1))==TimeSpan.FromMilliseconds(100),"10% penalty");
+Check(policy.CloudGrace(TimeSpan.FromSeconds(20))==TimeSpan.FromMilliseconds(500),"grace capped");
+Check(race.LocalWithinGrace(Local(1099),Cloud(1000),policy),"slightly slower local wins");
+Check(!race.LocalWithinGrace(Local(1101),Cloud(1000),policy),"outside grace cloud wins");
+Check(!race.LocalWithinGrace(Local(1501),new(HandoverRoute.Cloud,"cloud",At(900),At(1400)),policy),"penalty excludes earlier local-only wait");
+int dispatches=0;
+Task<HandoverCandidate<string>?> StartCloud(){dispatches++; return Done(Cloud(1000));}
+Check((await race.SelectAsync(Done(Local(1099)),StartCloud,false,policy,ct))?.Route==HandoverRoute.Local && dispatches==1,"speculative local preference");
+Check((await race.SelectAsync(Done(Local(1101)),StartCloud,false,policy,ct))?.Route==HandoverRoute.Cloud,"cloud wins outside grace even if both completed");
+var previous=dispatches;
+Check((await race.SelectAsync(Done(Local(150)),StartCloud,true,policy,ct))?.Route==HandoverRoute.Local && dispatches==previous,"pinned local skips cloud entirely");
+Check((await race.SelectAsync(Done(null),StartCloud,true,policy,ct))?.Route==HandoverRoute.Cloud,"pinned local failure immediately falls back");
+var localPending=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+var oldCloud=new HandoverCandidate<string>(HandoverRoute.Cloud,"cloud",At(-2000),At(-1000));
+Check((await race.SelectAsync(localPending.Task,()=>Done(oldCloud),true,policy,ct))?.Route==HandoverRoute.Cloud,"pinned local timeout starts cloud");
+localPending.TrySetResult(null);
+Check(await race.SelectAsync(Done(null),()=>Done(null),false,policy,ct) is null,"no successful candidate");
+var cloudPending=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+Check((await race.SelectAsync(Done(Local(100)),()=>cloudPending.Task,false,policy,ct))?.Route==HandoverRoute.Local,"local returns without waiting for cloud completion");
+cloudPending.TrySetResult(null);
+using(var canceled=new CancellationTokenSource()) {
+    canceled.Cancel(); previous=dispatches;
+    try { await race.SelectAsync(Done(null),StartCloud,false,policy,canceled.Token); throw new Exception("cancellation ignored"); }
+    catch(OperationCanceledException) { Check(dispatches==previous,"cancellation does not dispatch cloud"); }
+}
+
+JsonObject Chat(params (string Role,string Text)[] messages)=>new(){["messages"]=new JsonArray(messages.Select(m=>(JsonNode)new JsonObject{["role"]=m.Role,["content"]=m.Text}).ToArray())};
+var tracker=new ConversationTracker();
+var first=tracker.Begin(Chat(("user","Pick a city")),"scope")!;
+// The losing local answer is never passed to Finish, even if it completes later.
+tracker.Finish(first,"Berlin",false);
+tracker.Finish(first,"Hamburg",true); // accidental late completion must be ignored
+var wrong=tracker.Begin(Chat(("user","Pick a city"),("assistant","Hamburg"),("user","What to visit?")),"scope")!;
+Check(wrong.Id!=first.Id && !wrong.LocalAffinity,"discarded answer never becomes authoritative");
+var second=tracker.Begin(Chat(("user","Pick a city"),("assistant","Berlin"),("user","What to visit?")),"scope")!;
+Check(second.Id==first.Id && !second.LocalAffinity,"cloud answer remains canonical");
+tracker.Finish(second,"Brandenburg Gate",true);
+var next=Chat(("user","Pick a city"),("assistant","Berlin"),("user","What to visit?"),("assistant","Brandenburg Gate"),("user","Anything else?"));
+Check(!tracker.Begin(next,"different scope")!.LocalAffinity,"affinity isolated by scope");
+var third=tracker.Begin(next,"scope")!;
+Check(third.Id==first.Id && third.LocalAffinity,"local winner establishes affinity for actual continuation");
+Check(!tracker.Begin(next,"scope")!.LocalAffinity,"replayed continuation cannot inherit affinity");
+tracker.Finish(third,"Reichstag",false);
+var fourth=tracker.Begin(Chat(("user","Pick a city"),("assistant","Berlin"),("user","What to visit?"),("assistant","Brandenburg Gate"),("user","Anything else?"),("assistant","Reichstag"),("user","Thanks")),"scope")!;
+Check(fourth.Id==first.Id && !fourth.LocalAffinity,"cloud fallback clears local affinity");
+
+
+// A speculative response is validated in isolation; a tool call is data, never execution.
+NativeChatCandidate? Parse(string json,bool streaming=false)=>NativeChatCandidate.Parse(System.Text.Encoding.UTF8.GetBytes(json),streaming);
+var cloudAnswer=Parse("""{"done":true,"message":{"role":"assistant","content":"Berlin"}}""");
+Check(cloudAnswer?.Assistant["content"]?.ToString()=="Berlin","valid complete response");
+Check(Parse("""{"done":false,"message":{"role":"assistant","content":"unfinished"}}""") is null,"incomplete response cannot win");
+Check(Parse("""{"done":true,"error":"failed"}""") is null,"error response cannot win");
+Check(Parse("""{"done":true,"message":{"role":"assistant","content":"","thinking":"hidden"}}""") is null,"reasoning-only response cannot win");
+var chunks="""
+{"done":false,"message":{"role":"assistant","content":"Ber"}}
+{"done":false,"message":{"role":"assistant","content":"lin"}}
+{"done":true,"message":{"role":"assistant","content":""}}
+""";
+Check(Parse(chunks,true)?.Assistant["content"]?.ToString()=="Berlin","native NDJSON full response assembled");
+Check(Parse(chunks+"\n"+chunks,true) is null,"multiple terminal frames rejected");
+var tool=Parse("""{"done":true,"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"turn_on","arguments":{"entity_id":"light.test"}}}]}}""");
+Check(tool?.Assistant["tool_calls"] is JsonArray {Count:1},"complete tool call preserved as data");
+Check(Parse("""{"done":true,"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"turn_on","arguments":"incomplete"}}]}}""") is null,"incomplete tool arguments rejected");
+Check(NativeChatCandidate.Parse(new byte[NativeChatCandidate.MaxBytes+1],false) is null,"bounded response validation");
+var toolTracker=new ConversationTracker();
+var toolStart=toolTracker.Begin(Chat(("user","switch the light")),"scope")!;
+// The cloud's accepted response contains no tool request; losing local tool data is discarded.
+toolTracker.Finish(toolStart,cloudAnswer!.Assistant,false);
+toolTracker.Finish(toolStart,tool!.Assistant,true);
+var toolHistory=JsonNode.Parse("""{"messages":[{"role":"user","content":"switch the light"},{"role":"assistant","tool_calls":[{"function":{"name":"turn_on","arguments":{"entity_id":"light.test"}}}]},{"role":"tool","content":"ok"}]}""")!.AsObject();
+Check(toolTracker.Begin(toolHistory,"scope")!.Id!=toolStart.Id,"discarded tool call cannot establish affinity");
+
+
+// Complete lifecycle: the losing request deliberately finishes only after delivery.
+var losingLocal=new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+var delivered=new List<string>();
+var accepted=await race.ExecuteAsync<string>(
+    _=>losingLocal.Task,_=>Task.FromResult<string?>("Berlin"),false,new(0,0,50),
+    (winner,_)=>{ delivered.Add(winner.Value); losingLocal.SetResult("Hamburg"); return Task.CompletedTask; },ct);
+Check(accepted?.Route==HandoverRoute.Cloud && delivered.SequenceEqual(new[]{"Berlin"}),"late losing local response is never delivered");
+var losingCloud=new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+delivered.Clear();
+accepted=await race.ExecuteAsync<string>(
+    _=>Task.FromResult<string?>("Berlin"),_=>losingCloud.Task,false,new(10,500,50),
+    (winner,_)=>{ delivered.Add(winner.Value); losingCloud.SetResult("Hamburg"); return Task.CompletedTask; },ct);
+Check(accepted?.Route==HandoverRoute.Local && delivered.SequenceEqual(new[]{"Berlin"}),"late losing cloud response is never delivered");
+int deliveryCalls=0;
+try {
+    await race.ExecuteAsync<string>(_=>Task.FromResult<string?>("Berlin"),_=>Task.FromResult<string?>("Hamburg"),false,new(0,0,50),
+        (_,_)=>{deliveryCalls++; throw new IOException("client disconnected");},ct);
+    throw new Exception("delivery error swallowed");
+} catch(IOException) { Check(deliveryCalls==1,"failed delivery is not replayed with alternate answer"); }
+
+NativeChatCandidate? ParseOpenAi(string text,bool stream=false)=>OpenAiChatCandidate.Parse(System.Text.Encoding.UTF8.GetBytes(text),stream);
+Check(ParseOpenAi("""{"choices":[{"index":0,"message":{"role":"assistant","content":"Berlin"},"finish_reason":"stop"}]}""")?.Assistant["content"]?.ToString()=="Berlin","OpenAI complete response");
+var sse="""
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Ber"},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"lin"},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+""";
+Check(ParseOpenAi(sse,true)?.Assistant["content"]?.ToString()=="Berlin","OpenAI SSE assembled");
+Check(ParseOpenAi(sse.Replace("data: [DONE]",""),true) is null,"missing SSE completion rejected");
+var toolSse="""
+data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_test","arguments":"{"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+""";
+Check(ParseOpenAi(toolSse,true)?.Assistant["tool_calls"] is JsonArray {Count:1},"fragmented SSE tool arguments assembled before commitment");
+Check(ParseOpenAi(toolSse.Replace("\"arguments\":\"}\"","\"arguments\":\"invalid\""),true) is null,"invalid fragmented tool arguments rejected");

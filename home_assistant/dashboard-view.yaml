@@ -827,6 +827,21 @@ views:
         columns: 12
         rows: auto
     - type: entities
+      title: Intelligent handover
+      show_header_toggle: false
+      entities:
+      - switch.local_first_ai_gateway_speculative_handover_enabled
+      - switch.local_first_ai_gateway_conversation_affinity_enabled
+      - number.local_first_ai_gateway_cloud_penalty_percent
+      - number.local_first_ai_gateway_max_cloud_grace_milliseconds
+      - number.local_first_ai_gateway_local_fallback_milliseconds
+      - number.local_first_ai_gateway_handover_queue_wait_milliseconds
+      - number.local_first_ai_gateway_handover_loser_warmup_milliseconds
+      - number.local_first_ai_gateway_conversation_affinity_minutes
+      grid_options:
+        columns: 12
+        rows: auto
+    - type: entities
       title: Instant
       show_header_toggle: false
       entities:

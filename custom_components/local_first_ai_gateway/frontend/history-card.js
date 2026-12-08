@@ -10,8 +10,8 @@ const fields = [
   ['Requested model','requestedModel'], ['Profile','profile'], ['Priority','priority'], ['Cloud permitted','cloudAllowed'], ['Provider','provider'], ['Actual model','actualModel'],
   ['Routing reason','reason'], ['Queue wait','queueWaitSeconds',fmtSec], ['Local readiness wait','localReadyWaitSeconds',fmtSec],
   ['Direct upstream availability wait','upstreamWaitSeconds',fmtSec], ['Before final dispatch','preDispatchSeconds',fmtSec], ['First response byte from dispatch','firstByteSeconds',fmtSec],
-  ['Final dispatch duration','executionSeconds',fmtSec], ['Total duration','totalSeconds',fmtSec], ['Reported Ollama load','reportedLoadSeconds',fmtSec],
-  ['Input tokens','inputTokens',fmtNum], ['Output tokens','outputTokens',fmtNum], ['Estimated final-attempt API cost','estimatedApiCostUsd',fmtCost],
+  ['Final dispatch duration','executionSeconds',fmtSec], ['Total duration','totalSeconds',fmtSec], ['Reported Ollama load','reportedLoadSeconds',fmtSec], ['Reported prompt processing','reportedPromptEvalSeconds',fmtSec], ['Reported generation','reportedEvalSeconds',fmtSec],
+  ['Input tokens','inputTokens',fmtNum], ['Output tokens','outputTokens',fmtNum], ['Estimated request API cost','estimatedApiCostUsd',fmtCost],
   ['Dispatch attempts','attempts'], ['HTTP status','httpStatus'], ['Upstream HTTP status','upstreamStatus'], ['Gateway failure','failureDetail'], ['Outcome','outcome']
 ];
 function element(tag, text, cls) {
@@ -101,6 +101,7 @@ class GatewayHistoryCard extends HTMLElement {
         const add=(name,value)=>kv.append(element('span',name),element('span',value===null||value===undefined?'—':String(value)));
         for(const [name,key,format] of fields) add(name,format?format(row[key]):row[key]);
         const warm=row.sharedWarmup;if(warm && typeof warm==='object'){add('Shared warm-up ID',warm.id);add('Stage at completion',warm.stage);add('Shared gate wait',fmtSec(warm.gateWaitSeconds));add('Shared upstream wait',fmtSec(warm.upstreamWaitSeconds));add('Shared model load',fmtSec(warm.loadSeconds));add('Shared elapsed',fmtSec(warm.elapsedSeconds));add('Shared warm-up finished',warm.finished);}
+        const handover=row.handover;if(handover && typeof handover==='object'){add('Handover mode',handover.mode);add('Local candidate latency',fmtSec(handover.localSeconds));add('Cloud candidate latency',fmtSec(handover.cloudSeconds));add('Cloud penalty',typeof handover.cloudPenaltyPercent==='number'?handover.cloudPenaltyPercent+'%':null);add('Local affinity before',handover.localAffinityBefore);add('Local affinity after',handover.localAffinityAfter);add('Local dispatched',handover.localAttempted);add('Cloud dispatched',handover.cloudAttempted);add('Cloud attempt cost',fmtCost(handover.cloudCostUsd));add('Cloud outcome',handover.cloudOutcome);add('Local background warm-up',handover.localBackgroundWarmup);add('Local outcome',handover.localOutcome);}
         detail.append(kv);if(warm) detail.append(element('p','Shared warm-up timings can overlap between requests; they are not additive. Incomplete phases are unknown.','muted'));
         if(row.hasContent===true){
           const box=element('div');let revealed=false;

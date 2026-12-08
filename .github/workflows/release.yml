@@ -29,6 +29,8 @@ jobs:
         run: dotnet run --project tests/OperationsTests/OperationsTests.csproj -c Release
       - name: Request history persistence regression tests
         run: dotnet run --project tests/HistoryTests/HistoryTests.csproj -c Release
+      - name: Speculative handover core regression tests
+        run: dotnet run --project tests/HandoverTests/HandoverTests.csproj -c Release
       - name: Build and publish
         run: |
           dotnet build LocalFirstAiGateway.csproj -c Release
@@ -37,6 +39,8 @@ jobs:
         run: python3 tests/http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Hybrid routing regression tests
         run: python3 tests/hybrid_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
+      - name: Speculative handover HTTP regression tests
+        run: python3 tests/handover_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Conversation and history HTTP regression tests
         run: python3 tests/history_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
       - name: Runtime management regression tests
@@ -82,7 +86,7 @@ jobs:
           tar -czf local-first-ai-gateway-linux-x64.tar.gz -C "$RUNNER_TEMP/gateway-publish" .
           sha256sum local-first-ai-gateway-linux-x64.tar.gz > local-first-ai-gateway-linux-x64.tar.gz.sha256
           cd "$GITHUB_WORKSPACE"
-          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md docs/home-assistant-acceptance.md docs/v1.1-development.md docs/v1.1-upgrade.md docs/v1.1.1-upgrade.md docs/v1.1.2-upgrade.md docs/v1.2-upgrade.md docs/v1.3-signed-releases.md docs/v1.3.1-upgrade.md tools/merge_dashboard.py tools/gateway_preflight.py -x "*/__pycache__/*" "*.pyc"
+          zip -q -r "$RUNNER_TEMP/gateway-assets/local-first-ai-gateway-home-assistant.zip" custom_components/local_first_ai_gateway home_assistant docs/home-assistant.md docs/home-assistant-entities.md docs/home-assistant-acceptance.md docs/v1.1-development.md docs/v1.1-upgrade.md docs/v1.1.1-upgrade.md docs/v1.1.2-upgrade.md docs/v1.2-upgrade.md docs/v1.3-signed-releases.md docs/v1.3.1-upgrade.md docs/v1.3.2-upgrade.md tools/merge_dashboard.py tools/gateway_preflight.py -x "*/__pycache__/*" "*.pyc"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gateway-release

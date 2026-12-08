@@ -104,6 +104,12 @@ public sealed class HybridRouter
         }
         return ready;
     }
+    // Only a confirmed transport failure invalidates readiness. A losing/cancelled or
+    // merely slow attempt must not trigger Wake-on-LAN or disturb another request.
+    public void InvalidateReadiness() {
+        var sequence=Interlocked.Increment(ref probeSequence);
+        lock(sync) { if(sequence>=appliedProbeSequence) { appliedProbeSequence=sequence; readyAt=0; } }
+    }
     public Task<bool> StartWarmup(bool force = false, RequestObservation? observer = null)
     {
         lock (sync) {
@@ -204,7 +210,9 @@ public sealed class HybridRouter
                         (inputTokens, outputTokens) = await CopyWithUsage(response, ctx, timeout.Token);
                         success = true; return;
                     }
-                    var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+                    using var bounded=new BoundedResponseBuffer(NativeChatCandidate.MaxBytes);
+                    await response.Content.CopyToAsync(bounded,timeout.Token);
+                    var json = JsonNode.Parse(bounded.ToArray());
                     (inputTokens, outputTokens) = UsageLedger.ReadUsage(json);
                     var result = NativeResponse(path, alias, json!);
                     bool stream = input["stream"]?.GetValue<bool>() ?? true;
@@ -241,6 +249,7 @@ public sealed class HybridRouter
             await ctx.Response.Body.FlushAsync(ct);
         }
         if (overflow) return (null,null);
+        if(RequestObservation.Get(ctx) is {} observed && OpenAiChatCandidate.Parse(sample.ToArray(),response.Content.Headers.ContentType?.MediaType=="text/event-stream") is {} accepted) observed.ObserveAnswer(accepted.Assistant);
         try {
             if (response.Content.Headers.ContentType?.MediaType == "text/event-stream") {
                 (long? Input,long? Output) result = (null,null);

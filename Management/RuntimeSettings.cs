@@ -31,6 +31,14 @@ public sealed record RuntimeSettings
     public int ReadinessPollSeconds { get; init; } = 2;
     public int CloudTimeoutSeconds { get; init; } = 90;
     public int CloudConcurrency { get; init; } = 4;
+    public bool SpeculativeHandoverEnabled { get; init; } = true;
+    public bool ConversationAffinityEnabled { get; init; } = true;
+    public int CloudPenaltyPercent { get; init; } = 10;
+    public int MaxCloudGraceMilliseconds { get; init; } = 500;
+    public int LocalFallbackMilliseconds { get; init; } = 3000;
+    public int HandoverQueueWaitMilliseconds { get; init; } = 2000;
+    public int ConversationAffinityMinutes { get; init; } = 30;
+    public int HandoverLoserWarmupMilliseconds { get; init; } = 20000;
     public int CloudDailyBudgetCents { get; init; }
     public int CloudMonthlyBudgetCents { get; init; }
     public int UsageRetentionDays { get; init; } = 90;
@@ -88,7 +96,7 @@ public sealed record RuntimeSettings
             InferenceEnabled = g.GetValue("InferenceEnabled",true), WakeEnabled = g.GetValue("WakeEnabled",true), WakeRetrySeconds = g.GetValue("WakeRetrySeconds",5), WakePollSeconds = g.GetValue("WakePollSeconds",1),
             MetadataCacheSeconds = g.GetValue("MetadataCacheSeconds",60), ProbeTimeoutSeconds = g.GetValue("ProbeTimeoutSeconds",2), MetadataTimeoutSeconds = g.GetValue("MetadataTimeoutSeconds",3),
             LocalModel = (r["LocalModel"] ?? "").Trim(), CloudEnabled = r.GetValue("CloudEnabled",false), KeepAliveSeconds = r.GetValue("KeepAliveSeconds",60),
-            WarmupTimeoutSeconds = r.GetValue("WarmupTimeoutSeconds",180), WarmupCooldownSeconds = r.GetValue("WarmupCooldownSeconds",10), ReadinessPollSeconds = r.GetValue("ReadinessPollSeconds",2), CloudTimeoutSeconds = r.GetValue("CloudTimeoutSeconds",90), CloudConcurrency = r.GetValue("CloudConcurrency",4), Profiles = profiles, Providers = providers };
+            WarmupTimeoutSeconds = r.GetValue("WarmupTimeoutSeconds",180), WarmupCooldownSeconds = r.GetValue("WarmupCooldownSeconds",10), ReadinessPollSeconds = r.GetValue("ReadinessPollSeconds",2), CloudTimeoutSeconds = r.GetValue("CloudTimeoutSeconds",90), CloudConcurrency = r.GetValue("CloudConcurrency",4), SpeculativeHandoverEnabled = r.GetValue("SpeculativeHandoverEnabled",true), Profiles = profiles, Providers = providers };
     }
     public static InferencePriority Priority(string s) => s switch { "background" => InferencePriority.Background, "normal" => InferencePriority.Normal, "interactive" => InferencePriority.Interactive, _ => throw new SettingsException("Invalid priority.") };
     public static void Validate(RuntimeSettings s)
@@ -101,6 +109,8 @@ public sealed record RuntimeSettings
         Range(s.WakeTimeoutSeconds,1,1800,nameof(s.WakeTimeoutSeconds)); Range(s.WakeRetrySeconds,1,120,nameof(s.WakeRetrySeconds)); Range(s.WakePollSeconds,1,60,nameof(s.WakePollSeconds));
         Range(s.KeepAliveSeconds,1,3600,nameof(s.KeepAliveSeconds)); Range(s.WarmupTimeoutSeconds,1,1800,nameof(s.WarmupTimeoutSeconds)); Range(s.WarmupCooldownSeconds,0,3600,nameof(s.WarmupCooldownSeconds));
         Range(s.ReadinessPollSeconds,1,60,nameof(s.ReadinessPollSeconds)); Range(s.CloudTimeoutSeconds,1,600,nameof(s.CloudTimeoutSeconds)); Range(s.CloudConcurrency,1,64,nameof(s.CloudConcurrency));
+        Range(s.CloudPenaltyPercent,0,100,nameof(s.CloudPenaltyPercent)); Range(s.MaxCloudGraceMilliseconds,0,10000,nameof(s.MaxCloudGraceMilliseconds));
+        Range(s.LocalFallbackMilliseconds,0,60000,nameof(s.LocalFallbackMilliseconds)); Range(s.HandoverQueueWaitMilliseconds,0,60000,nameof(s.HandoverQueueWaitMilliseconds)); Range(s.ConversationAffinityMinutes,1,240,nameof(s.ConversationAffinityMinutes)); Range(s.HandoverLoserWarmupMilliseconds,0,60000,nameof(s.HandoverLoserWarmupMilliseconds));
         Range(s.PowerIdleSeconds,10,7200,nameof(s.PowerIdleSeconds)); Range(s.PowerMinimumAwakeSeconds,0,7200,nameof(s.PowerMinimumAwakeSeconds));
         Range(s.PowerAgentPollSeconds,1,10,nameof(s.PowerAgentPollSeconds)); Range(s.PowerLeaseSeconds,15,300,nameof(s.PowerLeaseSeconds));
         Range(s.PowerWakeClaimSeconds,30,1800,nameof(s.PowerWakeClaimSeconds)); Range(s.PowerTransitionSeconds,10,120,nameof(s.PowerTransitionSeconds));

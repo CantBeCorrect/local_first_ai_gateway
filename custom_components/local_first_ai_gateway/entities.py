@@ -23,6 +23,14 @@ def number(key, name, field, minimum, maximum, unit="s"):
 
 
 SETTINGS = [
+    Setting("speculative_handover_enabled", "Speculative handover enabled", ("speculativeHandoverEnabled",), "switch"),
+    Setting("conversation_affinity_enabled", "Conversation affinity enabled", ("conversationAffinityEnabled",), "switch"),
+    number("cloud_penalty_percent", "Cloud penalty percent", "cloudPenaltyPercent", 0, 100, "%"),
+    number("max_cloud_grace_milliseconds", "Max cloud grace milliseconds", "maxCloudGraceMilliseconds", 0, 10000, "ms"),
+    number("local_fallback_milliseconds", "Local fallback milliseconds", "localFallbackMilliseconds", 0, 60000, "ms"),
+    number("handover_queue_wait_milliseconds", "Handover queue wait milliseconds", "handoverQueueWaitMilliseconds", 0, 60000, "ms"),
+    number("handover_loser_warmup_milliseconds", "Handover loser warmup milliseconds", "handoverLoserWarmupMilliseconds", 0, 60000, "ms"),
+    number("conversation_affinity_minutes", "Conversation affinity minutes", "conversationAffinityMinutes", 1, 240, "min"),
     Setting("history_enabled", "History enabled", ("historyEnabled",), "switch"),
     Setting("history_content_enabled", "History content enabled", ("historyContentEnabled",), "switch"),
     Setting("history_infer_conversations", "History infer conversations", ("historyInferConversations",), "switch"),

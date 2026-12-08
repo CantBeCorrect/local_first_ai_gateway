@@ -1,0 +1,318 @@
+"""Exercise the published gateway with two independent mock providers; no GPU/API charges."""
+import concurrent.futures
+import http.server
+import http.client
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+from http_regression import until
+
+ready = threading.Event()
+warm_started = threading.Event()
+allow_warm = threading.Event()
+stream_first = threading.Event()
+stream_finish = threading.Event()
+preempt_started = threading.Event()
+preempt_finish = threading.Event()
+local_calls, cloud_calls = [], []
+lock = threading.Lock()
+
+
+def msg(role, content):
+    return {"role": role, "content": content}
+
+
+def ndjson(content, done=False, **extra):
+    return (json.dumps({"message": msg("assistant", content), "done": done, **extra}) + "\n").encode()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def body(self):
+        return json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+
+    def reply(self, body, status=200):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class Local(Handler):
+    def do_GET(self):
+        self.reply({'models': [{'name': 'fake:latest'}] if ready.is_set() else [], 'version': 'mock'})
+
+    def do_POST(self):
+        body = self.body()
+        if self.path == '/api/generate' and body.get('prompt') == '':
+            warm_started.set()
+            if not allow_warm.wait(20):
+                self.reply({'error': 'warm blocked'}, 503)
+                return
+            ready.set()
+            self.reply({'done': True})
+            return
+        messages = body['messages']
+        prompt = messages[-1]['content']
+        with lock:
+            local_calls.append(body)
+        if self.path=='/v1/chat/completions':
+            if prompt=='openai stream winner':
+                self.send_response(200)
+                self.send_header('Content-Type','text/event-stream')
+                self.end_headers()
+                events=[{'choices':[{'index':0,'delta':{'role':'assistant','content':'openai local'},'finish_reason':None}]}, {'choices':[{'index':0,'delta':{},'finish_reason':'stop'}]}]
+                try:
+                    for event in events:
+                        self.wfile.write(('data: '+json.dumps(event)+'\n\n').encode()); self.wfile.flush()
+                    self.wfile.write(b'data: [DONE]\n\n'); self.wfile.flush()
+                except (BrokenPipeError,ConnectionResetError): pass
+            else:
+                self.reply({'choices':[{'index':0,'message':msg('assistant','openai local'),'finish_reason':'stop'}]})
+            return
+        if prompt == 'background preempt':
+            preempt_started.set(); preempt_finish.wait(10); result='discarded background'
+        elif prompt == 'slow divergent answer':
+            time.sleep(1.4)
+            result = 'Hamburg'
+        elif prompt == 'What to visit there?':
+            assert any(m == msg('assistant', 'Berlin') for m in messages), messages
+            assert not any(m.get('content') == 'Hamburg' for m in messages), messages
+            # Cloud completes ~0.6s. The default 10% grace is 60ms; a clear
+            # local victory avoids timing-flaky HTTP-boundary assertions.
+            time.sleep(0.06)
+            result = 'Brandenburg Gate'
+        elif prompt == 'pinned fast':
+            result = 'local pinned'
+        elif prompt == 'pinned too slow':
+            time.sleep(5)
+            result = 'discarded slow local'
+        elif prompt == 'local unavailable':
+            ready.clear()
+            self.reply({'error': 'not loaded'}, 503)
+            return
+        elif prompt == 'race tool':
+            time.sleep(1.4)
+            self.reply({'done': True, 'message': {'role':'assistant','content':'','tool_calls':[{'function':{'name':'turn_on','arguments':{'entity_id':'light.test'}}}]}})
+            return
+        elif prompt == 'stream winner':
+            self.send_response(200)
+            self.send_header('Content-Type','application/x-ndjson')
+            self.end_headers()
+            try:
+                self.wfile.write(ndjson('first ')); self.wfile.flush(); stream_first.set()
+                if stream_finish.wait(10):
+                    self.wfile.write(ndjson('last',True,prompt_eval_count=10,eval_count=2)); self.wfile.flush()
+            except (BrokenPipeError,ConnectionResetError):
+                pass
+            return
+        elif prompt == 'invalid local':
+            self.reply({'done': False, 'message':msg('assistant','unfinished')})
+            return
+        else:
+            result = 'local result'
+        self.reply({'done': True,'message':msg('assistant',result),'prompt_eval_count':10,'eval_count':3,'load_duration':1000000,'prompt_eval_duration':2000000,'eval_duration':3000000})
+
+
+class Cloud(Handler):
+    def do_POST(self):
+        body=self.body()
+        assert self.headers['Authorization']=='Bearer mock-only'
+        with lock:
+            cloud_calls.append(body)
+        prompt=body['messages'][-1]['content']
+        if prompt in ('What to visit there?', 'stream winner', 'local unavailable', 'openai stream winner', 'openai pinned', 'background preempt'):
+            time.sleep(0.6)
+        if prompt=='race tool':
+            answer='no tool needed'
+        elif prompt=='pinned too slow':
+            answer='cloud timeout fallback'
+        elif prompt=='local unavailable':
+            answer='cloud recovery'
+        else:
+            answer='Berlin'
+        if body.get('stream'):
+            self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.end_headers()
+            try:
+                for event in [{'choices':[{'index':0,'delta':{'role':'assistant','content':answer},'finish_reason':None}]},{'choices':[{'index':0,'delta':{},'finish_reason':'stop'}]}]:
+                    self.wfile.write(('data: '+json.dumps(event)+'\n\n').encode()); self.wfile.flush()
+                self.wfile.write(b'data: [DONE]\n\n'); self.wfile.flush()
+            except (BrokenPipeError,ConnectionResetError): pass
+        else: self.reply({'choices':[{'message':msg('assistant',answer),'finish_reason':'stop'}], 'usage':{'prompt_tokens':5,'completion_tokens':2}})
+
+
+def main():
+    exe=pathlib.Path(sys.argv[1]).resolve()
+    servers=[http.server.ThreadingHTTPServer(('127.0.0.1',0),cls) for cls in (Local,Cloud)]
+    for server in servers:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0)); url=f'http://127.0.0.1:{sock.getsockname()[1]}'
+    admin={'Authorization':'Bearer handover-regression-test-token-123456789'}
+
+    def request(path,body=None,headers=None,method=None):
+        return urllib.request.Request(url+path,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json',**(headers or {})},method=method)
+
+    def call(path,body=None,headers=None,method=None):
+        try:
+            with urllib.request.urlopen(request(path,body,headers,method),timeout=15) as response:
+                return response.status,json.loads(response.read()),response.headers
+        except urllib.error.HTTPError as error:
+            return error.code,json.loads(error.read()),error.headers
+
+    def chat(messages, source='handover', headers=None, **extra):
+        return call('/api/chat',{'model':'gateway-instant:latest','messages':messages,'stream':False,**extra},{'X-Gateway-Source':source,**(headers or {})})
+
+    def idle():
+        queue=call('/gateway/queue')[1]
+        return not queue['active'] and not queue['cloudActive']
+
+    def row(headers):
+        rid=headers['X-Gateway-Request-Id']
+        def rows():
+            return call('/gateway/manage/history?limit=100',headers=admin)[1]['requests']
+        until(lambda:any(r['id']==rid for r in rows()))
+        return next(r for r in rows() if r['id']==rid)
+
+    def success(result, route, text):
+        code,body,headers=result
+        assert code==200 and headers['X-Gateway-Route']==route and body['message']['content']==text, (code,body,dict(headers))
+        return headers
+
+    with tempfile.TemporaryDirectory() as temp:
+        env=dict(os.environ, ASPNETCORE_ENVIRONMENT='Production',Urls=url,Gateway__Upstream=f'http://127.0.0.1:{servers[0].server_port}/',Gateway__Mac='02:00:00:00:00:01',Gateway__Broadcast='127.0.0.1',Gateway__CacheDirectory=str(pathlib.Path(temp)/'cache'),Management__Token=admin['Authorization'].split()[1],Routing__LocalModel='fake:latest',Routing__CloudEnabled='true',Routing__CloudModel='mock-cloud',Routing__CloudApiKey='mock-only',Routing__CloudEndpoint=f'http://127.0.0.1:{servers[1].server_port}/v1/chat/completions')
+        with open(pathlib.Path(temp)/'gateway.log','w+') as log:
+            proc=subprocess.Popen([str(exe)],cwd=exe.parent,env=env,stdout=log,stderr=subprocess.STDOUT)
+            try:
+                until(lambda:call('/health')[0]==200)
+                # Cold cloud fallback must not wait for blocked model preload.
+                success(chat([msg('user','cold')]),'cloud','Berlin')
+                assert warm_started.wait(5) and not ready.is_set()
+                allow_warm.set()
+                until(lambda:call('/gateway/queue')[1]['localModelReady'] and idle())
+                # Warm model, but slow first real inference: cloud answer is authoritative.
+                first_messages=[msg('user','slow divergent answer')]
+                first=row(success(chat(first_messages),'cloud','Berlin'))
+                assert first['handover']['mode']=='speculative' and first['handover']['cloudAttempted']
+                assert not first['handover']['localAffinityAfter']
+                messages=first_messages+[msg('assistant','Berlin'),msg('user','What to visit there?')]
+                second=row(success(chat(messages),'local','Brandenburg Gate'))
+                assert second['conversationId']==first['conversationId'] and second['handover']['localAffinityAfter']
+                assert second['reportedPromptEvalSeconds']==0.002
+                messages += [msg('assistant','Brandenburg Gate'),msg('user','pinned fast')]
+                count=len(cloud_calls)
+                pinned=row(success(chat(messages),'local','local pinned'))
+                assert pinned['handover']['localAffinityBefore'] and not pinned['handover']['cloudAttempted'] and len(cloud_calls)==count
+                messages += [msg('assistant','local pinned'),msg('user','pinned too slow')]
+                start=time.monotonic()
+                fallback=row(success(chat(messages),'cloud','cloud timeout fallback'))
+                assert time.monotonic()-start>=2.5 and fallback['handover']['localAffinityBefore'] and not fallback['handover']['localAffinityAfter']
+                # Same conversation is no longer pinned; a valid local win can repin.
+                messages += [msg('assistant','cloud timeout fallback'),msg('user','fresh local turn')]
+                again=chat(messages)
+                assert again[0]==200 and row(again[2])['handover']['mode']=='speculative'
+                # A separate source must not inherit affinity, even with identical text.
+                other=chat(messages,source='another-client')
+                assert other[0]==200 and not row(other[2])['handover']['localAffinityBefore']
+                # Consent is per request, independent of affinity or scheduler priority.
+                count=len(cloud_calls)
+                success(chat([msg('user','private marker')],headers={'X-Gateway-Privacy':'local-only'}),'local','local result')
+                assert len(cloud_calls)==count
+                # Discarded tool calls must not be delivered or become part of history.
+                tools=[{'type':'function','function':{'name':'turn_on','parameters':{'type':'object'}}}]
+                code,body,h=chat([msg('user','race tool')],tools=tools)
+                assert code==200 and h['X-Gateway-Route']=='cloud' and not body['message'].get('tool_calls')
+                assert body['message']['content']=='no tool needed'
+                # Invalid local response cannot win even if it is faster.
+                success(chat([msg('user','invalid local')]),'cloud','Berlin')
+                # Native text streaming must deliver the first useful frame without
+                # waiting for the terminal frame. The cloud loser is never exposed.
+                req=request('/api/chat',{'model':'gateway-instant:latest','messages':[msg('user','stream winner')],'stream':True})
+                with urllib.request.urlopen(req,timeout=10) as res:
+                    assert res.headers['X-Gateway-Route']=='local'
+                    assert stream_first.is_set() and not stream_finish.is_set()
+                    assert json.loads(res.readline())['message']['content']=='first '
+                    stream_finish.set()
+                    assert json.loads(res.readline())['message']['content']=='last'
+                    assert not res.read()
+                until(idle)
+                # Background loser must not delay the accepted cloud response or
+                # hold the local slot when the next foreground turn arrives.
+                conn=http.client.HTTPConnection(url.removeprefix('http://'),timeout=6)
+                def on_same_connection(messages):
+                    conn.request('POST','/api/chat',json.dumps({'model':'gateway-instant:latest','messages':messages,'stream':False}),{'Content-Type':'application/json','X-Gateway-Source':'handover'})
+                    response=conn.getresponse(); return response.status,json.loads(response.read()),response.headers
+                try:
+                    start=time.monotonic()
+                    preempt_headers=success(on_same_connection([msg('user','background preempt')]),'cloud','Berlin')
+                    assert time.monotonic()-start<3 and preempt_started.is_set() and not preempt_finish.is_set()
+                    successor=on_same_connection([msg('user','background preempt'),msg('assistant','Berlin'),msg('user','new foreground')])
+                    assert successor[0]==200 and time.monotonic()-start<6
+                finally: conn.close()
+                until(lambda:row(preempt_headers)['handover']['localOutcome']!='background_warming')
+                preempted=row(preempt_headers)
+                assert preempted['handover']['localBackgroundWarmup'] and preempted['totalSeconds']<3
+                assert preempted['handover']['localOutcome']=='cancelled', preempted
+                preempt_finish.set(); until(idle)
+                # OpenAI-compatible SSE and exact-prefix affinity use the same
+                # selection path without mixing native and OpenAI conversations.
+                openai_messages=[msg('user','openai stream winner')]
+                req=request('/v1/chat/completions',{'model':'gateway-instant:latest','messages':openai_messages,'stream':True})
+                with urllib.request.urlopen(req,timeout=10) as res:
+                    assert res.headers['X-Gateway-Route']=='local' and b'openai local' in res.read()
+                until(idle)
+                count=len(cloud_calls)
+                code,body,h=call('/v1/chat/completions',{'model':'gateway-instant:latest','messages':openai_messages+[msg('assistant','openai local'),msg('user','openai pinned')],'stream':False})
+                assert code==200 and h['X-Gateway-Route']=='local' and body['choices'][0]['message']['content']=='openai local'
+                assert row(h)['handover']['localAffinityBefore'] and len(cloud_calls)==count
+                # Reachability loss: cloud responds while a separate warm-up recovers.
+                warm_started.clear(); allow_warm.clear()
+                success(chat([msg('user','local unavailable')]),'cloud','cloud recovery')
+                assert warm_started.wait(8)
+                allow_warm.set()
+                until(lambda:call('/gateway/queue')[1]['localModelReady'] and idle())
+                # A known budget restriction cannot be bypassed by speculative routing.
+                current=call('/gateway/manage/settings',headers=admin)[1]
+                # GET includes read-only configuredKeys; PUT accepts only revision/settings.
+                doc={'revision':current['revision'],'settings':current['settings']}
+                doc['settings']['cloudDailyBudgetCents']=1
+                def apply_budget():
+                    status,body,_=call('/gateway/manage/settings',doc,admin,'PUT')
+                    if status==409 and body.get('error')=='Gateway busy; retry when idle.':
+                        return False
+                    assert status==200, (status,body)
+                    assert body['revision']==doc['revision']+1, body
+                    assert body['settings']['cloudDailyBudgetCents']==1, body
+                    return True
+                until(apply_budget)
+                # A successful settings change replaces the router and starts its poller.
+                until(lambda:call('/gateway/queue')[1]['localModelReady'] and idle())
+                count=len(cloud_calls)
+                success(chat([msg('user','local only because budget')]),'local','local result')
+                assert len(cloud_calls)==count
+                print('Speculative HTTP routing, accepted history, affinity, timeout, privacy, streaming, recovery and budget tests passed.')
+            except BaseException:
+                log.seek(0); print(log.read(),file=sys.stderr); raise
+            finally:
+                allow_warm.set(); stream_finish.set(); preempt_finish.set(); proc.terminate()
+                try: proc.wait(timeout=5)
+                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                for server in servers: server.shutdown(); server.server_close()
+
+if __name__=='__main__': main()

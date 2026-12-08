@@ -59,7 +59,7 @@ def main():
                    Gateway__Upstream=f'http://127.0.0.1:{servers[0].server_port}/', Gateway__Mac='02:00:00:00:00:01',
                    Gateway__Broadcast='127.0.0.1', Gateway__CacheDirectory=str(cache),
                    Management__Token=token, Inference__Token=inference_token, Routing__LocalModel='fake:latest', Routing__CloudEnabled='true',
-                   Routing__CloudModel='mock-cloud', Routing__CloudApiKey='mock-only',
+                   Routing__CloudModel='mock-cloud', Routing__CloudApiKey='mock-only', Routing__SpeculativeHandoverEnabled='false',
                    Routing__CloudEndpoint=f'http://127.0.0.1:{servers[1].server_port}/v1/chat/completions')
         with open(pathlib.Path(temp) / 'gateway.log', 'w+') as log:
             proc = subprocess.Popen([str(exe)], cwd=exe.parent, env=env, stdout=log, stderr=subprocess.STDOUT)

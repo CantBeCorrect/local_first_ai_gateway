@@ -11,16 +11,28 @@ public sealed class RequestObservation
     public DateTimeOffset SubmittedAt { get; } = DateTimeOffset.UtcNow;
     private readonly long submitted = Stopwatch.GetTimestamp();
     private long? dispatched;
+    private long? delivered;
+    private DateTimeOffset? deliveredAt;
+    private readonly TaskCompletionSource persisted=new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task HistoryPersisted=>persisted.Task;
+    public void MarkHistoryPersisted()=>persisted.TrySetResult();
     public string Endpoint { get; }
     public string? ConversationId { get; private set; }
     public string ConversationAttribution { get; private set; } = "unassigned";
     private ConversationTracker? tracker;
     private ConversationTracker.Match? match;
+    private bool affinityEnabled;
+    private int affinityMinutes=30;
+    public bool LocalAffinity => affinityEnabled && match?.LocalAffinity==true;
+    public bool CanTrackAffinity => affinityEnabled && match is not null;
+    public HandoverMetrics? Handover { get; set; }
     public double? QueueWaitSeconds { get; set; }
     public double? LocalReadyWaitSeconds { get; set; }
     public double? UpstreamWaitSeconds { get; set; }
     public double? FirstByteSeconds { get; private set; }
     public double? ReportedLoadSeconds { get; set; }
+    public double? ReportedPromptEvalSeconds { get; set; }
+    public double? ReportedEvalSeconds { get; set; }
     public WarmupTrace? SharedWarmup { get; set; }
     public string? Source { get; }
     public string? RequestedModel { get; set; }
@@ -56,10 +68,11 @@ public sealed class RequestObservation
         var s = v.ToString();
         return v.Count == 1 && s.Length is > 0 and <= 128 && s.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ':') ? s : null;
     }
-    public void Correlate(ConversationTracker index, System.Text.Json.Nodes.JsonObject input, string scope) {
-        if(ConversationId is not null || Endpoint!="/api/chat") return;
-        match=index.Begin(input,scope); tracker=index;
-        if(match is not null) { ConversationId=match.Id; ConversationAttribution="inferred"; }
+    public void Correlate(ConversationTracker index, System.Text.Json.Nodes.JsonObject input, string scope, bool affinity=false, int minutes=30, bool attribute=true) {
+        if(Endpoint is not ("/api/chat" or "/v1/chat/completions")) return;
+        affinityEnabled=affinity; affinityMinutes=minutes;
+        match=index.Begin(input,scope+"|"+Endpoint+"|"+(ConversationId??"")); tracker=index;
+        if(match is not null && ConversationId is null && attribute) { ConversationId=match.Id; ConversationAttribution="inferred"; }
     }
     private static string? BoundedText(System.Text.Json.Nodes.JsonNode? node) {
         if(node is not System.Text.Json.Nodes.JsonValue v || !v.TryGetValue<string>(out var text) || string.IsNullOrEmpty(text)) return null;
@@ -74,8 +87,24 @@ public sealed class RequestObservation
         else if(Endpoint=="/api/chat" && input["messages"] is System.Text.Json.Nodes.JsonArray messages && messages.Count>0 && messages[^1] is System.Text.Json.Nodes.JsonObject msg && msg["role"]?.ToString()=="user") promptText=BoundedText(msg["content"]);
     }
     public void ObserveAnswer(System.Text.Json.Nodes.JsonObject answer) {
-        if(match is not null) tracker?.Finish(match,answer);
+        if(match is not null) tracker?.Finish(match,answer,affinityEnabled && Route=="local",affinityMinutes);
         if(captureContent && (Endpoint is "/api/chat" or "/api/generate")) responseText=BoundedText(answer["content"]);
+    }
+    // Copy only the winning isolated transport observation. Losing attempts cannot commit content.
+    public void AdoptWinner(RequestObservation winner, string reason, int attempts) {
+        Route=winner.Route; Provider=winner.Provider; ActualModel=winner.ActualModel; Reason=reason;
+        StartedAt=winner.StartedAt; dispatched=winner.dispatched;
+        PreDispatchSeconds=StartedAt is {} t ? Math.Max(0,(t-SubmittedAt).TotalSeconds) : null;
+        ExecutionSeconds=winner.ExecutionSeconds; InputTokens=winner.InputTokens; OutputTokens=winner.OutputTokens;
+        EstimatedApiCostUsd=winner.EstimatedApiCostUsd; DispatchSucceeded=winner.DispatchSucceeded;
+        UpstreamStatus=winner.UpstreamStatus; FailureDetail=winner.FailureDetail; Attempts=attempts;
+        FirstByteSeconds=winner.FirstByteSeconds; ReportedLoadSeconds=winner.ReportedLoadSeconds;
+        ReportedPromptEvalSeconds=winner.ReportedPromptEvalSeconds; ReportedEvalSeconds=winner.ReportedEvalSeconds;
+        QueueWaitSeconds=winner.QueueWaitSeconds; LocalReadyWaitSeconds=winner.LocalReadyWaitSeconds;
+    }
+    public void AccountHandover(HandoverMetrics metrics, RequestObservation local, RequestObservation cloud) {
+        Handover=metrics; Attempts=local.Attempts+cloud.Attempts;
+        if(cloud.Attempts>0) EstimatedApiCostUsd=cloud.EstimatedApiCostUsd; // includes a losing provider, or unknown cost
     }
     public void FirstByte() { if(dispatched is long t) FirstByteSeconds ??= Stopwatch.GetElapsedTime(t).TotalSeconds; }
     public static RequestObservation? Get(HttpContext ctx) => ctx.Items.TryGetValue(typeof(RequestObservation), out var value) ? value as RequestObservation : null;
@@ -90,12 +119,13 @@ public sealed class RequestObservation
         DispatchSucceeded = success; InputTokens = input; OutputTokens = output; EstimatedApiCostUsd = cost;
         if (dispatched is long t) ExecutionSeconds = Stopwatch.GetElapsedTime(t).TotalSeconds;
     }
+    public void MarkDelivered() { delivered=Stopwatch.GetTimestamp(); deliveredAt=DateTimeOffset.UtcNow; }
     public HistoryRow Complete(int status, bool aborted, bool failed) => new(
-        Id, SubmittedAt, StartedAt, DateTimeOffset.UtcNow, Endpoint, ConversationId, Source,
+        Id, SubmittedAt, StartedAt, deliveredAt??DateTimeOffset.UtcNow, Endpoint, ConversationId, Source,
         RequestedModel, Profile, Priority, CloudAllowed, Route, Provider, ActualModel, Reason,
-        PreDispatchSeconds, ExecutionSeconds, Stopwatch.GetElapsedTime(submitted).TotalSeconds,
+        PreDispatchSeconds, ExecutionSeconds, (delivered is long end ? Stopwatch.GetElapsedTime(submitted,end) : Stopwatch.GetElapsedTime(submitted)).TotalSeconds,
         InputTokens, OutputTokens, EstimatedApiCostUsd, Attempts, status,
-        aborted ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null, promptText,responseText,FailureDetail,UpstreamStatus);
+        aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds);
 }
 public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOffset? StartedAt,
     DateTimeOffset CompletedAt, string Endpoint, string? ConversationId, string? Source,
@@ -104,7 +134,8 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     double? PreDispatchSeconds, double? ExecutionSeconds, double TotalSeconds,
     long? InputTokens, long? OutputTokens, decimal? EstimatedApiCostUsd, int Attempts, int HttpStatus, string Outcome, string? ConversationAttribution = null,
     double? QueueWaitSeconds = null, double? LocalReadyWaitSeconds = null, double? UpstreamWaitSeconds = null,
-    double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null);
+    double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null, HandoverMetrics? Handover=null, double? ReportedPromptEvalSeconds=null, double? ReportedEvalSeconds=null);
+public sealed record HandoverMetrics(string Mode, double? LocalSeconds, double? CloudSeconds, int CloudPenaltyPercent, bool LocalAffinityBefore, bool LocalAffinityAfter, bool LocalAttempted, bool CloudAttempted, decimal? CloudCostUsd, string? CloudOutcome, bool LocalBackgroundWarmup=false, string? LocalOutcome=null);
 
 // Bounded, indexed metadata store. The existing usage ledger remains the billing authority.
 public sealed class RequestHistory
@@ -147,6 +178,21 @@ public sealed class RequestHistory
             Param(cmd,"$payload",JsonSerializer.Serialize(row,json)); cmd.ExecuteNonQuery();
             Prune(connection,days,maxRows);
         } catch (Exception e) when (StorageError(e)) { log.LogWarning("Request history write failed ({Type})",e.GetType().Name); }
+    }
+    // Background local warm-up may finish after the accepted response and history
+    // insertion. Update only bounded metadata, never a discarded answer or a deleted row.
+    public void UpdateHandover(Guid id,HandoverMetrics metrics,int attempts) {
+        lock(gate) try {
+            if(!File.Exists(path)) return;
+            using var connection=Open(); using var read=connection.CreateCommand();
+            read.CommandText="SELECT payload FROM request_history WHERE id=$id"; Param(read,"$id",id.ToString());
+            if(read.ExecuteScalar() is not string payload) return;
+            var row=JsonSerializer.Deserialize<HistoryRow>(payload,json); if(row is null) return;
+            using var update=connection.CreateCommand();
+            update.CommandText="UPDATE request_history SET payload=$payload WHERE id=$id";
+            Param(update,"$payload",JsonSerializer.Serialize(row with {Handover=metrics,Attempts=attempts},json)); Param(update,"$id",id.ToString());
+            update.ExecuteNonQuery();
+        } catch(Exception e) when(StorageError(e) || e is JsonException) { log.LogWarning("Handover history update failed ({Type})",e.GetType().Name); }
     }
     public void Sweep(int days,int maxRows) {
         lock(gate) try { if (File.Exists(path)) { using var connection = Open(); Prune(connection,days,maxRows); } }
