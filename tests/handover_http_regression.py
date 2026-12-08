@@ -17,6 +17,8 @@ import urllib.request
 from http_regression import until
 
 ready = threading.Event()
+fail_probe = threading.Event()
+probe_failed = threading.Event()
 warm_started = threading.Event()
 allow_warm = threading.Event()
 stream_first = threading.Event()
@@ -56,6 +58,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 class Local(Handler):
     def do_GET(self):
+        if self.path=='/api/ps' and fail_probe.is_set():
+            fail_probe.clear(); self.reply({'error':'transient probe failure'},503); probe_failed.set(); return
         self.reply({'models': [{'name': 'fake:latest'}] if ready.is_set() else [], 'version': 'mock'})
 
     def do_POST(self):
@@ -100,6 +104,15 @@ class Local(Handler):
             result = 'Brandenburg Gate'
         elif prompt == 'pinned fast':
             result = 'local pinned'
+        elif prompt == 'long poem':
+            assert body.get('stream') is True, body
+            self.send_response(200); self.send_header('Content-Type','application/x-ndjson'); self.end_headers()
+            try:
+                for part in ('First verse. ', 'Second verse. ', 'Third verse. '):
+                    self.wfile.write(ndjson(part)); self.wfile.flush(); time.sleep(1.3)
+                self.wfile.write(ndjson('End.',True,prompt_eval_count=10,eval_count=20)); self.wfile.flush()
+            except (BrokenPipeError,ConnectionResetError): pass
+            return
         elif prompt == 'pinned too slow':
             time.sleep(5)
             result = 'discarded slow local'
@@ -219,14 +232,32 @@ def main():
                 count=len(cloud_calls)
                 pinned=row(success(chat(messages),'local','local pinned'))
                 assert pinned['handover']['localAffinityBefore'] and not pinned['handover']['cloudAttempted'] and len(cloud_calls)==count
-                messages += [msg('assistant','local pinned'),msg('user','pinned too slow')]
+                messages += [msg('assistant','local pinned'),msg('user','long poem')]
+                count=len(cloud_calls)
+                poem=row(success(chat(messages,tools=[{'type':'function','function':{'name':'read_state','parameters':{'type':'object'}}}]),'local','First verse. Second verse. Third verse. End.'))
+                assert poem['totalSeconds']>3 and poem['handover']['localAffinityAfter'] and poem['handover']['localFirstProgressSeconds']<3 and poem['handover']['localOutputTokens']==20 and len(cloud_calls)==count,poem
+                messages += [msg('assistant','First verse. Second verse. Third verse. End.'),msg('user','pinned too slow')]
                 start=time.monotonic()
                 fallback=row(success(chat(messages),'cloud','cloud timeout fallback'))
-                assert time.monotonic()-start>=2.5 and fallback['handover']['localAffinityBefore'] and not fallback['handover']['localAffinityAfter']
-                # Same conversation is no longer pinned; a valid local win can repin.
+                assert time.monotonic()-start>=2.5 and fallback['handover']['localAffinityBefore'] and fallback['handover']['localAffinityAfter']
+                assert fallback['handover']['fallbackTrigger']=='first_content_timeout', fallback
+                # The cloud answer is canonical but affinity survives a slow local loser.
                 messages += [msg('assistant','cloud timeout fallback'),msg('user','fresh local turn')]
                 again=chat(messages)
-                assert again[0]==200 and row(again[2])['handover']['mode']=='speculative'
+                assert again[0]==200 and row(again[2])['handover']['mode']=='local_affinity'
+                # One failed readiness probe must not cause a healthy pinned turn to race.
+                fail_probe.set(); assert probe_failed.wait(6)
+                count=len(cloud_calls)
+                stable=messages+[msg('assistant',again[1]['message']['content']),msg('user','after failed probe')]
+                probe_turn=row(success(chat(stable),'local','local result'))
+                assert probe_turn['handover']['localAffinityBefore'] and len(cloud_calls)==count,probe_turn
+                # Two completed invalid local answers, unlike valid slow losers, unpin.
+                stable += [msg('assistant','local result'),msg('user','invalid local')]
+                failure1=row(success(chat(stable),'cloud','Berlin'))
+                assert failure1['handover']['localAffinityAfter'] and failure1['handover']['consecutiveLocalFailures']==1,failure1
+                stable += [msg('assistant','Berlin'),msg('user','invalid local')]
+                failure2=row(success(chat(stable),'cloud','Berlin'))
+                assert not failure2['handover']['localAffinityAfter'] and failure2['handover']['consecutiveLocalFailures']==2 and failure2['handover']['affinityDecision']=='failure_limit',failure2
                 # A separate source must not inherit affinity, even with identical text.
                 other=chat(messages,source='another-client')
                 assert other[0]==200 and not row(other[2])['handover']['localAffinityBefore']

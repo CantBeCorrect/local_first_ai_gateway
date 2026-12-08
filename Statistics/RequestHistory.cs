@@ -25,6 +25,10 @@ public sealed class RequestObservation
     private int affinityMinutes=30;
     public bool LocalAffinity => affinityEnabled && match?.LocalAffinity==true;
     public bool CanTrackAffinity => affinityEnabled && match is not null;
+    public int LocalAffinityFailures => match?.Failures??0;
+    public bool? AffinityAfter {get;set;}
+    public int AffinityFailuresAfter {get;set;}
+    public string? AffinityDecision {get;set;}
     public HandoverMetrics? Handover { get; set; }
     public double? QueueWaitSeconds { get; set; }
     public double? LocalReadyWaitSeconds { get; set; }
@@ -87,7 +91,7 @@ public sealed class RequestObservation
         else if(Endpoint=="/api/chat" && input["messages"] is System.Text.Json.Nodes.JsonArray messages && messages.Count>0 && messages[^1] is System.Text.Json.Nodes.JsonObject msg && msg["role"]?.ToString()=="user") promptText=BoundedText(msg["content"]);
     }
     public void ObserveAnswer(System.Text.Json.Nodes.JsonObject answer) {
-        if(match is not null) tracker?.Finish(match,answer,affinityEnabled && Route=="local",affinityMinutes);
+        if(match is not null) tracker?.Finish(match,answer,affinityEnabled && (AffinityAfter??(Route=="local")),affinityMinutes,AffinityFailuresAfter);
         if(captureContent && (Endpoint is "/api/chat" or "/api/generate")) responseText=BoundedText(answer["content"]);
     }
     // Copy only the winning isolated transport observation. Losing attempts cannot commit content.
@@ -135,7 +139,11 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     long? InputTokens, long? OutputTokens, decimal? EstimatedApiCostUsd, int Attempts, int HttpStatus, string Outcome, string? ConversationAttribution = null,
     double? QueueWaitSeconds = null, double? LocalReadyWaitSeconds = null, double? UpstreamWaitSeconds = null,
     double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null, HandoverMetrics? Handover=null, double? ReportedPromptEvalSeconds=null, double? ReportedEvalSeconds=null);
-public sealed record HandoverMetrics(string Mode, double? LocalSeconds, double? CloudSeconds, int CloudPenaltyPercent, bool LocalAffinityBefore, bool LocalAffinityAfter, bool LocalAttempted, bool CloudAttempted, decimal? CloudCostUsd, string? CloudOutcome, bool LocalBackgroundWarmup=false, string? LocalOutcome=null);
+public sealed record HandoverMetrics(string Mode, double? LocalSeconds, double? CloudSeconds, int CloudPenaltyPercent, bool LocalAffinityBefore, bool LocalAffinityAfter, bool LocalAttempted, bool CloudAttempted, decimal? CloudCostUsd, string? CloudOutcome, bool LocalBackgroundWarmup=false, string? LocalOutcome=null,
+    string? FallbackTrigger=null, string? AffinityDecision=null, int? ConsecutiveLocalFailures=null,
+    double? LocalFirstProgressSeconds=null,double? LocalPromptSeconds=null,double? LocalGenerationSeconds=null,long? LocalOutputTokens=null,double? CloudFirstProgressSeconds=null,
+    double? LocalQueueSeconds=null,double? LocalLoadSeconds=null,double? LocalFirstByteSeconds=null,int? LocalHttpStatus=null,
+    double? CloudFirstByteSeconds=null,long? CloudOutputTokens=null);
 
 // Bounded, indexed metadata store. The existing usage ledger remains the billing authority.
 public sealed class RequestHistory

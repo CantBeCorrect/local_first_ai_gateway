@@ -171,7 +171,7 @@ Actual AI Task and conversation entity IDs come from official Ollama subentries 
 | `sensor.local_first_ai_gateway_power_restore_eligible_action` | Eligible restoration action, not proof of OS success |
 | `sensor.local_first_ai_gateway_power_restore_countdown_seconds` | Remaining broker delay when otherwise eligible |
 
-78 editable scalar entities, 97 telemetry entities, five buttons (180 total). No new YAML-owned entities. Existing unique IDs are preserved. History and provider cards are automatically registered by the integration. A single gateway device is assumed by the generic dashboard; if you use multiple gateways or renamed entities, adapt its IDs and card `config_entry_id` as needed.
+83 editable scalar entities, 97 telemetry entities, five buttons (185 total). No new YAML-owned entities. Existing unique IDs are preserved. History and provider cards are automatically registered by the integration. A single gateway device is assumed by the generic dashboard; if you use multiple gateways or renamed entities, adapt its IDs and card `config_entry_id` as needed.
 
 Native actions (all in `local_first_ai_gateway`):
 - `submit_deferred` — Store a local-only text generation job and return its ID immediately. Prompts are persisted on the gateway; avoid sensitive data in HA automation traces.
@@ -194,7 +194,7 @@ Native actions (all in `local_first_ai_gateway`):
 
 ## Complete default native entity ID index (v1.1)
 
-All 180 IDs below are represented across the five gateway views. Verify the live entity registry if you renamed any entities.
+All 185 IDs below are represented across the six gateway views. Verify the live entity registry if you renamed any entities.
 
 ### binary_sensor (22)
 
@@ -229,7 +229,7 @@ All 180 IDs below are represented across the five gateway views. Verify the live
 - `button.local_first_ai_gateway_maintenance_stop`
 - `button.local_first_ai_gateway_refresh_prices`
 
-### number (49)
+### number (53)
 
 - `number.local_first_ai_gateway_background_local_wait_seconds`
 - `number.local_first_ai_gateway_balanced_local_wait_seconds`
@@ -254,6 +254,11 @@ All 180 IDs below are represented across the five gateway views. Verify the live
 - `number.local_first_ai_gateway_instant_local_wait_seconds`
 - `number.local_first_ai_gateway_keep_alive_seconds`
 - `number.local_first_ai_gateway_local_fallback_milliseconds`
+- `number.local_first_ai_gateway_local_generation_stall_seconds`
+- `number.local_first_ai_gateway_local_maximum_execution_seconds`
+- `number.local_first_ai_gateway_local_affinity_failure_tolerance`
+- `number.local_first_ai_gateway_readiness_failure_tolerance`
+- `switch.local_first_ai_gateway_retain_affinity_on_cloud_win`
 - `number.local_first_ai_gateway_maintenance_lease_seconds`
 - `number.local_first_ai_gateway_max_cloud_grace_milliseconds`
 - `number.local_first_ai_gateway_metadata_cache_seconds`
@@ -372,7 +377,7 @@ All 180 IDs below are represented across the five gateway views. Verify the live
 - `sensor.local_first_ai_gateway_windows_update_state`
 - `sensor.local_first_ai_gateway_windows_updater_runtime_version`
 
-### switch (18)
+### switch (19)
 
 - `switch.local_first_ai_gateway_automatic_pricing_enabled`
 - `switch.local_first_ai_gateway_automatic_updates_enabled`

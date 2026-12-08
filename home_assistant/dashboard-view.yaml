@@ -857,7 +857,13 @@ views:
       - switch.local_first_ai_gateway_conversation_affinity_enabled
       - number.local_first_ai_gateway_cloud_penalty_percent
       - number.local_first_ai_gateway_max_cloud_grace_milliseconds
-      - number.local_first_ai_gateway_local_fallback_milliseconds
+      - entity: number.local_first_ai_gateway_local_fallback_milliseconds
+        name: First-content timeout
+      - number.local_first_ai_gateway_local_generation_stall_seconds
+      - number.local_first_ai_gateway_local_maximum_execution_seconds
+      - number.local_first_ai_gateway_local_affinity_failure_tolerance
+      - number.local_first_ai_gateway_readiness_failure_tolerance
+      - switch.local_first_ai_gateway_retain_affinity_on_cloud_win
       - number.local_first_ai_gateway_handover_queue_wait_milliseconds
       - number.local_first_ai_gateway_handover_loser_warmup_milliseconds
       - number.local_first_ai_gateway_conversation_affinity_minutes

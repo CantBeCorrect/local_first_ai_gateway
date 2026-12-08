@@ -92,7 +92,25 @@ def main():
                         allow_hold.set()
                     assert active.result(timeout=10)[0] == 200
                 until(lambda: not queue()['active'])
-                status, lease = manage('deployment/prepare'); assert status == 200
+                # Idle is a snapshot, not an atomic reservation. Retry only the
+                # documented busy conflict, and retain the first successful lease.
+                lease = None
+                last_reservation = None
+                def reserve_deployment():
+                    nonlocal lease, last_reservation
+                    status, body = manage('deployment/prepare')
+                    last_reservation = (status, body)
+                    if status == 200:
+                        assert body.get('leaseId'), last_reservation
+                        lease = body
+                        return True
+                    assert status == 409 and body.get('error') == 'Gateway busy or deployment already reserved.', last_reservation
+                    return False
+                try:
+                    until(reserve_deployment, seconds=10)
+                except AssertionError as error:
+                    raise AssertionError(f'Deployment reservation failed: {last_reservation!r}; queue={queue()!r}') from error
+                assert lease is not None
                 assert manage('deployment/prepare')[0] == 409
                 assert infer('gateway-instant:latest', 'blocked')[0] == 503
                 assert update('prepare', request)[0] == 409

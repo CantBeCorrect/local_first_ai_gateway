@@ -30,6 +30,12 @@ public sealed class HybridRouter
     private Task<bool>? warming;
     private WarmupTrace? warmupTrace;
     private long readyAt;
+    private int readinessFailures;
+    private bool confirmedUnloaded;
+    public bool ConfirmedUnloaded { get { lock(sync) return confirmedUnloaded; } }
+    public bool ConfirmedUnavailable { get { lock(sync) return confirmedUnloaded || readinessFailures>=cfg.ReadinessFailureTolerance; } }
+    public bool ReadinessUncertain { get { lock(sync) return readinessFailures>0; } }
+    public Task<bool> RefreshReadiness(CancellationToken ct)=>CheckReady(ct);
     private string warmupStage = "idle";
     private long failedAt;
     private readonly SemaphoreSlim cloudSlots;
@@ -42,7 +48,7 @@ public sealed class HybridRouter
     public string LocalModel { get; }
     public bool CloudEnabled { get; }
     public bool Enabled => LocalModel.Length > 0;
-    public bool Ready { get { lock (sync) return readyAt != 0 && Stopwatch.GetElapsedTime(readyAt) < TimeSpan.FromSeconds(cfg.ReadinessPollSeconds + 2 * cfg.ProbeTimeoutSeconds); } }
+    public bool Ready { get { lock (sync) return readyAt != 0 && Stopwatch.GetElapsedTime(readyAt) < TimeSpan.FromSeconds((cfg.ReadinessPollSeconds + cfg.ProbeTimeoutSeconds) * cfg.ReadinessFailureTolerance); } }
     public bool Warming { get { lock (sync) return warming is { IsCompleted: false }; } }
     public string WarmupStage { get { lock (sync) return warmupStage; } }
     public int CloudActive => cloudRequests.Count;
@@ -86,20 +92,24 @@ public sealed class HybridRouter
     private async Task<bool> CheckReady(CancellationToken ct)
     {
         var sequence = Interlocked.Increment(ref probeSequence);
-        bool ready = false;
+        bool ready = false, valid=false;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(cfg.ProbeTimeoutSeconds));
         try {
             using var response = await client.GetAsync(new Uri(upstream, "api/ps"), timeout.Token);
             if (response.IsSuccessStatusCode) {
                 var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
-                ready = json?["models"] is JsonArray models && models.Any(m => Matches(m?["name"]?.GetValue<string>()) || Matches(m?["model"]?.GetValue<string>()));
+                if(json?["models"] is JsonArray models) {
+                    ready=models.Any(m => Matches(m?["name"]?.GetValue<string>()) || Matches(m?["model"]?.GetValue<string>())); valid=true;
+                }
             }
         } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or JsonException or InvalidOperationException) { }
+        ct.ThrowIfCancellationRequested();
         lock (sync) {
             if (sequence >= appliedProbeSequence) {
                 appliedProbeSequence = sequence;
-                readyAt = ready ? Stopwatch.GetTimestamp() : 0;
+                if(valid) { readinessFailures=0; confirmedUnloaded=!ready; readyAt=ready?Stopwatch.GetTimestamp():0; }
+                else if(++readinessFailures>=cfg.ReadinessFailureTolerance) readyAt=0;
             }
         }
         return ready;

@@ -16,6 +16,17 @@ public sealed class IsolatedChatAttempt : IDisposable
     private readonly bool earlyText;
     private readonly bool openAi;
     private readonly CandidateBuffer buffer;
+    private long firstProgress, lastProgress, dispatchStarted;
+    private readonly long created=System.Diagnostics.Stopwatch.GetTimestamp();
+    public long? LastProgress { get { var t=Interlocked.Read(ref lastProgress); return t==0?null:t; } }
+    public long? DispatchStarted { get { var t=Interlocked.Read(ref dispatchStarted); return t==0?null:t; } }
+    public void MarkDispatchStarted()=>Interlocked.CompareExchange(ref dispatchStarted,System.Diagnostics.Stopwatch.GetTimestamp(),0);
+    public double? FirstProgressSeconds { get { var t=Interlocked.Read(ref firstProgress); return t==0?null:System.Diagnostics.Stopwatch.GetElapsedTime(DispatchStarted??created,t).TotalSeconds; } }
+    private void Progress() {
+        var now=System.Diagnostics.Stopwatch.GetTimestamp();
+        Interlocked.CompareExchange(ref firstProgress,now,0); Interlocked.Exchange(ref lastProgress,now);
+    }
+    private readonly bool clientStreams;
     public DefaultHttpContext Context { get; } = new();
     public RequestObservation Observation { get; }
     public Task Completion { get; private set; } = Task.CompletedTask;
@@ -28,7 +39,8 @@ public sealed class IsolatedChatAttempt : IDisposable
     {
         this.input=input;
         openAi=parent.Request.Path=="/v1/chat/completions";
-        earlyText=allowEarlyText && (input["stream"]?.GetValue<bool>() ?? !openAi) && input["format"] is null &&
+        clientStreams=input["stream"]?.GetValue<bool>() ?? !openAi;
+        earlyText=allowEarlyText && clientStreams && input["format"] is null &&
             input["response_format"] is null && input["tools"] is not JsonArray {Count:>0};
         Context.RequestServices=services;
         Context.Request.Method=parent.Request.Method;
@@ -57,6 +69,7 @@ public sealed class IsolatedChatAttempt : IDisposable
             // Validate every byte, including terminal frame, before committing affinity.
             if(Status is >=200 and <300) Answer=openAi?OpenAiChatCandidate.Parse(buffer.ToArray(),SseStream):NativeChatCandidate.Parse(buffer.ToArray(),NativeStream);
             if(Answer is not null && !Answer.ValidFor(input)) Answer=null;
+            if(Answer is not null && !openAi && !clientStreams && Answer.Streaming) Answer=Answer.AsNonStreamingNative();
             Outcome=Answer is not null?"valid":"invalid_or_failed";
             offered.TrySetResult(Answer is null?null:this);
         } catch(Exception) when(ct.IsCancellationRequested) {
@@ -68,7 +81,7 @@ public sealed class IsolatedChatAttempt : IDisposable
     public async Task DeliverAsync(HttpContext real,CancellationToken ct,Action<NativeChatCandidate> accept)
     {
         real.Response.StatusCode=Status;
-        real.Response.ContentType=Context.Response.ContentType??"application/json";
+        real.Response.ContentType=!clientStreams?"application/json":Context.Response.ContentType??"application/json";
         real.Response.Headers["X-Gateway-Route"]=Observation.Route??"local";
         foreach(var name in new[]{"X-Gateway-Provider","X-Gateway-Cloud-Model"}) if(Context.Response.Headers.TryGetValue(name,out var values)) real.Response.Headers[name]=values;
         real.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
@@ -97,7 +110,9 @@ public sealed class IsolatedChatAttempt : IDisposable
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> bytes,CancellationToken ct=default)
         {
             await base.WriteAsync(bytes,ct);
-            if(!owner.earlyText || !(owner.openAi?owner.SseStream:owner.NativeStream) || owner.Status is <200 or >=300) return;
+            if(!(owner.openAi?owner.SseStream:owner.NativeStream) || owner.Status is <200 or >=300) return;
+            ScanProgress();
+            if(!owner.earlyText) return;
             ScanFrames();
             if(!usable) return;
             if(!owner.Early) { owner.Early=true; owner.offered.TrySetResult(owner); }
@@ -113,6 +128,34 @@ public sealed class IsolatedChatAttempt : IDisposable
         public async Task RelayRemainder(HttpResponse target,CancellationToken ct) {
             var count=checked((int)Length)-relayed;
             if(count>0) { await target.Body.WriteAsync(GetBuffer().AsMemory(relayed,count),ct); await target.Body.FlushAsync(ct); relayed+=count; }
+        }
+        private int progressScanned;
+        // Observe complete, parseable generation frames without exposing them. HTTP
+        // headers, empty chunks, heartbeats and partial JSON do not reset the timer.
+        private void ScanProgress() {
+            var bytes=GetBuffer(); var length=checked((int)Length);
+            while(progressScanned<length) {
+                var end=Array.IndexOf(bytes,(byte)'\n',progressScanned,length-progressScanned);
+                if(end<0) return;
+                var line=System.Text.Encoding.UTF8.GetString(bytes,progressScanned,end-progressScanned).Trim(); progressScanned=end+1;
+                if(owner.openAi) { if(!line.StartsWith("data:",StringComparison.Ordinal)) continue; line=line[5..].Trim(); }
+                if(line.Length==0 || line=="[DONE]") continue;
+                try {
+                    var node=JsonNode.Parse(line);
+                    if(node is not JsonObject obj || obj.ContainsKey("error")) continue;
+                    JsonObject? msg;
+                    if(owner.openAi) {
+                        if(obj["choices"] is not JsonArray {Count:1} choices || choices[0] is not JsonObject choice) continue;
+                        msg=choice["delta"] as JsonObject;
+                    } else {
+                        if(obj["done"] is not JsonValue endValue || !endValue.TryGetValue<bool>(out _)) continue;
+                        msg=obj["message"] as JsonObject;
+                    }
+                    if(msg is null || (msg["role"] is JsonNode role && role.ToString()!="assistant") || (!owner.openAi && msg["role"] is null)) continue;
+                    bool Text(string key)=>msg[key] is JsonValue v && v.TryGetValue<string>(out var t) && !string.IsNullOrEmpty(t);
+                    if(Text("content") || Text("thinking") || Text("reasoning_content") || msg["tool_calls"] is JsonArray {Count:>0}) owner.Progress();
+                } catch(Exception e) when(e is JsonException or InvalidOperationException or ArgumentException) { }
+            }
         }
         private void ScanFrames() {
             var bytes=GetBuffer(); var length=checked((int)Length);

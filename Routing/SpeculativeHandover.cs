@@ -5,11 +5,11 @@ namespace LocalFirstAiGateway.Routing;
 public enum HandoverRoute { Local, Cloud }
 public sealed record HandoverCandidate<T>(HandoverRoute Route, T Value, long Started, long Completed) where T : class;
 public sealed record HandoverPolicy(int CloudPenaltyPercent = 10, int MaxCloudGraceMilliseconds = 500,
-    int LocalFallbackMilliseconds = 3000)
+    int LocalFallbackMilliseconds = 3000, int LocalGenerationStallSeconds = 10, int LocalQueueWaitMilliseconds = 2000)
 {
     public void Validate() {
         if (CloudPenaltyPercent is < 0 or > 100 || MaxCloudGraceMilliseconds is < 0 or > 10000 ||
-            LocalFallbackMilliseconds is < 0 or > 60000) throw new ArgumentOutOfRangeException(nameof(HandoverPolicy));
+            LocalFallbackMilliseconds is < 0 or > 60000 || LocalGenerationStallSeconds is < 1 or > 120 || LocalQueueWaitMilliseconds is < 0 or > 60000) throw new ArgumentOutOfRangeException(nameof(HandoverPolicy));
     }
     public TimeSpan CloudGrace(TimeSpan elapsed) {
         Validate();
@@ -30,14 +30,43 @@ public sealed class SpeculativeHandover(TimeProvider? timeProvider = null)
     public async Task<HandoverCandidate<T>?> SelectAsync<T>(
         Task<HandoverCandidate<T>?> local,
         Func<Task<HandoverCandidate<T>?>> startCloud,
-        bool localAffinity, HandoverPolicy policy, CancellationToken ct) where T : class
+        bool localAffinity, HandoverPolicy policy, CancellationToken ct,
+        Func<long?>? lastProgress = null, Action<string>? fallback = null, Func<long?>? dispatchStarted = null) where T : class
     {
         policy.Validate(); ct.ThrowIfCancellationRequested();
         Task<HandoverCandidate<T>?>? cloud = null;
-        if (localAffinity && !local.IsCompleted) {
-            using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var delay = Task.Delay(TimeSpan.FromMilliseconds(policy.LocalFallbackMilliseconds), clock, wait.Token);
-            try { await Task.WhenAny(local, delay).WaitAsync(ct); } finally { wait.Cancel(); }
+        var start=clock.GetTimestamp();
+        if (localAffinity) {
+            (TimeSpan Remaining,string Reason) Deadline() {
+                var progress=lastProgress?.Invoke();
+                var dispatch=dispatchStarted?.Invoke();
+                bool awaitingAdmission=dispatchStarted is not null && dispatch is null && progress is null;
+                var duration=progress.HasValue?TimeSpan.FromSeconds(policy.LocalGenerationStallSeconds):
+                    TimeSpan.FromMilliseconds(awaitingAdmission?policy.LocalQueueWaitMilliseconds:policy.LocalFallbackMilliseconds);
+                return (duration-clock.GetElapsedTime(progress??dispatch??start),
+                    progress.HasValue?"generation_stalled":awaitingAdmission?"local_queue_timeout":"first_content_timeout");
+            }
+            while (!local.IsCompleted) {
+                ct.ThrowIfCancellationRequested();
+                var (remaining,reason)=Deadline();
+                if(remaining<=TimeSpan.Zero) {
+                    // A concurrent dispatch or progress update may extend the deadline.
+                    // Recalculate the deadline, rather than retrying on timestamp inequality:
+                    // a different but still expired timestamp cannot justify waiting longer.
+                    (remaining,reason)=Deadline();
+                    if(remaining<=TimeSpan.Zero) {
+                        if(!local.IsCompleted) fallback?.Invoke(reason);
+                        break;
+                    }
+                }
+                // Bounded polling keeps a short stall timeout effective even when
+                // the configured first-content timeout is longer. No work occurs
+                // after the selected response has begun delivery.
+                if((lastProgress is not null || dispatchStarted is not null) && remaining>TimeSpan.FromMilliseconds(100)) remaining=TimeSpan.FromMilliseconds(100);
+                using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var delay=Task.Delay(remaining,clock,wait.Token);
+                try { await Task.WhenAny(local,delay).WaitAsync(ct); } finally { wait.Cancel(); }
+            }
         }
         // A pinned local response before fallback requires no cloud dispatch at all.
         if (localAffinity && local.IsCompleted) {
@@ -46,6 +75,7 @@ public sealed class SpeculativeHandover(TimeProvider? timeProvider = null)
         }
         ct.ThrowIfCancellationRequested();
         if(local.IsFaulted || local.IsCanceled) await local; // administrative cancellation never initiates fallback
+        if(localAffinity && local.IsCompletedSuccessfully && local.Result is null) fallback?.Invoke("local_candidate_unavailable");
         cloud = startCloud(); // caller must capture the task for cleanup, even if selection throws
         while (true) {
             ct.ThrowIfCancellationRequested();

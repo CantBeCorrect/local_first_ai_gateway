@@ -11,7 +11,8 @@ long At(int ms)=>origin+(long)(ms/1000.0*clock.TimestampFrequency);
 HandoverCandidate<string> Local(int ms)=>new(HandoverRoute.Local,"local",origin,At(ms));
 HandoverCandidate<string> Cloud(int ms)=>new(HandoverRoute.Cloud,"cloud",origin,At(ms));
 Task<HandoverCandidate<string>?> Done(HandoverCandidate<string>? c)=>Task.FromResult(c);
-var ct=CancellationToken.None;
+using var testDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(30));
+var ct=testDeadline.Token;
 Check(policy.CloudGrace(TimeSpan.FromSeconds(1))==TimeSpan.FromMilliseconds(100),"10% penalty");
 Check(policy.CloudGrace(TimeSpan.FromSeconds(20))==TimeSpan.FromMilliseconds(500),"grace capped");
 Check(race.LocalWithinGrace(Local(1099),Cloud(1000),policy),"slightly slower local wins");
@@ -132,3 +133,68 @@ data: [DONE]
 """;
 Check(ParseOpenAi(toolSse,true)?.Assistant["tool_calls"] is JsonArray {Count:1},"fragmented SSE tool arguments assembled before commitment");
 Check(ParseOpenAi(toolSse.Replace("\"arguments\":\"}\"","\"arguments\":\"invalid\""),true) is null,"invalid fragmented tool arguments rejected");
+
+// A real generation starts promptly but takes longer than the initial deadline.
+var progressing=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+long lastProgress=System.Diagnostics.Stopwatch.GetTimestamp();
+var noCloud=0;
+var progressingRace=race.SelectAsync(progressing.Task,()=>{noCloud++;return Done(oldCloud);},true,new(10,500,40,1),ct,()=>Interlocked.Read(ref lastProgress));
+await Task.Delay(150,ct);
+Check(noCloud==0 && !progressingRace.IsCompleted,"progress extends the first-content deadline");
+progressing.SetResult(Local(150));
+Check((await progressingRace)?.Route==HandoverRoute.Local && noCloud==0,"long progressing response remains local");
+var assembled=Parse(chunks,true)!.AsNonStreamingNative();
+Check(!assembled.Streaming && JsonNode.Parse(assembled.Body.Span)?["message"]?["content"]?.ToString()=="Berlin","internal native stream assembled to complete JSON");
+
+var stalled=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+string? trigger=null;
+long stalledAt=clock.GetTimestamp()-2*clock.TimestampFrequency;
+var stalledResult=await race.SelectAsync(stalled.Task,()=>Done(oldCloud),true,new(0,0,500,1),ct,()=>stalledAt,why=>trigger=why);
+Check(stalledResult?.Route==HandoverRoute.Cloud && trigger=="generation_stalled","real generation stall permits fallback");
+stalled.TrySetResult(null);
+
+// Even a changing timestamp must not extend an already-expired deadline.
+var stalePending=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+long staleReads=0;
+trigger=null;
+var staleResult=await race.SelectAsync(stalePending.Task,()=>Done(oldCloud),true,new(0,0,500,1),ct,
+    ()=>stalledAt+Interlocked.Increment(ref staleReads),why=>trigger=why);
+Check(staleResult?.Route==HandoverRoute.Cloud && trigger=="generation_stalled" && staleReads<=4,"changing expired timestamps cannot spin indefinitely");
+stalePending.TrySetResult(null);
+
+// Cancellation must interrupt a pinned request waiting on generation progress.
+using(var stopWaiting=CancellationTokenSource.CreateLinkedTokenSource(ct)) {
+    var pendingProgress=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var progressAt=clock.GetTimestamp();
+    previous=dispatches;
+    var pendingSelection=race.SelectAsync(pendingProgress.Task,StartCloud,true,new(0,0,500,10),stopWaiting.Token,()=>progressAt);
+    stopWaiting.Cancel();
+    try { await pendingSelection; throw new Exception("pinned cancellation ignored"); }
+    catch(OperationCanceledException) { Check(dispatches==previous,"cancellation interrupts pinned progress wait without cloud dispatch"); }
+    pendingProgress.TrySetResult(null);
+}
+
+var queued=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+long dispatchAt=0;
+var beforeQueueCloud=noCloud;
+var separateDeadline=race.SelectAsync(queued.Task,()=>{noCloud++;return Done(oldCloud);},true,new(0,0,100,1,1000),ct,()=>null,null,()=>{var d=Interlocked.Read(ref dispatchAt);return d==0?null:d;});
+await Task.Delay(150,ct);
+Check(noCloud==beforeQueueCloud && !separateDeadline.IsCompleted,"queue wait does not consume first-content timeout");
+Interlocked.Exchange(ref dispatchAt,clock.GetTimestamp()); queued.SetResult(Local(150));
+Check((await separateDeadline)?.Route==HandoverRoute.Local && noCloud==beforeQueueCloud,"queued local result can establish affinity");
+
+var nativeToolFrames=Parse("""
+{"model":"fake:latest","done":false,"message":{"role":"assistant","thinking":"select a tool","content":""}}
+{"done":false,"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"read_state","arguments":{"entity_id":"light.test"}}}]}}
+{"model":"fake:latest","done":true,"done_reason":"stop","message":{"role":"assistant","content":""},"eval_count":12,"eval_duration":1000000000}
+""",true)!;
+var toolJson=JsonNode.Parse(nativeToolFrames.AsNonStreamingNative().Body.Span)!;
+Check(toolJson["message"]?["tool_calls"] is JsonArray {Count:1} && toolJson["message"]?["thinking"]?.ToString()=="select a tool" && toolJson["eval_count"]?.GetValue<int>()==12,"internal stream preserves tool calls, thinking and terminal usage");
+var retainedTracker=new ConversationTracker();
+var retainedStart=retainedTracker.Begin(Chat(("user","Start")),"scope")!;
+retainedTracker.Finish(retainedStart,"local answer",true);
+var retainedNext=retainedTracker.Begin(Chat(("user","Start"),("assistant","local answer"),("user","Long poem")),"scope")!;
+retainedTracker.Finish(retainedNext,new JsonObject{["role"]="assistant",["content"]="accepted cloud answer"},true,30,1);
+retainedTracker.Finish(retainedNext,"discarded local answer",true);
+var retainedThird=retainedTracker.Begin(Chat(("user","Start"),("assistant","local answer"),("user","Long poem"),("assistant","accepted cloud answer"),("user","Continue")),"scope")!;
+Check(retainedThird.Id==retainedStart.Id && retainedThird.LocalAffinity && retainedThird.Failures==1,"accepted cloud history can preserve local affinity and failure count");

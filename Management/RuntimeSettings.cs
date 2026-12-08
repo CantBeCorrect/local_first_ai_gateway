@@ -36,6 +36,11 @@ public sealed record RuntimeSettings
     public int CloudPenaltyPercent { get; init; } = 10;
     public int MaxCloudGraceMilliseconds { get; init; } = 500;
     public int LocalFallbackMilliseconds { get; init; } = 3000;
+    public int LocalGenerationStallSeconds { get; init; } = 10;
+    public int LocalMaximumExecutionSeconds { get; init; } = 180;
+    public int LocalAffinityFailureTolerance { get; init; } = 2;
+    public int ReadinessFailureTolerance { get; init; } = 3;
+    public bool RetainAffinityOnCloudWin { get; init; } = true;
     public int HandoverQueueWaitMilliseconds { get; init; } = 2000;
     public int ConversationAffinityMinutes { get; init; } = 30;
     public int HandoverLoserWarmupMilliseconds { get; init; } = 20000;
@@ -110,6 +115,8 @@ public sealed record RuntimeSettings
         Range(s.KeepAliveSeconds,1,3600,nameof(s.KeepAliveSeconds)); Range(s.WarmupTimeoutSeconds,1,1800,nameof(s.WarmupTimeoutSeconds)); Range(s.WarmupCooldownSeconds,0,3600,nameof(s.WarmupCooldownSeconds));
         Range(s.ReadinessPollSeconds,1,60,nameof(s.ReadinessPollSeconds)); Range(s.CloudTimeoutSeconds,1,600,nameof(s.CloudTimeoutSeconds)); Range(s.CloudConcurrency,1,64,nameof(s.CloudConcurrency));
         Range(s.CloudPenaltyPercent,0,100,nameof(s.CloudPenaltyPercent)); Range(s.MaxCloudGraceMilliseconds,0,10000,nameof(s.MaxCloudGraceMilliseconds));
+        Range(s.LocalGenerationStallSeconds,1,120,nameof(s.LocalGenerationStallSeconds)); Range(s.LocalMaximumExecutionSeconds,1,1800,nameof(s.LocalMaximumExecutionSeconds));
+        Range(s.LocalAffinityFailureTolerance,1,10,nameof(s.LocalAffinityFailureTolerance)); Range(s.ReadinessFailureTolerance,1,10,nameof(s.ReadinessFailureTolerance));
         Range(s.LocalFallbackMilliseconds,0,60000,nameof(s.LocalFallbackMilliseconds)); Range(s.HandoverQueueWaitMilliseconds,0,60000,nameof(s.HandoverQueueWaitMilliseconds)); Range(s.ConversationAffinityMinutes,1,240,nameof(s.ConversationAffinityMinutes)); Range(s.HandoverLoserWarmupMilliseconds,0,60000,nameof(s.HandoverLoserWarmupMilliseconds));
         Range(s.PowerIdleSeconds,10,7200,nameof(s.PowerIdleSeconds)); Range(s.PowerMinimumAwakeSeconds,0,7200,nameof(s.PowerMinimumAwakeSeconds));
         Range(s.PowerAgentPollSeconds,1,10,nameof(s.PowerAgentPollSeconds)); Range(s.PowerLeaseSeconds,15,300,nameof(s.PowerLeaseSeconds));

@@ -250,3 +250,6 @@ See [v1.3.2 upgrade and acceptance guide](docs/v1.3.2-upgrade.md). Cloud-enabled
 ### Model Library (v1.4.1)
 
 The combined catalog and benchmark release adds an administrator-only Home Assistant Models view, cloud discovery, local selection/download jobs, protected settings, hardware metrics and comparison. See [Model Library, deployment and recovery](docs/v1.4.1-model-library.md). Multiple local models and capability-aware routing are intentionally deferred; see [v1.5.0 planned scope](docs/v1.5-planned.md).
+
+### Progress-aware handover (v1.4.2)
+Native Ollama chat may stream internally and aggregate back to JSON. Pinned requests use a first-content deadline followed by a generation stall deadline; healthy cloud losses retain affinity. Transient readiness probes are tolerated. See [v1.4.2 upgrade notes](docs/v1.4.2-upgrade.md).

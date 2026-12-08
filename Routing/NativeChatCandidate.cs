@@ -26,6 +26,24 @@ public sealed record NativeChatCandidate(ReadOnlyMemory<byte> Body, JsonObject A
             return true;
         } catch(Exception e) when(e is JsonException or InvalidOperationException or ArgumentException) { return false; }
     }
+    // Preserve native response format and terminal usage/timing fields for callers
+    // that asked for JSON but whose local upstream was internally streamed.
+    public NativeChatCandidate AsNonStreamingNative() {
+        if(!Streaming) return this;
+        JsonObject? terminal=null; var thinking=new StringBuilder();
+        using var reader=new StringReader(StrictUtf8.GetString(Body.Span));
+        while(reader.ReadLine() is string line) {
+            if(string.IsNullOrWhiteSpace(line)) continue;
+            var frame=JsonNode.Parse(line)!.AsObject(); terminal=frame;
+            if(frame["message"]?["thinking"] is JsonValue v && v.TryGetValue<string>(out var part)) thinking.Append(part);
+        }
+        var result=terminal??throw new InvalidOperationException("Missing terminal frame.");
+        var message=(JsonObject)Assistant.DeepClone();
+        if(message["tool_calls"] is JsonArray {Count:0}) message.Remove("tool_calls");
+        if(thinking.Length>0) message["thinking"]=thinking.ToString();
+        result["message"]=message;
+        return new(Encoding.UTF8.GetBytes(result.ToJsonString()),Assistant,false);
+    }
     public static NativeChatCandidate? Parse(ReadOnlyMemory<byte> body, bool streaming)
     {
         if(body.IsEmpty || body.Length>MaxBytes) return null;

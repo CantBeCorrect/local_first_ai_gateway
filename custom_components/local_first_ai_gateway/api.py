@@ -139,7 +139,7 @@ class GatewayApi:
                                          if k in trace and isinstance(trace[k], (str, bool, int, float, type(None)))}
             handover = row.get("handover")
             if isinstance(handover, dict):
-                value["handover"] = {k: handover[k] for k in ("mode", "localSeconds", "cloudSeconds", "cloudPenaltyPercent", "localAffinityBefore", "localAffinityAfter", "localAttempted", "cloudAttempted", "cloudCostUsd", "cloudOutcome", "localBackgroundWarmup", "localOutcome")
+                value["handover"] = {k: handover[k] for k in ("mode", "localSeconds", "cloudSeconds", "cloudPenaltyPercent", "localAffinityBefore", "localAffinityAfter", "localAttempted", "cloudAttempted", "cloudCostUsd", "cloudOutcome", "localBackgroundWarmup", "localOutcome", "fallbackTrigger", "affinityDecision", "consecutiveLocalFailures", "localFirstProgressSeconds", "localPromptSeconds", "localGenerationSeconds", "localOutputTokens", "cloudFirstProgressSeconds", "localQueueSeconds", "localLoadSeconds", "localFirstByteSeconds", "localHttpStatus", "cloudFirstByteSeconds", "cloudOutputTokens")
                                      if k in handover and isinstance(handover[k], (str, bool, int, float, type(None)))}
             return value
         return {"requests": [safe_row(row) for row in result["requests"] if isinstance(row, dict)],

@@ -508,10 +508,14 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {
     ctx.Response.Headers.CacheControl = "no-store";
-    var snap = scheduler.Snapshot();
-    return Results.Json(new { snap.Queue, active = snap.Active || router.Warming || router.CloudActive > 0 || models.Jobs.FirstOrDefault()?.State=="running",
-        snap.QueueLimit, snap.ActiveRequest, snap.Waiting, cloudActive = router.CloudActive,
-        cloudRequests = router.CloudRequests, localModelReady = router.Ready, warmupStage = router.WarmupStage });
+    lock (admission) {
+        var snap = scheduler.Snapshot();
+        // Match the deployment/power admission guard: the scheduler may release its
+        // lease before request-history persistence and detached cleanup finish.
+        return Results.Json(new { snap.Queue, active = PowerBusy() || power.Pending || models.Jobs.FirstOrDefault()?.State=="running",
+            snap.QueueLimit, snap.ActiveRequest, snap.Waiting, cloudActive = router.CloudActive,
+            cloudRequests = router.CloudRequests, localModelReady = router.Ready, warmupStage = router.WarmupStage });
+    }
 });
 app.MapGet("/gateway/statistics", () => Results.Json(usage.Snapshot(settings)));
 app.MapGet("/gateway/profiles", () => Results.Json(router.Profiles.Select(p => new {
@@ -687,7 +691,13 @@ app.MapFallback("{**path}", async ctx => {
         var reason = "local_wait_timeout";
         // A shared warm-up is deliberately independent of the client and the scheduler lease.
         bool powerTransition; lock (admission) powerTransition = power.Pending;
-        var warm = router.StartWarmup(powerTransition,observation);
+        // An established conversation gets one bounded live recheck if the cached
+        // readiness observation is stale. Never wake merely because a request is slow.
+        if(observation?.LocalAffinity==true && !router.Ready && !router.ConfirmedUnavailable && !powerTransition)
+            await router.RefreshReadiness(ct);
+        // Local-only callers should actively validate a recently failed probe before
+        // forwarding, rather than relying solely on the foreground hysteresis window.
+        var warm = router.StartWarmup(powerTransition || ((!profile.AllowCloud || !router.CloudEnabled) && router.ReadinessUncertain),observation);
         // Only cloud-consenting native chat foreground profiles participate. Deferred,
         // private, raw model and background routing retain their original admission rules.
         if (settings.SpeculativeHandoverEnabled && profile.AllowCloud && router.CloudEnabled &&
@@ -749,8 +759,18 @@ app.MapFallback("{**path}", async ctx => {
             } finally { if (held) localGate.Release(); lease?.Dispose(); }
         }
         ct.ThrowIfCancellationRequested();
-        if (observation is not null) observation.Reason=reason;
+        if (observation is not null) {
+            observation.Reason=reason;
+            if(observation.LocalAffinity) {
+                bool keep=settings.RetainAffinityOnCloudWin && !router.ConfirmedUnavailable && !powerTransition;
+                observation.AffinityAfter=keep; observation.AffinityFailuresAfter=keep?observation.LocalAffinityFailures:0;
+                observation.AffinityDecision=powerTransition?"power_transition":router.ConfirmedUnloaded?"model_unloaded":router.ConfirmedUnavailable?"readiness_failures":keep?"retained_after_cloud_win":"retention_disabled";
+            }
+        }
         await router.CloudAsync(ctx, input!, alias!, profile, id, reason, ct);
+        if(observation?.LocalAffinity==true) observation.Handover=new HandoverMetrics("local_affinity",null,observation.ExecutionSeconds,settings.CloudPenaltyPercent,true,
+            observation.AffinityAfter==true && observation.DispatchSucceeded==true,false,observation.Attempts>0,observation.EstimatedApiCostUsd,
+            observation.DispatchSucceeded==true?"valid":"invalid_or_failed",FallbackTrigger:reason,AffinityDecision:observation.AffinityDecision,ConsecutiveLocalFailures:observation.AffinityFailuresAfter);
     } catch (QueueCancelledException) {
         // Explicit cancellation is never interpreted as a cloud-eligible timeout.
         if (!ct.IsCancellationRequested && !ctx.Response.HasStarted) await Error(ctx,409,"Request cancelled by gateway administrator.");
@@ -967,7 +987,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
     // Each adapter owns its observation and cannot write to the real HTTP response.
     var cfg=settings;
     var race=new SpeculativeHandover();
-    var policy=new HandoverPolicy(cfg.CloudPenaltyPercent,cfg.MaxCloudGraceMilliseconds,cfg.LocalFallbackMilliseconds);
+    var policy=new HandoverPolicy(cfg.CloudPenaltyPercent,cfg.MaxCloudGraceMilliseconds,cfg.LocalFallbackMilliseconds,cfg.LocalGenerationStallSeconds,cfg.HandoverQueueWaitMilliseconds);
     var affinity=observed?.LocalAffinity==true;
     var localCancellation=CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
     using var clientRegistration=ct.Register(()=>{ try { localCancellation.Cancel(); } catch(ObjectDisposedException) { } });
@@ -978,6 +998,13 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
     Task<HandoverCandidate<IsolatedChatAttempt>?>? cloudReady=null;
     HandoverCandidate<IsolatedChatAttempt>? winner=null;
     bool accepted=false, backgroundWarmup=false, detached=false;
+    string? fallbackTrigger=null;
+    // Native Ollama supports streaming with tools and JSON. Keep the client's
+    // contract unchanged: isolated adapter assembles a complete JSON response.
+    if(endpoint=="/api/chat" && input["stream"]?.GetValue<bool>()==false) {
+        var streamed=JsonNode.Parse(localBody)!.AsObject(); streamed["stream"]=true;
+        localBody=JsonSerializer.SerializeToUtf8Bytes(streamed);
+    }
     async Task RunLocal(HttpContext isolated,CancellationToken token) {
         InferenceScheduler.Lease? lease=null; bool held=false, recover=false;
         var start=System.Diagnostics.Stopwatch.GetTimestamp();
@@ -999,8 +1026,9 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             lease.SetStage("forwarding");
             localAttempt.Observation.Profile=profile.Name;
             using var execution=CancellationTokenSource.CreateLinkedTokenSource(token);
-            execution.CancelAfter(TimeSpan.FromSeconds(Math.Max(cfg.CloudTimeoutSeconds,cfg.WarmupTimeoutSeconds)));
+            execution.CancelAfter(TimeSpan.FromSeconds(cfg.LocalMaximumExecutionSeconds));
             try {
+                localAttempt.MarkDispatchStarted();
                 await ForwardLocal(isolated,localBody,execution.Token);
                 if(isolated.Response.StatusCode is 404 or 503) recover=true;
             } catch(HttpRequestException) when(!token.IsCancellationRequested) { isolated.Response.StatusCode=502; recover=true; }
@@ -1029,7 +1057,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
         catch(Exception e) { log.LogWarning("Speculative transport cleanup: {Type}",e.GetType().Name); }
     }
     try {
-        winner=await race.SelectAsync(localReady,()=>cloudReady=race.AttemptAsync(HandoverRoute.Cloud,t=>cloudAttempt.StartAsync((isolated,token)=>router.CloudAsync(isolated,input,alias,profile,id,affinity?"local_affinity_timeout":"speculative_handover",token),t),cloudCancellation.Token),affinity,policy,ct);
+        winner=await race.SelectAsync(localReady,()=>cloudReady=race.AttemptAsync(HandoverRoute.Cloud,t=>cloudAttempt.StartAsync((isolated,token)=>router.CloudAsync(isolated,input,alias,profile,id,affinity?"local_affinity_timeout":"speculative_handover",token),t),cloudCancellation.Token),affinity,policy,ct,()=>localAttempt.LastProgress,why=>fallbackTrigger=localAttempt.Status==504?"local_execution_deadline":why=="local_candidate_unavailable" && localAttempt.Observation.Attempts==0?"local_admission_or_readiness":why,()=>localAttempt.DispatchStarted);
         ct.ThrowIfCancellationRequested();
         if(winner is null) {
             var status=cloudAttempt.Status is >=400 and <=599?cloudAttempt.Status:502;
@@ -1053,6 +1081,17 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             // Commit the fully validated selected response before its terminal frame
             // is exposed. Subsequent requests must contain this exact accepted prefix.
             observed?.AdoptWinner(winner.Value.Observation,affinity?(winner.Route==HandoverRoute.Local?"local_affinity":"local_affinity_fallback"):"speculative_handover",localAttempt.Observation.Attempts+cloudAttempt.Observation.Attempts);
+            if(observed is not null) {
+                var localWon=winner.Route==HandoverRoute.Local;
+                // Only a completed failed inference counts against affinity. A busy
+                // slot, pending slow response or valid loser is not a failure.
+                var failed=localReady.IsCompletedSuccessfully && localReady.Result is null && localAttempt.Observation.Attempts>0;
+                bool localSucceeded=localWon || (localReady.IsCompletedSuccessfully && localReady.Result is not null && localAttempt.Answer is not null);
+                var failures=localSucceeded?0:observed.LocalAffinityFailures+(failed?1:0);
+                bool keep=localWon || (affinity && cfg.RetainAffinityOnCloudWin && !router.ConfirmedUnavailable && failures<cfg.LocalAffinityFailureTolerance);
+                observed.AffinityAfter=keep; observed.AffinityFailuresAfter=failures;
+                observed.AffinityDecision=localWon?(observed.CanTrackAffinity?"local_success":"untrackable_conversation"):!affinity?"not_pinned":router.ConfirmedUnloaded?"model_unloaded":router.ConfirmedUnavailable?"readiness_failures":!cfg.RetainAffinityOnCloudWin?"retention_disabled":!keep?"failure_limit":failed?"transient_failure":"retained_after_cloud_win";
+            }
             observed?.ObserveAnswer(answer.Assistant);
             accepted=true;
         });
@@ -1076,7 +1115,9 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
         double? Elapsed(Task<HandoverCandidate<IsolatedChatAttempt>?>? task) => task is {IsCompletedSuccessfully:true} && task.Result is {} candidate ? System.Diagnostics.Stopwatch.GetElapsedTime(candidate.Started,candidate.Completed).TotalSeconds : null;
         string LocalOutcome() => winner?.Route==HandoverRoute.Cloud && localReady.IsCompletedSuccessfully && localReady.Result is {} discarded
             ? (discarded.Value.Early?"discarded_after_first_content":"discarded_valid") : localAttempt.Outcome;
-        var metrics=new HandoverMetrics(affinity?"local_affinity":"speculative",Elapsed(localReady),Elapsed(cloudReady),cfg.CloudPenaltyPercent,affinity,accepted && winner?.Route==HandoverRoute.Local && observed?.CanTrackAffinity==true,localAttempt.Observation.Attempts>0,cloudAttempt.Observation.Attempts>0,cloudAttempt.Observation.EstimatedApiCostUsd,cloudAttempt.Outcome,backgroundWarmup,detached?"background_warming":LocalOutcome());
+        var metrics=new HandoverMetrics(affinity?"local_affinity":"speculative",Elapsed(localReady),Elapsed(cloudReady),cfg.CloudPenaltyPercent,affinity,accepted && observed?.AffinityAfter==true && observed.CanTrackAffinity,localAttempt.Observation.Attempts>0,cloudAttempt.Observation.Attempts>0,cloudAttempt.Observation.EstimatedApiCostUsd,cloudAttempt.Outcome,backgroundWarmup,detached?"background_warming":LocalOutcome(),fallbackTrigger,observed?.AffinityDecision,observed?.AffinityFailuresAfter,localAttempt.FirstProgressSeconds,localAttempt.Observation.ReportedPromptEvalSeconds,localAttempt.Observation.ReportedEvalSeconds,localAttempt.Observation.OutputTokens,cloudAttempt.FirstProgressSeconds,
+            localAttempt.Observation.QueueWaitSeconds,localAttempt.Observation.ReportedLoadSeconds,localAttempt.Observation.FirstByteSeconds,localAttempt.Observation.UpstreamStatus,
+            cloudAttempt.Observation.FirstByteSeconds,cloudAttempt.Observation.OutputTokens);
         observed?.AccountHandover(metrics,localAttempt.Observation,cloudAttempt.Observation);
         if(detached) {
             // No real response or accepted conversation state is accessed by this
@@ -1091,12 +1132,12 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
                     await Drain(localReady);
                     localCancellation.Cancel();
                     await Drain(localAttempt.Completion);
-                    final=metrics with {LocalSeconds=Elapsed(localReady),LocalAttempted=localAttempt.Observation.Attempts>0,LocalOutcome=LocalOutcome()};
+                    final=metrics with {LocalSeconds=Elapsed(localReady),LocalAttempted=localAttempt.Observation.Attempts>0,LocalOutcome=LocalOutcome(),LocalFirstProgressSeconds=localAttempt.FirstProgressSeconds,LocalPromptSeconds=localAttempt.Observation.ReportedPromptEvalSeconds,LocalGenerationSeconds=localAttempt.Observation.ReportedEvalSeconds,LocalOutputTokens=localAttempt.Observation.OutputTokens,LocalQueueSeconds=localAttempt.Observation.QueueWaitSeconds,LocalLoadSeconds=localAttempt.Observation.ReportedLoadSeconds,LocalFirstByteSeconds=localAttempt.Observation.FirstByteSeconds,LocalHttpStatus=localAttempt.Observation.UpstreamStatus};
                     attempts+=localAttempt.Observation.Attempts;
                 } finally {
                     lock(admission) {
                         if(ReferenceEquals(losingLocalWarmup,localCancellation)) losingLocalWarmup=null;
-                        if(inferenceAdmitted==1 && (!router.Ready || !localReady.IsCompletedSuccessfully || localReady.Result is null) && !app.Lifetime.ApplicationStopping.IsCancellationRequested) _=router.StartWarmup(force:true);
+                        if(inferenceAdmitted==1 && !router.Ready && !app.Lifetime.ApplicationStopping.IsCancellationRequested) _=router.StartWarmup(force:true);
                         admitted--; inferenceAdmitted--; power.ObserveWork(PowerBusy());
                     }
                     localAttempt.Dispose(); localCancellation.Dispose();
@@ -1109,7 +1150,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             lock(admission) { detachedWarmups.RemoveAll(t=>t.IsCompletedSuccessfully); detachedWarmups.Add(task); }
         } else {
             bool noNewWork; lock(admission) noNewWork=inferenceAdmitted==1;
-            if(winner?.Route==HandoverRoute.Cloud && localAttempt.Observation.Attempts>0 && localAttempt.Answer is null && !ct.IsCancellationRequested && noNewWork)
+            if(winner?.Route==HandoverRoute.Cloud && !router.Ready && !ct.IsCancellationRequested && noNewWork)
                 _=router.StartWarmup(force:true,observer:observed);
             localAttempt.Dispose(); localCancellation.Dispose();
         }
