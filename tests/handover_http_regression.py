@@ -26,6 +26,8 @@ stream_first = threading.Event()
 stream_finish = threading.Event()
 preempt_started = threading.Event()
 preempt_finish = threading.Event()
+race_tool_started = threading.Event()
+race_tool_release = threading.Event()
 local_calls, cloud_calls = [], []
 lock = threading.Lock()
 
@@ -122,7 +124,10 @@ class Local(Handler):
             self.reply({'error': 'not loaded'}, 503)
             return
         elif prompt == 'race tool':
-            time.sleep(1.4)
+            race_tool_started.set()
+            if not race_tool_release.wait(10):
+                self.reply({'error':'tool race fixture was not released'}, 503)
+                return
             self.reply({'done': True, 'message': {'role':'assistant','content':'','tool_calls':[{'function':{'name':'turn_on','arguments':{'entity_id':'light.test'}}}]}})
             return
         elif prompt == 'stream winner':
@@ -154,6 +159,9 @@ class Cloud(Handler):
         if prompt in ('What to visit there?', 'stream winner', 'local unavailable', 'openai stream winner', 'openai pinned', 'background preempt'):
             time.sleep(0.6)
         if prompt=='race tool':
+            if not race_tool_started.wait(5):
+                self.reply({'error':'local tool candidate never dispatched'}, 503)
+                return
             answer='no tool needed'
         elif prompt=='pinned too slow':
             answer='cloud timeout fallback'
@@ -279,11 +287,27 @@ def main():
                 success(chat([msg('user','private marker')],headers={'X-Gateway-Privacy':'local-only'}),'local','local result')
                 assert len(cloud_calls)==count
                 assert any(x['messages'][-1]['content']=='private marker' for x in local_calls)
-                # Discarded tool calls must not be delivered or become part of history.
+                # This is an independent two-provider race, not a QueueFirst turn.
+                # Wait for the preceding private request's full admission cleanup.
+                # The local mock holds a valid tool response until the cloud winner
+                # has been delivered: no wall-clock race between mock responses.
+                until(lambda: idle() and call('/gateway/queue')[1]['localModelReady'])
                 tools=[{'type':'function','function':{'name':'turn_on','parameters':{'type':'object'}}}]
-                code,body,h=chat([msg('user','race tool')],tools=tools)
-                assert code==200 and h['X-Gateway-Route']=='cloud' and not body['message'].get('tool_calls')
-                assert body['message']['content']=='no tool needed'
+                try:
+                    code,body,h=chat([msg('user','race tool')],tools=tools)
+                    assert code==200 and h.get('X-Gateway-Route')=='cloud' and not body['message'].get('tool_calls'), (code,body,dict(h),call('/gateway/queue')[1])
+                    assert body['message']['content']=='no tool needed',body
+                    assert race_tool_started.is_set(), 'local candidate was never dispatched'
+                    assert any(x['messages'][-1]['content']=='race tool' for x in cloud_calls)
+                finally:
+                    race_tool_release.set()
+                until(idle)
+                # Ensure the independently completed local tool candidate was
+                # discarded rather than committed to the accepted conversation.
+                until(lambda: row(h)['handover']['localOutcome']!='background_warming')
+                tool_race=row(h)
+                assert tool_race['route']=='cloud' and tool_race['handover']['localAttempted'] and tool_race['handover']['cloudAttempted'],tool_race
+                assert tool_race['handover']['localOutcome']=='discarded_valid',tool_race
                 # Invalid local response cannot win even if it is faster.
                 success(chat([msg('user','invalid local')]),'cloud','Berlin')
                 # Native text streaming must deliver the first useful frame without
@@ -356,7 +380,7 @@ def main():
             except BaseException:
                 log.seek(0); print(log.read(),file=sys.stderr); raise
             finally:
-                allow_warm.set(); stream_finish.set(); preempt_finish.set(); proc.terminate()
+                allow_warm.set(); stream_finish.set(); preempt_finish.set(); race_tool_release.set(); proc.terminate()
                 try: proc.wait(timeout=5)
                 except subprocess.TimeoutExpired: proc.kill(); proc.wait()
                 for server in servers: server.shutdown(); server.server_close()

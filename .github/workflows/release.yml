@@ -40,80 +40,18 @@ jobs:
       - name: Build and publish
         id: gateway_publish
         run: |
-          dotnet build LocalFirstAiGateway.csproj -c Release
           dotnet publish LocalFirstAiGateway.csproj -c Release -r linux-x64 --self-contained true -o "$RUNNER_TEMP/gateway-publish"
       - name: Mock HTTP framing regression tests
         if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
         timeout-minutes: 2
         run: python3 tests/test_mock_http.py
-      - name: HTTP regression tests
+      - name: Parallel HTTP regression harness tests
+        timeout-minutes: 2
+        run: python3 tests/test_parallel_http.py
+      - name: All gateway HTTP regressions (parallel)
         if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 5
-        run: python3 tests/http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Instant queue displacement and restoration HTTP tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 3
-        run: python3 tests/queue_displacement_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Hybrid routing regression tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 5
-        run: python3 tests/hybrid_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Speculative handover HTTP regression tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 5
-        run: python3 tests/handover_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Resource protection and resident model HTTP tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 3
-        run: python3 tests/resource_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Proactive gaming eviction HTTP regression
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 3
-        run: python3 tests/gaming_eviction_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Calibrated allocation and synchronous preemption HTTP tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 3
-        run: python3 tests/allocation_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Voice hold and VRAM calibration HTTP tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 3
-        run: python3 tests/voice_calibration_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Cloud streaming and first-content arbitration HTTP tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 3
-        run: python3 tests/cloud_stream_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Model library HTTP regression tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 5
-        run: python3 tests/model_library_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Conversation and history HTTP regression tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 5
-        run: python3 tests/history_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Runtime management regression tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 5
-        run: python3 tests/management_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Usage HTTP regression tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 5
-        run: python3 tests/usage_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Power agent HTTP regression tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 5
-        run: python3 tests/power_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Operations HTTP regression tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 5
-        run: python3 tests/operations_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Deferred job HTTP regression tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 5
-        run: python3 tests/deferred_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
-      - name: Persistent Eventually lifecycle and alias HTTP regression tests
-        if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
-        timeout-minutes: 5
-        run: python3 tests/eventually_http_regression.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway"
+        timeout-minutes: 15
+        run: python3 tests/run_http_regressions.py "$RUNNER_TEMP/gateway-publish/LocalFirstAiGateway" --workers 3
       - name: Smoke test published application
         if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}
         timeout-minutes: 5

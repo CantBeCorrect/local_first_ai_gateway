@@ -29,14 +29,21 @@ class ValidationIsolation(unittest.TestCase):
         build = workflow.split('  build:\n', 1)[1].split('  home_assistant:\n', 1)[0]
         steps = dict(re.findall(r'^      - name: ([^\n]+)\n((?:        .*\n)*)', build, re.M))
         self.assertIn('id: gateway_publish', steps['Build and publish'])
-        # Every independent published-binary regression and smoke step must run
-        # after a prior test failure, but never when publishing failed or CI was cancelled.
-        http_steps = [v for k, v in steps.items() if 'python3 tests/' in v and 'gateway-publish/LocalFirstAiGateway' in v]
-        self.assertEqual(len(http_steps), 17)
-        for step in http_steps + [steps['Mock HTTP framing regression tests'], steps['Smoke test published application']]:
+        # The parallel harness must run every former HTTP suite; retain the
+        # implicit success() gate on packaging and exact-commit attestation.
+        for step in (steps['All gateway HTTP regressions (parallel)'], steps['Mock HTTP framing regression tests'], steps['Smoke test published application']):
             self.assertIn("if: ${{ !cancelled() && steps.gateway_publish.outcome == 'success' }}", step)
             self.assertNotIn('continue-on-error', step)
             self.assertIn('timeout-minutes:', step)
+        self.assertIn('tests/run_http_regressions.py', steps['All gateway HTTP regressions (parallel)'])
+        self.assertIn('tests/test_parallel_http.py', steps['Parallel HTTP regression harness tests'])
+        import ast
+        module = ast.parse((ROOT / 'tests/run_http_regressions.py').read_text())
+        suites = next(ast.literal_eval(n.value) for n in module.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'SUITES' for t in n.targets))
+        expected = {'http_regression.py', 'queue_displacement_http_regression.py', 'hybrid_regression.py', 'handover_http_regression.py', 'resource_http_regression.py', 'gaming_eviction_http_regression.py', 'allocation_http_regression.py', 'voice_calibration_http_regression.py', 'cloud_stream_http_regression.py', 'model_library_http_regression.py', 'history_http_regression.py', 'management_regression.py', 'usage_http_regression.py', 'power_http_regression.py', 'operations_http_regression.py', 'deferred_http_regression.py', 'eventually_http_regression.py'}
+        self.assertEqual(len(suites), len(expected))
+        self.assertEqual({name for name, _ in suites}, expected)
+        self.assertTrue(all(0 < timeout <= 300 for _, timeout in suites))
         self.assertNotIn('if:', steps['Package release'])  # implicit success() gate
         self.assertNotIn('continue-on-error:', build)
 
