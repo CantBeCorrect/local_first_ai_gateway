@@ -143,6 +143,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             "pricing": {"enabled": True, "sources": [{"source": "litellm", "lastSuccess": "2026-12-01T00:00:00Z", "secret": "hidden"}],
                         "models": [{"provider": "p", "model": "a", "quote": {"input": 1, "output": 2, "source": "litellm", "stale": False, "secret": "hidden"}}]},
             "deployment": {"maintenanceActive": True, "installedVersion": "v0.8.0", "windowsInstalledVersion": "v1.2.0", "windowsTargetVersion": "v1.2.1", "windowsUpdateState": "installing", "windowsUpdateActive": True, "windowsLastCheckUtc": "2026-12-07T18:00:00Z", "windowsUpdaterRuntimeVersion": "v1.3.1", "updateEvents": [{"component": "windows", "state": "installed", "secret": "hidden"}], "reservationId": "hidden", "secret": "hidden"},
+            "runnerContext": {"requestedContext": None, "effectiveContext": 16384, "contextSource": "learned", "contextVerified": True, "loadedContext": 16384, "sharedPreparationJoins": 2, "incompatiblePreparationWaits": 1, "lastPreparationDecision": "joined_compatible", "private": "hidden"},
             "desktopProtection": {"state": "gateway_busy", "blockLocal": False, "externalPercent": 5, "managedOllamaPercent": 95, "ageSeconds": 1.5, "vramTotalBytes": 16000, "vramUsedBytes": 10000, "processNames": ["private.exe"]},
             "deferred": {"waiting": 1, "healthy": True, "jobs": [{"id": "test", "state": "waiting", "prompt": "hidden", "result": "hidden"}]}})
 
@@ -224,6 +225,17 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["deployment"]["updateEvents"], [{"component":"windows","state":"installed"}])
         self.assertNotIn("reservationId", status["deployment"])
         self.assertNotIn("secret", repr(status))
+
+    async def test_runner_context_provenance(self):
+        runner = (await self.client.status())["runnerContext"]
+        self.assertIsNone(runner["requestedContext"])
+        self.assertEqual(runner["effectiveContext"], 16384)
+        self.assertEqual(runner["contextSource"], "learned")
+        self.assertTrue(runner["contextVerified"])
+        self.assertEqual(runner["sharedPreparationJoins"], 2)
+        self.assertEqual(runner["incompatiblePreparationWaits"], 1)
+        self.assertEqual(runner["lastPreparationDecision"], "joined_compatible")
+        self.assertNotIn("private", runner)
 
     async def test_gpu_attribution_metadata(self):
         protection = (await self.client.status())["desktopProtection"]

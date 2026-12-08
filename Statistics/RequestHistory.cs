@@ -27,6 +27,10 @@ public sealed class RequestObservation
     private int affinityMinutes=30;
     public bool LocalAffinity => affinityEnabled && match?.LocalAffinity==true;
     public bool CanTrackAffinity => affinityEnabled && match is not null;
+    public bool IsContinuation => affinityEnabled && match?.Continued==true;
+    // Only the internally correlated, unique accepted-prefix ID is used to
+    // preserve detached work. An arbitrary caller-supplied label is not enough.
+    public string? PreparationConversation => affinityEnabled?match?.Id:null;
     public bool PreparedFor(Guid epoch) => affinityEnabled && match?.PreparedEpoch==epoch;
     public bool MarkPrepared(Guid epoch) => affinityEnabled && match is not null && tracker?.MarkPrepared(match,epoch)==true;
     public int LocalAffinityFailures => match?.Failures??0;

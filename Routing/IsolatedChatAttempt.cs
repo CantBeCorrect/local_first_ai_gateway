@@ -42,6 +42,8 @@ public sealed class IsolatedChatAttempt : IDisposable
     public RequestObservation Observation { get; }
     public Task Completion { get; private set; } = Task.CompletedTask;
     public NativeChatCandidate? Answer { get; private set; }
+    private readonly TaskCompletionSource prefixProgress=new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task PrefixProgress => prefixProgress.Task;
     public bool Early { get; private set; }
     public bool Launched { get; private set; }
     public string Outcome { get; private set; } = "not_started";
@@ -173,6 +175,8 @@ public sealed class IsolatedChatAttempt : IDisposable
                     if(msg is null || (msg["role"] is JsonNode role && role.ToString()!="assistant") || (!owner.openAi && msg["role"] is null)) continue;
                     bool Text(string key)=>msg[key] is JsonValue v && v.TryGetValue<string>(out var t) && !string.IsNullOrEmpty(t);
                     if(Text("content") || Text("thinking") || Text("reasoning_content") || msg["tool_calls"] is JsonArray {Count:>0}) owner.Progress();
+                    if(!owner.openAi && owner.input["format"] is null && Text("content") && msg["tool_calls"] is (null or JsonArray {Count:0}))
+                        owner.prefixProgress.TrySetResult();
                 } catch(Exception e) when(e is JsonException or InvalidOperationException or ArgumentException) { }
             }
         }

@@ -61,10 +61,15 @@ var updaterStatusPath = builder.Configuration["Management:UpdaterStatusFile"] ??
 var admitted = 0;
 long metadataRevalidateTicks=0;
 var inferenceAdmitted = 0;
-// Guarded by admission. A discarded local attempt may warm only while no
-// other foreground work is admitted; the next request cancels it.
-CancellationTokenSource? losingLocalWarmup = null;
-Action<string>? losingLocalCancelReason=null;
+// Guarded by admission. A bounded detached attempt may survive a compatible
+// continuation; unrelated, higher-priority or local-only work can preempt it.
+BackgroundPreparation? losingLocalWarmup = null;
+void ReconcileBackground(string path,string? conversation,int? context,InferencePriority priority,bool cloudPermitted,Guid epoch) {
+    lock(admission) {
+        if(losingLocalWarmup is not {} work || work.CanShare(path,conversation,context,priority,cloudPermitted,epoch)) return;
+        work.Cancel("new_inference"); losingLocalWarmup=null;
+    }
+}
 var detachedWarmups=new List<Task>();
 var agentToken = builder.Configuration["PowerAgent:Token"];
 if (!string.IsNullOrEmpty(agentToken) && agentToken.Length < 32) throw new InvalidOperationException("Power agent token must contain at least 32 characters.");
@@ -99,7 +104,7 @@ var exchangePoll=exchangeRates.RunAsync(CurrentSettings,app.Lifetime.Application
 using var localGate = new SemaphoreSlim(1);
 var pollLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
 var router = new HybridRouter(settings, client, upstream, localGate,
-    ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad, runnerContext);
+    ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled);
 var readinessPoll = router.PollAsync();
 var inference = new HashSet<string>(EndpointPolicy.InferencePaths,StringComparer.Ordinal);
 var discovery = new HashSet<string>(StringComparer.Ordinal) {
@@ -166,11 +171,6 @@ app.Use(async (ctx, next) => {
     lock (admission) {
         blocked = isWork && operations.Blocked;
         if (!blocked) {
-            if(isWork && losingLocalWarmup is not null) {
-                // Cancellation registration is owned by the earlier request until
-                // it clears this reference under the same lock.
-                losingLocalCancelReason?.Invoke("new_inference"); losingLocalWarmup.Cancel(); losingLocalWarmup=null; losingLocalCancelReason=null;
-            }
             admitted++;
             if (isWork) { inferenceAdmitted++; power.ObserveWork(true); }
         }
@@ -242,7 +242,7 @@ IResult ApplySettings(SettingsDocument submitted) {
         }
         catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
         var nextLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
-        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad, runnerContext);
+        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled);
         var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds), preemptDeferredForInstant:updated.Settings.PreemptDeferredForInstant,preemptBufferedForInstant:updated.Settings.PreemptBufferedForInstant,instantQueueReserve:updated.Settings.InstantQueueReserve,voiceHoldSeconds:updated.Settings.VoiceConversationHoldSeconds,voiceSessionMaxSeconds:updated.Settings.VoiceSessionMaxSeconds);
         try { store.Commit(updated); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
@@ -560,7 +560,7 @@ app.MapPost("/gateway/agent/gpu-attribution", (GpuAttribution sample) => {
         deferredLocalSignal.Pulse();
         if(ProtectionStatus().State=="external_busy") {
             router.CancelWarmupForExternalActivity();
-            if(losingLocalWarmup is not null) { losingLocalCancelReason?.Invoke("external_gpu_activity"); losingLocalWarmup.Cancel(); losingLocalWarmup=null; losingLocalCancelReason=null; }
+            if(losingLocalWarmup is {} work) { work.Cancel("external_gpu_activity"); losingLocalWarmup=null; }
         }
     }
     return Results.Json(new {received=true});
@@ -729,6 +729,7 @@ app.MapFallback("{**path}", async ctx => {
         var endpointPolicy=EndpointPolicy.For(path);
         (profile,priority)=endpointPolicy.ResolveAdmission(profile,priority,ctx.Request.Headers.ContainsKey("X-Gateway-Priority"),localOnly);
         if(profile?.Name=="eventually") {
+            ReconcileBackground(path,null,null,priority,false,router.ResidencyEpoch);
             if(!endpointPolicy.DurableText) { await Error(ctx,400,"Eventually is not supported for this endpoint; use a synchronous profile or an explicit local model."); return; }
             await SubmitSynchronousEventually(ctx,input!,profile,alias!,observation,ct); return;
         }
@@ -741,6 +742,14 @@ app.MapFallback("{**path}", async ctx => {
                     settings.SpeculativeHandoverEnabled && settings.ConversationAffinityEnabled && profile?.AllowCloud==true,
                     settings.ConversationAffinityMinutes,settings.HistoryInferConversations);
         }
+        // Classify before deciding to interrupt a detached local attempt. The
+        // current request still has its own admission, consent and deadline.
+        ContextSelection? contextSelection=profile is not null && settings.Profiles[profile.Name].LocalPool.Length==0 && (path is "/api/chat" or "/api/generate")
+            ?router.SelectContext(input!):null;
+        if(contextSelection?.Source=="invalid") { await Error(ctx,400,"Invalid local num_ctx option."); return; }
+        if(contextSelection is not null) router.RecordRequestedContext(contextSelection);
+        ReconcileBackground(path,observation?.PreparationConversation,contextSelection?.Effective,priority,
+            profile?.AllowCloud==true && router.CloudEnabled,router.ResidencyEpoch);
         // Buffered inference has no tool execution and no published stream. Only
         // this explicitly opted-in path can be transparently replayed on preemption.
         if(settings.PreemptBufferedForInstant && priority!=InferencePriority.Instant && input is not null && body is not null && CanPreemptBuffered(path,input) &&
@@ -769,10 +778,10 @@ app.MapFallback("{**path}", async ctx => {
         var local = (JsonObject)input!.DeepClone(); local["model"] = router.LocalModel;
         if(settings.VoiceConversationHoldSeconds>0 && scheduler.Snapshot().VoiceSessionCount>0 && priority==InferencePriority.Instant && (path is "/api/chat" or "/api/generate") && local["keep_alive"] is null)
             local["keep_alive"]=$"{Math.Max(settings.KeepAliveSeconds,Math.Max(settings.InstantModelResidencySeconds,settings.VoiceSessionMaxSeconds+settings.VoiceConversationHoldSeconds))}s";
-        var requiredContext=settings.Profiles[profile.Name].LocalPool.Length==0 && (path is "/api/chat" or "/api/generate")?router.ContextFor(local):null;
+        var requiredContext=contextSelection?.Effective;
+        var learnContext=contextSelection?.Authoritative==true;
         // If a learned/operator context is selected, pass exactly that value to
         // native inference as well; never overwrite explicit caller options.
-        if(settings.Profiles[profile.Name].LocalPool.Length==0 && (path is "/api/chat" or "/api/generate")) router.RecordRequestedContext(requiredContext);
         if(requiredContext is int chosen && (local["options"] is null or JsonObject)) {
             if(local["options"] is null) local["options"]=new JsonObject();
             if(local["options"] is JsonObject options && !options.ContainsKey("num_ctx")) options["num_ctx"]=chosen;
@@ -802,12 +811,13 @@ app.MapFallback("{**path}", async ctx => {
         // A pool is an explicit allowlist. Never silently use the legacy default.
         if(residentPool.Length>0 && powerTransition) { desktopProtected=true; reason="power_transition"; }
         var deferWarm=priority!=InferencePriority.Instant && scheduler.Snapshot().VoiceHoldRemainingSeconds>0;
-        var warm = desktopProtected || deferWarm ? Task.FromResult(false) : router.StartWarmup(powerTransition || ((!profile.AllowCloud || !router.CloudEnabled) && router.ReadinessUncertain),observation,requiredContext);
+        bool coldInstant=priority==InferencePriority.Instant && profile.LocalWaitSeconds==0 && profile.AllowCloud && router.CloudEnabled && residentPool.Length==0 && !desktopProtected && (powerTransition || !router.ReadyFor(requiredContext));
+        var warm = desktopProtected || deferWarm ? Task.FromResult(false) : router.StartWarmup(powerTransition || ((!profile.AllowCloud || !router.CloudEnabled) && router.ReadinessUncertain),observation,requiredContext,learnContext);
         // Only cloud-consenting native chat foreground profiles participate. Deferred,
         // private, raw model and background routing retain their original admission rules.
-        if (!desktopProtected && settings.SpeculativeHandoverEnabled && profile.AllowCloud && router.CloudEnabled &&
+        if (!coldInstant && !desktopProtected && settings.SpeculativeHandoverEnabled && profile.AllowCloud && router.CloudEnabled &&
             (profile.Name is "instant" or "interactive") && endpointPolicy.ChatArbitration && CanSpeculateChat(path,input!) && router.ReadyFor(requiredContext) && !powerTransition) {
-            await SpeculateChat(ctx,input!,localBody,alias!,profile,priority,id,observation,ct);
+            await SpeculateChat(ctx,input!,localBody,alias!,profile,priority,id,observation,ct,contextSelection:contextSelection);
             return;
         }
         var replayable=settings.PreemptBufferedForInstant && priority!=InferencePriority.Instant && endpointPolicy.BufferedReplay && CanPreemptBuffered(path,input!);
@@ -824,6 +834,7 @@ app.MapFallback("{**path}", async ctx => {
             void EndReady() { if(readyStart is long t && observation is not null) observation.LocalReadyWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds; readyStart=null; }
             try {
                 if (desktopProtected) { /* no local allocation while desktop protected */ }
+                else if(coldInstant) { reason=powerTransition?"power_transition":router.Ready?"runner_context_mismatch":"model_not_ready"; }
                 else if (preemptions==0 && !EndpointPolicy.AllowBoundedQueueWait(settings,profile,priority,router.ReadyFor(requiredContext) && scheduler.Snapshot().Active)) {
                     if (powerTransition) reason = "power_transition";
                     else if (!router.ReadyFor(requiredContext)) reason = router.Ready?"runner_context_mismatch":"model_not_ready";
@@ -845,13 +856,13 @@ app.MapFallback("{**path}", async ctx => {
                     if (lease is null) reason = "queue_full";
                     else {
                         lease.SetStage("waiting_for_model"); readyStart=System.Diagnostics.Stopwatch.GetTimestamp();
-                        if(deferWarm) warm=router.StartWarmup(powerTransition || ((!profile.AllowCloud || !router.CloudEnabled) && router.ReadinessUncertain),observation,requiredContext);
+                        if(deferWarm) warm=router.StartWarmup(powerTransition || ((!profile.AllowCloud || !router.CloudEnabled) && router.ReadinessUncertain),observation,requiredContext,learnContext);
                         // Warm-up never acquires the scheduler lease, so this cannot deadlock.
                         while (await warm.WaitAsync(budget.Token)) {
                             await localGate.WaitAsync(budget.Token); held = true;
                             if (router.ReadyFor(requiredContext)) { forward = true; break; }
                             localGate.Release(); held = false;
-                            warm = router.StartWarmup(observer:observation,requiredContext:requiredContext);
+                            warm = router.StartWarmup(observer:observation,requiredContext:requiredContext,learnContext:learnContext);
                             await Task.Delay(50, budget.Token);
                         }
                         if (!forward) reason = "warmup_failed";
@@ -867,7 +878,7 @@ app.MapFallback("{**path}", async ctx => {
                     lease!.SetStage("forwarding");
                     ctx.Response.Headers["X-Gateway-Route"] = "local";
                     // Do not replay an inference POST in the cloud after dispatch (even on failure).
-                    if(!replayable) { await ForwardLocal(ctx, localBody, ct); return; }
+                    if(!replayable) { await ForwardLocal(ctx, localBody, ct,confirmContext:learnContext?requiredContext:null); return; }
                     using var execution=CancellationTokenSource.CreateLinkedTokenSource(requestDeadline.Token,lease!.PreemptionToken);
                     using var buffer=new BoundedResponseBuffer(NativeChatCandidate.MaxBytes);
                     var isolated=new DefaultHttpContext(); isolated.RequestServices=app.Services;
@@ -877,7 +888,7 @@ app.MapFallback("{**path}", async ctx => {
                     try {
                         try { _=await models.Detail(router.LocalModel,execution.Token); }
                         catch(SettingsException) { reason="local_model_unverified"; break; }
-                        await ForwardLocal(isolated,localBody,execution.Token);
+                        await ForwardLocal(isolated,localBody,execution.Token,confirmContext:learnContext?requiredContext:null);
                     } catch(Exception e) when(lease.PreemptionToken.IsCancellationRequested && (e is OperationCanceledException or HttpRequestException or IOException)) {
                         await VerifyCancelledRunner();
                         if(requestDeadline.IsCancellationRequested) break;
@@ -1550,7 +1561,7 @@ bool CanSpeculateChat(string path,JsonObject input) {
     }
     return true;
 }
-async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,string alias,RoutingProfile profile,InferencePriority priority,Guid id,RequestObservation? observed,CancellationToken ct,string? residentPool=null) {
+async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,string alias,RoutingProfile profile,InferencePriority priority,Guid id,RequestObservation? observed,CancellationToken ct,string? residentPool=null,ContextSelection? contextSelection=null) {
     // The logical request remains admitted until both transports have terminated.
     // Each adapter owns its observation and cannot write to the real HTTP response.
     var cfg=settings;
@@ -1571,7 +1582,14 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
     var localAttempt=new IsolatedChatAttempt(ctx,input,true,app.Services);
     using var cloudAttempt=new IsolatedChatAttempt(ctx,input,true,app.Services);
     var endpoint=ctx.Request.Path.Value!;
-    var requiredContext=residentPool is null && (endpoint is "/api/chat" or "/api/generate")?router.ContextFor(input):null;
+    var requiredContext=contextSelection?.Effective;
+    bool learnContext=contextSelection?.Authoritative==true;
+    // An actual continuation with a verified effective context gets an exclusive
+    // head start even when the previous answer was cloud. No cache claim or
+    // affinity is manufactured; ordinary new conversations still race.
+    bool residentContinuation=residentPool is null && endpoint=="/api/chat" && learnContext && requiredContext is not null && observed?.IsContinuation==true && router.ReadyFor(requiredContext);
+    bool prefixHintEligible=residentPool is null && endpoint=="/api/chat" && learnContext && requiredContext is not null && observed?.CanTrackAffinity==true && input["format"] is null;
+    string handoverMode=affinity?"local_affinity":prepared?"prepared_local_first":residentContinuation?"resident_local_first":"speculative";
     Task<HandoverCandidate<IsolatedChatAttempt>?>? cloudReady=null;
     HandoverCandidate<IsolatedChatAttempt>? winner=null;
     bool accepted=false, backgroundWarmup=false, detached=false;
@@ -1639,7 +1657,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
                     catch(SettingsException) { isolated.Response.StatusCode=503; fallbackTrigger="local_model_unverified"; return; }
                 }
                 localAttempt.MarkDispatchStarted();
-                await ForwardLocal(isolated,selectedBody,execution.Token,selectedModel);
+                await ForwardLocal(isolated,selectedBody,execution.Token,selectedModel,learnContext?requiredContext:null);
 
                 if(isolated.Response.StatusCode is 404 or 503) recover=true;
             } catch(Exception e) when(replayable && lease.PreemptionToken.IsCancellationRequested && !localAttempt.Early && (e is OperationCanceledException or HttpRequestException or IOException)) {
@@ -1667,7 +1685,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
                 localGate.Release();
             }
             localAttempt.BeforeEarlyOffer=null; lease?.Dispose();
-            if(residentPool is null && recover && !token.IsCancellationRequested && !app.Lifetime.ApplicationStopping.IsCancellationRequested) { router.InvalidateReadiness(); _=router.StartWarmup(force:true,requiredContext:requiredContext); }
+            if(residentPool is null && recover && router.RecoveryMatchesLatest(requiredContext) && !token.IsCancellationRequested && !app.Lifetime.ApplicationStopping.IsCancellationRequested) { router.InvalidateReadiness(); _=router.StartWarmup(force:true,requiredContext:requiredContext,learnContext:learnContext); }
         }
         if(!retry) return;
         }
@@ -1679,10 +1697,10 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
         catch(Exception e) { log.LogWarning("Speculative transport cleanup: {Type}",e.GetType().Name); }
     }
     try {
-        Task<HandoverCandidate<IsolatedChatAttempt>?> StartCloud()=>cloudReady=race.AttemptAsync(HandoverRoute.Cloud,t=>cloudAttempt.StartAsync((isolated,token)=>router.CloudAsync(isolated,input,alias,profile,id,fallbackTrigger??(affinity?"local_affinity_timeout":"speculative_handover"),token,relaySpeculativeStream:true),t),cloudCancellation.Token,a=>a.ReadyAt);
+        Task<HandoverCandidate<IsolatedChatAttempt>?> StartCloud()=>cloudReady=race.AttemptAsync(HandoverRoute.Cloud,t=>cloudAttempt.StartAsync((isolated,token)=>router.CloudAsync(isolated,input,alias,profile,id,fallbackTrigger??(affinity?"local_affinity_timeout":residentContinuation||prepared?"local_preference_timeout":"speculative_handover"),token,relaySpeculativeStream:true),t),cloudCancellation.Token,a=>a.ReadyAt);
         if(!cloudPermitted) winner=await localReady.WaitAsync(ct);
         else if(!cfg.SpeculativeHandoverEnabled) winner=await localReady.WaitAsync(ct) ?? await StartCloud().WaitAsync(ct);
-        else winner=await race.SelectAsync(localReady,StartCloud,affinity || prepared || queueFirst || residentPool is not null,policy,ct,()=>localAttempt.LastProgress,why=>fallbackTrigger??=localAttempt.Status==504?"local_execution_deadline":why=="local_candidate_unavailable" && localAttempt.Observation.Attempts==0?"local_admission_or_readiness":why,()=>localAttempt.DispatchStarted);
+        else winner=await race.SelectAsync(localReady,StartCloud,affinity || prepared || residentContinuation || queueFirst || residentPool is not null,policy,ct,()=>localAttempt.LastProgress,why=>fallbackTrigger??=localAttempt.Status==504?"local_execution_deadline":why=="local_candidate_unavailable" && localAttempt.Observation.Attempts==0?"local_admission_or_readiness":why,()=>localAttempt.DispatchStarted);
         ct.ThrowIfCancellationRequested();
         if(winner is null) {
             var status=!cloudPermitted?503:cloudAttempt.Status is >=400 and <=599?cloudAttempt.Status:502;
@@ -1696,7 +1714,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             // for buffered tools/JSON), but never writes to the selected response.
             lock(admission) {
                 if(residentPool is null && cfg.HandoverLoserWarmupMilliseconds>0 && inferenceAdmitted==1 && !localReady.IsCompleted && losingLocalWarmup is null) {
-                    losingLocalWarmup=localCancellation; losingLocalCancelReason=CancelReason; backgroundWarmup=true;
+                    losingLocalWarmup=new(localCancellation,CancelReason,observed?.PreparationConversation,requiredContext,priority,epoch); backgroundWarmup=true;
                     localCancellation.CancelAfter(TimeSpan.FromMilliseconds(cfg.HandoverLoserWarmupMilliseconds));
                 }
             }
@@ -1720,8 +1738,12 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             observed?.ObserveAnswer(answer.Assistant);
             accepted=true;
         });
+        // The entire selected response was written and flushed by DeliverAsync.
+        // Do not let a normal client close between flush and CompleteAsync
+        // cancel independently supervised preparation.
+        Volatile.Write(ref deliveredToClient,1);
         await ctx.Response.CompleteAsync();
-        observed?.MarkDelivered(); Volatile.Write(ref deliveredToClient,1);
+        observed?.MarkDelivered();
         // A complete valid local loser can prepare the accepted cloud prefix.
         // Require an unchanged resident identity/context epoch. This is a hint,
         // not proof that Ollama cached every token of the accepted next prompt.
@@ -1731,14 +1753,14 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
         // HTTP request open to warm a discarded local candidate: that would also
         // block subsequent requests on the same persistent HTTP connection.
         if(backgroundWarmup && !localReady.IsCompleted && !localCancellation.IsCancellationRequested) lock(admission) {
-            if(ReferenceEquals(losingLocalWarmup,localCancellation)) { admitted++; inferenceAdmitted++; detached=true; }
+            if(ReferenceEquals(losingLocalWarmup?.Cancellation,localCancellation)) { admitted++; inferenceAdmitted++; detached=true; }
         }
     } catch(IOException) when(ctx.Response.HasStarted) { accepted=false; ctx.Abort(); }
       catch(IOException) when(!ct.IsCancellationRequested) { accepted=false; await Error(ctx,502,"Selected inference ended before a valid complete response."); }
     finally {
         cloudCancellation.Cancel();
         if(!detached) {
-            lock(admission) { if(ReferenceEquals(losingLocalWarmup,localCancellation)) { losingLocalWarmup=null; losingLocalCancelReason=null; } }
+            lock(admission) { if(ReferenceEquals(losingLocalWarmup?.Cancellation,localCancellation)) { losingLocalWarmup=null; } }
             if(!localReady.IsCompleted) CancelReason(backgroundWarmup?"background_not_detached":"response_cleanup");
             localCancellation.Cancel();
             await Drain(localReady); await Drain(localAttempt.Completion);
@@ -1747,7 +1769,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
         double? Elapsed(Task<HandoverCandidate<IsolatedChatAttempt>?>? task) => task is {IsCompletedSuccessfully:true} && task.Result is {} candidate ? System.Diagnostics.Stopwatch.GetElapsedTime(candidate.Started,candidate.Completed).TotalSeconds : null;
         string LocalOutcome() => winner?.Route==HandoverRoute.Cloud && localReady.IsCompletedSuccessfully && localReady.Result is {} discarded
             ? (discarded.Value.Early?"discarded_after_first_content":"discarded_valid") : localAttempt.Outcome;
-        var metrics=new HandoverMetrics(affinity?"local_affinity":"speculative",Elapsed(localReady),Elapsed(cloudReady),policy.CloudPenaltyPercent,affinity,accepted && observed?.AffinityAfter==true && observed.CanTrackAffinity,localAttempt.Observation.Attempts>0,cloudAttempt.Observation.Attempts>0,cloudAttempt.Observation.EstimatedApiCostUsd,cloudAttempt.Outcome,backgroundWarmup,detached?"background_warming":LocalOutcome(),fallbackTrigger,observed?.AffinityDecision,observed?.AffinityFailuresAfter,localAttempt.FirstProgressSeconds,localAttempt.Observation.ReportedPromptEvalSeconds,localAttempt.Observation.ReportedEvalSeconds,localAttempt.Observation.OutputTokens,cloudAttempt.FirstProgressSeconds,
+        var metrics=new HandoverMetrics(handoverMode,Elapsed(localReady),Elapsed(cloudReady),policy.CloudPenaltyPercent,affinity,accepted && observed?.AffinityAfter==true && observed.CanTrackAffinity,localAttempt.Observation.Attempts>0,cloudAttempt.Observation.Attempts>0,cloudAttempt.Observation.EstimatedApiCostUsd,cloudAttempt.Outcome,backgroundWarmup,detached?"background_warming":LocalOutcome(),fallbackTrigger,observed?.AffinityDecision,observed?.AffinityFailuresAfter,localAttempt.FirstProgressSeconds,localAttempt.Observation.ReportedPromptEvalSeconds,localAttempt.Observation.ReportedEvalSeconds,localAttempt.Observation.OutputTokens,cloudAttempt.FirstProgressSeconds,
             localAttempt.Observation.QueueWaitSeconds,localAttempt.Observation.ReportedLoadSeconds,localAttempt.Observation.FirstByteSeconds,localAttempt.Observation.UpstreamStatus,
             cloudAttempt.Observation.FirstByteSeconds,cloudAttempt.Observation.OutputTokens,cloudAttempt.Observation.CloudFirstContentSeconds,cloudAttempt.Observation.CloudOutputWindowSeconds,cloudAttempt.Observation.CloudReasoningTokens,
             winner is null?null:winner.Value.Early?"first_usable_content":"complete_response",
@@ -1763,6 +1785,18 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             var task=Task.Run(async()=>{
                 HandoverMetrics final=metrics; int attempts=cloudAttempts;
                 try {
+                    bool prefixPrepared=false;
+                    // Once the cloud answer is committed, useful native text from
+                    // the losing stream is only a provisional prompt-cache hint.
+                    // Do not generate a long unused answer or run discarded tools.
+                    // Structured/tool-only responses still require full validation.
+                    if(prefixHintEligible && !localReady.IsCompleted) {
+                        await Task.WhenAny(localReady,localAttempt.PrefixProgress);
+                        if(localAttempt.PrefixProgress.IsCompletedSuccessfully && !localReady.IsCompleted &&
+                           !localCancellation.IsCancellationRequested && router.ResidencyEpoch==epoch && router.ReadyFor(requiredContext)) {
+                            prefixPrepared=true; CancelReason("prefix_prepared"); localCancellation.Cancel();
+                        }
+                    }
                     await Drain(localReady);
                     // For a buffered tool response, a valid candidate is fully finished.
                     // Early text candidates are deliberately cancelled as before.
@@ -1770,13 +1804,13 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
                     if(localCancellation.IsCancellationRequested && cancellationReason is null) CancelReason(app.Lifetime.ApplicationStopping.IsCancellationRequested?"gateway_stopping":"background_budget_expired");
                     localCancellation.Cancel();
                     await Drain(localAttempt.Completion);
-                    if(accepted && localAttempt.Outcome=="valid" && router.ResidencyEpoch==epoch && router.ReadyFor(requiredContext)) preparedAfter=observed?.MarkPrepared(epoch)==true;
+                    if(accepted && (localAttempt.Outcome=="valid" || prefixPrepared && cancellationReason=="prefix_prepared") && router.ResidencyEpoch==epoch && router.ReadyFor(requiredContext)) preparedAfter=observed?.MarkPrepared(epoch)==true;
                     final=metrics with {LocalSeconds=Elapsed(localReady),LocalAttempted=localAttempt.Observation.Attempts>0,LocalOutcome=LocalOutcome(),LocalFirstProgressSeconds=localAttempt.FirstProgressSeconds,LocalPromptSeconds=localAttempt.Observation.ReportedPromptEvalSeconds,LocalGenerationSeconds=localAttempt.Observation.ReportedEvalSeconds,LocalOutputTokens=localAttempt.Observation.OutputTokens,LocalQueueSeconds=localAttempt.Observation.QueueWaitSeconds,LocalLoadSeconds=localAttempt.Observation.ReportedLoadSeconds,LocalFirstByteSeconds=localAttempt.Observation.FirstByteSeconds,LocalHttpStatus=localAttempt.Observation.UpstreamStatus,LocalFailureDetail=localAttempt.Observation.FailureDetail,LocalCancellationReason=localAttempt.Outcome=="cancelled"?cancellationReason:null,LocalPreparedAfter=preparedAfter};
                     attempts+=localAttempt.Observation.Attempts;
                 } finally {
                     lock(admission) {
-                        if(ReferenceEquals(losingLocalWarmup,localCancellation)) { losingLocalWarmup=null; losingLocalCancelReason=null; }
-                        if(residentPool is null && inferenceAdmitted==1 && !router.ReadyFor(requiredContext) && !app.Lifetime.ApplicationStopping.IsCancellationRequested) _=router.StartWarmup(force:true,requiredContext:requiredContext);
+                        if(ReferenceEquals(losingLocalWarmup?.Cancellation,localCancellation)) { losingLocalWarmup=null; }
+                        if(residentPool is null && inferenceAdmitted==1 && cancellationReason is not ("new_inference" or "external_gpu_activity") && router.RecoveryMatchesLatest(requiredContext) && !router.ReadyFor(requiredContext) && !app.Lifetime.ApplicationStopping.IsCancellationRequested) _=router.StartWarmup(force:true,requiredContext:requiredContext,learnContext:learnContext);
                         admitted--; inferenceAdmitted--; power.ObserveWork(PowerBusy());
                     }
                     localAttempt.Dispose(); localCancellation.Dispose();
@@ -1789,8 +1823,8 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             lock(admission) { detachedWarmups.RemoveAll(t=>t.IsCompletedSuccessfully); detachedWarmups.Add(task); }
         } else {
             bool noNewWork; lock(admission) noNewWork=inferenceAdmitted==1;
-            if(residentPool is null && winner?.Route==HandoverRoute.Cloud && !router.ReadyFor(requiredContext) && !ct.IsCancellationRequested && noNewWork)
-                _=router.StartWarmup(force:true,observer:observed,requiredContext:requiredContext);
+            if(residentPool is null && winner?.Route==HandoverRoute.Cloud && cancellationReason is not ("new_inference" or "external_gpu_activity") && router.RecoveryMatchesLatest(requiredContext) && !router.ReadyFor(requiredContext) && !ct.IsCancellationRequested && noNewWork)
+                _=router.StartWarmup(force:true,observer:observed,requiredContext:requiredContext,learnContext:learnContext);
             localAttempt.Dispose(); localCancellation.Dispose();
         }
     }
@@ -1925,7 +1959,7 @@ async Task DispatchNativeLocal(HttpContext ctx,byte[]? body,RoutingProfile? prof
         await Error(ctx,503,"Local wait budget exceeded.");
     } finally { if(held) localGate.Release(); lease?.Dispose(); }
 }
-async Task ForwardLocal(HttpContext ctx, byte[]? body, CancellationToken ct,string? selectedModel=null) {
+async Task ForwardLocal(HttpContext ctx, byte[]? body, CancellationToken ct,string? selectedModel=null,int? confirmContext=null) {
     ModelLibrary.Model? before=null;
     if(settings.GamingModelEvictionEnabled) {
         string? actual=selectedModel;
@@ -1945,8 +1979,8 @@ async Task ForwardLocal(HttpContext ctx, byte[]? body, CancellationToken ct,stri
     try {
         await Forward(ctx, body, ct); success = ctx.Response.StatusCode is >= 200 and < 300;
         if(success && before is not null) await ConfirmGamingColdLoad(before,ct);
-        if(success && selectedModel is null && observation?.Profile is not (null or "local") && body is not null) {
-            try { if(JsonNode.Parse(body) is JsonObject sent && RunnerContext.Requested(sent) is int n) await router.ConfirmContext(n,ct); }
+        if(success && selectedModel is null && confirmContext is int n) {
+            try { await router.ConfirmContext(n,ct); }
             catch(Exception e) when(e is JsonException or InvalidOperationException or OperationCanceledException or HttpRequestException) { }
         }
     }

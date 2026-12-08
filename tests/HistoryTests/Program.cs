@@ -77,6 +77,29 @@ try {
     if(File.Exists(contextPath)) throw new Exception("Unverified context learned");
     preference.Confirm("fake:latest",16384,16384);
     if(new RunnerContext(contextPath,NullLogger.Instance).Learned("fake:latest")!=16384 || preference.Learned("different:latest") is not null) throw new Exception("Context persistence/model isolation failed");
+    var contextInput=new System.Text.Json.Nodes.JsonObject();
+    var learnedSelection=ContextSelection.Resolve(contextInput,0,16384,4096);
+    if(learnedSelection.Requested is not null || learnedSelection.Effective!=16384 || learnedSelection.Source!="learned" || !learnedSelection.Authoritative) throw new Exception("Learned context lost to incidental resident default");
+    var incidental=ContextSelection.Resolve(contextInput,0,null,4096);
+    if(incidental.Authoritative || incidental.Source!="resident" || incidental.Effective!=4096) throw new Exception("Incidental context treated as explicit");
+    var configured=ContextSelection.Resolve(contextInput,8192,16384,4096);
+    if(configured.Effective!=8192 || configured.Requested is not null || configured.Source!="configured") throw new Exception("Configured context precedence");
+    contextInput["options"]=new System.Text.Json.Nodes.JsonObject { ["num_ctx"]=32768 };
+    var explicitSelection=ContextSelection.Resolve(contextInput,8192,16384,4096);
+    if(explicitSelection.Requested!=32768 || explicitSelection.Effective!=32768 || explicitSelection.Source!="explicit") throw new Exception("Explicit client context precedence");
+    contextInput["options"]!["num_ctx"]=-1;
+    if(ContextSelection.Resolve(contextInput,8192,16384,4096).Source!="invalid") throw new Exception("Invalid explicit context silently defaulted");
+    using(var cancellation=new CancellationTokenSource()) {
+        var reason=""; var residentEpoch=Guid.NewGuid();
+        var preparation=new BackgroundPreparation(cancellation,r=>reason=r,"conversation",16384,LocalFirstAiGateway.Scheduling.InferencePriority.Instant,residentEpoch);
+        var p=LocalFirstAiGateway.Scheduling.InferencePriority.Instant;
+        if(!preparation.CanShare("/api/chat","conversation",16384,p,true,residentEpoch)) throw new Exception("Compatible continuation interrupted");
+        if(preparation.CanShare("/api/chat","other",16384,p,true,residentEpoch) || preparation.CanShare("/api/chat","conversation",4096,p,true,residentEpoch) || preparation.CanShare("/api/chat","conversation",16384,p,false,residentEpoch) || preparation.CanShare("/api/chat","conversation",16384,p,true,Guid.NewGuid()) || preparation.CanShare("/api/embed","conversation",16384,p,true,residentEpoch)) throw new Exception("Incompatible work improperly shared");
+        var lower=preparation with {Priority=LocalFirstAiGateway.Scheduling.InferencePriority.Interactive};
+        if(lower.CanShare("/api/chat","conversation",16384,p,true,residentEpoch)) throw new Exception("Higher priority request cannot interrupt background prep");
+        preparation.Cancel("external_gpu_activity");
+        if(!cancellation.IsCancellationRequested || reason!="external_gpu_activity" || preparation.CanShare("/api/chat","conversation",16384,p,true,residentEpoch)) throw new Exception("Cancelled preparation survived");
+    }
     if(RunnerContext.Compatible(true,4096,16384) || RunnerContext.Compatible(true,null,16384) || !RunnerContext.Compatible(true,16384,16384)) throw new Exception("Runner compatibility failed");
     var error=UpstreamError.Classify(400,System.Text.Encoding.UTF8.GetBytes("{\"error\":\"prompt is longer than the context length; SECRET\"}"));
     if(!error.Contains("context overflow") || error.Contains("SECRET")) throw new Exception("Unsafe or missing error classification");

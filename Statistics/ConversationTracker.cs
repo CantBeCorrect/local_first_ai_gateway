@@ -15,7 +15,7 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
     private readonly Dictionary<string, Candidate> candidates = new(StringComparer.Ordinal);
     private const int Capacity = 4096, MaxBytes=256*1024;
     private sealed record Candidate(string? Id, DateTimeOffset Expires, DateTimeOffset AffinityExpires, bool LocalAffinity, int Failures, Guid? PreparedEpoch=null);
-    public sealed record Match(string Id, string Fingerprint, bool LocalAffinity = false, int Failures = 0, Guid? PreparedEpoch=null) {
+    public sealed record Match(string Id, string Fingerprint, bool LocalAffinity = false, int Failures = 0, Guid? PreparedEpoch=null, bool Continued=false) {
         private int committed;
         internal string? AcceptedFingerprint { get; set; }
         internal bool TryCommit() => Interlocked.Exchange(ref committed,1)==0;
@@ -92,7 +92,7 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
             // Consume a unique continuation only. A branch, retry, duplicate answer or
             // competing candidate must not silently join another conversation.
             if(prefix is not null && candidates.Remove(prefix,out var candidate) && candidate.Id is not null)
-                return new(candidate.Id,chain,candidate.LocalAffinity && candidate.AffinityExpires>clock.GetUtcNow(),candidate.Failures,candidate.AffinityExpires>clock.GetUtcNow()?candidate.PreparedEpoch:null);
+                return new(candidate.Id,chain,candidate.LocalAffinity && candidate.AffinityExpires>clock.GetUtcNow(),candidate.Failures,candidate.AffinityExpires>clock.GetUtcNow()?candidate.PreparedEpoch:null,true);
             return new("inferred-"+Guid.NewGuid().ToString("N"),chain);
         }
     }

@@ -5,6 +5,19 @@ namespace LocalFirstAiGateway.Routing;
 
 // Only the bounded numeric context requirement is learned. Never persist prompts,
 // arbitrary request options, headers or credentials. Unknown contexts remain unknown.
+public sealed record ContextSelection(int? Requested, int? Effective, string Source) {
+    public bool Authoritative => Source is "explicit" or "configured" or "learned";
+    public static ContextSelection Resolve(JsonObject input,int configured,int? learned,int? resident) {
+        if(input["options"] is JsonObject options && options.ContainsKey("num_ctx")) {
+            var requested=RunnerContext.Requested(input);
+            return new(requested,requested,requested is null?"invalid":"explicit");
+        }
+        if(configured>0) return new(null,configured,"configured");
+        if(learned is int n) return new(null,n,"learned");
+        return resident is int loaded?new(null,loaded,"resident"):new(null,null,"unknown");
+    }
+}
+
 public sealed class RunnerContext(string path, ILogger log)
 {
     private readonly object gate=new();

@@ -28,6 +28,9 @@ preempt_started = threading.Event()
 preempt_finish = threading.Event()
 race_tool_started = threading.Event()
 race_tool_release = threading.Event()
+prefix_started = threading.Event()
+prefix_release = threading.Event()
+prefix_finish = threading.Event()
 local_calls, cloud_calls = [], []
 warm_contexts = []
 resident_context = 4096
@@ -130,6 +133,17 @@ class Local(Handler):
             ready.clear()
             self.reply({'error': 'not loaded'}, 503)
             return
+        elif prompt == 'prefix probe':
+            prefix_started.set()
+            if not prefix_release.wait(10):
+                self.reply({'error':'prefix fixture blocked'},503); return
+            self.send_response(200); self.send_header('Content-Type','application/x-ndjson'); self.end_headers()
+            try:
+                self.wfile.write(ndjson('Discard this text. ')); self.wfile.flush()
+                if prefix_finish.wait(10):
+                    self.wfile.write(ndjson('End.',True,prompt_eval_count=10,eval_count=2)); self.wfile.flush()
+            except (BrokenPipeError,ConnectionResetError): pass
+            return
         elif prompt == 'race tool':
             race_tool_started.set()
             if not race_tool_release.wait(10):
@@ -167,7 +181,11 @@ class Cloud(Handler):
         prompt=body['messages'][-1]['content']
         if prompt in ('What to visit there?', 'stream winner', 'local unavailable', 'openai stream winner', 'openai pinned', 'background preempt'):
             time.sleep(0.6)
-        if prompt=='race tool':
+        if prompt=='prefix probe':
+            if not prefix_started.wait(5):
+                self.reply({'error':'local prefix candidate not dispatched'},503); return
+            answer='canonical prefix'
+        elif prompt=='race tool':
             if not race_tool_started.wait(5):
                 self.reply({'error':'local tool candidate never dispatched'}, 503)
                 return
@@ -189,6 +207,7 @@ class Cloud(Handler):
 
 
 def main():
+    global resident_context
     exe=pathlib.Path(sys.argv[1]).resolve()
     servers=[http.server.ThreadingHTTPServer(('127.0.0.1',0),cls) for cls in (Local,Cloud)]
     for server in servers:
@@ -196,6 +215,7 @@ def main():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0)); url=f'http://127.0.0.1:{sock.getsockname()[1]}'
     admin={'Authorization':'Bearer handover-regression-test-token-123456789'}
+    agent={'Authorization':'Bearer handover-regression-agent-token-123456789'}
 
     def request(path,body=None,headers=None,method=None):
         return urllib.request.Request(url+path,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json',**(headers or {})},method=method)
@@ -232,7 +252,7 @@ def main():
         return headers
 
     with tempfile.TemporaryDirectory() as temp:
-        env=dict(os.environ, ASPNETCORE_ENVIRONMENT='Production',Urls=url,Gateway__Upstream=f'http://127.0.0.1:{servers[0].server_port}/',Gateway__Mac='02:00:00:00:00:01',Gateway__Broadcast='127.0.0.1',Gateway__CacheDirectory=str(pathlib.Path(temp)/'cache'),Management__Token=admin['Authorization'].split()[1],Routing__LocalModel='fake:latest',Routing__CloudEnabled='true',Routing__CloudModel='mock-cloud',Routing__CloudApiKey='mock-only',Routing__CloudEndpoint=f'http://127.0.0.1:{servers[1].server_port}/v1/chat/completions')
+        env=dict(os.environ, ASPNETCORE_ENVIRONMENT='Production',Urls=url,Gateway__Upstream=f'http://127.0.0.1:{servers[0].server_port}/',Gateway__Mac='02:00:00:00:00:01',Gateway__Broadcast='127.0.0.1',Gateway__CacheDirectory=str(pathlib.Path(temp)/'cache'),Management__Token=admin['Authorization'].split()[1],PowerAgent__Token=agent['Authorization'].split()[1],Routing__LocalModel='fake:latest',Routing__CloudEnabled='true',Routing__CloudModel='mock-cloud',Routing__CloudApiKey='mock-only',Routing__CloudEndpoint=f'http://127.0.0.1:{servers[1].server_port}/v1/chat/completions')
         with open(pathlib.Path(temp)/'gateway.log','w+') as log:
             proc=subprocess.Popen([str(exe)],cwd=exe.parent,env=env,stdout=log,stderr=subprocess.STDOUT)
             try:
@@ -247,14 +267,24 @@ def main():
                 warm_started.clear(); allow_warm.clear()
                 before_loads=len(warm_contexts)
                 requested={'num_ctx':16384}
-                success(chat([msg('user','larger context')],options=requested),'cloud','Berlin')
+                context_turn=[msg('user','larger context')]
+                first_context=row(success(chat(context_turn,options=requested),'cloud','Berlin'))
+                assert first_context.get('localReadyWaitSeconds') is None,first_context
                 assert warm_started.wait(5) and warm_contexts[-1]==16384,warm_contexts
-                success(chat([msg('user','while context loads')],options=requested),'cloud','Berlin')
+                context_turn += [msg('assistant','Berlin'),msg('user','while context loads')]
+                second_context=row(success(chat(context_turn,options=requested),'cloud','Berlin'))
+                assert second_context.get('localReadyWaitSeconds') is None,second_context
+                assert first_context['sharedWarmup']['id']==second_context['sharedWarmup']['id'],(first_context,second_context)
                 assert len(warm_contexts)==before_loads+1,warm_contexts
                 allow_warm.set()
                 until(lambda: call('/gateway/status')[1].get('runnerContext',{}).get('loadedContext')==16384 and idle())
                 state=call('/gateway/status')[1]['runnerContext']
-                assert state['compatible'] and state['learnedContext']==16384,state
+                assert state['compatible'] and state['contextVerified'] and state['learnedContext']==16384 and state['effectiveContext']==16384,state
+                assert state['sharedPreparationJoins']>=1,state
+                count=len(cloud_calls)
+                takeover=row(success(chat(context_turn+[msg('assistant','Berlin'),msg('user','model now resident')],options=requested),'local','local result'))
+                assert takeover['handover']['mode']=='resident_local_first' and takeover['handover']['localAffinityAfter'] and len(cloud_calls)==count,takeover
+                until(idle)
                 assert json.loads((pathlib.Path(temp)/'cache.runner-context.json').read_text())['Context']==16384
                 # A local rejection must remain visible even after cloud success,
                 # and raw upstream text must not be copied to metadata history.
@@ -344,6 +374,22 @@ def main():
                 assert prepared['conversationId']==tool_race['conversationId'] and prepared['handover']['localPreparedBefore'],prepared
                 assert prepared['handover']['localAffinityAfter'] and len(cloud_calls)==count,prepared
                 until(idle)
+                # First actual text after the cloud winner is a cache hint, not
+                # an accepted answer. The unused long generation must stop early.
+                try:
+                    prefix_headers=success(chat([msg('user','prefix probe')],tools=tools),'cloud','canonical prefix')
+                    assert prefix_started.is_set() and not prefix_finish.is_set()
+                    prefix_release.set()
+                    until(lambda:row(prefix_headers)['handover']['localOutcome']!='background_warming')
+                    hint=row(prefix_headers)
+                    assert hint['handover']['localCancellationReason']=='prefix_prepared' and hint['handover']['localPreparedAfter'] and not hint['handover']['localAffinityAfter'],hint
+                    assert not prefix_finish.is_set()
+                finally: prefix_release.set(); prefix_finish.set()
+                until(idle)
+                count=len(cloud_calls)
+                hint_turn=row(success(chat([msg('user','prefix probe'),msg('assistant','canonical prefix'),msg('user','after prepared prefix')],tools=tools),'local','local result'))
+                assert hint_turn['handover']['localPreparedBefore'] and len(cloud_calls)==count,hint_turn
+                until(idle)
                 # Invalid local response cannot win even if it is faster.
                 success(chat([msg('user','invalid local')]),'cloud','Berlin')
                 # Native text streaming must deliver the first useful frame without
@@ -358,8 +404,9 @@ def main():
                     assert json.loads(res.readline())['message']['content']=='last'
                     assert not res.read()
                 until(idle)
-                # Background loser must not delay the accepted cloud response or
-                # hold the local slot when the next foreground turn arrives.
+                # A compatible continuation on the same connection must not
+                # cancel useful preparation. Unrelated or private work can still
+                # preempt it; both paths keep the accepted cloud answer authoritative.
                 conn=http.client.HTTPConnection(url.removeprefix('http://'),timeout=6)
                 def on_same_connection(messages):
                     conn.request('POST','/api/chat',json.dumps({'model':'gateway-instant:latest','messages':messages,'stream':False}),{'Content-Type':'application/json','X-Gateway-Source':'handover'})
@@ -368,13 +415,28 @@ def main():
                     start=time.monotonic()
                     preempt_headers=success(on_same_connection([msg('user','background preempt')]),'cloud','Berlin')
                     assert time.monotonic()-start<3 and preempt_started.is_set() and not preempt_finish.is_set()
-                    successor=on_same_connection([msg('user','background preempt'),msg('assistant','Berlin'),msg('user','new foreground')])
-                    assert successor[0]==200 and time.monotonic()-start<6
-                finally: conn.close()
+                    messages=[msg('user','background preempt'),msg('assistant','Berlin'),msg('user','new foreground')]
+                    successor=on_same_connection(messages)
+                    assert successor[0]==200 and time.monotonic()-start<6,successor
+                    assert row(preempt_headers)['handover']['localOutcome']=='background_warming',row(preempt_headers)
+                    preempt_finish.set(); until(idle)
+                    until(lambda:row(preempt_headers)['handover']['localOutcome']!='background_warming')
+                    preserved=row(preempt_headers)
+                    assert preserved['handover']['localOutcome']=='discarded_valid' and preserved['handover']['localCancellationReason'] is None,preserved
+                    count=len(cloud_calls)
+                    next_turn=row(success(on_same_connection(messages+[msg('assistant',successor[1]['message']['content']),msg('user','after compatible preparation')]),'local','local result'))
+                    assert next_turn['handover']['mode'] in ('resident_local_first','prepared_local_first','local_affinity') and len(cloud_calls)==count,next_turn
+                    until(idle)
+                finally: conn.close(); preempt_finish.set()
+                preempt_started.clear(); preempt_finish.clear()
+                preempt_headers=success(chat([msg('user','background preempt')],source='interruptible-prep'),'cloud','Berlin')
+                assert preempt_started.is_set()
+                count=len(cloud_calls)
+                success(chat([msg('user','private marker')],source='unrelated',model='gateway-private-interactive:latest'),'local','local result')
+                assert len(cloud_calls)==count
                 until(lambda:row(preempt_headers)['handover']['localOutcome']!='background_warming')
                 preempted=row(preempt_headers)
-                assert preempted['handover']['localBackgroundWarmup'] and preempted['totalSeconds']<3
-                assert preempted['handover']['localOutcome']=='cancelled' and preempted['handover']['localCancellationReason']=='new_inference', preempted
+                assert preempted['handover']['localOutcome']=='cancelled' and preempted['handover']['localCancellationReason']=='new_inference',preempted
                 preempt_finish.set(); until(idle)
                 # OpenAI-compatible SSE and exact-prefix affinity use the same
                 # selection path without mixing native and OpenAI conversations.
@@ -392,6 +454,55 @@ def main():
                 success(chat([msg('user','local unavailable')]),'cloud','cloud recovery')
                 assert warm_started.wait(8)
                 allow_warm.set()
+                until(lambda:call('/gateway/queue')[1]['localModelReady'] and idle())
+                # Reset the router through ordinary settings management. A lower
+                # incidental resident context must not replace the learned value.
+                def settings_change(**updates):
+                    def apply():
+                        current=call('/gateway/manage/settings',headers=admin)[1]
+                        doc={'revision':current['revision'],'settings':current['settings']}
+                        doc['settings'].update(updates)
+                        status,body,_=call('/gateway/manage/settings',doc,admin,'PUT')
+                        if status==409 and body.get('error')=='Gateway busy; retry when idle.': return False
+                        assert status==200,(status,body)
+                        return True
+                    until(apply)
+                settings_change(preemptBufferedForInstant=True)
+                resident_context=4096
+                until(lambda:call('/gateway/status')[1]['runnerContext']['loadedContext']==4096)
+                state=call('/gateway/status')[1]['runnerContext']
+                assert state['requestedContext'] is None and state['effectiveContext']==16384 and state['contextSource']=='learned' and not state['contextVerified'],state
+                warm_started.clear(); allow_warm.clear()
+                before_loads=len(warm_contexts)
+                cold=row(success(chat([msg('user','restore learned context')]),'cloud','Berlin'))
+                assert cold.get('localReadyWaitSeconds') is None,cold
+                assert warm_started.wait(5) and warm_contexts[-1]==16384,warm_contexts
+                allow_warm.set()
+                until(lambda:call('/gateway/status')[1]['runnerContext']['contextVerified'] and idle())
+                assert len(warm_contexts)==before_loads+1,warm_contexts
+                # Reliable external utilization remains authoritative during
+                # detached preparation, even under exclusive management.
+                settings_change(preemptBufferedForInstant=False,desktopProtectionEnabled=True,exclusiveOllamaModelManagement=True,desktopRecoverySeconds=0)
+                def gpu(external,managed=0):
+                    code,body,_=call('/gateway/agent/gpu-attribution',{'reliable':True,'externalPercent':external,'managedOllamaPercent':managed},agent)
+                    assert code==200,(code,body)
+                gpu(0)
+                until(lambda:call('/gateway/queue')[1]['localModelReady'] and idle())
+                preempt_started.clear(); preempt_finish.clear()
+                try:
+                    game_headers=success(chat([msg('user','background preempt')],source='gaming-test'),'cloud','Berlin')
+                    assert preempt_started.is_set()
+                    gpu(95)
+                    until(lambda:row(game_headers)['handover']['localOutcome']!='background_warming')
+                    game=row(game_headers)
+                    assert game['handover']['localOutcome']=='cancelled' and game['handover']['localCancellationReason']=='external_gpu_activity',game
+                    assert call('/gateway/status')[1]['desktopProtection']['blockLocal']
+                    count=len(local_calls)
+                    success(chat([msg('user','game active')]),'cloud','Berlin')
+                    assert len(local_calls)==count
+                finally: preempt_finish.set(); gpu(0)
+                until(idle)
+                settings_change(desktopProtectionEnabled=False,exclusiveOllamaModelManagement=False)
                 until(lambda:call('/gateway/queue')[1]['localModelReady'] and idle())
                 # A known budget restriction cannot be bypassed by speculative routing.
                 current=call('/gateway/manage/settings',headers=admin)[1]
@@ -416,7 +527,7 @@ def main():
             except BaseException:
                 log.seek(0); print(log.read(),file=sys.stderr); raise
             finally:
-                allow_warm.set(); stream_finish.set(); preempt_finish.set(); race_tool_release.set(); proc.terminate()
+                allow_warm.set(); stream_finish.set(); preempt_finish.set(); race_tool_release.set(); prefix_release.set(); prefix_finish.set(); proc.terminate()
                 try: proc.wait(timeout=5)
                 except subprocess.TimeoutExpired: proc.kill(); proc.wait()
                 for server in servers: server.shutdown(); server.server_close()

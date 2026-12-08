@@ -71,6 +71,30 @@ views:
       - sensor.local_first_ai_gateway_warmup_stage
       - sensor.local_first_ai_gateway_runner_loaded_context
       - sensor.local_first_ai_gateway_runner_requested_context
+      - type: attribute
+        entity: sensor.local_first_ai_gateway_runner_loaded_context
+        attribute: effectiveContext
+        name: Effective runner context
+      - type: attribute
+        entity: sensor.local_first_ai_gateway_runner_loaded_context
+        attribute: contextSource
+        name: Context requirement source
+      - type: attribute
+        entity: sensor.local_first_ai_gateway_runner_loaded_context
+        attribute: contextVerified
+        name: Runner context verified
+      - type: attribute
+        entity: sensor.local_first_ai_gateway_runner_loaded_context
+        attribute: lastPreparationDecision
+        name: Last preparation decision
+      - type: attribute
+        entity: sensor.local_first_ai_gateway_runner_loaded_context
+        attribute: sharedPreparationJoins
+        name: Compatible warm-up joins
+      - type: attribute
+        entity: sensor.local_first_ai_gateway_runner_loaded_context
+        attribute: incompatiblePreparationWaits
+        name: Incompatible warm-up waits
       - sensor.local_first_ai_gateway_runner_preparation_loads
       - sensor.local_first_ai_gateway_execution_route
       - sensor.local_first_ai_gateway_configuration_revision
