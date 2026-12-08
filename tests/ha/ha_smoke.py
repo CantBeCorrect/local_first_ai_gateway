@@ -17,7 +17,6 @@ assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/serv
 settings = importlib.import_module(PREFIX + ".entities").SETTINGS
 from homeassistant.config_entries import OptionsFlow
 assert issubclass(flow.GatewayOptionsFlow, OptionsFlow)
-assert len(settings) == 118
 assert len({s.key for s in settings}) == len(settings)
 assert not any(s.key.startswith("private") and s.path[-1] == "allowCloud" for s in settings)
 # Ensure every scalar runtime setting is represented. Complex lists are handled by forms.
@@ -31,7 +30,12 @@ manifest = json.loads((ROOT / "custom_components/local_first_ai_gateway/manifest
 assert "frontend" in manifest["dependencies"]
 assert manifest["config_flow"] and re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
 view = (ROOT / "home_assistant/dashboard-view.yaml").read_text()
-from entity_inventory import inventory
+from entity_inventory import inventory, setting_specs
+# The delivery test owns the expected inventory count. Compare the real HA
+# imports against the same declarations here instead of duplicating that count.
+assert [(s.key, s.path, s.kind) for s in settings] == [
+    (s.key, s.path, s.kind) for s in setting_specs()
+]
 ids = set(re.findall(r"\b(?:sensor|binary_sensor|button|switch|number|select|text)\.local_first_ai_gateway_[a-z0-9_]+", view))
 assert ids == set(inventory())
 assert all(f"{s.kind}.local_first_ai_gateway_{s.key}" in ids for s in settings)

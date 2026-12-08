@@ -17,6 +17,10 @@ import urllib.request
 
 
 class Local(http.server.BaseHTTPRequestHandler):
+    # Use fully framed persistent responses instead of the default HTTP/1.0
+    # close-after-response fixture. The gateway reuses upstream connections;
+    # an abrupt mock close must not be mistaken for a scheduler regression.
+    protocol_version = 'HTTP/1.1'
     calls = []
     hold = threading.Event()
     first_voice = threading.Event()
@@ -32,8 +36,8 @@ class Local(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError) as error:
+            print(f"Mock Ollama response interrupted: {self.command} {self.path}: {error!r}", file=sys.stderr, flush=True)
 
     def do_GET(self):
         if self.path in ('/api/ps', '/api/tags'):
@@ -162,17 +166,20 @@ def main():
                     finally:
                         Local.hold.set()
                         Local.first_voice.set()
-                    for task in [active, *voices, older, newer]:
-                        code, body, _ = task.result(timeout=15)
-                        assert code == 200, (code, body)
+                    expected = ['hold', 'instant1', 'instant2', 'instant3', 'instant4', 'instant5', 'older', 'newer']
+                    for prompt, task in zip(expected, [active, *voices, older, newer], strict=True):
+                        code, body, headers = task.result(timeout=15)
+                        assert code == 200, (prompt, code, body, headers.get('X-Gateway-Request-Id'), list(Local.calls))
+                        assert body.get('done') is True and body.get('response') == prompt, (prompt, body)
                     assert older.result()[2]['X-Gateway-Request-Id'] == older_snapshot['id']
                     assert newer.result()[2]['X-Gateway-Request-Id'] == newer_snapshot['id']
-                assert Local.calls == ['hold', 'instant1', 'instant2', 'instant3', 'instant4', 'instant5', 'older', 'newer'], Local.calls
+                assert Local.calls == expected, Local.calls
                 until(lambda: not queue()['active'])
                 final = queue()
                 assert final['queue']==final['displacedQueue']==final['readyQueue']==0 and final['instantDisplacements']==final['instantRestorations']==2, final
                 print('Instant queue reserve, tail displacement, automatic restoration and private FIFO regression passed.')
             except BaseException:
+                print(f"Mock Ollama prompts received: {Local.calls!r}", file=sys.stderr)
                 log.seek(0)
                 print(log.read(), file=sys.stderr)
                 raise
