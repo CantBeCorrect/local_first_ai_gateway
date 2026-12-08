@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -24,8 +25,20 @@ public sealed class RunnerContext(string path, ILogger log)
     private sealed record Preference(string Model,int Context);
     private Preference? preference;
     private bool loaded;
-    public static int? Requested(JsonObject input) => input["options"] is JsonObject options &&
-        options["num_ctx"] is JsonValue v && v.TryGetValue<int>(out var n) && Valid(n) ? n : null;
+    public static int? Requested(JsonObject input) => input["options"] is JsonObject options
+        ? ReadContext(options["num_ctx"]) : null;
+    private static int? ReadContext(JsonNode? node) {
+        if(node is not JsonValue v || v.GetValueKind()!=JsonValueKind.Number) return null;
+        if(v.TryGetValue<int>(out var n)) return Valid(n)?n:null;
+        // HA's NumberSelector produces floats (e.g. 16384.0). Accept equivalent
+        // whole JSON numbers, not quoted numbers, booleans or fractional values.
+        // Bounding the representation to 28 characters avoids decimal rounding
+        // of a long fractional mantissa into an otherwise valid integer.
+        var raw=v.ToJsonString();
+        if(raw.Length>28 || !decimal.TryParse(raw,NumberStyles.Float,CultureInfo.InvariantCulture,out var number)
+            || number<1 || number>2_097_152 || decimal.Truncate(number)!=number) return null;
+        return (int)number;
+    }
     private static bool Valid(int n)=>n is >=1 and <= 2_097_152;
     public int? Learned(string model) {
         lock(gate) {
@@ -56,6 +69,6 @@ public sealed class RunnerContext(string path, ILogger log)
             finally { try { File.Delete(tmp); } catch(Exception e) when(e is IOException or UnauthorizedAccessException) { } }
         }
     }
-    public static int? Loaded(JsonNode? model) => model?["context_length"] is JsonValue v && v.TryGetValue<int>(out var n) && Valid(n)?n:null;
+    public static int? Loaded(JsonNode? model) => ReadContext(model?["context_length"]);
     public static bool Compatible(bool resident,int? loaded,int? required)=>resident && (required is null || loaded==required);
 }

@@ -780,11 +780,11 @@ app.MapFallback("{**path}", async ctx => {
             local["keep_alive"]=$"{Math.Max(settings.KeepAliveSeconds,Math.Max(settings.InstantModelResidencySeconds,settings.VoiceSessionMaxSeconds+settings.VoiceConversationHoldSeconds))}s";
         var requiredContext=contextSelection?.Effective;
         var learnContext=contextSelection?.Authoritative==true;
-        // If a learned/operator context is selected, pass exactly that value to
-        // native inference as well; never overwrite explicit caller options.
+        // Preserve the selected context's numeric value, but normalize the wire
+        // representation to an integer for Ollama (HA can send 16384.0).
         if(requiredContext is int chosen && (local["options"] is null or JsonObject)) {
             if(local["options"] is null) local["options"]=new JsonObject();
-            if(local["options"] is JsonObject options && !options.ContainsKey("num_ctx")) options["num_ctx"]=chosen;
+            if(local["options"] is JsonObject options) options["num_ctx"]=chosen;
         }
         var localBody = JsonSerializer.SerializeToUtf8Bytes(local);
         var reason = "local_wait_timeout";

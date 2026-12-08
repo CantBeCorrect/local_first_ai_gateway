@@ -266,11 +266,13 @@ def main():
                 # request. Two cloud-winning requests must share one correct load.
                 warm_started.clear(); allow_warm.clear()
                 before_loads=len(warm_contexts)
-                requested={'num_ctx':16384}
+                # HA serializes NumberSelector results as a floating-point JSON
+                # number. Both warm-up and actual inference must use integers.
+                requested={'num_ctx':16384.0}
                 context_turn=[msg('user','larger context')]
                 first_context=row(success(chat(context_turn,options=requested),'cloud','Berlin'))
                 assert first_context.get('localReadyWaitSeconds') is None,first_context
-                assert warm_started.wait(5) and warm_contexts[-1]==16384,warm_contexts
+                assert warm_started.wait(5) and type(warm_contexts[-1]) is int and warm_contexts[-1]==16384,warm_contexts
                 context_turn += [msg('assistant','Berlin'),msg('user','while context loads')]
                 second_context=row(success(chat(context_turn,options=requested),'cloud','Berlin'))
                 assert second_context.get('localReadyWaitSeconds') is None,second_context
@@ -284,6 +286,15 @@ def main():
                 count=len(cloud_calls)
                 takeover=row(success(chat(context_turn+[msg('assistant','Berlin'),msg('user','model now resident')],options=requested),'local','local result'))
                 assert takeover['handover']['mode']=='resident_local_first' and takeover['handover']['localAffinityAfter'] and len(cloud_calls)==count,takeover
+                until(idle)
+                with lock:
+                    forwarded=next(body for body in reversed(local_calls) if body['messages'][-1]['content']=='model now resident')
+                    assert type(forwarded['options']['num_ctx']) is int and forwarded['options']['num_ctx']==16384,forwarded['options']
+                    before_local,before_cloud,before_warm=len(local_calls),len(cloud_calls),len(warm_contexts)
+                for invalid in (16384.5, 0, -1, 2097153, '16384', True, None):
+                    code,body,_=chat([msg('user','invalid numeric context')],options={'num_ctx':invalid})
+                    assert code==400 and body.get('error')=='Invalid local num_ctx option.',(invalid,code,body)
+                assert (len(local_calls),len(cloud_calls),len(warm_contexts))==(before_local,before_cloud,before_warm)
                 until(idle)
                 assert json.loads((pathlib.Path(temp)/'cache.runner-context.json').read_text())['Context']==16384
                 # A local rejection must remain visible even after cloud success,
@@ -476,7 +487,7 @@ def main():
                 before_loads=len(warm_contexts)
                 cold=row(success(chat([msg('user','restore learned context')]),'cloud','Berlin'))
                 assert cold.get('localReadyWaitSeconds') is None,cold
-                assert warm_started.wait(5) and warm_contexts[-1]==16384,warm_contexts
+                assert warm_started.wait(5) and type(warm_contexts[-1]) is int and warm_contexts[-1]==16384,warm_contexts
                 allow_warm.set()
                 until(lambda:call('/gateway/status')[1]['runnerContext']['contextVerified'] and idle())
                 assert len(warm_contexts)==before_loads+1,warm_contexts

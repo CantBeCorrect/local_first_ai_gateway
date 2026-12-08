@@ -87,8 +87,19 @@ try {
     contextInput["options"]=new System.Text.Json.Nodes.JsonObject { ["num_ctx"]=32768 };
     var explicitSelection=ContextSelection.Resolve(contextInput,8192,16384,4096);
     if(explicitSelection.Requested!=32768 || explicitSelection.Effective!=32768 || explicitSelection.Source!="explicit") throw new Exception("Explicit client context precedence");
-    contextInput["options"]!["num_ctx"]=-1;
-    if(ContextSelection.Resolve(contextInput,8192,16384,4096).Source!="invalid") throw new Exception("Invalid explicit context silently defaulted");
+    // Reproduce the JSON representation sent by Home Assistant, not just a
+    // programmatically constructed JsonValue<int>.
+    foreach(var raw in new[]{"16384", "16384.0", "1.6384e4", "163840e-1"}) {
+        var parsed=JsonNode.Parse("{\"options\":{\"num_ctx\":"+raw+"}}")!.AsObject();
+        var actual=ContextSelection.Resolve(parsed,8192,4096,4096);
+        if(actual.Requested!=16384 || actual.Effective!=16384 || actual.Source!="explicit") throw new Exception("Whole numeric context rejected: "+raw);
+    }
+    foreach(var raw in new[]{"-1", "0", "2097153", "16384.5", "16384.000000000000000000000001", "1e9999", "true", "null", "\"16384\"", "{}", "[]"}) {
+        var parsed=JsonNode.Parse("{\"options\":{\"num_ctx\":"+raw+"}}")!.AsObject();
+        if(ContextSelection.Resolve(parsed,8192,16384,4096).Source!="invalid") throw new Exception("Invalid explicit context silently defaulted: "+raw);
+    }
+    if(RunnerContext.Requested(new JsonObject{["options"]=new JsonObject{["num_ctx"]=16384.0}})!=16384) throw new Exception("Typed floating point context rejected");
+    if(RunnerContext.Loaded(JsonNode.Parse("{\"context_length\":16384.0}"))!=16384) throw new Exception("Whole numeric resident context rejected");
     using(var cancellation=new CancellationTokenSource()) {
         var reason=""; var residentEpoch=Guid.NewGuid();
         var preparation=new BackgroundPreparation(cancellation,r=>reason=r,"conversation",16384,LocalFirstAiGateway.Scheduling.InferencePriority.Instant,residentEpoch);
