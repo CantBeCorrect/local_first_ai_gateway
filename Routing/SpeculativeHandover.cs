@@ -5,7 +5,8 @@ namespace LocalFirstAiGateway.Routing;
 public enum HandoverRoute { Local, Cloud }
 public sealed record HandoverCandidate<T>(HandoverRoute Route, T Value, long Started, long Completed) where T : class;
 public sealed record HandoverPolicy(int CloudPenaltyPercent = 10, int MaxCloudGraceMilliseconds = 500,
-    int LocalFallbackMilliseconds = 3000, int LocalGenerationStallSeconds = 10, int LocalQueueWaitMilliseconds = 2000)
+    int LocalFallbackMilliseconds = 3000, int LocalGenerationStallSeconds = 10, int LocalQueueWaitMilliseconds = 2000,
+    bool HardFirstOfferDeadline = false)
 {
     public void Validate() {
         if (CloudPenaltyPercent is < 0 or > 100 || MaxCloudGraceMilliseconds is < 0 or > 10000 ||
@@ -38,7 +39,9 @@ public sealed class SpeculativeHandover(TimeProvider? timeProvider = null)
         var start=clock.GetTimestamp();
         if (localAffinity) {
             (TimeSpan Remaining,string Reason) Deadline() {
-                var progress=lastProgress?.Invoke();
+                if(policy.HardFirstOfferDeadline && policy.LocalFallbackMilliseconds==0)
+                    return (TimeSpan.Zero,"first_content_timeout");
+                var progress=policy.HardFirstOfferDeadline ? null : lastProgress?.Invoke();
                 var dispatch=dispatchStarted?.Invoke();
                 bool awaitingAdmission=dispatchStarted is not null && dispatch is null && progress is null;
                 var duration=progress.HasValue?TimeSpan.FromSeconds(policy.LocalGenerationStallSeconds):

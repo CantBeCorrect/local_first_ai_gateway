@@ -102,8 +102,16 @@ public sealed class OpenAiStreamAccumulator
                     var next=type.GetValue<string>(); if(next!="function") throw new IOException("Server-executed tool unsupported."); call.Type=next;
                 }
                 if(entry["function"] is JsonObject fn) {
-                    if(fn["name"] is JsonNode name) call.Name.Append(name.GetValue<string>());
-                    if(fn["arguments"] is JsonNode args) call.Arguments.Append(args.GetValue<string>());
+                    if(fn["name"] is JsonNode name) {
+                        var piece=name.GetValue<string>();
+                        if(call.Name.Length+piece.Length>256) throw new IOException("Tool name exceeds limit.");
+                        call.Name.Append(piece);
+                    }
+                    if(fn["arguments"] is JsonNode args) {
+                        var piece=args.GetValue<string>();
+                        if(call.Arguments.Length+piece.Length>NativeChatCandidate.MaxToolArgumentsBytes) throw new IOException("Tool arguments exceed limit.");
+                        call.Arguments.Append(piece);
+                    }
                 } else if(entry["function"] is not null || !streaming) throw new IOException("Invalid tool function.");
             }
         }
@@ -113,9 +121,9 @@ public sealed class OpenAiStreamAccumulator
     public JsonObject? Assistant() {
         if(!Done || finish is null || (content.Length==0 && calls.Count==0)) return null;
         if(calls.Count>0 && finish!="tool_calls" && finish!="stop") return null;
-        var tools=new JsonArray(); int next=0;
+        var tools=new JsonArray(); var seenIds=new HashSet<string>(StringComparer.Ordinal); int next=0;
         foreach(var (index,call) in calls) {
-            if(index!=next++ || call.Id.Length==0 || call.Type!="function" || call.Name.Length is <1 or >256 || JsonNode.Parse(call.Arguments.ToString()) is not JsonObject args) return null;
+            if(index!=next++ || call.Id.Length==0 || !seenIds.Add(call.Id) || call.Type!="function" || call.Name.Length is <1 or >256 || JsonNode.Parse(call.Arguments.ToString()) is not JsonObject args) return null;
             tools.Add(new JsonObject { ["id"]=call.Id,["type"]="function",["function"]=new JsonObject { ["name"]=call.Name.ToString(),["arguments"]=args } });
         }
         return new JsonObject { ["role"]="assistant",["content"]=content.ToString(),["tool_calls"]=tools };

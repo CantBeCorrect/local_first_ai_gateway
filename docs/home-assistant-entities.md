@@ -479,3 +479,46 @@ Resident pools are comma-separated exact local tags. Leave empty to retain the l
 - `switch.local_first_ai_gateway_cloud_native_streaming_enabled` — prefer upstream SSE for supported cloud models, including internally streamed buffered responses; usage availability depends on provider.
 
 Queue diagnostics include process-local Instant displacement and rejection counters (reset when the scheduler is recreated). Instant reserve is additional to the shared waiting limit; once all ordinary and reserved waiting seats are filled with Instant requests, further Instant requests are rejected locally.
+
+### v1.6 voice streaming, dedicated model overrides and telemetry
+
+- `select.local_first_ai_gateway_voice_delivery_mode`
+- `number.local_first_ai_gateway_voice_first_content_milliseconds`
+- `switch.local_first_ai_gateway_voice_adaptive_first_content_enabled`
+- `number.local_first_ai_gateway_voice_adaptive_first_content_max_milliseconds`
+- `select.local_first_ai_gateway_voice_preparation_mode`
+- `select.local_first_ai_gateway_voice_preparation_profile`
+- `number.local_first_ai_gateway_voice_preparation_context_tokens`
+- `number.local_first_ai_gateway_voice_preparation_ttl_seconds`
+- `number.local_first_ai_gateway_voice_preparation_cooldown_seconds`
+- `number.local_first_ai_gateway_voice_telemetry_retention_days`
+- `number.local_first_ai_gateway_voice_telemetry_max_rows`
+- `sensor.local_first_ai_gateway_voice_preparation_state`
+- `sensor.local_first_ai_gateway_voice_runs_total`
+- `sensor.local_first_ai_gateway_voice_p50_gateway_ms`
+- `sensor.local_first_ai_gateway_voice_p95_gateway_ms`
+- `text.local_first_ai_gateway_instant_local_model_override`
+- `text.local_first_ai_gateway_balanced_local_model_override`
+- `text.local_first_ai_gateway_background_local_model_override`
+- `text.local_first_ai_gateway_private_local_model_override`
+- `text.local_first_ai_gateway_private_interactive_local_model_override`
+- `text.local_first_ai_gateway_voice_local_model_override`
+- `text.local_first_ai_gateway_voice_local_pool`
+- `select.local_first_ai_gateway_voice_priority`
+- `number.local_first_ai_gateway_voice_local_wait_seconds`
+- `switch.local_first_ai_gateway_voice_allow_cloud`
+- `select.local_first_ai_gateway_voice_selection_strategy`
+- `number.local_first_ai_gateway_voice_cloud_penalty_percent`
+- `number.local_first_ai_gateway_voice_max_cloud_grace_milliseconds`
+- `number.local_first_ai_gateway_voice_handover_queue_wait_milliseconds`
+- `number.local_first_ai_gateway_voice_local_fallback_milliseconds`
+- `switch.local_first_ai_gateway_voice_queue_first`
+- `text.local_first_ai_gateway_voice_private_local_model_override`
+- `text.local_first_ai_gateway_voice_private_local_pool`
+- `select.local_first_ai_gateway_voice_private_priority`
+- `number.local_first_ai_gateway_voice_private_local_wait_seconds`
+- `number.local_first_ai_gateway_voice_private_cloud_penalty_percent`
+- `number.local_first_ai_gateway_voice_private_max_cloud_grace_milliseconds`
+- `number.local_first_ai_gateway_voice_private_handover_queue_wait_milliseconds`
+- `number.local_first_ai_gateway_voice_private_local_fallback_milliseconds`
+- `switch.local_first_ai_gateway_voice_private_queue_first`

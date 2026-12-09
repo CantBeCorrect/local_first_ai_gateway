@@ -25,7 +25,7 @@ public sealed class ResidentModelManager(ModelLibrary library, DesktopProtection
     // Never adopt a runner already present when the operation begins, and never
     // persist ownership across restart. Exclusive management is an operator assertion.
     public async Task<ModelLibrary.Model?> CaptureColdLoad(string model,RuntimeSettings cfg,CancellationToken ct) {
-        if(!cfg.GamingModelEvictionEnabled || !cfg.ExclusiveOllamaModelManagement || !cfg.DesktopProtectionEnabled || !GamingEvictionPolicy.Configured(cfg,model)) return null;
+        if(!(cfg.GamingModelEvictionEnabled || cfg.LocalPoolIdleEvictionEnabled) || !cfg.ExclusiveOllamaModelManagement || !cfg.DesktopProtectionEnabled || !GamingEvictionPolicy.Configured(cfg,model)) return null;
         var key=ModelLibrary.Canonical(model);
         try {
             var current=(await library.Local(ct,true)).FirstOrDefault(m=>ModelLibrary.Canonical(m.Id)==key);
@@ -38,13 +38,101 @@ public sealed class ResidentModelManager(ModelLibrary library, DesktopProtection
         } catch(Exception e) when(!ct.IsCancellationRequested && (e is SettingsException or HttpRequestException or IOException or OperationCanceledException or System.Text.Json.JsonException or InvalidOperationException)) { return null; }
     }
     public async Task ConfirmColdLoad(ModelLibrary.Model? before,RuntimeSettings cfg,CancellationToken ct) {
-        if(before is null || before.Running || !cfg.GamingModelEvictionEnabled || !cfg.ExclusiveOllamaModelManagement || !cfg.DesktopProtectionEnabled) return;
+        if(before is null || before.Running || !(cfg.GamingModelEvictionEnabled || cfg.LocalPoolIdleEvictionEnabled) || !cfg.ExclusiveOllamaModelManagement || !cfg.DesktopProtectionEnabled) return;
         var key=ModelLibrary.Canonical(before.Id);
         try {
             var after=(await library.Local(ct,true)).FirstOrDefault(m=>ModelLibrary.Canonical(m.Id)==key);
             if(after is not null && GamingEvictionPolicy.Candidate(cfg,after,true) && after.Digest==before.Digest)
                 owned[key]=new(after.Digest!,after.LoadedContext!.Value,DateTimeOffset.UtcNow,DateTimeOffset.MinValue);
         } catch(Exception e) when(e is SettingsException or HttpRequestException or IOException or OperationCanceledException or System.Text.Json.JsonException or InvalidOperationException) { }
+    }
+    public sealed record SingleLoadPlan(bool Proceed,string? BlockReason,ModelLibrary.Model? ColdLoadTarget,string[] EvictedModels,IDisposable? Reservation,int? EffectiveContext=null);
+    private sealed class ReservationLease(VramReservations reservations,Guid id):IDisposable {
+        private int disposed;
+        public void Dispose() { if(Interlocked.Exchange(ref disposed,1)==0) reservations.Release(id); }
+    }
+    // Called only under localGate. Plans single-model warmup/override loads against
+    // calibrated VRAM budgets, desktop protection, and verified gateway ownership.
+    public async Task<SingleLoadPlan> PrepareSingleModelLoad(string canonicalModel,int? requiredContext,RuntimeSettings cfg,bool instant,bool isProactivePrep,Func<bool> allowed,Func<IDisposable?> enterGpuWork,CancellationToken ct) {
+        var key=ModelLibrary.Canonical(canonicalModel);
+        if(!(cfg.ExclusiveOllamaModelManagement && cfg.DesktopProtectionEnabled))
+            return new(true,null,null,[],null);
+        if(!allowed()) return new(false,"desktop_protected_failed",null,[],null);
+        ModelLibrary.Model[] inventory;
+        try { inventory=await library.Local(ct,strictRunning:true); }
+        catch(Exception e) when(!ct.IsCancellationRequested && (e is SettingsException or HttpRequestException or IOException or System.Text.Json.JsonException or InvalidOperationException)) {
+            return new(false,"inventory_unavailable",null,[],null);
+        }
+        Reconcile(inventory);
+        var target=inventory.FirstOrDefault(m=>ModelLibrary.Canonical(m.Id)==key);
+        if(target is null || string.IsNullOrEmpty(target.Digest)) return new(false,"model_not_installed",null,[],null);
+        if(Resident(target) && (requiredContext is null || target.LoadedContext==requiredContext))
+            return new(true,null,null,[],null);
+        var otherResidents=inventory.Where(m=>Resident(m) && ModelLibrary.Canonical(m.Id)!=key).ToArray();
+        var plans=ColdLoadPlan.Parse(cfg.LocalPoolColdLoadPlans);
+        if(!plans.TryGetValue(key,out var plan)) {
+            if(otherResidents.Length>0) return new(false,"uncalibrated_eviction_blocked",null,[],null);
+            try { _=await library.Detail(key,ct); }
+            catch(Exception e) when(!ct.IsCancellationRequested && (e is SettingsException or HttpRequestException or IOException or System.Text.Json.JsonException or InvalidOperationException)) {
+                return new(false,"model_unverified",null,[],null);
+            }
+            var beforeUncalibrated=await CaptureColdLoad(key,cfg,ct);
+            return new(true,null,beforeUncalibrated,[],null);
+        }
+        if(!plan.Matches(target.Digest)) return new(false,"cold_load_digest_mismatch",null,[],null);
+        if(requiredContext is int reqCtx && plan.Context!=reqCtx) {
+            if(otherResidents.Length>0) return new(false,"cold_load_context_mismatch",null,[],null);
+            try { _=await library.Detail(key,ct); }
+            catch(Exception e) when(!ct.IsCancellationRequested && (e is SettingsException or HttpRequestException or IOException or System.Text.Json.JsonException or InvalidOperationException)) {
+                return new(false,"model_unverified",null,[],null);
+            }
+            var beforeCtx=await CaptureColdLoad(key,cfg,ct);
+            return new(true,null,beforeCtx,[],null);
+        }
+        try { _=await library.Detail(key,ct); }
+        catch(Exception e) when(!ct.IsCancellationRequested && (e is SettingsException or HttpRequestException or IOException or System.Text.Json.JsonException or InvalidOperationException)) {
+            return new(false,"model_unverified",null,[],null);
+        }
+        var memory=protection.Memory(cfg.GpuAttributionMaxAgeSeconds);
+        if(memory is null) return new(false,"gpu_telemetry_unavailable",null,[],null);
+        long headroom=(long)cfg.LocalPoolHeadroomMiB*1048576;
+        var residents=inventory.Where(Resident).Select(m=> {
+            var id=ModelLibrary.Canonical(m.Id); owned.TryGetValue(id,out var owner);
+            return new ResidentModel(id,m.VramBytes!.Value,owner is not null && cfg.LocalPoolIdleEvictionEnabled,false,owner?.ProtectedUntil??DateTimeOffset.MaxValue,owner?.LastUsed??DateTimeOffset.MaxValue);
+        }).ToArray();
+        var now=DateTimeOffset.UtcNow;
+        bool preferInstant=instant && !isProactivePrep;
+        var allocation=LocalResourcePolicy.Plan(new(now,true,0,false,memory.Value.Total,memory.Value.Used),new(key,plan.PeakBytes,true,false),residents,headroom,reservations.Outstanding,now,preferInstant);
+        if(allocation.Decision is not ("fits" or "evict_idle"))
+            return new(false,allocation.Decision=="unknown_capacity"?"gpu_telemetry_unavailable":"insufficient_vram_or_unowned_resident",null,[],null);
+        var evicted=new List<string>();
+        foreach(var evict in allocation.Evict) {
+            if(!allowed()) return new(false,"desktop_protected_failed",null,evicted.ToArray(),null);
+            inventory=await library.Local(ct,true); Reconcile(inventory);
+            if(!owned.TryGetValue(evict,out var owner)) return new(false,"resident_ownership_lost",null,evicted.ToArray(),null);
+            if(!preferInstant && owner.ProtectedUntil>DateTimeOffset.UtcNow) return new(false,"resident_protected",null,evicted.ToArray(),null);
+            using(var work=enterGpuWork()) { await library.ChangeResidency(evict,checked((int)owner.Context),0,ct); }
+            var boundary=Stopwatch.GetTimestamp();
+            owned.Remove(evict); evicted.Add(evict);
+            inventory=await library.Local(ct,true);
+            if(inventory.Any(m=>ModelLibrary.Canonical(m.Id)==evict && m.Running)) return new(false,"eviction_not_confirmed",null,evicted.ToArray(),null);
+            memory=await FreshMemory(cfg,boundary,allowed,ct);
+            if(memory is null) return new(false,"gpu_telemetry_unavailable",null,evicted.ToArray(),null);
+        }
+        if(!allowed()) return new(false,"desktop_protected_failed",null,evicted.ToArray(),null);
+        memory=protection.Memory(cfg.GpuAttributionMaxAgeSeconds);
+        if(memory is null) return new(false,"gpu_telemetry_unavailable",null,evicted.ToArray(),null);
+        var reservationId=Guid.NewGuid();
+        if(!reservations.TryReserve(reservationId,memory.Value.Total-memory.Value.Used,headroom,plan.PeakBytes))
+            return new(false,"insufficient_vram_or_unowned_resident",null,evicted.ToArray(),null);
+        var lease=new ReservationLease(reservations,reservationId);
+        try {
+            var before=await CaptureColdLoad(key,cfg,ct);
+            return new(true,null,before,evicted.ToArray(),lease,plan.Context);
+        } catch {
+            lease.Dispose();
+            throw;
+        }
     }
     public sealed record Selection(string Model,string Digest,JsonObject Body);
     public static string[] ParsePool(string pool)=>pool.Split(',',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries).Select(ModelLibrary.Canonical).ToArray();

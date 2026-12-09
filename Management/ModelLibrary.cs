@@ -179,9 +179,14 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { ct.ThrowIfCancellationRequested(); }
         if(metadata?.Bytes is long bytes && bytes>free.Value) throw new SettingsException("Estimated model download exceeds available disk space.");
     }
-    public object Health(string activeModel) { lock(sync) {
+    public object Health(string activeModel, IEnumerable<string>? overrideModels = null) { lock(sync) {
         bool fresh=inventoryOnline && inventoryAt.HasValue && DateTimeOffset.UtcNow-inventoryAt.Value<TimeSpan.FromMinutes(2);
-        return new {activeModelMissing=fresh && !string.IsNullOrWhiteSpace(activeModel) && !inventory.Any(m=>Canonical(m.Id).Equals(Canonical(activeModel),StringComparison.OrdinalIgnoreCase)),
+        bool Missing(string m)=>!string.IsNullOrWhiteSpace(m) && !inventory.Any(x=>Canonical(x.Id).Equals(Canonical(m),StringComparison.OrdinalIgnoreCase));
+        var missingOverrides=fresh && overrideModels is not null
+            ? overrideModels.Where(m=>!string.IsNullOrWhiteSpace(m)).Select(Canonical).Distinct(StringComparer.OrdinalIgnoreCase).Where(Missing).ToArray()
+            : [];
+        return new {activeModelMissing=fresh && Missing(activeModel),
+            missingOverrideModels=missingOverrides,
             jobFailed=jobs.FirstOrDefault()?.State is "failed" or "interrupted" or "installed_not_selected",inventoryFresh=fresh};
     } }
     public object Hardware() { lock(sync) return new {sample=hardware,receivedAt=hardwareAt,stale=hardwareAt is null || DateTimeOffset.UtcNow-hardwareAt.Value>TimeSpan.FromMinutes(3)}; }

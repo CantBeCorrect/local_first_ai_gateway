@@ -133,6 +133,126 @@ try {
     var initial=warmup.Snapshot(); if(initial.Finished || initial.LoadSeconds is not null) throw new Exception("Unfinished timing not unknown");
     warmup.Stage("waking_desktop"); warmup.Stage("loading_model"); warmup.Stage("ready");
     var final=warmup.Snapshot(); if(final.Id!=initial.Id || !final.Finished || final.LoadSeconds is null || final.GateWaitSeconds is null || final.UpstreamWaitSeconds is null || final.ElapsedSeconds<0) throw new Exception("Warmup trace incomplete");
+    // Backward-compatible SQLite migration from v1.5.5 schema + new streaming/commit fields.
+    var legacyDb=Path.Combine(folder,"legacy-history.sqlite3");
+    using(var conn=new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder{DataSource=legacyDb,Pooling=false}.ToString())) {
+        conn.Open();
+        using var cmd=conn.CreateCommand();
+        cmd.CommandText="CREATE TABLE request_history (id TEXT PRIMARY KEY, completed INTEGER NOT NULL, conversation TEXT, source TEXT, route TEXT, outcome TEXT NOT NULL, payload TEXT NOT NULL);";
+        cmd.ExecuteNonQuery();
+        var oldId=Guid.NewGuid();
+        var oldPayload=JsonSerializer.Serialize(new { id=oldId, submittedAt=DateTimeOffset.UtcNow, completedAt=DateTimeOffset.UtcNow, endpoint="/api/chat", profile="instant", cloudAllowed=true, preDispatchSeconds=0.1, executionSeconds=0.2, totalSeconds=0.3, attempts=1, httpStatus=200, outcome="completed" });
+        using var ins=conn.CreateCommand();
+        ins.CommandText="INSERT INTO request_history(id,completed,conversation,source,route,outcome,payload) VALUES ($id,$c,'old','ha','local','completed',$p);";
+        ins.Parameters.AddWithValue("$id",oldId.ToString()); ins.Parameters.AddWithValue("$c",DateTimeOffset.UtcNow.AddMinutes(-1).ToUnixTimeMilliseconds()); ins.Parameters.AddWithValue("$p",oldPayload);
+        ins.ExecuteNonQuery();
+    }
+    var migratedStore=new RequestHistory(legacyDb,NullLogger.Instance);
+    var oldRows=JsonSerializer.SerializeToElement(migratedStore.List(10,0,null,null,null,null,30,100),new JsonSerializerOptions(JsonSerializerDefaults.Web)).GetProperty("requests");
+    if(oldRows.GetArrayLength()!=1 || oldRows[0].GetProperty("deliveryMode").ValueKind!=JsonValueKind.Null || oldRows[0].GetProperty("commitRoute").ValueKind!=JsonValueKind.Null)
+        throw new Exception("Historical row migration did not preserve null streaming fields");
+    var streamId=Guid.NewGuid();
+    migratedStore.Record(Row(streamId,DateTimeOffset.UtcNow,"voice-conv") with {
+        Profile="voice", RequestedModel="gateway-voice:latest", DeliveryMode="early_text_with_tools",
+        CommitRoute="local", CommitReason="local_early_text", FirstVisibleUpstreamTextSeconds=0.12,
+        FirstDownstreamTextSeconds=0.13, FirstUsableToolOfferSeconds=0.45, ArbitrationWaitSeconds=0.12,
+        BufferedDelaySeconds=0.01, TerminalStatus="completed", PostCommitFailureReason=null, CloudDispatchCount=0
+    },30,100);
+    var streamRows=JsonSerializer.SerializeToElement(migratedStore.List(10,0,"voice-conv",null,null,null,30,100),new JsonSerializerOptions(JsonSerializerDefaults.Web)).GetProperty("requests");
+    if(streamRows.GetArrayLength()!=1 || streamRows[0].GetProperty("deliveryMode").GetString()!="early_text_with_tools" ||
+       streamRows[0].GetProperty("commitRoute").GetString()!="local" || streamRows[0].GetProperty("cloudDispatchCount").GetInt32()!=0 ||
+       streamRows[0].GetProperty("terminalStatus").GetString()!="completed")
+        throw new Exception("Voice streaming history fields not persisted");
+
+    // Delivery policy scoping & IsolatedChatAttempt loser discard deadlock safety.
+    var voiceCfg=new LocalFirstAiGateway.Management.RuntimeSettings();
+    var toolInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"turn on light"}],"tools":[{"type":"function","function":{"name":"turn_on","parameters":{"type":"object","required":["entity_id"],"additionalProperties":false,"properties":{"entity_id":{"type":"string"}}}}}]}""")!.AsObject();
+    var voicePolicy=ResolvedDeliveryPolicy.Resolve(voiceCfg,"/api/chat","voice",toolInput);
+    if(!voicePolicy.AllowEarlyVisibleTextWithTools || voicePolicy.FirstContentBudgetMilliseconds!=750 || voicePolicy.WireMode!="early_text_with_tools")
+        throw new Exception("Voice opt-in delivery policy failed");
+    var bufferedVoiceInput=(JsonObject)toolInput.DeepClone(); bufferedVoiceInput["stream"]=false;
+    if(ResolvedDeliveryPolicy.Resolve(voiceCfg,"/api/chat","voice",bufferedVoiceInput).AllowEarlyVisibleTextWithTools)
+        throw new Exception("stream:false should stay buffered");
+    var structuredVoiceInput=(JsonObject)toolInput.DeepClone(); structuredVoiceInput["format"]="json";
+    if(ResolvedDeliveryPolicy.Resolve(voiceCfg,"/api/chat","voice",structuredVoiceInput).AllowEarlyVisibleTextWithTools)
+        throw new Exception("structured format should stay buffered");
+    if(ResolvedDeliveryPolicy.Resolve(voiceCfg,"/v1/chat/completions","voice",toolInput).AllowEarlyVisibleTextWithTools ||
+       ResolvedDeliveryPolicy.Resolve(voiceCfg,"/api/chat","instant",toolInput).AllowEarlyVisibleTextWithTools ||
+       ResolvedDeliveryPolicy.Resolve(voiceCfg with {VoiceDeliveryMode="legacy_complete"},"/api/chat","voice",toolInput).AllowEarlyVisibleTextWithTools)
+        throw new Exception("Non-voice, OpenAI, or legacy_complete unexpectedly allowed early tools");
+
+    var mockParent=new Microsoft.AspNetCore.Http.DefaultHttpContext();
+    mockParent.Request.Path="/api/chat";
+    using var offeredLoser=new IsolatedChatAttempt(mockParent,toolInput,true,mockParent.RequestServices,voicePolicy);
+    var loserStarted=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var loserCts=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var loserTask=offeredLoser.StartAsync(async (c,tok)=>{
+        c.Response.StatusCode=200;
+        c.Response.ContentType="application/x-ndjson";
+        loserStarted.TrySetResult();
+        await c.Response.Body.WriteAsync("{\"done\":false,\"message\":{\"role\":\"assistant\",\"content\":\"Hello \"}}\n"u8.ToArray(),tok);
+        await c.Response.Body.WriteAsync("{\"done\":true,\"message\":{\"role\":\"assistant\",\"content\":\"world\"}}\n"u8.ToArray(),tok);
+    },loserCts.Token);
+    await loserStarted.Task;
+    var loserCandidate=await loserTask;
+    if(loserCandidate is null || !loserCandidate.Early) throw new Exception("Loser did not offer early text");
+    offeredLoser.DiscardAsLoser();
+    await offeredLoser.Completion.WaitAsync(loserCts.Token);
+    if(offeredLoser.Outcome!="valid") throw new Exception("Discarded offered loser did not complete cleanly");
+
+    // v1.6.1: ResolvedLocalTarget, multi-model/digest RunnerContext migration, isolated invalidation, and VoiceRunTelemetryStore.
+    var target=new ResolvedLocalTarget("voice","qwen3.5:9b-mtp-q4_K_M",null,16384,"configured",7,null,true);
+    var enriched=target.WithResidency("sha256:abc",Guid.NewGuid());
+    if(enriched.CanonicalModel!="qwen3.5:9b-mtp-q4_K_M" || enriched.Profile!="voice" || enriched.ConfigRevision!=7 || enriched.Digest!="sha256:abc") throw new Exception("ResolvedLocalTarget immutability/evidence update failed");
+    var voiceTracker=new VoiceOfferLatencyTracker();
+    var vt1=VoiceOfferLatencyTracker.For(enriched.Profile,enriched.CanonicalModel,enriched.Digest,enriched.EffectiveContext,enriched.ResidencyEpoch,4096,toolInput,false);
+    var vtOther=VoiceOfferLatencyTracker.For(enriched.Profile,"qwen4:latest",enriched.Digest,enriched.EffectiveContext,enriched.ResidencyEpoch,4096,toolInput,false);
+    for(int i=0;i<3;i++) { voiceTracker.Observe(vt1,0.5,0,true); voiceTracker.Observe(vtOther,0.8,0,true); }
+    voiceTracker.InvalidateModel("qwen3.5:9b-mtp-q4_K_M");
+    if(voiceTracker.Budget(vt1,750,2000).Samples!=0 || voiceTracker.Budget(vtOther,750,2000).Samples!=3) throw new Exception("VoiceOfferLatencyTracker model invalidation affected unrelated model");
+    var legacyCtxPath=Path.Combine(folder,"legacy-runner-context.json");
+    File.WriteAllText(legacyCtxPath,"{\"Model\":\"qwen4:latest\",\"Context\":32768}");
+    var migratedCtx=new RunnerContext(legacyCtxPath,NullLogger.Instance);
+    if(migratedCtx.Learned("qwen4:latest")!=32768 || migratedCtx.Learned("qwen3.5:9b-mtp-q4_K_M") is not null) throw new Exception("Legacy RunnerContext migration or isolation failed");
+    migratedCtx.Confirm("qwen3.5:9b-mtp-q4_K_M",16384,16384,"sha256:aaaa");
+    if(migratedCtx.Learned("qwen4:latest")!=32768 || migratedCtx.Learned("qwen3.5:9b-mtp-q4_K_M","sha256:aaaa")!=16384) throw new Exception("Multi-model RunnerContext failed");
+    if(migratedCtx.Learned("qwen3.5:9b-mtp-q4_K_M","sha256:bbbb") is not null) throw new Exception("Digest change did not invalidate learned context");
+    migratedCtx.Invalidate("qwen3.5:9b-mtp-q4_K_M","sha256:bbbb");
+    if(migratedCtx.Learned("qwen4:latest")!=32768 || migratedCtx.Learned("qwen3.5:9b-mtp-q4_K_M") is not null) throw new Exception("Model invalidation corrupted unrelated model");
+    var reopenedMultiCtx=new RunnerContext(legacyCtxPath,NullLogger.Instance);
+    if(reopenedMultiCtx.Learned("qwen4:latest")!=32768) throw new Exception("Multi-model RunnerContext persistence failed");
+    var digestLatency=new LocalLatencyTracker();
+    var k1=LocalLatencyTracker.For("qwen3.5:9b",16384,4096,new JsonObject(),false,"d1")!;
+    var k2=LocalLatencyTracker.For("qwen3.5:9b",16384,4096,new JsonObject(),false,"d2")!;
+    var kOther=LocalLatencyTracker.For("qwen4:latest",16384,4096,new JsonObject(),false,"d3")!;
+    for(int i=0;i<3;i++) { digestLatency.Observe(k1,1.0,0); digestLatency.Observe(kOther,2.0,0); }
+    if(digestLatency.Budget(k1,500,5000).Samples!=3 || digestLatency.Budget(k2,500,5000).Samples!=0) throw new Exception("Digest partition failed in LocalLatencyTracker");
+    digestLatency.InvalidateModel("qwen3.5:9b");
+    if(digestLatency.Budget(k1,500,5000).Samples!=0 || digestLatency.Budget(kOther,500,5000).Samples!=3) throw new Exception("Model latency invalidation affected unrelated model");
+    var voiceStorePath=Path.Combine(folder,"voice-runs.sqlite3");
+    var voiceClock=new TestClock();
+    var voiceStore=new VoiceRunTelemetryStore(voiceStorePath,NullLogger.Instance,voiceClock);
+    if(VoiceRunTelemetryStore.ValidEvent(new("sat","sess","listening",Sequence:-1),out _,out _)) throw new Exception("Negative sequence accepted");
+    if(VoiceRunTelemetryStore.ValidEvent(new("sat","sess","listening",MonotonicTime:double.NaN),out _,out _)) throw new Exception("NaN monotonic time accepted");
+    if(VoiceRunTelemetryStore.ValidEvent(new("sat","sess","listening",Quality:"high"),out _,out _)) throw new Exception("Invalid quality enum accepted");
+    var reqId=Guid.NewGuid();
+    var ev1=new VoiceRunEventInput("sat-a","sess-1","listening",1,"run-1",1,10.0,voiceClock.Now,"measured","voice","accepted","group-1",WakeDetectedMonotonic:9.5,VadSpeechStartMonotonic:10.2,VadSpeechEndMonotonic:11.0,GatewayRequestId:reqId.ToString());
+    var r1=voiceStore.ObserveEvent(ev1,reqId,"started_awake_only",14,100)!;
+    var evDup=ev1 with { Phase="error", Sequence=1 };
+    var rDup=voiceStore.ObserveEvent(evDup,reqId,null,14,100)!;
+    if(rDup.Phase!="listening") throw new Exception("Duplicate sequence overwrote state");
+    var ev2=new VoiceRunEventInput("sat-a","sess-1","responding",1,"run-1",2,11.8,voiceClock.Now,"measured","voice","accepted","group-1",FirstAudioMonotonic:11.9,PipelinePath:"llm");
+    var r2=voiceStore.ObserveEvent(ev2,null,null,14,100)!;
+    if(r2.EndToEndSpeechEndToAudioMs is not double e2e || Math.Abs(e2e-900.0)>1.0 || r2.PlaybackDurationMs is not null) throw new Exception("Monotonic delta computation or missing-stage null preservation failed");
+    var hRow=new HistoryRow(reqId,voiceClock.Now,voiceClock.Now,voiceClock.Now.AddMilliseconds(400),"/api/chat",null,"voice","gateway-voice:latest","voice","instant",true,"local",null,"qwen3.5:9b-mtp-q4_K_M","local_dispatch",0.05,0.35,0.4,50,20,0m,1,200,"completed",ReportedLoadSeconds:0.1,ReportedPromptEvalSeconds:0.05,ReportedEvalSeconds:0.25,FirstByteSeconds:0.12,PromptEvalCachedCount:40,FirstDownstreamTextSeconds:0.11,ModelDigest:"sha256:abc",EffectiveContext:16384,ContextSource:"configured");
+    voiceStore.CorrelateGatewayRequest(hRow,r2.RunKey,"inferred_unique",false,false,14,100);
+    // Second unrelated request must not overwrite explicit binding.
+    voiceStore.CorrelateGatewayRequest(hRow with {Id=Guid.NewGuid(),ActualModel="wrong-model"},r2.RunKey,"inferred_unique",false,false,14,100);
+    var listed=JsonSerializer.SerializeToElement(voiceStore.List(10,0,null,null,null,null,14,100),new JsonSerializerOptions(JsonSerializerDefaults.Web));
+    var run0=listed.GetProperty("runs")[0];
+    if(run0.GetProperty("correlationQuality").GetString()!="explicit" || run0.GetProperty("actualModel").GetString()!="qwen3.5:9b-mtp-q4_K_M" || run0.GetProperty("coldLoad").GetBoolean() || Math.Abs(run0.GetProperty("gatewayFirstContentMs").GetDouble()-110.0)>0.1) throw new Exception("Explicit correlation, cold/warm classification, or streaming first-content correlation failed");
+    if(listed.GetProperty("summary").GetProperty("percentiles").GetProperty("endToEndSpeechEndToAudioMs").GetProperty("p50").GetDouble()<899) throw new Exception("Voice run percentile summary failed");
+    if(voiceStore.Delete(r2.RunKey)!=1) throw new Exception("Voice run delete failed");
     Console.WriteLine("Conversation correlation, ambiguity, expiration, isolation and warmup timing passed.");
 } finally { Directory.Delete(folder,true); }
 

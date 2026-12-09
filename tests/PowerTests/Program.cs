@@ -116,6 +116,14 @@ unlockPower.Heartbeat(cfg,advisoryReport with {SafetyState="unsafe",SafetyReason
 unlockClock.Advance(20);
 Check(unlockPower.Authorize(cfg,advisorySafe with {ActivityRevision=4,TransitionAgeSeconds=22},false)=="none","Unlock during advisory grace remains sticky");
 Check(unlockPower.RestoreBlockReason(cfg,false)=="agent_session_sessionunlock","Actual unlock reason retained");
+// v1.6.1 awake_only voice preparation: user-awake desktop never acquires a wake claim and is never forced to sleep.
+var awakeOnlyClock=new FakeClock(); var awakeOnlyPower=new PowerCoordinator(true,awakeOnlyClock);
+var userBoot=new AgentReport(Guid.NewGuid(),"sleep",10,false,false,true,"unsafe","user_resume_event",2,1);
+awakeOnlyPower.Heartbeat(cfg,userBoot,false); awakeOnlyClock.Advance(5);
+awakeOnlyPower.Heartbeat(cfg,userBoot with {SafeToRestore=true,SafetyState="safe",SafetyReason="locked_or_no_session",TransitionAgeSeconds=15},true);
+awakeOnlyClock.Advance(20);
+Check(awakeOnlyPower.Heartbeat(cfg,userBoot with {SafeToRestore=true,SafetyState="safe",SafetyReason="locked_or_no_session",TransitionAgeSeconds=35},false).RestoreAction=="none","User-awake desktop not forced to sleep after awake_only prep");
+Check(awakeOnlyPower.Authorize(cfg,userBoot with {SafeToRestore=true,SafetyState="safe",SafetyReason="locked_or_no_session",TransitionAgeSeconds=35},false)=="none","Authorize never restores sleep on user-awake desktop");
 Console.WriteLine("Power coordinator regression tests passed.");
 sealed class FakeClock : TimeProvider {
     private long timestamp;

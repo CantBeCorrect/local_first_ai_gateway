@@ -4,7 +4,7 @@ using LocalFirstAiGateway.Scheduling;
 
 namespace LocalFirstAiGateway.Management;
 
-public sealed record ProfileSettings(string Priority, int LocalWaitSeconds, bool AllowCloud, string[] ModelOrder, string SelectionStrategy = "ordered", int CloudPenaltyPercent = -1, int MaxCloudGraceMilliseconds = -1, int HandoverQueueWaitMilliseconds = -1, int LocalFallbackMilliseconds = -1, bool QueueFirst = false, string LocalPool = "", int EventuallyPassiveSeconds = 0, int EventuallyGraceSeconds = 0, int EventuallyCompletionSeconds = 0, string EventuallyWake = "inherit");
+public sealed record ProfileSettings(string Priority, int LocalWaitSeconds, bool AllowCloud, string[] ModelOrder, string SelectionStrategy = "ordered", int CloudPenaltyPercent = -1, int MaxCloudGraceMilliseconds = -1, int HandoverQueueWaitMilliseconds = -1, int LocalFallbackMilliseconds = -1, bool QueueFirst = false, string LocalPool = "", int EventuallyPassiveSeconds = 0, int EventuallyGraceSeconds = 0, int EventuallyCompletionSeconds = 0, string EventuallyWake = "inherit", string LocalModelOverride = "");
 public sealed record CloudModel(string Id, string Model, bool Enabled = true, bool SupportsTools = true,
     bool SupportsJson = true, bool SupportsStreaming = true, string? ReasoningEffort = null,
     double? Temperature = null, int? MaxCompletionTokens = null, decimal? InputUsdPerMillion = null, decimal? OutputUsdPerMillion = null,
@@ -27,6 +27,13 @@ public sealed record RuntimeSettings
     public int InstantModelResidencySeconds { get; init; } = 60;
     public int VoiceConversationHoldSeconds { get; init; } = 0;
     public int VoiceSessionMaxSeconds { get; init; } = 180;
+    public string VoicePreparationMode { get; init; } = "off";
+    public string VoicePreparationProfile { get; init; } = "voice";
+    public int VoicePreparationContextTokens { get; init; } = 0;
+    public int VoicePreparationTtlSeconds { get; init; } = 30;
+    public int VoicePreparationCooldownSeconds { get; init; } = 15;
+    public int VoiceTelemetryRetentionDays { get; init; } = 14;
+    public int VoiceTelemetryMaxRows { get; init; } = 5000;
     public bool PreemptBufferedForInstant { get; init; } = false;
     public int InstantQueueReserve { get; init; } = 3;
     public int BufferedPreemptionRetryLimit { get; init; } = 3;
@@ -58,6 +65,10 @@ public sealed record RuntimeSettings
     public int LocalFallbackMilliseconds { get; init; } = 3000;
     public bool AdaptiveFirstContentEnabled { get; init; } = false;
     public int AdaptiveFirstContentMaxMilliseconds { get; init; } = 10000;
+    public int VoiceFirstContentMilliseconds { get; init; } = 750;
+    public bool VoiceAdaptiveFirstContentEnabled { get; init; } = true;
+    public int VoiceAdaptiveFirstContentMaxMilliseconds { get; init; } = 2000;
+    public string VoiceDeliveryMode { get; init; } = "early_text_with_tools";
     public int VoiceResponseTargetWords { get; init; } = 0;
     public int LocalGenerationStallSeconds { get; init; } = 10;
     public int LocalMaximumExecutionSeconds { get; init; } = 180;
@@ -108,28 +119,45 @@ public sealed record RuntimeSettings
     public CloudProvider[] Providers { get; init; } = [];
     public static Dictionary<string, ProfileSettings> Defaults() => new(StringComparer.Ordinal) {
         ["instant"] = new("instant", 0, true, [], QueueFirst:true), ["interactive"] = new("interactive", 5, true, [], QueueFirst:true),
+        ["voice"] = new("instant", 0, true, [], QueueFirst:true), ["voice-private"] = new("instant", 180, false, [], QueueFirst:true),
         ["eventually"] = new("background", 0, true, []),
         ["background"] = new("background", 120, true, []), ["private"] = new("background", 180, false, []),
         ["private-interactive"] = new("interactive", 180, false, [])
     };
+    public static bool IsPrivateProfile(string name) => name.StartsWith("private", StringComparison.Ordinal) || name == "voice-private";
     public static string CanonicalProfile(string name) => name=="balanced" ? "interactive" : name;
-    // Only the exact historical schema is migrated. Unknown/mixed profiles fail validation.
+    // Migrate exact historical schemas (5-profile v1.4.2 and 6-profile v1.5.x) to the
+    // canonical 8-profile schema. Unknown/mixed profile sets still fail validation.
     // Copy the old Background allowlist, not a broader provider set, for new Eventually jobs.
     public RuntimeSettings MigrateProfiles() {
-        if(Profiles is null || !Profiles.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(new[]{"instant","balanced","background","private","private-interactive"})) return this;
+        if(Profiles is null) return this;
+        var keys=Profiles.Keys.ToHashSet(StringComparer.Ordinal);
+        bool legacyFive=keys.SetEquals(new[]{"instant","balanced","background","private","private-interactive"});
+        bool legacySix=keys.SetEquals(new[]{"instant","interactive","eventually","background","private","private-interactive"});
+        if(!legacyFive && !legacySix) return this;
         if(Profiles.Values.Any(p=>p is null)) throw new SettingsException("Invalid legacy profile.");
         var migrated=new Dictionary<string,ProfileSettings>(Profiles,StringComparer.Ordinal);
-        migrated["interactive"]=migrated["balanced"]; migrated.Remove("balanced");
-        var background=migrated["background"];
-        migrated["eventually"]=new("background",0,background.AllowCloud,background.ModelOrder,background.SelectionStrategy);
+        if(legacyFive) {
+            migrated["interactive"]=migrated["balanced"]; migrated.Remove("balanced");
+            var background=migrated["background"];
+            migrated["eventually"]=new("background",0,background.AllowCloud,background.ModelOrder,background.SelectionStrategy);
+        }
+        var defaults=Defaults();
+        migrated.TryAdd("voice",defaults["voice"]);
+        migrated.TryAdd("voice-private",defaults["voice-private"]);
         return this with {Profiles=migrated};
     }
-    // Instant is an absolute priority; keep the persisted/UI value consistent with
-    // the effective router priority without changing other legacy profile settings.
+    // Instant and voice profiles use absolute Instant priority; keep the persisted/UI
+    // values consistent with the effective router without altering unrelated profiles.
     public RuntimeSettings NormalizeInstantPriority() {
-        if(Profiles["instant"].Priority=="instant") return this;
+        bool fixInstant=Profiles["instant"].Priority!="instant";
+        bool fixVoice=Profiles["voice"].Priority!="instant";
+        bool fixVoicePrivate=Profiles["voice-private"].Priority!="instant" || Profiles["voice-private"].AllowCloud;
+        if(!fixInstant && !fixVoice && !fixVoicePrivate) return this;
         var profiles=new Dictionary<string,ProfileSettings>(Profiles,StringComparer.Ordinal);
-        profiles["instant"]=profiles["instant"] with {Priority="instant"};
+        if(fixInstant) profiles["instant"]=profiles["instant"] with {Priority="instant"};
+        if(fixVoice) profiles["voice"]=profiles["voice"] with {Priority="instant"};
+        if(fixVoicePrivate) profiles["voice-private"]=profiles["voice-private"] with {Priority="instant",AllowCloud=false};
         return this with {Profiles=profiles};
     }
     public static RuntimeSettings FromLegacy(IConfiguration config)
@@ -148,7 +176,9 @@ public sealed record RuntimeSettings
             InferenceEnabled = g.GetValue("InferenceEnabled",true), WakeEnabled = g.GetValue("WakeEnabled",true), WakeRetrySeconds = g.GetValue("WakeRetrySeconds",5), WakePollSeconds = g.GetValue("WakePollSeconds",1),
             MetadataCacheSeconds = g.GetValue("MetadataCacheSeconds",60), ProbeTimeoutSeconds = g.GetValue("ProbeTimeoutSeconds",2), MetadataTimeoutSeconds = g.GetValue("MetadataTimeoutSeconds",3),
             LocalModel = (r["LocalModel"] ?? "").Trim(), CloudEnabled = r.GetValue("CloudEnabled",false), KeepAliveSeconds = r.GetValue("KeepAliveSeconds",60), WarmupContextTokens=r.GetValue("WarmupContextTokens",0),
-            WarmupTimeoutSeconds = r.GetValue("WarmupTimeoutSeconds",180), WarmupCooldownSeconds = r.GetValue("WarmupCooldownSeconds",10), ReadinessPollSeconds = r.GetValue("ReadinessPollSeconds",2), CloudTimeoutSeconds = r.GetValue("CloudTimeoutSeconds",90), CloudConcurrency = r.GetValue("CloudConcurrency",4), SpeculativeHandoverEnabled = r.GetValue("SpeculativeHandoverEnabled",true), Profiles = profiles, Providers = providers };
+            WarmupTimeoutSeconds = r.GetValue("WarmupTimeoutSeconds",180), WarmupCooldownSeconds = r.GetValue("WarmupCooldownSeconds",10), ReadinessPollSeconds = r.GetValue("ReadinessPollSeconds",2), CloudTimeoutSeconds = r.GetValue("CloudTimeoutSeconds",90), CloudConcurrency = r.GetValue("CloudConcurrency",4), SpeculativeHandoverEnabled = r.GetValue("SpeculativeHandoverEnabled",true),
+            VoiceFirstContentMilliseconds = r.GetValue("VoiceFirstContentMilliseconds",750), VoiceAdaptiveFirstContentEnabled = r.GetValue("VoiceAdaptiveFirstContentEnabled",true), VoiceAdaptiveFirstContentMaxMilliseconds = r.GetValue("VoiceAdaptiveFirstContentMaxMilliseconds",2000), VoiceDeliveryMode = (r["VoiceDeliveryMode"] ?? "early_text_with_tools").Trim(),
+            Profiles = profiles, Providers = providers };
     }
     public static InferencePriority Priority(string s) => s switch { "background" => InferencePriority.Background, "normal" => InferencePriority.Normal, "interactive" => InferencePriority.Interactive, "instant" => InferencePriority.Instant, _ => throw new SettingsException("Invalid priority.") };
     public static void Validate(RuntimeSettings s)
@@ -160,6 +190,12 @@ public sealed record RuntimeSettings
         Range(s.LocalPoolHeadroomMiB,0,131072,nameof(s.LocalPoolHeadroomMiB));
         Range(s.InstantModelResidencySeconds,0,3600,nameof(s.InstantModelResidencySeconds));
         Range(s.VoiceConversationHoldSeconds,0,120,nameof(s.VoiceConversationHoldSeconds)); Range(s.VoiceSessionMaxSeconds,30,900,nameof(s.VoiceSessionMaxSeconds));
+        if(s.VoicePreparationMode is not ("off" or "awake_only" or "wake_and_prepare")) throw new SettingsException("Voice preparation mode must be off, awake_only or wake_and_prepare.");
+        Range(s.VoicePreparationContextTokens,0,2097152,nameof(s.VoicePreparationContextTokens));
+        Range(s.VoicePreparationTtlSeconds,5,300,nameof(s.VoicePreparationTtlSeconds));
+        Range(s.VoicePreparationCooldownSeconds,0,600,nameof(s.VoicePreparationCooldownSeconds));
+        Range(s.VoiceTelemetryRetentionDays,1,365,nameof(s.VoiceTelemetryRetentionDays));
+        Range(s.VoiceTelemetryMaxRows,100,100000,nameof(s.VoiceTelemetryMaxRows));
         _ = ColdLoadPlan.Parse(s.LocalPoolColdLoadPlans);
         if(s.LocalPoolIdleEvictionEnabled && !s.ExclusiveOllamaModelManagement) throw new SettingsException("Idle eviction requires exclusive Ollama model management.");
         if(s.GamingModelEvictionEnabled && (!s.ExclusiveOllamaModelManagement || !s.DesktopProtectionEnabled)) throw new SettingsException("Gaming eviction requires exclusive Ollama management and desktop protection.");
@@ -173,6 +209,10 @@ public sealed record RuntimeSettings
         Range(s.LocalGenerationStallSeconds,1,120,nameof(s.LocalGenerationStallSeconds)); Range(s.LocalMaximumExecutionSeconds,1,1800,nameof(s.LocalMaximumExecutionSeconds));
         Range(s.LocalAffinityFailureTolerance,1,10,nameof(s.LocalAffinityFailureTolerance)); Range(s.ReadinessFailureTolerance,1,10,nameof(s.ReadinessFailureTolerance));
         Range(s.AdaptiveFirstContentMaxMilliseconds,0,60000,nameof(s.AdaptiveFirstContentMaxMilliseconds)); Range(s.VoiceResponseTargetWords,0,120,nameof(s.VoiceResponseTargetWords));
+        Range(s.VoiceFirstContentMilliseconds,0,10000,nameof(s.VoiceFirstContentMilliseconds));
+        Range(s.VoiceAdaptiveFirstContentMaxMilliseconds,0,10000,nameof(s.VoiceAdaptiveFirstContentMaxMilliseconds));
+        if(s.VoiceAdaptiveFirstContentEnabled && s.VoiceAdaptiveFirstContentMaxMilliseconds<s.VoiceFirstContentMilliseconds) throw new SettingsException("Voice adaptive max first-content wait must be at least the floor.");
+        if(s.VoiceDeliveryMode is not ("early_text_with_tools" or "legacy_complete")) throw new SettingsException("Voice delivery mode must be early_text_with_tools or legacy_complete.");
         Range(s.LocalFallbackMilliseconds,0,60000,nameof(s.LocalFallbackMilliseconds)); Range(s.HandoverQueueWaitMilliseconds,0,60000,nameof(s.HandoverQueueWaitMilliseconds)); Range(s.ConversationAffinityMinutes,1,240,nameof(s.ConversationAffinityMinutes)); Range(s.HandoverLoserWarmupMilliseconds,0,60000,nameof(s.HandoverLoserWarmupMilliseconds));
         Range(s.PowerIdleSeconds,10,7200,nameof(s.PowerIdleSeconds)); Range(s.PowerMinimumAwakeSeconds,0,7200,nameof(s.PowerMinimumAwakeSeconds));
         Range(s.PowerAgentPollSeconds,1,10,nameof(s.PowerAgentPollSeconds)); Range(s.PowerLeaseSeconds,15,300,nameof(s.PowerLeaseSeconds));
@@ -213,10 +253,13 @@ public sealed record RuntimeSettings
             }
         }
         if(s.CloudEnabled && (!enabled || string.IsNullOrWhiteSpace(s.LocalModel))) throw new SettingsException("Cloud routing requires a local model and an enabled cloud model.");
-        if(s.Profiles is null || !s.Profiles.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(Defaults().Keys)) throw new SettingsException("Exactly the six canonical routing profiles are required. Balanced is a model alias for Interactive.");
+        if(s.Profiles is null || !s.Profiles.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(Defaults().Keys)) throw new SettingsException("Exactly the eight canonical routing profiles are required. Balanced is a model alias for Interactive.");
+        if(string.IsNullOrWhiteSpace(s.VoicePreparationProfile) || !s.Profiles.ContainsKey(s.VoicePreparationProfile) || s.VoicePreparationProfile=="eventually") throw new SettingsException("Voice preparation profile must reference an active non-eventually profile.");
         foreach(var (name,p) in s.Profiles) {
             if(p is null) throw new SettingsException("Invalid profile.");
+            if(p.LocalModelOverride is null || (p.LocalModelOverride.Length>0 && !ModelLibrary.ValidModel(p.LocalModelOverride))) throw new SettingsException("Invalid profile local model override.");
             if(p.LocalPool is null || p.LocalPool.Length>255) throw new SettingsException("Local pool must be a comma-separated model list of at most 255 characters.");
+            if(p.LocalModelOverride.Length>0 && p.LocalPool.Length>0) throw new SettingsException("Profile local model override cannot be combined with a local pool.");
             var rawPool=p.LocalPool.Split(',',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries);
             if(rawPool.Length>16 || rawPool.Any(m=>!ModelLibrary.ValidModel(m)) || rawPool.Select(ModelLibrary.Canonical).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=rawPool.Length || p.LocalPool.Length>0 && rawPool.Length==0) throw new SettingsException("Invalid or duplicate local pool model.");
             if(p.SelectionStrategy is not ("ordered" or "cheapest" or "fastest")) throw new SettingsException("Invalid model selection strategy.");
@@ -228,17 +271,24 @@ public sealed record RuntimeSettings
             Range(p.EventuallyCompletionSeconds,0,3600,"Eventually completion budget (0 inherits)");
             if(p.EventuallyWake is not ("inherit" or "enabled" or "disabled")) throw new SettingsException("Invalid Eventually wake policy.");
             if(name!="eventually" && (p.EventuallyPassiveSeconds!=0 || p.EventuallyGraceSeconds!=0 || p.EventuallyCompletionSeconds!=0 || p.EventuallyWake!="inherit")) throw new SettingsException("Eventually timing is only valid on the Eventually profile.");
-            if(name=="eventually" && (p.Priority!="background" || p.LocalWaitSeconds!=0 || p.LocalPool.Length!=0 || p.QueueFirst || p.CloudPenaltyPercent!=-1 || p.MaxCloudGraceMilliseconds!=-1 || p.HandoverQueueWaitMilliseconds!=-1 || p.LocalFallbackMilliseconds!=-1)) throw new SettingsException("Eventually uses durable deadline settings and the captured default local model; only its cloud policy and durable timing are configurable here.");
-            if(name.StartsWith("private",StringComparison.Ordinal) && (p.AllowCloud || p.LocalWaitSeconds==0)) throw new SettingsException("Private profiles must prohibit cloud and have a positive wait budget.");
+            if(name=="eventually" && (p.Priority!="background" || p.LocalWaitSeconds!=0 || p.LocalPool.Length!=0 || p.LocalModelOverride.Length!=0 || p.QueueFirst || p.CloudPenaltyPercent!=-1 || p.MaxCloudGraceMilliseconds!=-1 || p.HandoverQueueWaitMilliseconds!=-1 || p.LocalFallbackMilliseconds!=-1)) throw new SettingsException("Eventually uses durable deadline settings and the captured default local model; only its cloud policy and durable timing are configurable here.");
+            if(IsPrivateProfile(name) && (p.AllowCloud || p.LocalWaitSeconds==0)) throw new SettingsException("Private profiles must prohibit cloud and have a positive wait budget.");
             if(p.ModelOrder is null || p.ModelOrder.Length>4096 || p.ModelOrder.Distinct(StringComparer.Ordinal).Count()!=p.ModelOrder.Length || p.ModelOrder.Any(x=>x is null || !models.Contains(x))) throw new SettingsException("Profile model order contains invalid or duplicate model IDs.");
             if(!p.AllowCloud && p.ModelOrder.Length>0) throw new SettingsException("Local-only profiles cannot specify cloud model order.");
         }
     }
+    public string LocalModelFor(string profile) {
+        var canonical=CanonicalProfile(profile);
+        if(Profiles.TryGetValue(canonical,out var p) && !string.IsNullOrWhiteSpace(p.LocalModelOverride)) return ModelLibrary.Canonical(p.LocalModelOverride);
+        return string.IsNullOrWhiteSpace(LocalModel)?"":ModelLibrary.Canonical(LocalModel);
+    }
     public Routing.HandoverPolicy HandoverPolicyFor(string profile) {
-        var p=Profiles[CanonicalProfile(profile)];
+        var canonical=CanonicalProfile(profile);
+        var p=Profiles[canonical];
+        var defaultFallback=canonical is "voice" or "voice-private" ? VoiceFirstContentMilliseconds : LocalFallbackMilliseconds;
         return new(p.CloudPenaltyPercent<0?CloudPenaltyPercent:p.CloudPenaltyPercent,
             p.MaxCloudGraceMilliseconds<0?MaxCloudGraceMilliseconds:p.MaxCloudGraceMilliseconds,
-            p.LocalFallbackMilliseconds<0?LocalFallbackMilliseconds:p.LocalFallbackMilliseconds,
+            p.LocalFallbackMilliseconds<0?defaultFallback:p.LocalFallbackMilliseconds,
             LocalGenerationStallSeconds,p.HandoverQueueWaitMilliseconds<0?HandoverQueueWaitMilliseconds:p.HandoverQueueWaitMilliseconds);
     }
     public RuntimeSettings Redacted() => this with { Providers = Providers.Select(p=>p with { ApiKey=null }).ToArray() };

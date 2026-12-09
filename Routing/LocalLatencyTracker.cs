@@ -6,16 +6,20 @@ namespace LocalFirstAiGateway.Routing;
 public sealed class LocalLatencyTracker(TimeProvider? timeProvider=null) {
     private readonly TimeProvider clock=timeProvider??TimeProvider.System;
     private readonly object gate=new();
-    public sealed record Key(string Model,int Context,int SizeBucket,bool Tools,bool Structured,bool Thinking,bool Continuation);
+    public sealed record Key(string Model,int Context,int SizeBucket,bool Tools,bool Structured,bool Thinking,bool Continuation,string Digest="");
     private sealed record Sample(DateTimeOffset At,double Milliseconds);
     private readonly Dictionary<Key,Queue<Sample>> buckets=new();
-    public static Key? For(string model,int? context,int bytes,JsonObject input,bool continuation) {
-        if(context is not int n || n<=0 || bytes<=0) return null;
+    public static Key? For(string model,int? context,int bytes,JsonObject input,bool continuation,string? digest=null) {
+        if(string.IsNullOrWhiteSpace(model) || context is not int n || n<=0 || bytes<=0) return null;
         int bucket=1; while(bucket<bytes && bucket<1<<29) bucket*=2;
         return new(model,n,bucket,input["tools"] is JsonArray {Count:>0},input["format"] is not null,
-            input["think"]?.ToString()!="false",continuation);
+            input["think"]?.ToString()!="false",continuation,digest??"");
     }
     public void Clear() {lock(gate) buckets.Clear();}
+    public void InvalidateModel(string model) {
+        if(string.IsNullOrWhiteSpace(model)) return;
+        lock(gate) foreach(var k in buckets.Keys.Where(k=>string.Equals(k.Model,model,StringComparison.OrdinalIgnoreCase)).ToArray()) buckets.Remove(k);
+    }
     public void Observe(Key? key,double? seconds,double? loadSeconds) {
         if(key is null || seconds is not double s || !double.IsFinite(s) || s<=0 || s>60 || loadSeconds is not double load || load<0 || load>0.5 || !double.IsFinite(load)) return;
         lock(gate) {

@@ -13,6 +13,9 @@ RunnerCancellationEvidence();
 EndpointPolicyChecks();
 GamingEvictionChecks();
 CalibrationSafety();
+ProfileModelOverrideValidation();
+VoiceSessionHoldZeroAndPreparationPolicy();
+VoicePreferredEvictionPolicy();
 await DurableQueueSeat();
 DeferredProfileDefaults();
 await DeferredPreemption();
@@ -383,11 +386,21 @@ static void ProfileMigration() {
     var cfg=new LocalFirstAiGateway.Management.RuntimeSettings {LocalModel="fake:latest",Providers=[new("test","https://api.openai.com/v1/chat/completions","fixture",true,1,[new("m","mock")])]};
     var legacy=new Dictionary<string,LocalFirstAiGateway.Management.ProfileSettings>(cfg.Profiles);
     legacy["balanced"]=legacy["interactive"] with {Priority="normal",LocalWaitSeconds=42,AllowCloud=false,QueueFirst=false,CloudPenaltyPercent=23};
-    legacy.Remove("interactive"); legacy.Remove("eventually");
+    legacy.Remove("interactive"); legacy.Remove("eventually"); legacy.Remove("voice"); legacy.Remove("voice-private");
     legacy["background"]=legacy["background"] with {ModelOrder=["test/m"],SelectionStrategy="cheapest"};
     var old=cfg with {Profiles=legacy};
     var migrated=old.MigrateProfiles();
-    Check(migrated.Profiles.Count==6 && !migrated.Profiles.ContainsKey("balanced"),"canonical profile migration");
+    Check(migrated.Profiles.Count==8 && !migrated.Profiles.ContainsKey("balanced"),"canonical profile migration");
+    Check(migrated.Profiles["voice"].Priority=="instant" && migrated.Profiles["voice"].AllowCloud,"new Voice profile defaults");
+    Check(migrated.Profiles["voice-private"].Priority=="instant" && !migrated.Profiles["voice-private"].AllowCloud && migrated.Profiles["voice-private"].LocalWaitSeconds>0,"new Voice-Private profile prohibits cloud");
+    var v155=new Dictionary<string,LocalFirstAiGateway.Management.ProfileSettings>(migrated.Profiles);
+    v155.Remove("voice"); v155.Remove("voice-private");
+    var migratedFromSix=(cfg with {Profiles=v155}).MigrateProfiles();
+    Check(migratedFromSix.Profiles.Count==8 && migratedFromSix.Profiles["voice-private"].AllowCloud==false,"v1.5.x 6-profile migration adds voice profiles");
+    try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceAdaptiveFirstContentEnabled=true,VoiceFirstContentMilliseconds=2500,VoiceAdaptiveFirstContentMaxMilliseconds=2000}); throw new Exception("Invalid voice adaptive bounds accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceDeliveryMode="invalid"}); throw new Exception("Invalid voice delivery mode accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    var badPrivate=new Dictionary<string,LocalFirstAiGateway.Management.ProfileSettings>(cfg.Profiles) { ["voice-private"]=cfg.Profiles["voice-private"] with {AllowCloud=true} };
+    try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {Profiles=badPrivate}); throw new Exception("voice-private allowed cloud"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
     Check(migrated.Profiles["interactive"]==legacy["balanced"] && !migrated.Profiles["interactive"].AllowCloud,"Balanced settings/privacy preserved exactly");
     Check(migrated.HandoverPolicyFor("balanced").CloudPenaltyPercent==23,"legacy handover lookup resolves Interactive");
     Check(migrated.Profiles["eventually"].ModelOrder.SequenceEqual(new[]{"test/m"}) && migrated.Profiles["eventually"].SelectionStrategy=="cheapest","new Eventually inherits prior Background cloud restrictions");
@@ -725,6 +738,83 @@ static void GamingEvictionChecks() {
     Check(!GamingEvictionPolicy.Candidate(cfg,model with {LoadedDigest="other"},true) && !GamingEvictionPolicy.Candidate(cfg,model with {Running=false},true),"inventory identity required");
     try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {ExclusiveOllamaModelManagement=false}); throw new Exception("Unsafe eviction enabled"); }
     catch(LocalFirstAiGateway.Management.SettingsException) { }
+    var overrideCfg=cfg with { LocalModel="general:latest" };
+    overrideCfg.Profiles["instant"]=overrideCfg.Profiles["instant"] with { LocalModelOverride="voice:9b" };
+    Check(GamingEvictionPolicy.Configured(overrideCfg,"voice:9b"),"profile override recognized as configured model");
+}
+static void ProfileModelOverrideValidation() {
+    var cfg=new LocalFirstAiGateway.Management.RuntimeSettings { LocalModel="qwen4:latest" };
+    cfg.Profiles["instant"]=cfg.Profiles["instant"] with { LocalModelOverride="qwen3.5:9b-mtp-q4_K_M" };
+    cfg.Profiles["private-interactive"]=cfg.Profiles["private-interactive"] with { LocalModelOverride="qwen3.5:9b-mtp-q4_K_M" };
+    LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg);
+    Check(cfg.LocalModelFor("instant")=="qwen3.5:9b-mtp-q4_K_M" && cfg.LocalModelFor("interactive")=="qwen4:latest","profile override resolves per profile");
+    try {
+        var bad=new LocalFirstAiGateway.Management.RuntimeSettings { LocalModel="qwen4:latest" };
+        bad.Profiles["instant"]=bad.Profiles["instant"] with { LocalModelOverride="gateway-voice:latest" };
+        LocalFirstAiGateway.Management.RuntimeSettings.Validate(bad);
+        throw new Exception("gateway- override accepted");
+    } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try {
+        var conflict=new LocalFirstAiGateway.Management.RuntimeSettings { LocalModel="qwen4:latest" };
+        conflict.Profiles["instant"]=conflict.Profiles["instant"] with { LocalModelOverride="qwen3.5:9b", LocalPool="qwen4:latest,qwen3.5:9b" };
+        LocalFirstAiGateway.Management.RuntimeSettings.Validate(conflict);
+        throw new Exception("override and pool conflict accepted");
+    } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try {
+        var eventually=new LocalFirstAiGateway.Management.RuntimeSettings { LocalModel="qwen4:latest" };
+        eventually.Profiles["eventually"]=eventually.Profiles["eventually"] with { LocalModelOverride="qwen3.5:9b" };
+        LocalFirstAiGateway.Management.RuntimeSettings.Validate(eventually);
+        throw new Exception("eventually override accepted");
+    } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try {
+        LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with { VoicePreparationMode="always_wake" });
+        throw new Exception("invalid prep mode accepted");
+    } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    Check(new LocalFirstAiGateway.Management.RuntimeSettings().VoicePreparationMode=="off","default voice prep mode is off");
+}
+static void VoiceSessionHoldZeroAndPreparationPolicy() {
+    var clock=new TestClock();
+    var sessions=new VoiceSessions(clock,TimeSpan.Zero,180);
+    var first=sessions.ReportDetailed("sat-1","sess-1","listening",sequence:1,runId:"run-1",profile:"instant");
+    Check(first.Accepted && !first.Deduplicated && first.TriggerPreparation,"hold=0 still tracks listening and triggers prep");
+    Check(sessions.ActiveCount(clock.GetTimestamp())==1 && sessions.Remaining(clock.GetTimestamp())==TimeSpan.Zero,"hold=0 tracks active session without playback hold");
+    var dup=sessions.ReportDetailed("sat-1","sess-1","listening",sequence:1,runId:"run-1");
+    Check(dup.Accepted && dup.Deduplicated && !dup.TriggerPreparation,"duplicate sequence ignored");
+    var heartbeat=sessions.ReportDetailed("sat-1","sess-1","listening",sequence:2,runId:"run-1");
+    Check(heartbeat.Accepted && !heartbeat.Deduplicated && !heartbeat.TriggerPreparation,"heartbeat does not retrigger prep");
+    var proc=sessions.ReportDetailed("sat-1","sess-1","processing",sequence:3,runId:"run-1");
+    Check(proc.Accepted && sessions.UniqueProcessing()==("sat-1","sess-1") && sessions.UniqueActiveForCorrelation()?.RunId=="run-1","hold=0 supports processing correlation");
+    var idle=sessions.ReportDetailed("sat-1","sess-1","idle",sequence:4,runId:"run-1");
+    Check(idle.Accepted && sessions.ActiveCount(clock.GetTimestamp())==0 && sessions.Remaining(clock.GetTimestamp())==TimeSpan.Zero,"idle releases hold=0 session immediately");
+    var prep=new VoicePreparationCoordinator(clock);
+    var cfg=new LocalFirstAiGateway.Management.RuntimeSettings { VoicePreparationMode="off" };
+    Check(prep.Evaluate(cfg,"sat-1","s1","listening",false,false,false,false,false,false,false).Outcome=="skipped_off","off never prepares");
+    cfg=cfg with { VoicePreparationMode="awake_only", VoicePreparationCooldownSeconds=15 };
+    var awake=prep.Evaluate(cfg,"sat-1","s2","listening",false,false,false,false,false,false,false);
+    Check(awake.ShouldStart && !awake.AllowWake,"awake_only never wakes");
+    Check(prep.Evaluate(cfg,"sat-1","s2","listening",false,false,false,false,false,false,false).Outcome=="coalesced_session","same session coalesced");
+    Check(prep.Evaluate(cfg,"sat-2","s3","listening",false,false,false,false,false,false,false).Outcome=="coalesced_cooldown","cooldown prevents duplicate wake/prep");
+    clock.Advance(TimeSpan.FromSeconds(16));
+    Check(prep.Evaluate(cfg,"sat-2","s4","listening",true,false,false,false,false,false,false).Outcome=="skipped_non_capture","announcement or continuous listening skipped");
+    Check(prep.Evaluate(cfg,"sat-2","s5","listening",false,true,false,false,false,false,false).Outcome=="blocked_protection","desktop protection blocks speculative prep");
+    Check(prep.Evaluate(cfg,"sat-2","s6","listening",false,false,false,false,false,false,true).Outcome=="skipped_busy","speculative prep never preempts real inference");
+    cfg=cfg with { VoicePreparationMode="wake_and_prepare", WakeEnabled=true };
+    var wake=prep.Evaluate(cfg,"sat-2","s7","listening",false,false,false,false,false,false,false);
+    Check(wake.ShouldStart && wake.AllowWake,"wake_and_prepare allows wake when enabled and idle");
+}
+static void VoicePreferredEvictionPolicy() {
+    var now=DateTimeOffset.UtcNow; const long G=1024L*1024*1024;
+    var sample=new DesktopSample(now,true,0,false,16*G,11*G);
+    var model=new ModelRequirement("qwen3.5:9b-mtp-q4_K_M",6*G,true,false);
+    var ownedGeneral=new[]{new ResidentModel("qwen4:latest",10*G,true,false,now.AddSeconds(30),now.AddMinutes(-1))};
+    Check(LocalResourcePolicy.Plan(sample,model,ownedGeneral,2*G,0,now,instant:true) is {Decision:"evict_idle"} plan && plan.Evict.SequenceEqual(new[]{"qwen4:latest"}),"instant voice prefers calibrated model by evicting idle gateway-owned general model");
+    Check(LocalResourcePolicy.Plan(sample,model,ownedGeneral,2*G,0,now,instant:false).Decision=="wait_or_alternate","non-instant / speculative prep respects ProtectedUntil");
+    var unownedGeneral=new[]{new ResidentModel("qwen4:latest",10*G,false,false,now.AddMinutes(-5),now.AddMinutes(-5))};
+    Check(LocalResourcePolicy.Plan(sample,model,unownedGeneral,2*G,0,now,instant:true).Decision=="wait_or_alternate","unowned runner never evicted");
+    var activeGeneral=new[]{new ResidentModel("qwen4:latest",10*G,true,true,now.AddMinutes(-5),now.AddMinutes(-5))};
+    Check(LocalResourcePolicy.Plan(sample,model,activeGeneral,2*G,0,now,instant:true).Decision=="wait_or_alternate","active runner never evicted");
+    var plenty=new DesktopSample(now,true,0,false,24*G,10*G);
+    Check(LocalResourcePolicy.Plan(plenty,model,ownedGeneral,2*G,0,now,instant:true) is {Decision:"fits"} && true,"retains both models when VRAM headroom permits");
 }
 sealed class TestClock : TimeProvider
 {

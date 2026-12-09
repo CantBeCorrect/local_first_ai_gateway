@@ -15,15 +15,17 @@ public sealed class CloudStreamCapture(TimeProvider? timeProvider=null)
     private readonly MemoryStream line=new();
     private int bytes, outputEvents;
     private readonly JsonObject metadata=new();
-    private readonly StringBuilder pendingText=new(), readyText=new();
+    private readonly StringBuilder pendingText=new(), readyText=new(), visibleAccumulated=new();
     private readonly StringBuilder reasoningContent=new(), reasoning=new();
     public bool HasCalls => accumulator.HasCalls;
     // Only completed SSE events are eligible for downstream emission.
     public string TakeText() { var text=readyText.ToString(); readyText.Clear(); return text; }
-    private long? firstOutput,lastOutput,firstContent;
+    private long? firstOutput,lastOutput,firstContent,firstMeaningfulVisible,firstReasoning;
     public JsonObject? Usage {get;private set;}
     public string? FinishReason {get;private set;}
     public double? FirstContentSeconds(long started) => firstContent is long t?clock.GetElapsedTime(started,t).TotalSeconds:null;
+    public double? FirstMeaningfulVisibleSeconds(long started) => firstMeaningfulVisible is long t?clock.GetElapsedTime(started,t).TotalSeconds:null;
+    public double? FirstReasoningSeconds(long started) => firstReasoning is long t?clock.GetElapsedTime(started,t).TotalSeconds:null;
     // Avoid publishing a rate for a single event, coalesced packet, or a very
     // short window. Hidden reasoning and buffering can distort the estimate.
     public double? OutputWindowSeconds => outputEvents>=2 && firstOutput is long a && lastOutput is long b && clock.GetElapsedTime(a,b).TotalSeconds>=0.25
@@ -55,9 +57,17 @@ public sealed class CloudStreamCapture(TimeProvider? timeProvider=null)
         if(choice["delta"] is not JsonObject delta) return;
         static bool Text(JsonNode? n)=>n is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrEmpty(s);
         bool visible=Text(delta["content"]);
-        if(visible) { firstContent??=received; pendingText.Append(delta["content"]!.GetValue<string>()); }
-        if(Text(delta["reasoning_content"])) reasoningContent.Append(delta["reasoning_content"]!.GetValue<string>());
-        if(Text(delta["reasoning"])) reasoning.Append(delta["reasoning"]!.GetValue<string>());
+        if(visible) {
+            firstContent??=received;
+            var piece=delta["content"]!.GetValue<string>();
+            pendingText.Append(piece);
+            visibleAccumulated.Append(piece);
+            if(firstMeaningfulVisible is null && NativeChatCandidate.IsMeaningfulVisibleText(visibleAccumulated.ToString()))
+                firstMeaningfulVisible=received;
+        }
+        if(Text(delta["reasoning_content"])) { firstReasoning??=received; reasoningContent.Append(delta["reasoning_content"]!.GetValue<string>()); }
+        if(Text(delta["reasoning"])) { firstReasoning??=received; reasoning.Append(delta["reasoning"]!.GetValue<string>()); }
+        if(delta["tool_calls"] is JsonArray {Count:>0}) firstReasoning??=received;
         if(visible || Text(delta["reasoning_content"]) || Text(delta["reasoning"]) || delta["tool_calls"] is JsonArray {Count:>0}) {
             firstOutput??=received; lastOutput=received; outputEvents++;
         }

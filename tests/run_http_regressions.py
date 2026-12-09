@@ -25,6 +25,9 @@ TEST_DIR = Path(__file__).resolve().parent
 SUITES = (
     ('eventually_http_regression.py', 300),
     ('gaming_eviction_http_regression.py', 180),
+    ('voice_streaming_http_regression.py', 180),
+    ('voice_performance_http_regression.py', 180),
+    ('v16_integration_http_regression.py', 180),
     ('handover_http_regression.py', 300),
     ('hybrid_regression.py', 300),
     ('deferred_http_regression.py', 300),

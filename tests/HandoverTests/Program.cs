@@ -230,9 +230,76 @@ var bufferedCloud=JsonNode.Parse("""{"id":"mock","model":"mock","choices":[{"ind
 var adapted=OpenAiChatCandidate.AsStreamingResponse(bufferedCloud,true);
 Check(ParseOpenAi(adapted,true)?.Assistant["content"]?.ToString()=="Berlin" && adapted.Contains("completion_tokens"),"nonstreaming cloud response can be adapted to a complete SSE contract");
 
+// v1.6.0 Track A unit tests: state machine, typed scanner, voice latency tracker, hard first-offer deadline.
+var toolInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"turn on light"}],"tools":[{"type":"function","function":{"name":"turn_on","parameters":{"type":"object","required":["entity_id"],"additionalProperties":false,"properties":{"entity_id":{"type":"string"},"brightness":{"type":"integer"}}}}}]}""")!.AsObject();
+
+// StreamCommitment irreversible state machine.
+var commit=new StreamCommitment();
+Check(commit.State==CandidateLifecycleState.Uncommitted && commit.TryOffer() && commit.State==CandidateLifecycleState.Offered,"uncommitted transitions to offered");
+Check(commit.TryCommit(HandoverRoute.Local,"local_early_text") && commit.State==CandidateLifecycleState.Committed,"offered transitions to committed");
+Check(!commit.TryCommit(HandoverRoute.Cloud,"cloud_early_text") && commit.CommittedRoute==HandoverRoute.Local,"commit is irreversible");
+Check(commit.MarkAborted("upstream_stream_error") && commit.State==CandidateLifecycleState.Aborted && !commit.MarkCompleted(),"aborted cannot complete");
+
+// Typed NativeChatStreamScanner: UTF-8, whitespace/punctuation, reasoning, held tools, mixed frame, schema subset.
+var scanner=new NativeChatStreamScanner(true);
+Check(scanner.FeedLine("{\"done\":false,\"message\":{\"role\":\"assistant\",\"thinking\":\"plan\",\"content\":\"\"}}"u8)==CandidateEventKind.ReasoningOrProgress && !scanner.UsableVisibleText,"reasoning does not count as usable text");
+Check(scanner.FeedLine("{\"done\":false,\"message\":{\"role\":\"assistant\",\"content\":\"   \"}}"u8) is null && !scanner.UsableVisibleText,"whitespace does not count as usable text");
+Check(scanner.FeedLine("{\"done\":false,\"message\":{\"role\":\"assistant\",\"content\":\".\"}}"u8) is null && !scanner.UsableVisibleText,"single punctuation does not prematurely win");
+Check(scanner.FeedLine("{\"done\":false,\"message\":{\"role\":\"assistant\",\"content\":\"Turning on €\"}}"u8)==CandidateEventKind.VisibleText && scanner.UsableVisibleText,"meaningful visible text with UTF-8 succeeds");
+int outboundOffset=0;
+var earlyBytes=System.Text.Encoding.UTF8.GetString(scanner.TakeOutbound(ref outboundOffset).Span);
+Check(earlyBytes.Contains("Turning on") && !earlyBytes.Contains("tool_calls"),"early outbound excludes tool calls");
+Check(scanner.FeedLine("{\"done\":false,\"message\":{\"role\":\"assistant\",\"content\":\" light\",\"tool_calls\":[{\"function\":{\"name\":\"turn_on\",\"arguments\":{\"entity_id\":\"light.kitchen\"}}}]}}"u8)==CandidateEventKind.VisibleText,"mixed text+tool frame emits text and holds tool call");
+var mixedOut=System.Text.Encoding.UTF8.GetString(scanner.TakeOutbound(ref outboundOffset).Span);
+var heldOut=System.Text.Encoding.UTF8.GetString(scanner.HeldBytes().Span);
+Check(mixedOut.Contains(" light") && !mixedOut.Contains("tool_calls") && heldOut.Contains("turn_on") && !heldOut.Contains(" light"),"mixed frame avoids duplicate text and withholds tool call");
+Check(scanner.FeedLine("{\"done\":true,\"message\":{\"role\":\"assistant\",\"content\":\"\"}}"u8)==CandidateEventKind.ValidatedTerminalOrToolBatch && scanner.Terminal,"terminal frame accepted");
+bool rejectedAfterDone=false;
+try { scanner.FeedLine("{\"done\":false,\"message\":{\"role\":\"assistant\",\"content\":\"extra\"}}"u8); } catch(IOException) { rejectedAfterDone=true; }
+Check(rejectedAfterDone,"frames after done rejected");
+
+// Schema subset validation & invalid UTF-8.
+var validTool=Parse("""{"done":true,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"turn_on","arguments":{"entity_id":"light.kitchen","brightness":128}}}]}}""");
+Check(validTool is not null && validTool.ValidFor(toolInput),"valid tool passes schema subset");
+var missingReq=Parse("""{"done":true,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"turn_on","arguments":{"brightness":128}}}]}}""");
+Check(missingReq is not null && !missingReq.ValidFor(toolInput),"missing required argument rejected");
+var extraProp=Parse("""{"done":true,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"turn_on","arguments":{"entity_id":"light.kitchen","extra":1}}}]}}""");
+Check(extraProp is not null && !extraProp.ValidFor(toolInput),"disallowed additionalProperties rejected");
+var wrongType=Parse("""{"done":true,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"turn_on","arguments":{"entity_id":"light.kitchen","brightness":"bright"}}}]}}""");
+Check(wrongType is not null && !wrongType.ValidFor(toolInput),"wrong parameter type rejected");
+var dupId=Parse("""{"done":true,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"turn_on","arguments":{"entity_id":"light.a"}}},{"id":"c1","function":{"name":"turn_on","arguments":{"entity_id":"light.b"}}}]}}""");
+Check(dupId is not null && !dupId.ValidFor(toolInput),"duplicate tool call ID rejected");
+Check(NativeChatCandidate.Parse(new byte[]{0x7b,0x22,0x64,0x22,0x3a,0xff,0x7d},false) is null,"invalid UTF-8 rejected");
+
+// VoiceOfferLatencyTracker: keyed by model/context/digest/epoch, >=3 warm samples, zero floor immutable.
+var voiceClock=new StreamTestClock();
+var voiceTracker=new VoiceOfferLatencyTracker(voiceClock);
+var epoch1=Guid.NewGuid();
+var target1=new LocalExecutionTarget("voice","qwen3.5:9b","sha256:abc",16384,"configured",1,epoch1,true);
+var vkey=VoiceOfferLatencyTracker.For(target1,500,toolInput,false)!;
+voiceTracker.Observe(vkey,0.9,0.0,true); voiceTracker.Observe(vkey,0.9,0.0,true);
+Check(voiceTracker.Budget(vkey,750,2000)==(750,2),"fewer than 3 warm samples uses baseline");
+voiceTracker.Observe(vkey,0.9,2.0,true); // cold load > 0.5s must be ignored
+Check(voiceTracker.Budget(vkey,750,2000)==(750,2),"cold load sample ignored");
+voiceTracker.Observe(vkey,0.9,0.0,true);
+Check(voiceTracker.Budget(vkey,750,2000)==(1420,3),"3 warm samples adapt voice budget within cap");
+Check(voiceTracker.Budget(vkey,0,2000)==(0,0),"zero floor never turns into positive wait");
+var target2=target1 with {ResidencyEpoch=Guid.NewGuid()};
+Check(voiceTracker.Budget(VoiceOfferLatencyTracker.For(target2,500,toolInput,false),750,2000)==(750,0),"new residency epoch isolates latency bucket");
+
+// HardFirstOfferDeadline: reasoning/partial tool progress must NOT extend the voice precommit deadline.
+var hardPending=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+long hardProgress=clock.GetTimestamp();
+int hardCloudCalls=0;
+var hardPolicy=new HandoverPolicy(10,500,40,10,2000,HardFirstOfferDeadline:true);
+var hardWinner=await race.SelectAsync(hardPending.Task,()=>{hardCloudCalls++;return Done(oldCloud);},true,hardPolicy,ct,()=>Interlocked.Read(ref hardProgress));
+Check(hardWinner?.Route==HandoverRoute.Cloud && hardCloudCalls==1,"hard first-offer deadline ignores reasoning/partial tool progress");
+hardPending.TrySetResult(null);
+
 sealed class StreamTestClock : TimeProvider {
     private long ticks;
     public override long TimestampFrequency=>TimeSpan.TicksPerSecond;
     public override long GetTimestamp()=>ticks;
+    public override DateTimeOffset GetUtcNow()=>new DateTimeOffset(2026,12,10,0,0,0,TimeSpan.Zero).AddTicks(ticks);
     public void Advance(TimeSpan span)=>ticks+=span.Ticks;
 }

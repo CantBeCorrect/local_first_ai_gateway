@@ -1,0 +1,1603 @@
+"""HA-local cross-satellite arbitration coordinator (pure Python, no HA import required).
+
+Enforces at-most-once admission per duplicate utterance cluster within a configured
+acoustic overlap group, strictly before native intent execution or LLM dispatch.
+All timing uses an injectable monotonic clock; no raw audio or transcripts are
+retained or transmitted across the gateway boundary.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+import hashlib
+import hmac
+import math
+import os
+import re
+import time
+from typing import Any, Awaitable, Callable, Protocol
+
+
+_DISALLOWED_AUDIO_METRIC_KINDS = frozenset({"rssi", "wifi_rssi", "signal_strength", "dbm"})
+_STOPWORDS = frozenset({"a", "an", "the", "please"})
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+class CandidateState(str, Enum):
+    LISTENING_CANDIDATE = "listening_candidate"
+    COLLECTING = "collecting"
+    PROVISIONAL_WINNER = "provisional_winner"
+    PROVISIONAL_LOSER = "provisional_loser"
+    ADMISSION_GRANTED = "admission_granted"
+    RESPONDING = "responding"
+    RELEASED = "released"
+    EXPIRED = "expired"
+    SUPPRESSED_DUPLICATE = "suppressed_duplicate"
+    ABORTED = "aborted"
+
+
+class ArbitrationOutcome(str, Enum):
+    ADMITTED = "admitted"
+    ADMITTED_UNCERTAIN = "admitted_uncertain"
+    SUPPRESSED_DUPLICATE = "suppressed_duplicate"
+    REJECTED_STALE = "rejected_stale"
+    REJECTED_FAIL_CLOSED = "rejected_fail_closed"
+    REJECTED_RATE_LIMITED = "rejected_rate_limited"
+    BYPASSED_EXCLUDED = "bypassed_excluded"
+    BYPASSED_UNCONFIGURED = "bypassed_unconfigured"
+    OBSERVED_DRY_RUN = "observed_dry_run"
+    ABORTED_BEFORE_GRANT = "aborted_before_grant"
+
+
+DEFAULT_EXCLUDED_TRIGGERS = frozenset({"announcement", "direct_text", "timer", "push_to_talk"})
+
+
+def normalize_phrase(text: str | None) -> str:
+    """Normalize text locally for ephemeral matching; never retained."""
+    if not text:
+        return ""
+    tokens = _TOKEN_RE.findall(text.casefold())
+    return " ".join(tokens)
+
+
+def make_transient_transcript_digests(
+    text: str | None,
+    ephemeral_key: bytes,
+) -> tuple[str | None, frozenset[str]]:
+    """Create ephemeral keyed HMAC digests for local-only duplicate confirmation.
+
+    Returns (full_phrase_digest, token_digests). Raw text is discarded immediately.
+    """
+    normalized = normalize_phrase(text)
+    if not normalized:
+        return None, frozenset()
+    full_digest = hmac.new(ephemeral_key, normalized.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    tokens = [tok for tok in normalized.split(" ") if tok not in _STOPWORDS] or normalized.split(" ")
+    token_digests = frozenset(
+        hmac.new(ephemeral_key, f"tok:{tok}".encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+        for tok in tokens
+    )
+    return full_digest, token_digests
+
+
+def opaque_satellite_key(scope_id: str, satellite_key: str) -> str:
+    """Bounded opaque SHA-256 satellite key for gateway telemetry (§4.3)."""
+    return hashlib.sha256(f"{scope_id}:{satellite_key}".encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class AudioQualitySignal:
+    """Calibrated acoustic quality score. Missing audio must be None, never 0."""
+
+    score: float
+    metric_kind: str
+    calibrated: bool = True
+    scale_id: str = "default"
+
+    def is_valid(self) -> bool:
+        return (
+            self.calibrated
+            and bool(self.metric_kind)
+            and self.metric_kind.casefold() not in _DISALLOWED_AUDIO_METRIC_KINDS
+            and bool(self.scale_id)
+            and math.isfinite(self.score)
+        )
+
+
+@dataclass(frozen=True)
+class PresenceSignal:
+    """Optional fresh presence context (e.g. area/floor from Bermuda or HA entity)."""
+
+    area_id: str | None = None
+    floor_id: str | None = None
+    observed_monotonic: float = 0.0
+    source: str = "ha_presence"
+    is_resident: bool = True
+
+
+@dataclass(frozen=True)
+class SatelliteConfig:
+    """Per-satellite local configuration (never hardcoded)."""
+
+    satellite_key: str
+    group_key: str
+    entity_id: str | None = None
+    device_id: str | None = None
+    area_id: str | None = None
+    floor_id: str | None = None
+    priority: int = 0
+    presence_entity_id: str | None = None
+    audio_scale_id: str | None = None
+    display_name: str | None = None
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
+class OverlapGroupConfig:
+    """Acoustic overlap group configuration."""
+
+    group_key: str
+    satellites: tuple[str, ...] = ()
+    enabled: bool = True
+    collection_window_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class ArbitrationConfig:
+    """Coordinator configuration with conservative engineering defaults."""
+
+    enabled: bool = False
+    dry_run: bool = True
+    operator_disabled: bool = False
+    collection_window_ms: int = 200
+    recent_grant_ttl_seconds: float = 2.5
+    wake_overlap_window_seconds: float = 0.35
+    presence_stale_seconds: float = 120.0
+    fail_closed_gate_ttl_seconds: float = 5.0
+    startup_guard_seconds: float = 2.0
+    audio_tie_epsilon: float = 0.0
+    allow_pre_grant_promotion: bool = True
+    early_finalize_when_all_members_seen: bool = True
+    max_active_candidates: int = 128
+    max_recent_grants: int = 256
+    max_history: int = 200
+    rate_limit_window_seconds: float = 1.0
+    rate_limit_max_events: int = 20
+    excluded_triggers: frozenset[str] = DEFAULT_EXCLUDED_TRIGGERS
+    groups: dict[str, OverlapGroupConfig] = field(default_factory=dict)
+    satellites: dict[str, SatelliteConfig] = field(default_factory=dict)
+    entry_scope_id: str = "local"
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.collection_window_ms <= 500:
+            raise ValueError("collection_window_ms must be between 0 and 500")
+        if self.recent_grant_ttl_seconds < 0:
+            raise ValueError("recent_grant_ttl_seconds must be >= 0")
+        if self.wake_overlap_window_seconds < 0:
+            raise ValueError("wake_overlap_window_seconds must be >= 0")
+        if self.presence_stale_seconds < 0:
+            raise ValueError("presence_stale_seconds must be >= 0")
+        if self.fail_closed_gate_ttl_seconds < 0:
+            raise ValueError("fail_closed_gate_ttl_seconds must be >= 0")
+
+
+@dataclass(frozen=True)
+class ArbitrationCandidate:
+    """Immutable run registration request; run_id is strictly separate from conversation_id."""
+
+    run_id: str
+    satellite_key: str
+    monotonic_arrival: float
+    sequence: int
+    trigger_type: str = "wake_word"
+    entity_id: str | None = None
+    device_id: str | None = None
+    group_key: str | None = None
+    generation: int | None = None
+    conversation_id: str | None = None
+    session_id: str | None = None
+    profile: str | None = None
+    wake_word_phrase: str | None = None
+    onset_monotonic: float | None = None
+    audio_metric: AudioQualitySignal | None = None
+    presence_signal: PresenceSignal | None = None
+    transcript_digest: str | None = None
+    transcript_token_digests: frozenset[str] = frozenset()
+    explicit_independent: bool = False
+    already_responding: bool = False
+    observation_quality: str = "measured"
+
+    def __post_init__(self) -> None:
+        if not self.run_id:
+            raise ValueError("run_id must be non-empty")
+        if not self.satellite_key:
+            raise ValueError("satellite_key must be non-empty")
+        if self.conversation_id and self.run_id == self.conversation_id:
+            raise ValueError("run_id must be distinct from conversation_id")
+
+
+@dataclass(frozen=True)
+class VoiceRunEvent:
+    """Conceptual HA-local immutable event matching shared contract §4.3."""
+
+    satelliteKey: str
+    sessionId: str
+    phase: str
+    quality: str
+    runId: str | None = None
+    sequence: int | None = None
+    monotonicTime: float | None = None
+    observedUtc: str | None = None
+    profile: str | None = None
+    arbitrationOutcome: str | None = None
+    groupKey: str | None = None
+    reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "satelliteKey": self.satelliteKey,
+            "sessionId": self.sessionId,
+            "runId": self.runId,
+            "sequence": self.sequence,
+            "phase": self.phase,
+            "monotonicTime": self.monotonicTime,
+            "observedUtc": self.observedUtc,
+            "quality": self.quality,
+            "profile": self.profile,
+            "arbitrationOutcome": self.arbitrationOutcome,
+            "groupKey": self.groupKey,
+            "reason": self.reason,
+        }
+
+
+class VoiceRunEventSink(Protocol):
+    def __call__(self, event: VoiceRunEvent) -> Any: ...
+
+
+@dataclass(frozen=True)
+class ArbitrationDecision:
+    """Result of admission evaluation for a single candidate run."""
+
+    run_id: str
+    satellite_key: str
+    group_key: str | None
+    outcome: ArbitrationOutcome
+    admitted: bool
+    active_enforced: bool
+    winner_run_id: str | None = None
+    winner_satellite_key: str | None = None
+    winner_reason: str | None = None
+    audio_comparable: bool = False
+    audio_skip_reason: str | None = None
+    uncertainty_reason: str | None = None
+    added_latency_ms: float = 0.0
+    reason: str = ""
+    cluster_id: str | None = None
+
+
+@dataclass
+class _CandidateRecord:
+    candidate: ArbitrationCandidate
+    group_key: str
+    session_id: str
+    state: CandidateState
+    registered_at: float
+    cluster_id: str | None = None
+    decision: ArbitrationDecision | None = None
+
+
+@dataclass
+class _OverlapCluster:
+    cluster_id: str
+    group_key: str
+    created_at: float
+    deadline: float
+    earliest_onset: float
+    candidate_ids: list[str] = field(default_factory=list)
+    finalized: bool = False
+    granted_run_id: str | None = None
+    winner_reason: str | None = None
+    audio_comparable: bool = False
+    audio_skip_reason: str | None = None
+    uncertainty_reason: str | None = None
+    aborted: bool = False
+
+
+@dataclass
+class _RecentGrant:
+    cluster_id: str
+    group_key: str
+    winner_run_id: str
+    winner_satellite_key: str
+    granted_at: float
+    expires_at: float
+    onset_monotonic: float
+    wake_word_norm: str
+    transcript_digest: str | None
+    transcript_token_digests: frozenset[str]
+    winner_finished_at: float | None = None
+
+
+@dataclass(frozen=True)
+class _RankingResult:
+    ordered_run_ids: tuple[str, ...]
+    winner_reason: str
+    audio_comparable: bool
+    audio_skip_reason: str | None
+
+
+def _percentile(sorted_values: list[float], pct: float) -> float | None:
+    if not sorted_values:
+        return None
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    idx = (len(sorted_values) - 1) * pct
+    lo = int(math.floor(idx))
+    hi = int(math.ceil(idx))
+    if lo == hi:
+        return sorted_values[lo]
+    frac = idx - lo
+    return sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * frac
+
+
+def _token_overlap_ratio(a: frozenset[str], b: frozenset[str]) -> float:
+    if not a or not b:
+        return 0.0
+    union = len(a | b)
+    return (len(a & b) / union) if union else 0.0
+
+
+class SatelliteArbitrationCoordinator:
+    """HA-local atomic arbitration coordinator.
+
+    Independent of gateway availability and never compares raw text in gateway.
+    """
+
+    def __init__(
+        self,
+        config: ArbitrationConfig,
+        adapter: Any,
+        *,
+        clock: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        event_sink: VoiceRunEventSink | None = None,
+        utc_now_fn: Callable[[], str] | None = None,
+    ) -> None:
+        self._config = config
+        self._adapter = adapter
+        self._clock = clock or time.monotonic
+        self._sleep_fn = sleep_fn or asyncio.sleep
+        self._event_sink = event_sink
+        self._utc_now_fn = utc_now_fn or (lambda: datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
+        self._lock = asyncio.Lock()
+        self._ephemeral_key = os.urandom(32)
+
+        self._generation = 1
+        self._started_at = self._clock()
+        self._closed = False
+        self._cluster_seq = 0
+        self._last_sequence_by_sat: dict[str, int] = {}
+        self._rate_buckets: dict[str, deque[float]] = {}
+        self._startup_responding_sats: set[str] = set()
+
+        self._records: dict[str, _CandidateRecord] = {}
+        self._clusters: dict[str, _OverlapCluster] = {}
+        self._recent_grants: deque[_RecentGrant] = deque()
+        self._gate_degraded_until: dict[str, float] = {}
+        self._gate_error_reasons: dict[str, str] = {}
+
+        # Bounded diagnostics / counters (metadata only)
+        self._history: deque[dict[str, Any]] = deque(maxlen=max(1, config.max_history))
+        self._latency_samples_ms: deque[float] = deque(maxlen=max(1, config.max_history))
+        self._counters: dict[str, int] = {
+            "candidate_count": 0,
+            "admitted_count": 0,
+            "duplicate_suppressions": 0,
+            "uncertain_admitted_count": 0,
+            "uncertain_rejected_count": 0,
+            "fail_closed_rejections": 0,
+            "excluded_bypass_count": 0,
+            "unconfigured_bypass_count": 0,
+            "stale_rejections": 0,
+            "rate_limited_count": 0,
+            "dry_run_observations": 0,
+            "simulated_suppressions": 0,
+            "pre_grant_promotions": 0,
+            "post_grant_failures": 0,
+            "gate_errors": 0,
+            "sink_errors": 0,
+        }
+        self._winner_reasons: dict[str, int] = {}
+        self._last_audio_status_by_group: dict[str, dict[str, Any]] = {}
+        self._pending_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def active_enforcement_enabled(self) -> bool:
+        caps = getattr(self._adapter, "capabilities", None)
+        adapter_supported = bool(getattr(caps, "supported_active_arbitration", False))
+        return (
+            self._config.enabled
+            and not self._config.dry_run
+            and not self._config.operator_disabled
+            and adapter_supported
+        )
+
+    def make_transient_digests(self, text: str | None) -> tuple[str | None, frozenset[str]]:
+        """Create local ephemeral HMAC digests for normalized transcript matching."""
+        return make_transient_transcript_digests(text, self._ephemeral_key)
+
+    def register_startup_states(self, states_by_satellite: dict[str, str]) -> None:
+        """Record satellites already responding at startup/reload so they are not treated as wakes."""
+        self._startup_responding_sats = {
+            sat for sat, state in states_by_satellite.items() if state == "responding"
+        }
+
+    def observe_satellite_idle(self, satellite_key: str) -> None:
+        """Clear startup guard for a satellite once it has returned to idle."""
+        self._startup_responding_sats.discard(satellite_key)
+
+    async def reconfigure(self, new_config: ArbitrationConfig) -> int:
+        """Apply updated config for new sessions; existing grants cannot be replayed."""
+        async with self._lock:
+            self._config = new_config
+            self._generation += 1
+            self._started_at = self._clock()
+            self._ephemeral_key = os.urandom(32)
+            return self._generation
+
+    async def unload(self) -> None:
+        """Cancel pending tasks/timers and clear bounded transient state."""
+        async with self._lock:
+            self._closed = True
+            self._generation += 1
+            for task in list(self._pending_tasks):
+                task.cancel()
+            self._pending_tasks.clear()
+            self._records.clear()
+            self._clusters.clear()
+            self._recent_grants.clear()
+            self._gate_degraded_until.clear()
+            self._gate_error_reasons.clear()
+            self._rate_buckets.clear()
+
+    async def submit_and_wait(self, candidate: ArbitrationCandidate) -> ArbitrationDecision:
+        """Register a candidate, wait up to the bounded collection window if needed, and try_admit."""
+        initial = await self.register_candidate(candidate)
+        if initial is not None:
+            return initial
+        return await self.try_admit(candidate.run_id, wait_for_window=True)
+
+    async def register_candidate(self, candidate: ArbitrationCandidate) -> ArbitrationDecision | None:
+        """Register a candidate run.
+
+        Returns an immediate ArbitrationDecision if bypassed, rejected, or already resolved
+        as a late duplicate; returns None when the candidate joined a collecting cluster
+        and should call try_admit().
+        """
+        events_to_emit: list[VoiceRunEvent] = []
+        decision: ArbitrationDecision | None = None
+        suppress_notify: tuple[ArbitrationCandidate, ArbitrationDecision, str, float] | None = None
+
+        async with self._lock:
+            now = self._clock()
+            self._prune_expired_locked(now)
+
+            if self._closed:
+                decision = self._record_immediate_decision_locked(
+                    candidate,
+                    group_key=candidate.group_key,
+                    outcome=ArbitrationOutcome.REJECTED_STALE,
+                    admitted=False,
+                    reason="coordinator_unloaded",
+                    events_out=events_to_emit,
+                    now=now,
+                )
+            elif candidate.generation is not None and candidate.generation != self._generation:
+                self._counters["stale_rejections"] += 1
+                decision = self._record_immediate_decision_locked(
+                    candidate,
+                    group_key=candidate.group_key,
+                    outcome=ArbitrationOutcome.REJECTED_STALE,
+                    admitted=False,
+                    reason="stale_generation",
+                    events_out=events_to_emit,
+                    now=now,
+                )
+            elif candidate.already_responding or (
+                candidate.satellite_key in self._startup_responding_sats
+                and (now - self._started_at) <= self._config.startup_guard_seconds
+            ):
+                # Startup / reload guard: do not reinterpret already-responding satellites as new wakes.
+                self._counters["stale_rejections"] += 1
+                decision = self._record_immediate_decision_locked(
+                    candidate,
+                    group_key=candidate.group_key,
+                    outcome=ArbitrationOutcome.REJECTED_STALE,
+                    admitted=False,
+                    reason="startup_already_responding",
+                    events_out=events_to_emit,
+                    now=now,
+                )
+            elif candidate.run_id in self._records:
+                existing = self._records[candidate.run_id]
+                if existing.decision is not None:
+                    decision = existing.decision
+                else:
+                    self._counters["stale_rejections"] += 1
+                    decision = self._record_immediate_decision_locked(
+                        candidate,
+                        group_key=existing.group_key,
+                        outcome=ArbitrationOutcome.REJECTED_STALE,
+                        admitted=False,
+                        reason="duplicate_run_id",
+                        events_out=events_to_emit,
+                        now=now,
+                    )
+            else:
+                last_seq = self._last_sequence_by_sat.get(candidate.satellite_key)
+                if last_seq is not None and candidate.sequence <= last_seq:
+                    self._counters["stale_rejections"] += 1
+                    decision = self._record_immediate_decision_locked(
+                        candidate,
+                        group_key=candidate.group_key,
+                        outcome=ArbitrationOutcome.REJECTED_STALE,
+                        admitted=False,
+                        reason="stale_sequence",
+                        events_out=events_to_emit,
+                        now=now,
+                    )
+                else:
+                    # Rate limit check per satellite.
+                    bucket = self._rate_buckets.setdefault(candidate.satellite_key, deque())
+                    while bucket and (now - bucket[0]) > self._config.rate_limit_window_seconds:
+                        bucket.popleft()
+                    if len(bucket) >= self._config.rate_limit_max_events:
+                        self._counters["rate_limited_count"] += 1
+                        decision = self._record_immediate_decision_locked(
+                            candidate,
+                            group_key=candidate.group_key,
+                            outcome=ArbitrationOutcome.REJECTED_RATE_LIMITED,
+                            admitted=False,
+                            reason="rate_limited",
+                            events_out=events_to_emit,
+                            now=now,
+                        )
+                    else:
+                        bucket.append(now)
+                        self._last_sequence_by_sat[candidate.satellite_key] = candidate.sequence
+
+                        # Exclusions: announcements, direct text, timers, push-to-talk, explicit independent.
+                        if candidate.explicit_independent or candidate.trigger_type in self._config.excluded_triggers:
+                            self._counters["excluded_bypass_count"] += 1
+                            decision = self._record_immediate_decision_locked(
+                                candidate,
+                                group_key=candidate.group_key,
+                                outcome=ArbitrationOutcome.BYPASSED_EXCLUDED,
+                                admitted=True,
+                                reason=(
+                                    f"excluded_trigger:{candidate.trigger_type}"
+                                    if not candidate.explicit_independent
+                                    else "explicit_independent"
+                                ),
+                                events_out=events_to_emit,
+                                now=now,
+                            )
+                        else:
+                            # Resolve group & check configured status.
+                            group_key = self._resolve_group_key_locked(candidate)
+                            if (
+                                self._config.operator_disabled
+                                or (not self._config.enabled and not self._config.dry_run)
+                                or group_key is None
+                            ):
+                                self._counters["unconfigured_bypass_count"] += 1
+                                reason = (
+                                    "operator_disabled"
+                                    if self._config.operator_disabled
+                                    else (
+                                        "arbitration_disabled"
+                                        if not self._config.enabled and not self._config.dry_run
+                                        else "unconfigured_device"
+                                    )
+                                )
+                                decision = self._record_immediate_decision_locked(
+                                    candidate,
+                                    group_key=group_key,
+                                    outcome=ArbitrationOutcome.BYPASSED_UNCONFIGURED,
+                                    admitted=True,
+                                    reason=reason,
+                                    events_out=events_to_emit,
+                                    now=now,
+                                )
+                            else:
+                                self._counters["candidate_count"] += 1
+                                self._evict_oldest_candidates_if_needed_locked()
+
+                                late_match = self._match_recent_grant_locked(candidate, group_key, now)
+                                if late_match is not None:
+                                    grant, match_kind, uncertainty = late_match
+                                    if match_kind == "duplicate":
+                                        if self.active_enforcement_enabled:
+                                            if self._is_gate_degraded_locked(group_key, now):
+                                                self._counters["fail_closed_rejections"] += 1
+                                                decision = self._record_immediate_decision_locked(
+                                                    candidate,
+                                                    group_key=group_key,
+                                                    outcome=ArbitrationOutcome.REJECTED_FAIL_CLOSED,
+                                                    admitted=False,
+                                                    reason="protected_gate_degraded_late_duplicate",
+                                                    events_out=events_to_emit,
+                                                    now=now,
+                                                    cluster_id=grant.cluster_id,
+                                                )
+                                            else:
+                                                self._counters["duplicate_suppressions"] += 1
+                                                decision = self._record_immediate_decision_locked(
+                                                    candidate,
+                                                    group_key=group_key,
+                                                    outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
+                                                    admitted=False,
+                                                    winner_run_id=grant.winner_run_id,
+                                                    winner_satellite_key=grant.winner_satellite_key,
+                                                    winner_reason="recent_grant_guard",
+                                                    reason=f"late_duplicate:{uncertainty}",
+                                                    events_out=events_to_emit,
+                                                    now=now,
+                                                    cluster_id=grant.cluster_id,
+                                                )
+                                                suppress_notify = (candidate, decision, group_key, now)
+                                        else:
+                                            self._counters["dry_run_observations"] += 1
+                                            self._counters["simulated_suppressions"] += 1
+                                            decision = self._record_immediate_decision_locked(
+                                                candidate,
+                                                group_key=group_key,
+                                                outcome=ArbitrationOutcome.OBSERVED_DRY_RUN,
+                                                admitted=True,
+                                                winner_run_id=grant.winner_run_id,
+                                                winner_satellite_key=grant.winner_satellite_key,
+                                                winner_reason="recent_grant_guard",
+                                                reason=f"dry_run_would_suppress_late_duplicate:{uncertainty}",
+                                                events_out=events_to_emit,
+                                                now=now,
+                                                cluster_id=grant.cluster_id,
+                                            )
+                                    elif match_kind == "uncertain_independent":
+                                        self._counters["admitted_count"] += 1
+                                        self._counters["uncertain_admitted_count"] += 1
+                                        decision = self._record_immediate_decision_locked(
+                                            candidate,
+                                            group_key=group_key,
+                                            outcome=ArbitrationOutcome.ADMITTED_UNCERTAIN,
+                                            admitted=True,
+                                            winner_run_id=candidate.run_id,
+                                            winner_satellite_key=candidate.satellite_key,
+                                            winner_reason="uncertain_independent_preserved",
+                                            uncertainty_reason=uncertainty,
+                                            reason=f"uncertain_independent:{uncertainty}",
+                                            events_out=events_to_emit,
+                                            now=now,
+                                        )
+
+                                if decision is None:
+                                    session_id = candidate.session_id or f"arb-{candidate.run_id}"
+                                    cluster = self._find_or_create_cluster_locked(candidate, group_key, now)
+                                    record = _CandidateRecord(
+                                        candidate=candidate,
+                                        group_key=group_key,
+                                        session_id=session_id,
+                                        state=CandidateState.COLLECTING,
+                                        registered_at=now,
+                                        cluster_id=cluster.cluster_id,
+                                    )
+                                    self._records[candidate.run_id] = record
+                                    cluster.candidate_ids.append(candidate.run_id)
+                                    events_to_emit.append(
+                                        self._build_event(
+                                            candidate=candidate,
+                                            session_id=session_id,
+                                            group_key=group_key,
+                                            phase="listening",
+                                            outcome=None,
+                                            reason="candidate_registered",
+                                            now=now,
+                                        )
+                                    )
+
+        if suppress_notify is not None:
+            await self._notify_adapter_suppressed(*suppress_notify)
+        await self._emit_events(events_to_emit)
+        return decision
+
+    async def try_admit(self, run_id: str, *, wait_for_window: bool = False) -> ArbitrationDecision:
+        """Atomically evaluate and grant admission at most once per duplicate cluster."""
+        if wait_for_window:
+            while True:
+                async with self._lock:
+                    if self._closed:
+                        break
+                    rec = self._records.get(run_id)
+                    if rec is None or rec.decision is not None or rec.cluster_id is None:
+                        break
+                    cluster = self._clusters.get(rec.cluster_id)
+                    if cluster is None or cluster.finalized or cluster.aborted:
+                        break
+                    if self._all_group_members_seen_locked(cluster):
+                        break
+                    now = self._clock()
+                    remaining = cluster.deadline - now
+                    if remaining <= 0:
+                        break
+                await self._sleep_fn(remaining)
+
+        events_to_emit: list[VoiceRunEvent] = []
+        decision: ArbitrationDecision
+        async with self._lock:
+            now = self._clock()
+            self._prune_expired_locked(now)
+            rec = self._records.get(run_id)
+            if rec is None:
+                decision = ArbitrationDecision(
+                    run_id=run_id,
+                    satellite_key="unknown",
+                    group_key=None,
+                    outcome=ArbitrationOutcome.REJECTED_STALE,
+                    admitted=False,
+                    active_enforced=self.active_enforcement_enabled,
+                    reason="unknown_or_expired_run",
+                )
+            elif rec.decision is not None:
+                decision = rec.decision
+            elif self._closed:
+                decision = self._finalize_record_decision_locked(
+                    rec,
+                    outcome=ArbitrationOutcome.REJECTED_STALE,
+                    admitted=False,
+                    reason="coordinator_unloaded",
+                    now=now,
+                    events_out=events_to_emit,
+                    phase="aborted",
+                )
+            else:
+                cluster = self._clusters.get(rec.cluster_id or "")
+                if cluster is None or cluster.aborted:
+                    decision = self._finalize_record_decision_locked(
+                        rec,
+                        outcome=ArbitrationOutcome.ABORTED_BEFORE_GRANT,
+                        admitted=False,
+                        reason="cluster_aborted",
+                        now=now,
+                        events_out=events_to_emit,
+                        phase="aborted",
+                    )
+                else:
+                    if not cluster.finalized:
+                        await self._finalize_cluster_locked(cluster, now, events_out=events_to_emit)
+                    assert rec.decision is not None
+                    decision = rec.decision
+        await self._emit_events(events_to_emit)
+        return decision
+
+    async def abort_candidate(self, run_id: str, reason: str = "aborted") -> bool:
+        """Abort a candidate BEFORE admission grant (enabling runner-up promotion if valid).
+
+        If admission was already granted, returns False and does NOT revoke or promote a loser.
+        """
+        events_to_emit: list[VoiceRunEvent] = []
+        promoted = False
+        async with self._lock:
+            now = self._clock()
+            rec = self._records.get(run_id)
+            if rec is None:
+                return False
+            if rec.state in (CandidateState.ADMISSION_GRANTED, CandidateState.RESPONDING, CandidateState.RELEASED):
+                return False
+            cluster = self._clusters.get(rec.cluster_id or "")
+            if cluster is not None and cluster.finalized:
+                return False
+            rec.state = CandidateState.ABORTED
+            rec.decision = ArbitrationDecision(
+                run_id=run_id,
+                satellite_key=rec.candidate.satellite_key,
+                group_key=rec.group_key,
+                outcome=ArbitrationOutcome.ABORTED_BEFORE_GRANT,
+                admitted=False,
+                active_enforced=self.active_enforcement_enabled,
+                reason=reason,
+                cluster_id=rec.cluster_id,
+            )
+            if cluster is not None and run_id in cluster.candidate_ids:
+                cluster.candidate_ids.remove(run_id)
+                if cluster.candidate_ids:
+                    self._counters["pre_grant_promotions"] += 1
+                    promoted = True
+            events_to_emit.append(
+                self._build_event(
+                    candidate=rec.candidate,
+                    session_id=rec.session_id,
+                    group_key=rec.group_key,
+                    phase="aborted",
+                    outcome=ArbitrationOutcome.ABORTED_BEFORE_GRANT.value,
+                    reason=reason,
+                    now=now,
+                )
+            )
+        await self._emit_events(events_to_emit)
+        return promoted
+
+    async def mark_responding(self, run_id: str) -> bool:
+        """Transition an admitted winner into RESPONDING state."""
+        events_to_emit: list[VoiceRunEvent] = []
+        async with self._lock:
+            now = self._clock()
+            rec = self._records.get(run_id)
+            if rec is None or rec.state != CandidateState.ADMISSION_GRANTED:
+                return False
+            rec.state = CandidateState.RESPONDING
+            events_to_emit.append(
+                self._build_event(
+                    candidate=rec.candidate,
+                    session_id=rec.session_id,
+                    group_key=rec.group_key,
+                    phase="responding",
+                    outcome=ArbitrationOutcome.ADMITTED.value,
+                    reason="playback_started",
+                    now=now,
+                )
+            )
+        await self._emit_events(events_to_emit)
+        return True
+
+    async def mark_failed_after_grant(self, run_id: str, reason: str = "execution_failed") -> None:
+        """Record failure after admission grant; never promotes or replays a loser."""
+        events_to_emit: list[VoiceRunEvent] = []
+        async with self._lock:
+            now = self._clock()
+            rec = self._records.get(run_id)
+            if rec is None:
+                return
+            self._counters["post_grant_failures"] += 1
+            rec.state = CandidateState.RELEASED
+            events_to_emit.append(
+                self._build_event(
+                    candidate=rec.candidate,
+                    session_id=rec.session_id,
+                    group_key=rec.group_key,
+                    phase="aborted",
+                    outcome=rec.decision.outcome.value if rec.decision else None,
+                    reason=f"post_grant_failure_no_replay:{reason}",
+                    now=now,
+                )
+            )
+        await self._emit_events(events_to_emit)
+
+    async def release_run(self, run_id: str, reason: str = "completed") -> None:
+        """Release a run in finally-style cleanup. Safe & idempotent."""
+        events_to_emit: list[VoiceRunEvent] = []
+        async with self._lock:
+            now = self._clock()
+            rec = self._records.get(run_id)
+            if rec is None:
+                return
+            if rec.state not in (CandidateState.RELEASED, CandidateState.EXPIRED, CandidateState.SUPPRESSED_DUPLICATE):
+                rec.state = CandidateState.RELEASED
+                events_to_emit.append(
+                    self._build_event(
+                        candidate=rec.candidate,
+                        session_id=rec.session_id,
+                        group_key=rec.group_key,
+                        phase="idle",
+                        outcome=rec.decision.outcome.value if rec.decision else None,
+                        reason=reason,
+                        now=now,
+                    )
+                )
+            for grant in self._recent_grants:
+                if grant.winner_run_id == run_id and grant.winner_finished_at is None:
+                    grant.winner_finished_at = now
+        await self._emit_events(events_to_emit)
+
+    async def record_gate_error(self, group_key: str, reason: str) -> None:
+        """Explicitly mark a protected group gate degraded (fail-closed for competing runs)."""
+        async with self._lock:
+            now = self._clock()
+            self._counters["gate_errors"] += 1
+            self._gate_degraded_until[group_key] = now + self._config.fail_closed_gate_ttl_seconds
+            self._gate_error_reasons[group_key] = reason
+
+    def diagnostics_snapshot(self) -> dict[str, Any]:
+        """Return safe metadata-only diagnostics (never raw transcripts, audio, or secrets)."""
+        sorted_lat = sorted(self._latency_samples_ms)
+        caps = getattr(self._adapter, "capabilities", None)
+        cap_dict = (
+            {
+                "observed_only": getattr(caps, "observed_only", True),
+                "supported_active_arbitration": getattr(caps, "supported_active_arbitration", False),
+                "pre_intent_gate": getattr(caps, "pre_intent_gate", False),
+                "early_cancel": getattr(caps, "early_cancel", False),
+                "silent_loser": getattr(caps, "silent_loser", False),
+                "comparable_audio_metrics": getattr(caps, "comparable_audio_metrics", False),
+                "playback_metrics": getattr(caps, "playback_metrics", False),
+                "native_intents_preserved": getattr(caps, "native_intents_preserved", True),
+            }
+            if caps is not None
+            else {}
+        )
+        now = self._clock()
+        return {
+            "enabled": self._config.enabled,
+            "dry_run": self._config.dry_run,
+            "operator_disabled": self._config.operator_disabled,
+            "active_enforcement_enabled": self.active_enforcement_enabled,
+            "generation": self._generation,
+            "closed": self._closed,
+            "adapter_name": getattr(self._adapter, "name", type(self._adapter).__name__),
+            "adapter_capabilities": cap_dict,
+            "collection_window_ms": self._config.collection_window_ms,
+            "recent_grant_ttl_seconds": self._config.recent_grant_ttl_seconds,
+            "active_candidate_count": len(self._records),
+            "active_cluster_count": len(self._clusters),
+            "recent_grant_count": len(self._recent_grants),
+            "groups": {
+                gkey: {
+                    "enabled": grp.enabled,
+                    "member_count": len(grp.satellites),
+                    "gate_degraded": self._is_gate_degraded_locked(gkey, now),
+                    "gate_error_reason": self._gate_error_reasons.get(gkey) if self._is_gate_degraded_locked(gkey, now) else None,
+                }
+                for gkey, grp in self._config.groups.items()
+            },
+            "audio_comparability": dict(self._last_audio_status_by_group),
+            "counters": dict(self._counters),
+            "winner_reasons": dict(self._winner_reasons),
+            "added_latency_ms": {
+                "count": len(sorted_lat),
+                "p50": round(_percentile(sorted_lat, 0.50), 3) if sorted_lat else None,
+                "p95": round(_percentile(sorted_lat, 0.95), 3) if sorted_lat else None,
+                "max": round(sorted_lat[-1], 3) if sorted_lat else None,
+            },
+            "recent_decisions": list(self._history),
+        }
+
+    # --- Internal locked helpers ---
+
+    def _resolve_group_key_locked(self, candidate: ArbitrationCandidate) -> str | None:
+        sat_cfg = self._config.satellites.get(candidate.satellite_key)
+        group_key = candidate.group_key or (sat_cfg.group_key if sat_cfg is not None else None)
+        if not group_key:
+            return None
+        grp = self._config.groups.get(group_key)
+        if grp is None or not grp.enabled:
+            return None
+        if sat_cfg is not None and not sat_cfg.enabled:
+            return None
+        if grp.satellites and candidate.satellite_key not in grp.satellites:
+            return None
+        return group_key
+
+    def _is_gate_degraded_locked(self, group_key: str, now: float) -> bool:
+        until = self._gate_degraded_until.get(group_key)
+        if until is None:
+            return False
+        if now >= until:
+            self._gate_degraded_until.pop(group_key, None)
+            self._gate_error_reasons.pop(group_key, None)
+            return False
+        return True
+
+    def _all_group_members_seen_locked(self, cluster: _OverlapCluster) -> bool:
+        if not self._config.early_finalize_when_all_members_seen:
+            return False
+        grp = self._config.groups.get(cluster.group_key)
+        if grp is None or not grp.satellites:
+            return False
+        enabled_members = {
+            s
+            for s in grp.satellites
+            if (s not in self._config.satellites or self._config.satellites[s].enabled)
+        }
+        if not enabled_members:
+            return False
+        seen_sats = {
+            self._records[rid].candidate.satellite_key
+            for rid in cluster.candidate_ids
+            if rid in self._records
+        }
+        return enabled_members <= seen_sats
+
+    def _find_or_create_cluster_locked(
+        self,
+        candidate: ArbitrationCandidate,
+        group_key: str,
+        now: float,
+    ) -> _OverlapCluster:
+        grp = self._config.groups[group_key]
+        window_ms = grp.collection_window_ms if grp.collection_window_ms is not None else self._config.collection_window_ms
+        window_s = window_ms / 1000.0
+        cand_onset = candidate.onset_monotonic if candidate.onset_monotonic is not None else candidate.monotonic_arrival
+
+        # Join existing non-finalized collecting cluster in the same group within collection window.
+        for cluster in self._clusters.values():
+            if cluster.group_key != group_key or cluster.finalized or cluster.aborted:
+                continue
+            if now <= cluster.deadline and abs(cand_onset - cluster.earliest_onset) <= max(window_s, self._config.wake_overlap_window_seconds):
+                if cand_onset < cluster.earliest_onset:
+                    cluster.earliest_onset = cand_onset
+                return cluster
+
+        self._cluster_seq += 1
+        cluster_id = f"cl-{self._generation}-{self._cluster_seq}"
+        cluster = _OverlapCluster(
+            cluster_id=cluster_id,
+            group_key=group_key,
+            created_at=now,
+            deadline=now + window_s,
+            earliest_onset=cand_onset,
+        )
+        self._clusters[cluster_id] = cluster
+        return cluster
+
+    def _match_recent_grant_locked(
+        self,
+        candidate: ArbitrationCandidate,
+        group_key: str,
+        now: float,
+    ) -> tuple[_RecentGrant, str, str] | None:
+        cand_onset = candidate.onset_monotonic if candidate.onset_monotonic is not None else candidate.monotonic_arrival
+        cand_wake = normalize_phrase(candidate.wake_word_phrase)
+
+        for grant in reversed(self._recent_grants):
+            if grant.group_key != group_key or now > grant.expires_at:
+                continue
+
+            # Explicit follow-up / barge-in after prior onset starts a new turn.
+            if candidate.trigger_type in ("followup", "barge_in") and (cand_onset - grant.onset_monotonic) > self._config.wake_overlap_window_seconds:
+                return None
+
+            onset_delta = abs(cand_onset - grant.onset_monotonic)
+
+            # Different non-empty wake word phrases indicate independent utterances.
+            if cand_wake and grant.wake_word_norm and cand_wake != grant.wake_word_norm:
+                return grant, "uncertain_independent", "distinct_wake_word_phrase"
+
+            # Same wake overlap window -> strong duplicate match.
+            if onset_delta <= self._config.wake_overlap_window_seconds:
+                if candidate.transcript_token_digests and grant.transcript_token_digests:
+                    overlap = _token_overlap_ratio(candidate.transcript_token_digests, grant.transcript_token_digests)
+                    if overlap == 0.0 and candidate.transcript_digest != grant.transcript_digest:
+                        return grant, "uncertain_independent", "same_window_zero_token_overlap"
+                return grant, "duplicate", "same_wake_overlap_window"
+
+            # Delayed candidate within recent_grant_ttl_seconds (> wake_overlap_window_seconds):
+            # Only treat as duplicate when ephemeral local transcript digest confirms same utterance,
+            # NOT as a blanket time suppression for repeated intentional commands.
+            if candidate.transcript_digest and grant.transcript_digest:
+                if candidate.transcript_digest == grant.transcript_digest:
+                    # If same satellite issued a brand-new wake word after winner finished, allow intentional repeat!
+                    if (
+                        candidate.satellite_key == grant.winner_satellite_key
+                        and candidate.trigger_type == "wake_word"
+                        and grant.winner_finished_at is not None
+                        and cand_onset >= grant.winner_finished_at
+                    ):
+                        return None
+                    # If different satellite (or delayed STT before/during execution) with matching digest -> late duplicate!
+                    if candidate.satellite_key != grant.winner_satellite_key or candidate.trigger_type == "stt":
+                        return grant, "duplicate", "late_transcript_digest_match"
+                else:
+                    overlap = _token_overlap_ratio(candidate.transcript_token_digests, grant.transcript_token_digests)
+                    if overlap >= 0.40 and candidate.satellite_key != grant.winner_satellite_key:
+                        return grant, "duplicate", "late_token_overlap_match"
+                    return grant, "uncertain_independent", "distinct_late_transcript"
+
+            # Borderline delayed arrival with no transcript digest on a different satellite:
+            # Uncertain whether late duplicate or independent simultaneous speaker -> prefer not suppressing.
+            if candidate.satellite_key != grant.winner_satellite_key:
+                return grant, "uncertain_independent", "ambiguous_delayed_arrival_no_transcript"
+
+        return None
+
+    async def _finalize_cluster_locked(
+        self,
+        cluster: _OverlapCluster,
+        now: float,
+        *,
+        events_out: list[VoiceRunEvent],
+    ) -> None:
+        cluster.finalized = True
+        records = [self._records[rid] for rid in cluster.candidate_ids if rid in self._records and self._records[rid].state != CandidateState.ABORTED]
+        if not records:
+            cluster.aborted = True
+            return
+
+        # Check for credible independent simultaneous utterances within the same cluster:
+        # 1) Distinct non-empty wake word phrases, OR
+        # 2) Both have transcript token digests with 0.0 token overlap.
+        independent_pair = self._detect_independent_cluster_candidates(records)
+        if independent_pair is not None:
+            for rec in records:
+                self._counters["admitted_count"] += 1
+                self._counters["uncertain_admitted_count"] += 1
+                self._finalize_record_decision_locked(
+                    rec,
+                    outcome=ArbitrationOutcome.ADMITTED_UNCERTAIN,
+                    admitted=True,
+                    winner_run_id=rec.candidate.run_id,
+                    winner_satellite_key=rec.candidate.satellite_key,
+                    winner_reason="uncertain_independent_simultaneous",
+                    uncertainty_reason=independent_pair,
+                    reason=f"uncertain_independent:{independent_pair}",
+                    now=now,
+                    events_out=events_out,
+                    phase="admitted",
+                )
+            return
+
+        # Protected active gate degraded -> fail closed for competing runs (never admit both).
+        if self.active_enforcement_enabled and len(records) > 1 and self._is_gate_degraded_locked(cluster.group_key, now):
+            for rec in records:
+                self._counters["fail_closed_rejections"] += 1
+                self._finalize_record_decision_locked(
+                    rec,
+                    outcome=ArbitrationOutcome.REJECTED_FAIL_CLOSED,
+                    admitted=False,
+                    reason=f"protected_gate_degraded:{self._gate_error_reasons.get(cluster.group_key, 'unknown')}",
+                    now=now,
+                    events_out=events_out,
+                    phase="aborted",
+                )
+            return
+
+        ranking = self._rank_candidates_locked(records, now)
+        cluster.audio_comparable = ranking.audio_comparable
+        cluster.audio_skip_reason = ranking.audio_skip_reason
+        cluster.winner_reason = ranking.winner_reason
+        self._last_audio_status_by_group[cluster.group_key] = {
+            "audio_comparable": ranking.audio_comparable,
+            "audio_skip_reason": ranking.audio_skip_reason,
+            "observed_monotonic": now,
+        }
+
+        winner_rec = self._records[ranking.ordered_run_ids[0]]
+        loser_recs = [self._records[rid] for rid in ranking.ordered_run_ids[1:]]
+
+        if not self.active_enforcement_enabled:
+            # Dry-run observer mode: never cancels, never claims active protection.
+            self._winner_reasons[ranking.winner_reason] = self._winner_reasons.get(ranking.winner_reason, 0) + 1
+            for idx, rec in enumerate([winner_rec, *loser_recs]):
+                self._counters["dry_run_observations"] += 1
+                if idx > 0:
+                    self._counters["simulated_suppressions"] += 1
+                role = "dry_run_would_win" if idx == 0 else "dry_run_would_suppress"
+                self._finalize_record_decision_locked(
+                    rec,
+                    outcome=ArbitrationOutcome.OBSERVED_DRY_RUN,
+                    admitted=True,
+                    winner_run_id=winner_rec.candidate.run_id,
+                    winner_satellite_key=winner_rec.candidate.satellite_key,
+                    winner_reason=ranking.winner_reason,
+                    audio_comparable=ranking.audio_comparable,
+                    audio_skip_reason=ranking.audio_skip_reason,
+                    reason=f"{role}:{ranking.winner_reason}",
+                    now=now,
+                    events_out=events_out,
+                    phase="observed",
+                )
+            return
+
+        # Active enforcement via verified supported adapter:
+        # Execute adapter pre-intent admission & loser cancellation under fail-closed protection.
+        try:
+            if hasattr(self._adapter, "admit_run"):
+                ok = await self._adapter.admit_run(winner_rec.candidate, winner_rec.group_key)
+                if not ok:
+                    raise RuntimeError("adapter_admit_returned_false")
+            for loser in loser_recs:
+                if hasattr(self._adapter, "cancel_run"):
+                    await self._adapter.cancel_run(
+                        loser.candidate,
+                        loser.group_key,
+                        winner_run_id=winner_rec.candidate.run_id,
+                    )
+        except Exception as exc:
+            self._counters["gate_errors"] += 1
+            self._gate_degraded_until[cluster.group_key] = now + self._config.fail_closed_gate_ttl_seconds
+            self._gate_error_reasons[cluster.group_key] = type(exc).__name__
+            if len(records) > 1:
+                for rec in records:
+                    self._counters["fail_closed_rejections"] += 1
+                    self._finalize_record_decision_locked(
+                        rec,
+                        outcome=ArbitrationOutcome.REJECTED_FAIL_CLOSED,
+                        admitted=False,
+                        reason=f"gate_error_fail_closed:{type(exc).__name__}",
+                        now=now,
+                        events_out=events_out,
+                        phase="aborted",
+                    )
+                return
+            # Single non-competing run: still fail closed if adapter explicitly errored during grant.
+            self._counters["fail_closed_rejections"] += 1
+            self._finalize_record_decision_locked(
+                winner_rec,
+                outcome=ArbitrationOutcome.REJECTED_FAIL_CLOSED,
+                admitted=False,
+                reason=f"gate_error_fail_closed:{type(exc).__name__}",
+                now=now,
+                events_out=events_out,
+                phase="aborted",
+            )
+            return
+
+        # Commit atomic grant once.
+        cluster.granted_run_id = winner_rec.candidate.run_id
+        self._counters["admitted_count"] += 1
+        self._winner_reasons[ranking.winner_reason] = self._winner_reasons.get(ranking.winner_reason, 0) + 1
+        winner_rec.state = CandidateState.ADMISSION_GRANTED
+        self._finalize_record_decision_locked(
+            winner_rec,
+            outcome=ArbitrationOutcome.ADMITTED,
+            admitted=True,
+            winner_run_id=winner_rec.candidate.run_id,
+            winner_satellite_key=winner_rec.candidate.satellite_key,
+            winner_reason=ranking.winner_reason,
+            audio_comparable=ranking.audio_comparable,
+            audio_skip_reason=ranking.audio_skip_reason,
+            reason=f"admitted:{ranking.winner_reason}",
+            now=now,
+            events_out=events_out,
+            phase="admitted",
+        )
+
+        for loser in loser_recs:
+            self._counters["duplicate_suppressions"] += 1
+            loser.state = CandidateState.SUPPRESSED_DUPLICATE
+            self._finalize_record_decision_locked(
+                loser,
+                outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
+                admitted=False,
+                winner_run_id=winner_rec.candidate.run_id,
+                winner_satellite_key=winner_rec.candidate.satellite_key,
+                winner_reason=ranking.winner_reason,
+                audio_comparable=ranking.audio_comparable,
+                audio_skip_reason=ranking.audio_skip_reason,
+                reason=f"suppressed_duplicate:{ranking.winner_reason}",
+                now=now,
+                events_out=events_out,
+                phase="suppressed",
+            )
+
+        # Record bounded recent grant for late duplicate guard.
+        w_cand = winner_rec.candidate
+        w_onset = w_cand.onset_monotonic if w_cand.onset_monotonic is not None else w_cand.monotonic_arrival
+        self._recent_grants.append(
+            _RecentGrant(
+                cluster_id=cluster.cluster_id,
+                group_key=cluster.group_key,
+                winner_run_id=w_cand.run_id,
+                winner_satellite_key=w_cand.satellite_key,
+                granted_at=now,
+                expires_at=now + self._config.recent_grant_ttl_seconds,
+                onset_monotonic=w_onset,
+                wake_word_norm=normalize_phrase(w_cand.wake_word_phrase),
+                transcript_digest=w_cand.transcript_digest,
+                transcript_token_digests=w_cand.transcript_token_digests,
+            )
+        )
+        while len(self._recent_grants) > max(1, self._config.max_recent_grants):
+            self._recent_grants.popleft()
+
+    def _detect_independent_cluster_candidates(self, records: list[_CandidateRecord]) -> str | None:
+        if len(records) < 2:
+            return None
+        wakes = {normalize_phrase(r.candidate.wake_word_phrase) for r in records if normalize_phrase(r.candidate.wake_word_phrase)}
+        if len(wakes) >= 2:
+            return "distinct_wake_word_phrases"
+        with_tokens = [r for r in records if r.candidate.transcript_token_digests]
+        if len(with_tokens) == len(records):
+            first = with_tokens[0].candidate.transcript_token_digests
+            for other in with_tokens[1:]:
+                if (
+                    _token_overlap_ratio(first, other.candidate.transcript_token_digests) == 0.0
+                    and with_tokens[0].candidate.transcript_digest != other.candidate.transcript_digest
+                ):
+                    return "distinct_simultaneous_transcripts"
+        return None
+
+    def _rank_candidates_locked(self, records: list[_CandidateRecord], now: float) -> _RankingResult:
+        if len(records) == 1:
+            rec = records[0]
+            a_sig = rec.candidate.audio_metric
+            a_comp = bool(a_sig is not None and a_sig.is_valid())
+            skip = None if a_comp else ("disallowed_metric_kind_rssi" if a_sig and a_sig.metric_kind.casefold() in _DISALLOWED_AUDIO_METRIC_KINDS else "single_candidate")
+            return _RankingResult(
+                ordered_run_ids=(rec.candidate.run_id,),
+                winner_reason="single_candidate",
+                audio_comparable=a_comp,
+                audio_skip_reason=skip,
+            )
+
+        # Step 1: Check if calibrated audio quality is comparable across ALL candidates.
+        audio_comparable = True
+        audio_skip_reason: str | None = None
+        ref_kind_scale: tuple[str, str] | None = None
+        for rec in records:
+            sig = rec.candidate.audio_metric
+            if sig is None:
+                audio_comparable = False
+                audio_skip_reason = "missing_audio_signal"
+                break
+            if sig.metric_kind.casefold() in _DISALLOWED_AUDIO_METRIC_KINDS:
+                audio_comparable = False
+                audio_skip_reason = "disallowed_metric_kind_rssi"
+                break
+            if not sig.is_valid():
+                audio_comparable = False
+                audio_skip_reason = "uncalibrated_or_invalid_audio"
+                break
+            pair = (sig.metric_kind, sig.scale_id)
+            if ref_kind_scale is None:
+                ref_kind_scale = pair
+            elif pair != ref_kind_scale:
+                audio_comparable = False
+                audio_skip_reason = "mismatched_audio_scale_or_kind"
+                break
+
+        def presence_rank(rec: _CandidateRecord) -> int:
+            ps = rec.candidate.presence_signal
+            sat_cfg = self._config.satellites.get(rec.candidate.satellite_key)
+            if ps is None or sat_cfg is None:
+                return 0
+            age = now - ps.observed_monotonic
+            if age < 0 or age > self._config.presence_stale_seconds:
+                return 0
+            if ps.area_id and sat_cfg.area_id and ps.area_id == sat_cfg.area_id:
+                return 2
+            if ps.floor_id and sat_cfg.floor_id and ps.floor_id == sat_cfg.floor_id:
+                return 1
+            return 0
+
+        def priority_of(rec: _CandidateRecord) -> int:
+            sat_cfg = self._config.satellites.get(rec.candidate.satellite_key)
+            return sat_cfg.priority if sat_cfg is not None else 0
+
+        def onset_of(rec: _CandidateRecord) -> float:
+            c = rec.candidate
+            return c.onset_monotonic if c.onset_monotonic is not None else c.monotonic_arrival
+
+        def sort_key(rec: _CandidateRecord) -> tuple[Any, ...]:
+            audio_key = -rec.candidate.audio_metric.score if (audio_comparable and rec.candidate.audio_metric is not None) else 0.0
+            return (
+                audio_key,
+                -presence_rank(rec),
+                -priority_of(rec),
+                onset_of(rec),
+                rec.candidate.satellite_key,
+                rec.candidate.run_id,
+            )
+
+        ordered = sorted(records, key=sort_key)
+        winner, runner_up = ordered[0], ordered[1]
+
+        # Determine human-readable winner_reason by comparing winner vs runner_up at each tier.
+        if audio_comparable and winner.candidate.audio_metric and runner_up.candidate.audio_metric:
+            if (winner.candidate.audio_metric.score - runner_up.candidate.audio_metric.score) > self._config.audio_tie_epsilon:
+                reason = "calibrated_audio"
+                return _RankingResult(tuple(r.candidate.run_id for r in ordered), reason, audio_comparable, audio_skip_reason)
+
+        w_pres, r_pres = presence_rank(winner), presence_rank(runner_up)
+        if w_pres != r_pres:
+            reason = "fresh_presence_area" if w_pres == 2 else "fresh_presence_floor"
+        elif priority_of(winner) != priority_of(runner_up):
+            reason = "configured_priority"
+        elif onset_of(winner) != onset_of(runner_up):
+            reason = "earliest_arrival"
+        else:
+            reason = "stable_id_fallback"
+
+        return _RankingResult(tuple(r.candidate.run_id for r in ordered), reason, audio_comparable, audio_skip_reason)
+
+    async def _notify_adapter_suppressed(
+        self,
+        candidate: ArbitrationCandidate,
+        decision: ArbitrationDecision,
+        group_key: str,
+        now: float,
+    ) -> None:
+        if not hasattr(self._adapter, "cancel_run"):
+            return
+        try:
+            await self._adapter.cancel_run(candidate, group_key, winner_run_id=decision.winner_run_id)
+        except Exception as exc:
+            async with self._lock:
+                self._counters["gate_errors"] += 1
+                self._gate_degraded_until[group_key] = now + self._config.fail_closed_gate_ttl_seconds
+                self._gate_error_reasons[group_key] = type(exc).__name__
+
+    def _record_immediate_decision_locked(
+        self,
+        candidate: ArbitrationCandidate,
+        *,
+        group_key: str | None,
+        outcome: ArbitrationOutcome,
+        admitted: bool,
+        reason: str,
+        events_out: list[VoiceRunEvent],
+        now: float,
+        winner_run_id: str | None = None,
+        winner_satellite_key: str | None = None,
+        winner_reason: str | None = None,
+        uncertainty_reason: str | None = None,
+        cluster_id: str | None = None,
+    ) -> ArbitrationDecision:
+        session_id = candidate.session_id or f"arb-{candidate.run_id}"
+        rec = _CandidateRecord(
+            candidate=candidate,
+            group_key=group_key or "",
+            session_id=session_id,
+            state=CandidateState.ADMISSION_GRANTED if admitted else CandidateState.SUPPRESSED_DUPLICATE,
+            registered_at=now,
+            cluster_id=cluster_id,
+        )
+        self._records[candidate.run_id] = rec
+        self._evict_oldest_candidates_if_needed_locked()
+        phase = "admitted" if admitted else ("suppressed" if outcome == ArbitrationOutcome.SUPPRESSED_DUPLICATE else "aborted")
+        return self._finalize_record_decision_locked(
+            rec,
+            outcome=outcome,
+            admitted=admitted,
+            winner_run_id=winner_run_id,
+            winner_satellite_key=winner_satellite_key,
+            winner_reason=winner_reason,
+            uncertainty_reason=uncertainty_reason,
+            reason=reason,
+            now=now,
+            events_out=events_out,
+            phase=phase,
+        )
+
+    def _finalize_record_decision_locked(
+        self,
+        rec: _CandidateRecord,
+        *,
+        outcome: ArbitrationOutcome,
+        admitted: bool,
+        reason: str,
+        now: float,
+        events_out: list[VoiceRunEvent],
+        phase: str,
+        winner_run_id: str | None = None,
+        winner_satellite_key: str | None = None,
+        winner_reason: str | None = None,
+        audio_comparable: bool = False,
+        audio_skip_reason: str | None = None,
+        uncertainty_reason: str | None = None,
+    ) -> ArbitrationDecision:
+        added_ms = max(0.0, (now - rec.registered_at) * 1000.0)
+        self._latency_samples_ms.append(added_ms)
+        decision = ArbitrationDecision(
+            run_id=rec.candidate.run_id,
+            satellite_key=rec.candidate.satellite_key,
+            group_key=rec.group_key or None,
+            outcome=outcome,
+            admitted=admitted,
+            active_enforced=self.active_enforcement_enabled,
+            winner_run_id=winner_run_id,
+            winner_satellite_key=winner_satellite_key,
+            winner_reason=winner_reason,
+            audio_comparable=audio_comparable,
+            audio_skip_reason=audio_skip_reason,
+            uncertainty_reason=uncertainty_reason,
+            added_latency_ms=round(added_ms, 3),
+            reason=reason,
+            cluster_id=rec.cluster_id,
+        )
+        rec.decision = decision
+        if outcome == ArbitrationOutcome.REJECTED_STALE:
+            rec.state = CandidateState.ABORTED
+        elif outcome == ArbitrationOutcome.REJECTED_FAIL_CLOSED:
+            rec.state = CandidateState.ABORTED
+
+        self._history.append(
+            {
+                "run_id": decision.run_id,
+                "satellite_key": decision.satellite_key,
+                "group_key": decision.group_key,
+                "outcome": decision.outcome.value,
+                "admitted": decision.admitted,
+                "active_enforced": decision.active_enforced,
+                "winner_reason": decision.winner_reason,
+                "audio_comparable": decision.audio_comparable,
+                "audio_skip_reason": decision.audio_skip_reason,
+                "uncertainty_reason": decision.uncertainty_reason,
+                "added_latency_ms": decision.added_latency_ms,
+                "monotonic_time": now,
+                "reason": decision.reason,
+            }
+        )
+        events_out.append(
+            self._build_event(
+                candidate=rec.candidate,
+                session_id=rec.session_id,
+                group_key=rec.group_key or None,
+                phase=phase,
+                outcome=outcome.value,
+                reason=reason,
+                now=now,
+            )
+        )
+        return decision
+
+    def _build_event(
+        self,
+        *,
+        candidate: ArbitrationCandidate,
+        session_id: str,
+        group_key: str | None,
+        phase: str,
+        outcome: str | None,
+        reason: str | None,
+        now: float,
+    ) -> VoiceRunEvent:
+        quality = candidate.observation_quality if candidate.observation_quality in ("measured", "estimated", "unavailable") else "unavailable"
+        return VoiceRunEvent(
+            satelliteKey=opaque_satellite_key(self._config.entry_scope_id, candidate.satellite_key),
+            sessionId=session_id,
+            runId=candidate.run_id,
+            sequence=candidate.sequence,
+            phase=phase,
+            monotonicTime=now,
+            observedUtc=self._utc_now_fn(),
+            quality=quality,
+            profile=candidate.profile,
+            arbitrationOutcome=outcome,
+            groupKey=group_key,
+            reason=reason,
+        )
+
+    async def _emit_events(self, events: list[VoiceRunEvent]) -> None:
+        if not events or self._event_sink is None:
+            return
+        for ev in events:
+            try:
+                res = self._event_sink(ev)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                async with self._lock:
+                    self._counters["sink_errors"] += 1
+
+    def _evict_oldest_candidates_if_needed_locked(self) -> None:
+        cap = max(1, self._config.max_active_candidates)
+        while len(self._records) >= cap:
+            oldest_id = next(iter(self._records))
+            self._records.pop(oldest_id, None)
+
+    def _prune_expired_locked(self, now: float) -> None:
+        while self._recent_grants and now > self._recent_grants[0].expires_at:
+            self._recent_grants.popleft()
+        grant_ttl = max(1.0, self._config.recent_grant_ttl_seconds * 2.0)
+        expired_clusters = [
+            cid for cid, cl in self._clusters.items() if cl.finalized and (now - cl.created_at) > grant_ttl
+        ]
+        for cid in expired_clusters:
+            self._clusters.pop(cid, None)
+        stale_records = [
+            rid
+            for rid, rec in self._records.items()
+            if rec.state in (CandidateState.RELEASED, CandidateState.EXPIRED, CandidateState.SUPPRESSED_DUPLICATE, CandidateState.ABORTED)
+            and (now - rec.registered_at) > grant_ttl
+        ]
+        for rid in stale_records:
+            self._records.pop(rid, None)

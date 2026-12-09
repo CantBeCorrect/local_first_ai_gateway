@@ -49,6 +49,17 @@ public sealed class RequestObservation
     public double? CloudFirstContentSeconds { get; private set; }
     public double? CloudOutputWindowSeconds { get; private set; }
     public long? CloudReasoningTokens { get; private set; }
+    public string? DeliveryMode { get; set; }
+    public string? CommitRoute { get; set; }
+    public string? CommitReason { get; set; }
+    public double? FirstVisibleUpstreamTextSeconds { get; set; }
+    public double? FirstDownstreamTextSeconds { get; set; }
+    public double? FirstUsableToolOfferSeconds { get; set; }
+    public double? ArbitrationWaitSeconds { get; set; }
+    public double? BufferedDelaySeconds { get; set; }
+    public string? TerminalStatus { get; set; }
+    public string? PostCommitFailureReason { get; set; }
+    public int? CloudDispatchCount { get; set; }
     public void ObserveCloudStream(CloudStreamCapture capture,long started) {
         CloudFirstContentSeconds=capture.FirstContentSeconds(started);
         CloudOutputWindowSeconds=capture.OutputWindowSeconds;
@@ -65,6 +76,18 @@ public sealed class RequestObservation
     public string? ActualModel { get; private set; }
     public string? Reason { get; set; }
     public string? FailureDetail { get; set; }
+    public string? ModelDigest { get; set; }
+    public int? EffectiveContext { get; set; }
+    public string? ContextSource { get; set; }
+    public Guid? ResidencyEpoch { get; set; }
+    public string? VoiceRunKey { get; set; }
+    public string? VoiceCorrelationQuality { get; set; }
+    public void ApplyTarget(ResolvedLocalTarget target) {
+        EffectiveContext=target.EffectiveContext;
+        ContextSource=target.ContextSource;
+        ModelDigest=target.Digest;
+        ResidencyEpoch=target.ResidencyEpoch;
+    }
     public int? UpstreamStatus { get; set; }
     public DateTimeOffset? StartedAt { get; private set; }
     public double? PreDispatchSeconds { get; private set; }
@@ -75,6 +98,7 @@ public sealed class RequestObservation
     public decimal? EstimatedApiCostUsd { get; private set; }
     public int Attempts { get; private set; }
     public bool? DispatchSucceeded { get; private set; }
+    public bool HasToolsInput { get; private set; }
     private readonly bool captureContent;
     private string? promptText, responseText;
     public RequestObservation(HttpContext ctx,bool captureContent=false) {
@@ -104,13 +128,14 @@ public sealed class RequestObservation
         return text[..n]+" [truncated]";
     }
     public void ObserveInput(System.Text.Json.Nodes.JsonObject input) {
+        HasToolsInput = input["tools"] is System.Text.Json.Nodes.JsonArray { Count: > 0 };
         if(!captureContent) return;
         if(Endpoint=="/api/generate") promptText=BoundedText(input["prompt"]);
         else if(Endpoint=="/api/chat" && input["messages"] is System.Text.Json.Nodes.JsonArray messages && messages.Count>0 && messages[^1] is System.Text.Json.Nodes.JsonObject msg && msg["role"]?.ToString()=="user") promptText=BoundedText(msg["content"]);
     }
     public void ObserveAnswer(System.Text.Json.Nodes.JsonObject answer) {
         if(answer["content"] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var text) && text is not null) AnswerWordCount=text.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries).Length;
-        if(match is not null) tracker?.Finish(match,answer,affinityEnabled && (AffinityAfter??(Route=="local")),affinityMinutes,AffinityFailuresAfter);
+        if(match is not null) tracker?.Finish(match,answer,affinityEnabled && (AffinityAfter??(Route=="local")),affinityMinutes,AffinityFailuresAfter,ActualModel);
         if(captureContent && (Endpoint is "/api/chat" or "/api/generate")) responseText=BoundedText(answer["content"]);
     }
     // Copy only the winning isolated transport observation. Losing attempts cannot commit content.
@@ -125,9 +150,15 @@ public sealed class RequestObservation
         PromptEvalCachedCount=winner.PromptEvalCachedCount; ReportedPromptEvalSeconds=winner.ReportedPromptEvalSeconds; ReportedEvalSeconds=winner.ReportedEvalSeconds;
         CloudFirstContentSeconds=winner.CloudFirstContentSeconds; CloudOutputWindowSeconds=winner.CloudOutputWindowSeconds; CloudReasoningTokens=winner.CloudReasoningTokens;
         QueueWaitSeconds=winner.QueueWaitSeconds; LocalReadyWaitSeconds=winner.LocalReadyWaitSeconds;
+        DeliveryMode??=winner.DeliveryMode; CommitRoute??=winner.CommitRoute; CommitReason??=winner.CommitReason;
+        FirstVisibleUpstreamTextSeconds??=winner.FirstVisibleUpstreamTextSeconds; FirstDownstreamTextSeconds??=winner.FirstDownstreamTextSeconds;
+        FirstUsableToolOfferSeconds??=winner.FirstUsableToolOfferSeconds; ArbitrationWaitSeconds??=winner.ArbitrationWaitSeconds;
+        BufferedDelaySeconds??=winner.BufferedDelaySeconds; TerminalStatus??=winner.TerminalStatus;
+        PostCommitFailureReason??=winner.PostCommitFailureReason; CloudDispatchCount??=winner.CloudDispatchCount;
     }
     public void AccountHandover(HandoverMetrics metrics, RequestObservation local, RequestObservation cloud) {
         Handover=metrics; Attempts=local.Attempts+cloud.Attempts;
+        CloudDispatchCount=cloud.CloudDispatchCount??0;
         if(cloud.Attempts>0) EstimatedApiCostUsd=cloud.EstimatedApiCostUsd; // includes a losing provider, or unknown cost
     }
     public void FirstByte() { if(dispatched is long t) FirstByteSeconds ??= Stopwatch.GetElapsedTime(t).TotalSeconds; }
@@ -136,7 +167,9 @@ public sealed class RequestObservation
         Route = route; Provider = provider; ActualModel = model; Reason = reason;
         StartedAt = DateTimeOffset.UtcNow; dispatched = Stopwatch.GetTimestamp();
         PreDispatchSeconds = Stopwatch.GetElapsedTime(submitted).TotalSeconds;
-        InputTokens = OutputTokens = null; EstimatedApiCostUsd = null; DispatchSucceeded = null; FirstByteSeconds=null; FailureDetail=null; UpstreamStatus=null; CloudFirstContentSeconds=null; CloudOutputWindowSeconds=null; CloudReasoningTokens=null; PromptEvalCachedCount=null; ReportedLoadSeconds=null; ReportedPromptEvalSeconds=null; ReportedEvalSeconds=null; Attempts++;
+        if(route=="cloud") CloudDispatchCount=(CloudDispatchCount??0)+1;
+        InputTokens = OutputTokens = null; EstimatedApiCostUsd = null; DispatchSucceeded = null; FirstByteSeconds=null; FailureDetail=null; UpstreamStatus=null; CloudFirstContentSeconds=null; CloudOutputWindowSeconds=null; CloudReasoningTokens=null; PromptEvalCachedCount=null; ReportedLoadSeconds=null; ReportedPromptEvalSeconds=null; ReportedEvalSeconds=null;
+        FirstVisibleUpstreamTextSeconds=null; FirstDownstreamTextSeconds=null; FirstUsableToolOfferSeconds=null; BufferedDelaySeconds=null; PostCommitFailureReason=null; TerminalStatus=null; Attempts++;
     }
     public void LocalUsage(long? input, long? output) { InputTokens=input; OutputTokens=output; }
     public void FinishDispatch(bool success, long? input, long? output, decimal? cost) {
@@ -149,7 +182,9 @@ public sealed class RequestObservation
         RequestedModel, Profile, Priority, CloudAllowed, Route, Provider, ActualModel, Reason,
         PreDispatchSeconds, ExecutionSeconds, (delivered is long end ? Stopwatch.GetElapsedTime(submitted,end) : Stopwatch.GetElapsedTime(submitted)).TotalSeconds,
         InputTokens, OutputTokens, EstimatedApiCostUsd, Attempts, status,
-        aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens,PromptEvalCachedCount);
+        aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens,PromptEvalCachedCount,
+        DeliveryMode, CommitRoute, CommitReason, FirstVisibleUpstreamTextSeconds, FirstDownstreamTextSeconds, FirstUsableToolOfferSeconds, ArbitrationWaitSeconds, BufferedDelaySeconds, TerminalStatus, PostCommitFailureReason, CloudDispatchCount,
+        ModelDigest, EffectiveContext, ContextSource, ResidencyEpoch, VoiceRunKey, VoiceCorrelationQuality);
 }
 public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOffset? StartedAt,
     DateTimeOffset CompletedAt, string Endpoint, string? ConversationId, string? Source,
@@ -158,7 +193,9 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     double? PreDispatchSeconds, double? ExecutionSeconds, double TotalSeconds,
     long? InputTokens, long? OutputTokens, decimal? EstimatedApiCostUsd, int Attempts, int HttpStatus, string Outcome, string? ConversationAttribution = null,
     double? QueueWaitSeconds = null, double? LocalReadyWaitSeconds = null, double? UpstreamWaitSeconds = null,
-    double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null, HandoverMetrics? Handover=null, double? ReportedPromptEvalSeconds=null, double? ReportedEvalSeconds=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,long? PromptEvalCachedCount=null) {
+    double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null, HandoverMetrics? Handover=null, double? ReportedPromptEvalSeconds=null, double? ReportedEvalSeconds=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,long? PromptEvalCachedCount=null,
+    string? DeliveryMode = null, string? CommitRoute = null, string? CommitReason = null, double? FirstVisibleUpstreamTextSeconds = null, double? FirstDownstreamTextSeconds = null, double? FirstUsableToolOfferSeconds = null, double? ArbitrationWaitSeconds = null, double? BufferedDelaySeconds = null, string? TerminalStatus = null, string? PostCommitFailureReason = null, int? CloudDispatchCount = null,
+    string? ModelDigest=null,int? EffectiveContext=null,string? ContextSource=null,Guid? ResidencyEpoch=null,string? VoiceRunKey=null,string? VoiceCorrelationQuality=null) {
     public double? PromptCacheHitPercent => Route=="local" && InputTokens is >0 && PromptEvalCachedCount is long cached && cached>=0 && cached<=InputTokens ? 100d*cached/InputTokens.Value:null;
     public double? UncachedPromptTokensPerSecond => PromptCacheHitPercent is not null && ReportedPromptEvalSeconds is >0 && InputTokens is long count && PromptEvalCachedCount is long c ? (count-c)/ReportedPromptEvalSeconds.Value:null;
 }
@@ -186,14 +223,46 @@ public sealed class RequestHistory
             if (!initialized) {
                 // No persistent journal containing deleted rows; enable SQLite secure deletion.
                 using var cmd = connection.CreateCommand();
-                cmd.CommandText = "PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS request_history (id TEXT PRIMARY KEY, completed INTEGER NOT NULL, conversation TEXT, source TEXT, route TEXT, outcome TEXT NOT NULL, payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS ix_history_completed ON request_history(completed DESC,id DESC); CREATE INDEX IF NOT EXISTS ix_history_conversation ON request_history(conversation,completed DESC,id DESC);";
+                cmd.CommandText = "PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS request_history (id TEXT PRIMARY KEY, completed INTEGER NOT NULL, conversation TEXT, source TEXT, route TEXT, outcome TEXT NOT NULL, payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS ix_history_completed ON request_history(completed DESC,id DESC); CREATE INDEX IF NOT EXISTS ix_history_conversation ON request_history(conversation,completed DESC,id DESC); CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);";
                 cmd.ExecuteNonQuery();
+                MigrateStreamingColumns(connection);
                 if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
                 initialized = true;
             }
             using var pragma = connection.CreateCommand(); pragma.CommandText = "PRAGMA secure_delete=ON"; pragma.ExecuteNonQuery();
             return connection;
         } catch { connection.Dispose(); throw; }
+    }
+    private static void MigrateStreamingColumns(SqliteConnection connection) {
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var info = connection.CreateCommand()) {
+            info.CommandText = "PRAGMA table_info(request_history);";
+            using var reader = info.ExecuteReader();
+            while (reader.Read()) existing.Add(reader.GetString(1));
+        }
+        foreach (var (column, sqlType) in new[] {
+            ("delivery_mode", "TEXT"),
+            ("commit_route", "TEXT"),
+            ("commit_reason", "TEXT"),
+            ("first_visible_upstream_text_seconds", "REAL"),
+            ("first_downstream_text_seconds", "REAL"),
+            ("first_usable_tool_offer_seconds", "REAL"),
+            ("arbitration_wait_seconds", "REAL"),
+            ("buffered_delay_seconds", "REAL"),
+            ("terminal_status", "TEXT"),
+            ("post_commit_failure_reason", "TEXT"),
+            ("cloud_dispatch_count", "INTEGER")
+        }) {
+            if (existing.Contains(column)) continue;
+            using var alter = connection.CreateCommand();
+            alter.CommandText = $"ALTER TABLE request_history ADD COLUMN {column} {sqlType};";
+            alter.ExecuteNonQuery();
+        }
+        using var mark = connection.CreateCommand();
+        mark.CommandText = "INSERT OR IGNORE INTO schema_migrations(id, applied_at) VALUES ($id, $at);";
+        Param(mark, "$id", "v1_6_0_a_voice_streaming_columns");
+        Param(mark, "$at", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        mark.ExecuteNonQuery();
     }
     private static void Param(SqliteCommand cmd, string key, object? value) => cmd.Parameters.AddWithValue(key, value ?? DBNull.Value);
     private static bool StorageError(Exception e) => e is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException or TypeInitializationException or DllNotFoundException;
@@ -205,10 +274,20 @@ public sealed class RequestHistory
     public void Record(HistoryRow row, int days, int maxRows) {
         lock (gate) try {
             using var connection = Open(); using var cmd = connection.CreateCommand();
-            cmd.CommandText = "INSERT INTO request_history(id,completed,conversation,source,route,outcome,payload) VALUES ($id,$completed,$conversation,$source,$route,$outcome,$payload)";
+            cmd.CommandText = "INSERT INTO request_history(id,completed,conversation,source,route,outcome,payload,delivery_mode,commit_route,commit_reason,first_visible_upstream_text_seconds,first_downstream_text_seconds,first_usable_tool_offer_seconds,arbitration_wait_seconds,buffered_delay_seconds,terminal_status,post_commit_failure_reason,cloud_dispatch_count) VALUES ($id,$completed,$conversation,$source,$route,$outcome,$payload,$delivery_mode,$commit_route,$commit_reason,$first_visible_upstream_text_seconds,$first_downstream_text_seconds,$first_usable_tool_offer_seconds,$arbitration_wait_seconds,$buffered_delay_seconds,$terminal_status,$post_commit_failure_reason,$cloud_dispatch_count)";
             Param(cmd,"$id",row.Id.ToString()); Param(cmd,"$completed",row.CompletedAt.ToUnixTimeMilliseconds());
             Param(cmd,"$conversation",row.ConversationId); Param(cmd,"$source",row.Source); Param(cmd,"$route",row.Route); Param(cmd,"$outcome",row.Outcome);
-            Param(cmd,"$payload",JsonSerializer.Serialize(row,json)); cmd.ExecuteNonQuery();
+            Param(cmd,"$payload",JsonSerializer.Serialize(row,json));
+            Param(cmd,"$delivery_mode",row.DeliveryMode); Param(cmd,"$commit_route",row.CommitRoute); Param(cmd,"$commit_reason",row.CommitReason);
+            Param(cmd,"$first_visible_upstream_text_seconds",row.FirstVisibleUpstreamTextSeconds);
+            Param(cmd,"$first_downstream_text_seconds",row.FirstDownstreamTextSeconds);
+            Param(cmd,"$first_usable_tool_offer_seconds",row.FirstUsableToolOfferSeconds);
+            Param(cmd,"$arbitration_wait_seconds",row.ArbitrationWaitSeconds);
+            Param(cmd,"$buffered_delay_seconds",row.BufferedDelaySeconds);
+            Param(cmd,"$terminal_status",row.TerminalStatus);
+            Param(cmd,"$post_commit_failure_reason",row.PostCommitFailureReason);
+            Param(cmd,"$cloud_dispatch_count",row.CloudDispatchCount);
+            cmd.ExecuteNonQuery();
             Prune(connection,days,maxRows);
         } catch (Exception e) when (StorageError(e)) { log.LogWarning("Request history write failed ({Type})",e.GetType().Name); }
     }
@@ -259,6 +338,15 @@ public sealed class RequestHistory
                 meanCloudFirstContentSeconds=Mean(g.Select(r=>r.CloudFirstContentSeconds))}).ToArray();
             modelPerformanceAt=Stopwatch.GetTimestamp(); return modelPerformanceCache;
         } catch(Exception e) when(StorageError(e)||e is JsonException) { return []; }
+    }
+    public HistoryRow? Find(Guid id,int days,int maxRows) {
+        lock(gate) try {
+            if(!File.Exists(path)) return null;
+            using var connection=Open(); Prune(connection,days,maxRows); using var cmd=connection.CreateCommand();
+            cmd.CommandText="SELECT payload FROM request_history WHERE id=$id"; Param(cmd,"$id",id.ToString());
+            if(cmd.ExecuteScalar() is not string payload) return null;
+            return JsonSerializer.Deserialize<HistoryRow>(payload,json);
+        } catch(Exception e) when(StorageError(e)||e is JsonException) { return null; }
     }
     public object? Content(Guid id,int days,int maxRows) {
         lock(gate) {

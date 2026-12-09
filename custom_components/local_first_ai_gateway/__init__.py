@@ -1,12 +1,14 @@
 """Management companion to Home Assistant's official Ollama integration."""
 from dataclasses import dataclass
+from typing import Any
 from homeassistant.const import Platform
 from homeassistant.core import callback
 from .deferred_events import DeferredTerminalEvents
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .api import GatewayApi
 from .const import (CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INTERVAL,
-                    CONF_STATUS_INTERVAL, DEFAULT_QUEUE_INTERVAL, DEFAULT_SETTINGS_INTERVAL, DEFAULT_STATUS_INTERVAL)
+                    CONF_STATUS_INTERVAL, DEFAULT_QUEUE_INTERVAL, DEFAULT_SETTINGS_INTERVAL, DEFAULT_STATUS_INTERVAL,
+                    CONF_ARBITRATION_DRY_RUN, CONF_ARBITRATION_WINDOW_MS, DEFAULT_ARBITRATION_WINDOW_MS)
 from .coordinator import GatewayCoordinator
 
 PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.NUMBER, Platform.SWITCH, Platform.SELECT, Platform.TEXT, Platform.BUTTON]
@@ -17,6 +19,7 @@ class RuntimeData:
     settings: GatewayCoordinator
     queue: GatewayCoordinator
     status: GatewayCoordinator
+    arbitration: Any = None
 
 
 async def async_setup(hass, config):
@@ -57,7 +60,42 @@ async def async_setup_entry(hass, entry):
     satellites = entry.options.get("voice_satellites", "").split(",")
     satellites = [s.strip() for s in satellites if s.strip().startswith("assist_satellite.")]
     if satellites:
-        VoiceSessionBridge(hass, entry, api, satellites, entry.options.get("voice_estimate_only", "").split(",")).start()
+        voice_bridge = VoiceSessionBridge(
+            hass,
+            entry,
+            api,
+            satellites,
+            entry.options.get("voice_estimate_only", "").split(","),
+            extended_events=bool(entry.options.get("voice_extended_events", False)),
+        )
+        voice_bridge.start()
+        if entry.options.get(CONF_ARBITRATION_DRY_RUN):
+            from .satellite_arbitration import SatelliteArbitrationCoordinator
+            from .satellite_arbitration_adapters import (
+                DryRunObserverAdapter,
+                HaDryRunStateObserver,
+                build_dry_run_arbitration_config,
+                make_voice_bridge_event_sink,
+                noop_voice_run_event_sink,
+            )
+
+            arb_config = build_dry_run_arbitration_config(
+                entry.entry_id,
+                satellites,
+                collection_window_ms=entry.options.get(CONF_ARBITRATION_WINDOW_MS, DEFAULT_ARBITRATION_WINDOW_MS),
+            )
+            event_sink = (
+                make_voice_bridge_event_sink(voice_bridge, entry.entry_id, satellites)
+                if voice_bridge.extended_events
+                else noop_voice_run_event_sink
+            )
+            arb_coordinator = SatelliteArbitrationCoordinator(
+                arb_config,
+                DryRunObserverAdapter(),
+                event_sink=event_sink,
+            )
+            runtime.arbitration = arb_coordinator
+            HaDryRunStateObserver(hass, entry, arb_coordinator, satellites).start()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     from .repairs import register_repairs
     register_repairs(hass, entry)

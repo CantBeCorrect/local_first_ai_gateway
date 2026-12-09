@@ -20,8 +20,8 @@ public sealed record EndpointPolicy(bool CloudAdapter,bool DurableText,bool Chat
     public (RoutingProfile? Profile, InferencePriority Priority) ResolveAdmission(RoutingProfile? profile, InferencePriority requested, bool explicitPriority, bool localOnly) {
         if(profile is null) return (null,requested);
         var restricted=Restrict(profile);
-        if(localOnly) restricted=restricted with {AllowCloud=false};
-        var priority=restricted.Name=="instant" || !explicitPriority?restricted.Priority:requested;
+        if(localOnly || RuntimeSettings.IsPrivateProfile(restricted.Name)) restricted=restricted with {AllowCloud=false};
+        var priority=restricted.Name is "instant" or "voice" or "voice-private" || !explicitPriority?restricted.Priority:requested;
         return (restricted,priority);
     }
     public static bool AllowBoundedQueueWait(RuntimeSettings cfg,RoutingProfile profile,InferencePriority priority,bool queueFirstApplicable) =>

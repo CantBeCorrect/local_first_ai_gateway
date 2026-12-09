@@ -299,7 +299,8 @@ def main():
                     assert code==400 and body.get('error')=='Invalid local num_ctx option.',(invalid,code,body)
                 assert (len(local_calls),len(cloud_calls),len(warm_contexts))==(before_local,before_cloud,before_warm)
                 until(idle)
-                assert json.loads((pathlib.Path(temp)/'cache.runner-context.json').read_text())['Context']==16384
+                ctx_doc=json.loads((pathlib.Path(temp)/'cache.runner-context.json').read_text())
+                assert any(e.get('Context')==16384 for e in ctx_doc.get('Entries',[])),ctx_doc
                 # A local rejection must remain visible even after cloud success,
                 # and raw upstream text must not be copied to metadata history.
                 error_row=row(success(chat([msg('user','context overflow')],options=requested),'cloud','Berlin'))

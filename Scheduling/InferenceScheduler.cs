@@ -230,7 +230,16 @@ public sealed class InferenceScheduler
     public bool ReportVoiceSession(string satellite,string session,string phase) {
         lock(gate) { if(!voiceSessions.Report(satellite,session,phase)) return false; ArmVoiceTimer(); Dispatch(); return true; }
     }
+    public VoiceReportOutcome ReportVoiceSession(string satellite,string session,string phase,long? sequence,string? runId,string? profile,string? groupKey,string? arbitrationOutcome) {
+        lock(gate) {
+            var outcome=voiceSessions.ReportDetailed(satellite,session,phase,sequence,runId,profile,groupKey,arbitrationOutcome);
+            if(!outcome.Accepted) return outcome;
+            ArmVoiceTimer(); Dispatch(); return outcome;
+        }
+    }
     public (string Satellite,string Id)? VoiceProcessingSession() { lock(gate) return voiceSessions.UniqueProcessing(); }
+    public ActiveVoiceSession? VoiceCorrelationSession() { lock(gate) return voiceSessions.UniqueActiveForCorrelation(); }
+    public int ActiveListeningCount() { lock(gate) return voiceSessions.ActiveListeningCount(clock.GetTimestamp()); }
     public void EstimateVoiceSpeech(string satellite,string session,int words) {
         lock(gate) { voiceSessions.Estimate(satellite,session,words); ArmVoiceTimer(); Dispatch(); }
     }

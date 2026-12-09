@@ -34,6 +34,17 @@ SETTINGS = [
     Setting("gaming_model_eviction_enabled", "Gaming model eviction enabled", ("gamingModelEvictionEnabled",), "switch"),
     number("voice_conversation_hold_seconds", "Voice conversation hold seconds", "voiceConversationHoldSeconds", 0, 120),
     number("voice_session_max_seconds", "Voice session max seconds", "voiceSessionMaxSeconds", 30, 900),
+    Setting("voice_preparation_mode", "Voice preparation mode", ("voicePreparationMode",), "select", choices=("off", "awake_only", "wake_and_prepare")),
+    Setting("voice_preparation_profile", "Voice preparation profile", ("voicePreparationProfile",), "select", choices=("voice", "voice-private", "instant", "interactive", "background", "private", "private-interactive")),
+    number("voice_preparation_context_tokens", "Voice preparation context tokens", "voicePreparationContextTokens", 0, 2097152, None),
+    number("voice_preparation_ttl_seconds", "Voice preparation TTL seconds", "voicePreparationTtlSeconds", 5, 300),
+    number("voice_preparation_cooldown_seconds", "Voice preparation cooldown seconds", "voicePreparationCooldownSeconds", 0, 600),
+    number("voice_telemetry_retention_days", "Voice telemetry retention days", "voiceTelemetryRetentionDays", 1, 365, "d"),
+    number("voice_telemetry_max_rows", "Voice telemetry max rows", "voiceTelemetryMaxRows", 100, 100000, None),
+    number("voice_first_content_milliseconds", "Voice first content milliseconds", "voiceFirstContentMilliseconds", 0, 10000, "ms"),
+    Setting("voice_adaptive_first_content_enabled", "Voice adaptive first content enabled", ("voiceAdaptiveFirstContentEnabled",), "switch"),
+    number("voice_adaptive_first_content_max_milliseconds", "Voice adaptive first content max milliseconds", "voiceAdaptiveFirstContentMaxMilliseconds", 0, 10000, "ms"),
+    Setting("voice_delivery_mode", "Voice delivery mode", ("voiceDeliveryMode",), "select", choices=("early_text_with_tools", "legacy_complete")),
     number("instant_model_residency_seconds", "Instant model residency seconds", "instantModelResidencySeconds", 0, 3600),
     Setting("preempt_buffered_for_instant", "Preempt buffered for instant", ("preemptBufferedForInstant",), "switch"),
     number("instant_queue_reserve", "Instant queue reserve", "instantQueueReserve", 0, 32, None),
@@ -126,13 +137,15 @@ for profile in PROFILE_NAMES:
             Setting("eventually_completion_seconds", "Eventually completion seconds", ("profiles", profile, "eventuallyCompletionSeconds"), "number", 0, 3600, "s"),
             Setting("eventually_wake", "Eventually wake", ("profiles", profile, "eventuallyWake"), "select", choices=("inherit", "enabled", "disabled")),
         ])
+    is_private = profile.startswith("private") or profile == "voice-private"
     if profile != "eventually":
         SETTINGS.extend([
+            Setting(f"{key}_local_model_override", f"{name} local model override", ("profiles", profile, "localModelOverride"), "text"),
             Setting(f"{key}_local_pool", f"{name} local pool", ("profiles", profile, "localPool"), "text"),
-            Setting(f"{key}_priority", f"{name} priority", ("profiles", profile, "priority"), "select", choices=("instant",) if profile == "instant" else PRIORITIES),
-            Setting(f"{key}_local_wait_seconds", f"{name} local wait seconds", ("profiles", profile, "localWaitSeconds"), "number", 1 if profile.startswith("private") else 0, 1800, "s"),
+            Setting(f"{key}_priority", f"{name} priority", ("profiles", profile, "priority"), "select", choices=("instant",) if profile in ("instant", "voice", "voice-private") else PRIORITIES),
+            Setting(f"{key}_local_wait_seconds", f"{name} local wait seconds", ("profiles", profile, "localWaitSeconds"), "number", 1 if is_private else 0, 1800, "s"),
         ])
-    if profile in ("instant", "interactive"):
+    if profile in ("instant", "interactive", "voice", "voice-private"):
         SETTINGS.extend([
             Setting(f"{key}_cloud_penalty_percent", f"{name} cloud penalty percent", ("profiles", profile, "cloudPenaltyPercent"), "number", -1, 100, "%"),
             Setting(f"{key}_max_cloud_grace_milliseconds", f"{name} max cloud grace milliseconds", ("profiles", profile, "maxCloudGraceMilliseconds"), "number", -1, 10000, "ms"),
@@ -140,7 +153,7 @@ for profile in PROFILE_NAMES:
             Setting(f"{key}_local_fallback_milliseconds", f"{name} local fallback milliseconds", ("profiles", profile, "localFallbackMilliseconds"), "number", -1, 60000, "ms"),
             Setting(f"{key}_queue_first", f"{name} queue first", ("profiles", profile, "queueFirst"), "switch"),
         ])
-    if not profile.startswith("private"):
+    if not is_private:
         SETTINGS.append(Setting(f"{key}_allow_cloud", f"{name} allow cloud", ("profiles", profile, "allowCloud"), "switch"))
         SETTINGS.append(Setting(f"{key}_selection_strategy", f"{name} selection strategy", ("profiles", profile, "selectionStrategy"), "select", choices=("ordered", "cheapest", "fastest")))
 

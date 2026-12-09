@@ -143,11 +143,13 @@ def main():
             try:
                 until(lambda: call('/health')[0] == 200)
                 profiles = call('/gateway/profiles')[1]
-                assert len(profiles) == 7
+                assert len(profiles) == 9
                 names={p['model']:p for p in profiles}
                 assert names['gateway-balanced:latest']['profile']==names['gateway-interactive:latest']['profile']=='interactive'
+                assert names['gateway-voice:latest']['profile']=='voice' and names['gateway-voice:latest']['priority']=='instant' and names['gateway-voice:latest']['allowCloud'] is True
+                assert names['gateway-voice-private:latest']['profile']=='voice-private' and names['gateway-voice-private:latest']['priority']=='instant' and names['gateway-voice-private:latest']['allowCloud'] is False
                 assert names['gateway-eventually:latest']['cloudConsentRequired'] is True
-                assert all(not p['allowCloud'] for p in profiles if p['profile'].startswith('private'))
+                assert all(not p['allowCloud'] for p in profiles if p['profile'].startswith('private') or p['profile']=='voice-private')
                 expected = {p['model'] for p in profiles}
                 inventory_unavailable.set()
                 try:

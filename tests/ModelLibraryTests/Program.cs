@@ -32,6 +32,13 @@ try {
     Check(!JsonSerializer.Serialize(store.Public()).Contains("sensitive-fixture-key"),"Redacted public settings");
     if(!OperatingSystem.IsWindows()) Check(File.GetUnixFileMode(state+".key")== (UnixFileMode.UserRead|UnixFileMode.UserWrite),"Key permissions");
     var opened=new SettingsStore(state,new()); Check(opened.Current.Settings.Providers[0].ApiKey=="sensitive-fixture-key","Decrypt on restart");
+    var overrideCfg=opened.Current.Settings with { VoicePreparationMode="awake_only" };
+    overrideCfg.Profiles["instant"]=overrideCfg.Profiles["instant"] with { LocalModelOverride="new:8b" };
+    opened.Commit(opened.Prepare(new(opened.Current.Revision,overrideCfg)));
+    var reopenedOverride=new SettingsStore(state,new());
+    Check(reopenedOverride.Current.Settings.Profiles["instant"].LocalModelOverride=="new:8b" && reopenedOverride.Current.Settings.VoicePreparationMode=="awake_only","Profile override and voice prep mode persist");
+    var healthJson=JsonSerializer.SerializeToElement(library.Health("fake:latest",["new:8b","missing-voice:9b"]));
+    Check(!healthJson.GetProperty("activeModelMissing").GetBoolean() && healthJson.GetProperty("missingOverrideModels").EnumerateArray().Select(x=>x.GetString()).SequenceEqual(new[]{"missing-voice:9b"}),"Override model missing health detection");
     var bytes=File.ReadAllBytes(state); bytes[^1]^=1; File.WriteAllBytes(state,bytes);
     bool rejected=false; try { _=new SettingsStore(state,new()); } catch(System.Security.Cryptography.CryptographicException) { rejected=true; }
     Check(rejected,"Tampered ciphertext rejected");

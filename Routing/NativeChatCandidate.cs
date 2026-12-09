@@ -10,15 +10,41 @@ namespace LocalFirstAiGateway.Routing;
 public sealed record NativeChatCandidate(ReadOnlyMemory<byte> Body, JsonObject Assistant, bool Streaming)
 {
     public const int MaxBytes = 4 * 1024 * 1024;
+    public const int MaxToolCalls = 32;
+    public const int MaxToolArgumentsBytes = 256 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false,true);
-    // Check native tool declarations and JSON syntax. Arbitrary caller-supplied JSON
-    // schemas are passed to both providers; full schema validation remains client-owned.
+
+    public static bool IsMeaningfulVisibleText(string text) {
+        if(string.IsNullOrWhiteSpace(text)) return false;
+        int nonWhitespace=0;
+        foreach(var ch in text) {
+            if(char.IsLetterOrDigit(ch)) return true;
+            if(!char.IsWhiteSpace(ch)) nonWhitespace++;
+        }
+        return nonWhitespace>=12;
+    }
+    // Check declared tool names, argument objects, and a deterministic subset of
+    // JSON Schema constraints (required, additionalProperties:false, primitive type, enum).
+    // Full JSON Schema remains client-owned.
     public bool ValidFor(JsonObject input) {
         try {
             if(Assistant["tool_calls"] is JsonArray {Count:>0} calls) {
-                if(input["tools"] is not JsonArray definitions) return false;
-                var allowed=definitions.Select(x=>x?["function"]?["name"]?.GetValue<string>()).Where(x=>x is not null).ToHashSet(StringComparer.Ordinal);
-                if(calls.Any(c=>!allowed.Contains(c?["function"]?["name"]?.GetValue<string>()))) return false;
+                if(calls.Count>MaxToolCalls || input["tools"] is not JsonArray definitions) return false;
+                var declared=new Dictionary<string,JsonObject?>(StringComparer.Ordinal);
+                foreach(var def in definitions) {
+                    if(def?["function"] is JsonObject fn && fn["name"] is JsonValue nv && nv.TryGetValue<string>(out var name) && !string.IsNullOrWhiteSpace(name))
+                        declared.TryAdd(name, fn["parameters"] as JsonObject);
+                }
+                var seenIds=new HashSet<string>(StringComparer.Ordinal);
+                foreach(var c in calls) {
+                    if(c is not JsonObject call || call["function"] is not JsonObject fn) return false;
+                    var name=fn["name"]?.GetValue<string>();
+                    if(name is null || !declared.TryGetValue(name, out var schema)) return false;
+                    if(call["id"] is JsonValue idVal && idVal.TryGetValue<string>(out var idStr) && !string.IsNullOrEmpty(idStr) && !seenIds.Add(idStr)) return false;
+                    if(fn["arguments"] is not JsonObject args) return false;
+                    if(Encoding.UTF8.GetByteCount(args.ToJsonString())>MaxToolArgumentsBytes) return false;
+                    if(schema is not null && !MatchesSchemaSubset(args, schema)) return false;
+                }
             } else if(input["format"] is JsonObject || input["format"]?.ToString()=="json" || (input["response_format"] is JsonObject rf && (rf["type"]?.ToString() is "json_schema" or "json_object"))) {
                 using var json=JsonDocument.Parse(Assistant["content"]?.GetValue<string>()??"");
                 if((input["format"]?.ToString()=="json" || input["response_format"]?["type"]?.ToString()=="json_object") && json.RootElement.ValueKind!=JsonValueKind.Object) return false;
@@ -26,6 +52,35 @@ public sealed record NativeChatCandidate(ReadOnlyMemory<byte> Body, JsonObject A
             return true;
         } catch(Exception e) when(e is JsonException or InvalidOperationException or ArgumentException) { return false; }
     }
+    private static bool MatchesSchemaSubset(JsonObject args, JsonObject schema) {
+        if(schema["required"] is JsonArray required) {
+            foreach(var item in required) {
+                if(item is not JsonValue rv || !rv.TryGetValue<string>(out var key) || !args.ContainsKey(key)) return false;
+            }
+        }
+        var props=schema["properties"] as JsonObject;
+        if(schema["additionalProperties"] is JsonValue ap && ap.TryGetValue<bool>(out var allowExtra) && !allowExtra && props is not null) {
+            foreach(var kv in args) if(!props.ContainsKey(kv.Key)) return false;
+        }
+        if(props is not null) {
+            foreach(var kv in args) {
+                if(props[kv.Key] is not JsonObject propSchema) continue;
+                if(propSchema["type"] is JsonValue tv && tv.TryGetValue<string>(out var expectedType) && !MatchesType(kv.Value, expectedType)) return false;
+                if(propSchema["enum"] is JsonArray enumValues && !enumValues.Any(e=>JsonNode.DeepEquals(e, kv.Value))) return false;
+            }
+        }
+        return true;
+    }
+    private static bool MatchesType(JsonNode? value, string expectedType) => expectedType switch {
+        "null" => value is null,
+        "object" => value is JsonObject,
+        "array" => value is JsonArray,
+        "string" => value is JsonValue v && v.GetValueKind()==JsonValueKind.String,
+        "boolean" => value is JsonValue v && v.GetValueKind() is JsonValueKind.True or JsonValueKind.False,
+        "number" => value is JsonValue v && v.GetValueKind()==JsonValueKind.Number,
+        "integer" => value is JsonValue v && v.GetValueKind()==JsonValueKind.Number && (v.TryGetValue<long>(out _) || (decimal.TryParse(v.ToJsonString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) && decimal.Truncate(d)==d)),
+        _ => true
+    };
     // Preserve native response format and terminal usage/timing fields for callers
     // that asked for JSON but whose local upstream was internally streamed.
     public NativeChatCandidate AsNonStreamingNative() {

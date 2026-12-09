@@ -31,56 +31,213 @@ public sealed class HybridRouter
     private readonly Action? localStateChanged;
     private readonly Func<string,CancellationToken,Task<ModelLibrary.Model?>>? captureColdLoad;
     private readonly Func<ModelLibrary.Model?,CancellationToken,Task>? confirmColdLoad;
+    private sealed class ModelState(string canonicalModel)
+    {
+        public string CanonicalModel { get; } = canonicalModel;
+        public long ReadyAt;
+        public int? LoadedContext;
+        public string? LoadedDigest;
+        public Guid ResidencyEpoch = Guid.NewGuid();
+        public int ReadinessFailures;
+        public bool ConfirmedUnloaded;
+        public long ContextChanges;
+        public long PreparationLoads;
+        public string? LastLoadReason;
+        public ContextSelection? LastContext;
+        public string WarmupStage = "idle";
+    }
+    private readonly ResidentModelManager? residentModels;
+    private readonly DesktopProtection? desktopProtection;
+    private readonly RunnerContext? runnerContext;
+    private readonly Func<CancellationToken,Task<bool>>? probeDesktop;
+    private readonly Action<string>? onModelInvalidated;
+    private readonly Dictionary<string, ModelState> modelStates = new(StringComparer.Ordinal);
     private long probeSequence;
     private long appliedProbeSequence;
     private Task<bool>? warming;
     private WarmupTrace? warmupTrace;
-    private long readyAt;
-    private readonly RunnerContext? runnerContext;
-    private int? loadedContext, warmingContext;
-    private ContextSelection? lastContext;
+    private string? warmingModel;
+    private int? warmingContext;
+    private bool warmingIsProactive;
     private long sharedPreparationJoins, incompatiblePreparationWaits;
     private string? lastPreparationDecision;
     private readonly Action noteCancelledGpuWork;
-    private Guid residencyEpoch=Guid.NewGuid();
-    private string? loadedDigest;
-    private long contextChanges, preparationLoads;
-    private string? lastLoadReason;
     private CancellationTokenSource? warmupCancellation;
-    public void CancelWarmupForExternalActivity() { lock(sync) warmupCancellation?.Cancel(); }
-    public void RecordRequestedContext(ContextSelection context) { lock(sync) lastContext=context; }
-    public bool LatestReady { get { lock(sync) return ReadyFor(lastContext?.Effective ?? DefaultContext()); } }
-    private int? DefaultContext() => SelectContext(new JsonObject()).Effective;
-    public ContextSelection SelectContext(JsonObject input) {
-        lock(sync) return ContextSelection.Resolve(input,cfg.WarmupContextTokens,runnerContext?.Learned(LocalModel),Ready?loadedContext:null);
-    }
-    public bool RecoveryMatchesLatest(int? context) { lock(sync) return context is null || lastContext is null || lastContext.Effective==context; }
-    public Guid ResidencyEpoch { get { lock(sync) return residencyEpoch; } }
-    public bool ReadyFor(int? context) { lock(sync) return RunnerContext.Compatible(Ready,loadedContext,context); }
-    public int? ContextFor(JsonObject input) => SelectContext(input).Effective;
-    public object RunnerStatus() { lock(sync) {
-        var selection=lastContext??SelectContext(new JsonObject());
-        return new { requestedContext=lastContext?.Requested, effectiveContext=selection.Effective, contextSource=selection.Source,
-            loadedContext=Ready?loadedContext:null, learnedContext=runnerContext?.Learned(LocalModel), warmingContext=Warming?warmingContext:null,
-            contextChanges, preparationLoads, lastLoadReason, compatible=LatestReady,
-            contextVerified=selection.Authoritative && selection.Effective is not null && ReadyFor(selection.Effective), preparationActive=Warming,
-            sharedPreparationJoins, incompatiblePreparationWaits, lastPreparationDecision };
-    } }
-    public async Task ConfirmContext(int? context,CancellationToken ct) {
-        if(context is not int n || runnerContext is null) return;
-        // Already verified preferences do not require a second inventory request
-        // on every successful voice turn; normal readiness polling continues.
-        if(runnerContext.Learned(LocalModel)==n && ReadyFor(n)) return;
-        if(await CheckReady(ct)) { lock(sync) runnerContext.Confirm(LocalModel,n,loadedContext); }
-    }
-    private int readinessFailures;
-    private bool confirmedUnloaded;
-    public bool ConfirmedUnloaded { get { lock(sync) return confirmedUnloaded; } }
-    public bool ConfirmedUnavailable { get { lock(sync) return confirmedUnloaded || readinessFailures>=cfg.ReadinessFailureTolerance; } }
-    public bool ReadinessUncertain { get { lock(sync) return readinessFailures>0; } }
-    public Task<bool> RefreshReadiness(CancellationToken ct)=>CheckReady(ct);
+    public string? LoadedDigest { get { lock (sync) { var def = DefaultStateLocked(); return IsStateReadyLocked(def) ? def!.LoadedDigest : null; } } }
     private string warmupStage = "idle";
     private long failedAt;
+    private string lastWarmupTarget = "";
+    private string? LocalModelCanonical => string.IsNullOrWhiteSpace(LocalModel) ? null : ModelLibrary.Canonical(LocalModel);
+    private ModelState EnsureModelStateLocked(string canonicalModel) {
+        if(!modelStates.TryGetValue(canonicalModel, out var state)) {
+            state = new ModelState(canonicalModel);
+            modelStates[canonicalModel] = state;
+        }
+        return state;
+    }
+    private ModelState? DefaultStateLocked() => LocalModelCanonical is string id && modelStates.TryGetValue(id, out var state) ? state : null;
+    private bool IsStateReadyLocked(ModelState? state) => state is not null && state.ReadyAt != 0 &&
+        Stopwatch.GetElapsedTime(state.ReadyAt) < TimeSpan.FromSeconds((cfg.ReadinessPollSeconds + cfg.ProbeTimeoutSeconds) * cfg.ReadinessFailureTolerance);
+    public void CancelWarmupForExternalActivity() { lock(sync) warmupCancellation?.Cancel(); }
+    public bool CancelProactiveWarmup() {
+        lock(sync) {
+            if(warming is { IsCompleted: false } && warmingIsProactive) {
+                warmupCancellation?.Cancel();
+                lastPreparationDecision = "cancelled_proactive";
+                return true;
+            }
+            return false;
+        }
+    }
+    public bool IsModelPreparing(string? model) {
+        if(string.IsNullOrWhiteSpace(model)) return false;
+        var key = ModelLibrary.Canonical(model);
+        lock(sync) return warming is { IsCompleted: false } && string.Equals(warmingModel, key, StringComparison.Ordinal);
+    }
+    public string TargetModelForProfile(string? profileName) {
+        if(!string.IsNullOrWhiteSpace(profileName)) {
+            var canonicalProfile = RuntimeSettings.CanonicalProfile(profileName);
+            if(cfg.Profiles.TryGetValue(canonicalProfile, out var p) && !string.IsNullOrWhiteSpace(p.LocalModelOverride))
+                return ModelLibrary.Canonical(p.LocalModelOverride);
+        }
+        return LocalModelCanonical ?? "";
+    }
+    public string[] ConfiguredLocalModels() {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        if(LocalModelCanonical is string def) set.Add(def);
+        foreach(var p in cfg.Profiles.Values) {
+            if(!string.IsNullOrWhiteSpace(p.LocalModelOverride)) set.Add(ModelLibrary.Canonical(p.LocalModelOverride));
+        }
+        return set.ToArray();
+    }
+    public ResolvedLocalTarget ResolveTarget(RoutingProfile? profile, JsonObject? input, long configRevision, string? rawAlias = null) {
+        string canonicalModel;
+        if(profile is null) {
+            canonicalModel = !string.IsNullOrWhiteSpace(rawAlias) && ModelLibrary.ValidModel(rawAlias) ? ModelLibrary.Canonical(rawAlias) : "";
+        } else if(cfg.Profiles.TryGetValue(profile.Name, out var ps) && ps.LocalPool.Length > 0) {
+            canonicalModel = "";
+        } else {
+            canonicalModel = TargetModelForProfile(profile.Name);
+        }
+        var payload = input ?? new JsonObject();
+        lock(sync) {
+            if(string.IsNullOrEmpty(canonicalModel)) {
+                return new ResolvedLocalTarget(profile?.Name ?? "local", "", null, RunnerContext.Requested(payload), input?["options"] is JsonObject o && o.ContainsKey("num_ctx") ? "explicit" : "pool", configRevision, null);
+            }
+            var state = EnsureModelStateLocked(canonicalModel);
+            var ready = IsStateReadyLocked(state);
+            var selection = ContextSelection.Resolve(payload, cfg.WarmupContextTokens, runnerContext?.Learned(canonicalModel, state.LoadedDigest), ready ? state.LoadedContext : null);
+            return new ResolvedLocalTarget(profile?.Name ?? "local", canonicalModel, ready ? state.LoadedDigest : null, selection.Effective, selection.Source, configRevision, state.ResidencyEpoch);
+        }
+    }
+    public void RecordRequestedContext(ContextSelection context) => RecordRequestedContext(LocalModelCanonical, context);
+    public void RecordRequestedContext(string? model, ContextSelection context) {
+        if(string.IsNullOrWhiteSpace(model)) return;
+        var key = ModelLibrary.Canonical(model);
+        lock(sync) EnsureModelStateLocked(key).LastContext = context;
+    }
+    public bool LatestReady { get { lock(sync) return ReadyFor(LocalModelCanonical, DefaultStateLocked()?.LastContext?.Effective ?? DefaultContext(LocalModelCanonical)); } }
+    private int? DefaultContext(string? model = null) => SelectContext(new JsonObject(), model).Effective;
+    public ContextSelection SelectContext(JsonObject input) => SelectContext(input, LocalModelCanonical);
+    public ContextSelection SelectContext(JsonObject input, string? model) {
+        if(string.IsNullOrWhiteSpace(model)) return ContextSelection.Resolve(input, cfg.WarmupContextTokens, null, null);
+        var key = ModelLibrary.Canonical(model);
+        lock(sync) {
+            var state = modelStates.GetValueOrDefault(key);
+            var ready = IsStateReadyLocked(state);
+            return ContextSelection.Resolve(input, cfg.WarmupContextTokens, runnerContext?.Learned(key, state?.LoadedDigest), ready ? state!.LoadedContext : null);
+        }
+    }
+    public bool RecoveryMatchesLatest(int? context, string? model = null) {
+        var key = string.IsNullOrWhiteSpace(model) ? LocalModelCanonical : ModelLibrary.Canonical(model);
+        if(key is null) return context is null;
+        lock(sync) {
+            var last = modelStates.GetValueOrDefault(key)?.LastContext;
+            return context is null || last is null || last.Effective == context;
+        }
+    }
+    public Guid ResidencyEpoch { get { lock(sync) return DefaultStateLocked()?.ResidencyEpoch ?? Guid.Empty; } }
+    public Guid ResidencyEpochFor(string? model) {
+        if(string.IsNullOrWhiteSpace(model)) return ResidencyEpoch;
+        var key = ModelLibrary.Canonical(model);
+        lock(sync) return EnsureModelStateLocked(key).ResidencyEpoch;
+    }
+    public string? DigestFor(string? model) {
+        if(string.IsNullOrWhiteSpace(model)) return null;
+        var key = ModelLibrary.Canonical(model);
+        lock(sync) {
+            var state = modelStates.GetValueOrDefault(key);
+            return IsStateReadyLocked(state) ? state!.LoadedDigest : null;
+        }
+    }
+    public bool ReadyFor(int? context) => ReadyFor(LocalModelCanonical, context);
+    public bool ReadyFor(string? model, int? context, string? expectedDigest = null) {
+        if(string.IsNullOrWhiteSpace(model)) return false;
+        var key = ModelLibrary.Canonical(model);
+        lock(sync) {
+            var state = modelStates.GetValueOrDefault(key);
+            if(!RunnerContext.Compatible(IsStateReadyLocked(state), state?.LoadedContext, context)) return false;
+            return expectedDigest is null || state?.LoadedDigest is null || string.Equals(state.LoadedDigest, expectedDigest, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+    public int? ContextFor(JsonObject input) => SelectContext(input).Effective;
+    public object RunnerStatus() { lock(sync) {
+        var def = DefaultStateLocked();
+        var selection = def?.LastContext ?? SelectContext(new JsonObject(), LocalModelCanonical);
+        var ready = IsStateReadyLocked(def);
+        var modelDetails = ConfiguredLocalModels().Select(id => {
+            var st = modelStates.GetValueOrDefault(id);
+            var stReady = IsStateReadyLocked(st);
+            return new {
+                model = id,
+                ready = stReady,
+                loadedContext = stReady ? st!.LoadedContext : null,
+                loadedDigest = stReady ? st!.LoadedDigest : null,
+                learnedContext = runnerContext?.Learned(id, st?.LoadedDigest),
+                warming = warming is { IsCompleted: false } && warmingModel == id,
+                warmupStage = st?.WarmupStage ?? "idle",
+                lastLoadReason = st?.LastLoadReason,
+                residencyEpoch = st?.ResidencyEpoch,
+                confirmedUnloaded = st?.ConfirmedUnloaded ?? false
+            };
+        }).ToArray();
+        return new { requestedContext=def?.LastContext?.Requested, effectiveContext=selection.Effective, contextSource=selection.Source,
+            loadedContext=ready?def!.LoadedContext:null, learnedContext=LocalModelCanonical is string m ? runnerContext?.Learned(m, def?.LoadedDigest) : null, warmingContext=Warming?warmingContext:null,
+            warmingModel=Warming?warmingModel:null,
+            contextChanges=def?.ContextChanges??0, preparationLoads=def?.PreparationLoads??0, lastLoadReason=def?.LastLoadReason, compatible=LatestReady,
+            contextVerified=selection.Authoritative && selection.Effective is not null && ReadyFor(LocalModelCanonical, selection.Effective), preparationActive=Warming,
+            sharedPreparationJoins, incompatiblePreparationWaits, lastPreparationDecision, models=modelDetails };
+    } }
+    public Task ConfirmContext(int? context, CancellationToken ct) => ConfirmContext(LocalModelCanonical, context, ct);
+    public async Task ConfirmContext(string? model, int? context, CancellationToken ct) {
+        if(string.IsNullOrWhiteSpace(model) || context is not int n || runnerContext is null) return;
+        var key = ModelLibrary.Canonical(model);
+        string? knownDigest;
+        lock(sync) knownDigest = modelStates.GetValueOrDefault(key)?.LoadedDigest;
+        // Already verified preferences do not require a second inventory request
+        // on every successful voice turn; normal readiness polling continues.
+        if(runnerContext.Learned(key, knownDigest)==n && ReadyFor(key, n)) return;
+        if(await CheckReady(ct)) {
+            lock(sync) {
+                var state = modelStates.GetValueOrDefault(key);
+                if(IsStateReadyLocked(state)) runnerContext.Confirm(key, n, state!.LoadedContext, state.LoadedDigest);
+            }
+        }
+    }
+    public bool ConfirmedUnloaded { get { lock(sync) return DefaultStateLocked()?.ConfirmedUnloaded ?? false; } }
+    public bool ConfirmedUnavailable { get { lock(sync) { var s = DefaultStateLocked(); return s is null || s.ConfirmedUnloaded || s.ReadinessFailures >= cfg.ReadinessFailureTolerance; } } }
+    public bool ReadinessUncertain { get { lock(sync) return (DefaultStateLocked()?.ReadinessFailures ?? 0) > 0; } }
+    public bool ConfirmedUnavailableFor(string? model) {
+        if(string.IsNullOrWhiteSpace(model)) return true;
+        var key = ModelLibrary.Canonical(model);
+        lock(sync) { var s = modelStates.GetValueOrDefault(key); return s is null || s.ConfirmedUnloaded || s.ReadinessFailures >= cfg.ReadinessFailureTolerance; }
+    }
+    public bool ReadinessUncertainFor(string? model) {
+        if(string.IsNullOrWhiteSpace(model)) return false;
+        var key = ModelLibrary.Canonical(model);
+        lock(sync) return (modelStates.GetValueOrDefault(key)?.ReadinessFailures ?? 0) > 0;
+    }
+    public Task<bool> RefreshReadiness(CancellationToken ct)=>CheckReady(ct);
     private readonly SemaphoreSlim cloudSlots;
     private readonly ConcurrentDictionary<Guid, object> cloudRequests = new();
     private readonly Dictionary<string, RoutingProfile> profiles = new(StringComparer.Ordinal);
@@ -90,8 +247,13 @@ public sealed class HybridRouter
     private readonly int cloudTimeout;
     public string LocalModel { get; }
     public bool CloudEnabled { get; }
-    public bool Enabled => LocalModel.Length > 0;
-    public bool Ready { get { lock (sync) return readyAt != 0 && Stopwatch.GetElapsedTime(readyAt) < TimeSpan.FromSeconds((cfg.ReadinessPollSeconds + cfg.ProbeTimeoutSeconds) * cfg.ReadinessFailureTolerance); } }
+    public bool Enabled => LocalModel.Length > 0 || cfg.Profiles.Values.Any(p => !string.IsNullOrWhiteSpace(p.LocalModelOverride));
+    public bool Ready { get { lock (sync) return IsStateReadyLocked(DefaultStateLocked()); } }
+    public bool ReadyForModel(string? model) {
+        if(string.IsNullOrWhiteSpace(model)) return false;
+        var key = ModelLibrary.Canonical(model);
+        lock(sync) return IsStateReadyLocked(modelStates.GetValueOrDefault(key));
+    }
     public bool Warming { get { lock (sync) return warming is { IsCompleted: false }; } }
     public string WarmupStage { get { lock (sync) return warmupStage; } }
     public int CloudActive => cloudRequests.Count;
@@ -100,10 +262,12 @@ public sealed class HybridRouter
 
     public HybridRouter(RuntimeSettings cfg, HttpClient client, Uri upstream, SemaphoreSlim localGate,
         Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log, UsageLedger usage, PriceCatalog pricing, Func<CancellationToken,Task>? beforeWarmup = null, Func<bool>? allowWake=null, Func<CancellationToken,Task<bool>>? allowLoad=null, Func<IDisposable?>? enterGpuWork=null, Action? localStateChanged=null,
-        Func<string,CancellationToken,Task<ModelLibrary.Model?>>? captureColdLoad=null, Func<ModelLibrary.Model?,CancellationToken,Task>? confirmColdLoad=null, RunnerContext? runnerContext=null, Action? noteCancelledGpuWork=null)
+        Func<string,CancellationToken,Task<ModelLibrary.Model?>>? captureColdLoad=null, Func<ModelLibrary.Model?,CancellationToken,Task>? confirmColdLoad=null, RunnerContext? runnerContext=null, Action? noteCancelledGpuWork=null,
+        ResidentModelManager? residentModels=null, DesktopProtection? desktopProtection=null, Func<CancellationToken,Task<bool>>? probeDesktop=null, Action<string>? onModelInvalidated=null)
     {
         this.usage = usage; this.pricing = pricing; this.cfg = cfg; this.client = client; this.upstream = upstream; this.localGate = localGate;
         this.noteCancelledGpuWork=noteCancelledGpuWork??(()=>{}); this.runnerContext=runnerContext; this.captureColdLoad=captureColdLoad; this.confirmColdLoad=confirmColdLoad;
+        this.residentModels=residentModels; this.desktopProtection=desktopProtection; this.probeDesktop=probeDesktop; this.onModelInvalidated=onModelInvalidated;
         this.wake = wake; this.stopping = stopping; this.log = log; this.localStateChanged=localStateChanged;
         this.beforeWarmup = beforeWarmup ?? (_ => Task.CompletedTask);
         this.allowWake=allowWake??(()=>true); this.allowLoad=allowLoad??(_=>Task.FromResult(true)); this.enterGpuWork=enterGpuWork??(()=>null);
@@ -114,9 +278,13 @@ public sealed class HybridRouter
         cloudTimeout = cfg.CloudTimeoutSeconds;
         cloudSlots = new SemaphoreSlim(cfg.CloudConcurrency);
         providerSlots = cfg.Providers.ToDictionary(p => p.Id, p => new SemaphoreSlim(p.Concurrency));
+        if(LocalModelCanonical is string defModel) EnsureModelStateLocked(defModel);
+        foreach(var p in cfg.Profiles.Values) {
+            if(!string.IsNullOrWhiteSpace(p.LocalModelOverride)) EnsureModelStateLocked(ModelLibrary.Canonical(p.LocalModelOverride));
+        }
         if (Enabled) foreach (var (name,p) in cfg.Profiles)
-            profiles.Add($"gateway-{name}:latest", new(name, name=="instant"?InferencePriority.Instant:RuntimeSettings.Priority(p.Priority), p.LocalWaitSeconds,
-                p.AllowCloud && !name.StartsWith("private", StringComparison.Ordinal)));
+            profiles.Add($"gateway-{name}:latest", new(name, name is "instant" or "voice" or "voice-private"?InferencePriority.Instant:RuntimeSettings.Priority(p.Priority), p.LocalWaitSeconds,
+                p.AllowCloud && !RuntimeSettings.IsPrivateProfile(name)));
         if (Enabled) profiles.Add("gateway-balanced:latest",profiles["gateway-interactive:latest"]);
     }
     public RoutingProfile? Resolve(string? model)
@@ -125,7 +293,9 @@ public sealed class HybridRouter
         if (profiles.TryGetValue(model, out var p)) return p;
         return profiles.GetValueOrDefault(model + ":latest");
     }
-    public bool Matches(string? model) => !string.IsNullOrEmpty(model) && (model == LocalModel || (model + ":latest") == LocalModel || model == LocalModel + ":latest");
+    public bool Matches(string? model) => MatchesModel(model, LocalModel);
+    public static bool MatchesModel(string? model, string? target) => !string.IsNullOrEmpty(model) && !string.IsNullOrEmpty(target) &&
+        string.Equals(ModelLibrary.Canonical(model), ModelLibrary.Canonical(target), StringComparison.OrdinalIgnoreCase);
     public async Task PollAsync()
     {
         if (!Enabled) return;
@@ -139,7 +309,8 @@ public sealed class HybridRouter
     private async Task<bool> CheckReady(CancellationToken ct)
     {
         var sequence = Interlocked.Increment(ref probeSequence);
-        bool ready = false, valid=false; int? context=null; string? digest=null;
+        bool valid = false;
+        var found = new Dictionary<string, (int? Context, string? Digest)>(StringComparer.Ordinal);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(cfg.ProbeTimeoutSeconds));
         try {
@@ -147,109 +318,214 @@ public sealed class HybridRouter
             if (response.IsSuccessStatusCode) {
                 var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
                 if(json?["models"] is JsonArray models) {
-                    var resident=models.FirstOrDefault(m => Matches(m?["name"]?.GetValue<string>()) || Matches(m?["model"]?.GetValue<string>()));
-                    ready=resident is not null; context=RunnerContext.Loaded(resident);
-                    digest=resident?["digest"] is JsonValue dv && dv.TryGetValue<string>(out var d)?d:null; valid=true;
+                    foreach(var m in models) {
+                        var name = m?["name"]?.GetValue<string>() ?? m?["model"]?.GetValue<string>();
+                        if(string.IsNullOrWhiteSpace(name) || !ModelLibrary.ValidModel(name)) continue;
+                        var key = ModelLibrary.Canonical(name);
+                        var ctx = RunnerContext.Loaded(m);
+                        var dig = m?["digest"] is JsonValue dv && dv.TryGetValue<string>(out var d) ? d : null;
+                        found[key] = (ctx, dig);
+                    }
+                    valid = true;
                 }
             }
         } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or JsonException or InvalidOperationException) { }
         ct.ThrowIfCancellationRequested();
-        bool changed=false;
+        bool changed = false;
+        bool defaultReady = false;
+        var invalidated = new List<string>();
         lock (sync) {
             if (sequence >= appliedProbeSequence) {
-                var before=(readyAt!=0,confirmedUnloaded,readinessFailures>0);
                 appliedProbeSequence = sequence;
                 if(valid) {
-                    if(ready!=(readyAt!=0) || loadedContext!=context || loadedDigest!=digest) {
-                        if(ready && readyAt!=0 && loadedContext!=context) contextChanges++;
-                        residencyEpoch=Guid.NewGuid();
+                    foreach(var key in found.Keys) EnsureModelStateLocked(key);
+                    var now = Stopwatch.GetTimestamp();
+                    foreach(var state in modelStates.Values) {
+                        bool isReady = found.TryGetValue(state.CanonicalModel, out var info);
+                        int? ctx = isReady ? info.Context : null;
+                        string? dig = isReady ? info.Digest : null;
+                        var before = (state.ReadyAt != 0, state.ConfirmedUnloaded, state.ReadinessFailures > 0);
+                        if(isReady != (state.ReadyAt != 0) || state.LoadedContext != ctx || state.LoadedDigest != dig) {
+                            if(isReady && state.ReadyAt != 0 && state.LoadedContext != ctx) state.ContextChanges++;
+                            if(state.LoadedDigest is not null && dig is not null && !string.Equals(state.LoadedDigest, dig, StringComparison.OrdinalIgnoreCase)) {
+                                runnerContext?.Invalidate(state.CanonicalModel, dig);
+                                invalidated.Add(state.CanonicalModel);
+                            }
+                            state.ResidencyEpoch = Guid.NewGuid();
+                        }
+                        state.ReadinessFailures = 0;
+                        state.ConfirmedUnloaded = !isReady;
+                        state.ReadyAt = isReady ? now : 0;
+                        state.LoadedContext = ctx;
+                        state.LoadedDigest = dig;
+                        if(before != (state.ReadyAt != 0, state.ConfirmedUnloaded, state.ReadinessFailures > 0)) changed = true;
                     }
-                    readinessFailures=0; confirmedUnloaded=!ready; readyAt=ready?Stopwatch.GetTimestamp():0;
-                    loadedContext=context; loadedDigest=digest;
-                } else if(++readinessFailures>=cfg.ReadinessFailureTolerance) { readyAt=0; residencyEpoch=Guid.NewGuid(); }
-                changed=before!=(readyAt!=0,confirmedUnloaded,readinessFailures>0);
+                } else {
+                    foreach(var state in modelStates.Values) {
+                        var before = (state.ReadyAt != 0, state.ConfirmedUnloaded, state.ReadinessFailures > 0);
+                        if(++state.ReadinessFailures >= cfg.ReadinessFailureTolerance) {
+                            state.ReadyAt = 0;
+                            state.ResidencyEpoch = Guid.NewGuid();
+                        }
+                        if(before != (state.ReadyAt != 0, state.ConfirmedUnloaded, state.ReadinessFailures > 0)) changed = true;
+                    }
+                }
+                defaultReady = IsStateReadyLocked(DefaultStateLocked());
             }
         }
+        foreach(var model in invalidated) onModelInvalidated?.Invoke(model);
         if(changed) localStateChanged?.Invoke();
-        return ready;
+        return defaultReady;
     }
     // Only a confirmed transport failure invalidates readiness. A losing/cancelled or
     // merely slow attempt must not trigger Wake-on-LAN or disturb another request.
-    public void InvalidateReadiness() {
+    public void InvalidateReadiness() => InvalidateReadiness(null);
+    public void InvalidateReadiness(string? model) {
         var sequence=Interlocked.Increment(ref probeSequence);
-        lock(sync) { if(sequence>=appliedProbeSequence) { appliedProbeSequence=sequence; readyAt=0; residencyEpoch=Guid.NewGuid(); } }
+        var key = string.IsNullOrWhiteSpace(model) ? null : ModelLibrary.Canonical(model);
+        lock(sync) {
+            if(sequence>=appliedProbeSequence) {
+                appliedProbeSequence=sequence;
+                if(key is null) {
+                    foreach(var state in modelStates.Values) { state.ReadyAt=0; state.ResidencyEpoch=Guid.NewGuid(); }
+                } else if(modelStates.TryGetValue(key, out var state)) {
+                    state.ReadyAt=0; state.ResidencyEpoch=Guid.NewGuid();
+                }
+            }
+        }
     }
     public Task<bool> StartWarmup(bool force = false, RequestObservation? observer = null, int? requiredContext = null, bool learnContext=false)
+        => StartWarmupForModel(LocalModelCanonical, force, observer, requiredContext, learnContext);
+    public Task<bool> StartWarmupForModel(string? model, bool force = false, RequestObservation? observer = null, int? requiredContext = null, bool learnContext=false, bool allowWakeOverride=true, bool isProactivePrep=false, bool instant=false, TimeSpan? ttl=null, CancellationToken externalCancel=default)
     {
+        if(string.IsNullOrWhiteSpace(model)) return Task.FromResult(false);
+        var canonical = ModelLibrary.Canonical(model);
         if(!allowWake()) return Task.FromResult(false);
         lock (sync) {
-            if(requiredContext is null) { var selection=SelectContext(new JsonObject()); requiredContext=selection.Effective; learnContext=selection.Authoritative; }
-            if (warming is { IsCompleted: false }) {
-                // A different request cannot relabel or cancel an in-flight load.
-                // A waiting local caller rechecks its own context after this task.
-                if(warmingContext==requiredContext) {
-                    sharedPreparationJoins++; lastPreparationDecision="joined_compatible";
-                    if(observer is not null) observer.SharedWarmup=warmupTrace;
-                } else { incompatiblePreparationWaits++; lastPreparationDecision="other_context_in_progress"; }
-                return warming;
+            var state = EnsureModelStateLocked(canonical);
+            if(requiredContext is null) {
+                var selection=SelectContext(new JsonObject(), canonical);
+                requiredContext=selection.Effective;
+                learnContext=selection.Authoritative;
             }
-            if (!force && ReadyFor(requiredContext)) { lastPreparationDecision="resident_compatible"; return Task.FromResult(true); }
-            if (!force && failedAt != 0 && Stopwatch.GetElapsedTime(failedAt) < TimeSpan.FromSeconds(cfg.WarmupCooldownSeconds)) return Task.FromResult(false);
-            warmupStage = "waiting_for_local_slot";
+            if (warming is { IsCompleted: false }) {
+                if(warmingModel==canonical && warmingContext==requiredContext) {
+                    sharedPreparationJoins++; lastPreparationDecision="joined_compatible";
+                    if(!isProactivePrep && warmingIsProactive) warmingIsProactive=false;
+                    if(observer is not null) observer.SharedWarmup=warmupTrace;
+                    return warming;
+                }
+                if(warmingIsProactive && !isProactivePrep) {
+                    // Real inference request supersedes speculative listening preparation.
+                    warmupCancellation?.Cancel();
+                    lastPreparationDecision="preempted_proactive_prep";
+                } else {
+                    incompatiblePreparationWaits++; lastPreparationDecision="other_context_in_progress";
+                    return isProactivePrep ? Task.FromResult(false) : warming;
+                }
+            }
+            if (!force && ReadyFor(canonical, requiredContext)) { lastPreparationDecision="resident_compatible"; return Task.FromResult(true); }
+            if (!force && lastWarmupTarget==canonical && failedAt != 0 && Stopwatch.GetElapsedTime(failedAt) < TimeSpan.FromSeconds(cfg.WarmupCooldownSeconds)) return Task.FromResult(false);
+            warmupStage = "waiting_for_local_slot"; state.WarmupStage = "waiting_for_local_slot";
+            lastWarmupTarget = canonical;
             // Lifetime is independent of the triggering client and cloud response.
             var trace=new WarmupTrace(); warmupTrace=trace;
             if(observer is not null) observer.SharedWarmup=trace;
-            warmingContext=requiredContext; lastPreparationDecision="started";
-            return warming = Task.Run(()=>WarmAsync(trace,requiredContext,learnContext));
+            warmingModel=canonical; warmingContext=requiredContext; warmingIsProactive=isProactivePrep;
+            lastPreparationDecision=isProactivePrep?"started_proactive":"started";
+            Task<bool> task = null!;
+            task = Task.Run(()=>WarmAsync(canonical,trace,requiredContext,learnContext,allowWakeOverride,isProactivePrep,instant,ttl,externalCancel,()=>task));
+            return warming = task;
         }
     }
-    private void Stage(string value) { lock (sync) { warmupStage = value; if (value.EndsWith("failed", StringComparison.Ordinal)) failedAt = Stopwatch.GetTimestamp(); } }
-    private async Task<bool> WarmAsync(WarmupTrace trace,int? requiredContext,bool learnContext)
+    private void Stage(string canonical, string value) {
+        lock (sync) {
+            warmupStage = value;
+            if(modelStates.TryGetValue(canonical, out var st)) st.WarmupStage = value;
+            if (value.EndsWith("failed", StringComparison.Ordinal) || value.EndsWith("blocked", StringComparison.Ordinal)) failedAt = Stopwatch.GetTimestamp();
+        }
+    }
+    private async Task<bool> WarmAsync(string canonicalModel,WarmupTrace trace,int? requiredContext,bool learnContext,bool allowWakeOverride,bool isProactivePrep,bool instant,TimeSpan? ttl,CancellationToken externalCancel,Func<Task<bool>> selfAccessor)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+        using var timeout = externalCancel.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(stopping, externalCancel) : CancellationTokenSource.CreateLinkedTokenSource(stopping);
         lock(sync) warmupCancellation=timeout;
-        timeout.CancelAfter(TimeSpan.FromSeconds(warmTimeout));
+        timeout.CancelAfter(ttl is TimeSpan custom && custom < TimeSpan.FromSeconds(warmTimeout) ? custom : TimeSpan.FromSeconds(warmTimeout));
         var ct = timeout.Token;
         bool held = false;
-        void RecordStage(string stage) { trace.Stage(stage); Stage(stage); }
+        void RecordStage(string stage) { trace.Stage(stage); Stage(canonicalModel, stage); }
+        IDisposable? reservation = null;
         try {
             await beforeWarmup(ct);
             await localGate.WaitAsync(ct); held = true;
-            if (await CheckReady(ct) && ReadyFor(requiredContext)) { RecordStage("ready"); return true; }
+            await CheckReady(ct);
+            if (ReadyFor(canonicalModel, requiredContext)) { RecordStage("ready"); return true; }
             if(!allowWake()) { RecordStage("desktop_protected_failed"); return false; }
-            RecordStage("waking_desktop");
-            if (!await wake(ct)) { RecordStage("wake_failed"); return false; }
+            if(!allowWakeOverride) {
+                RecordStage("probing_desktop");
+                bool reachable = probeDesktop is not null ? await probeDesktop(ct) : await CheckReady(ct);
+                if(!reachable) { RecordStage("desktop_asleep_skipped"); return false; }
+            } else {
+                RecordStage("waking_desktop");
+                if (!await wake(ct)) { RecordStage("wake_failed"); return false; }
+            }
             if(!await allowLoad(ct)) { RecordStage("desktop_protected_failed"); return false; }
-            var before=captureColdLoad is null?null:await captureColdLoad(LocalModel,ct);
+            ModelLibrary.Model? before = null;
+            int? loadContext = requiredContext;
+            if(residentModels is not null) {
+                bool StillAllowed() => allowWake() && !(desktopProtection?.Status(cfg.DesktopProtectionEnabled,cfg.ExternalGpuThresholdPercent,cfg.GpuAttributionMaxAgeSeconds,cfg.DesktopRecoverySeconds,false).BlockLocal ?? false);
+                var plan = await residentModels.PrepareSingleModelLoad(canonicalModel, requiredContext, cfg, instant, isProactivePrep, StillAllowed, enterGpuWork, ct);
+                foreach(var evicted in plan.EvictedModels) InvalidateReadiness(evicted);
+                if(!plan.Proceed) { RecordStage(plan.BlockReason ?? "vram_blocked"); return false; }
+                before = plan.ColdLoadTarget;
+                reservation = plan.Reservation;
+                loadContext = plan.EffectiveContext ?? requiredContext;
+            } else {
+                before = captureColdLoad is null ? null : await captureColdLoad(canonicalModel,ct);
+            }
             if(!await allowLoad(ct)) { RecordStage("desktop_protected_failed"); return false; }
             using var gpuWork=enterGpuWork();
             lock(sync) {
-                lastLoadReason=Ready?"runner_context_mismatch":"model_not_resident";
-                preparationLoads++; residencyEpoch=Guid.NewGuid(); readyAt=0;
+                var state = EnsureModelStateLocked(canonicalModel);
+                state.LastLoadReason=IsStateReadyLocked(state)?"runner_context_mismatch":"model_not_resident";
+                state.PreparationLoads++; state.ResidencyEpoch=Guid.NewGuid(); state.ReadyAt=0;
             }
             RecordStage("loading_model");
             // A load request is not a user inference. It is shared independently
             // of cloud victory or client disconnect, with a captured context.
-            var payload=new JsonObject { ["model"]=LocalModel,["prompt"]="",["stream"]=false,["keep_alive"]=$"{keepAlive}s" };
-            if(requiredContext is int n) payload["options"]=new JsonObject { ["num_ctx"]=n };
+            var payload=new JsonObject { ["model"]=canonicalModel,["prompt"]="",["stream"]=false,["keep_alive"]=$"{keepAlive}s" };
+            if(loadContext is int n) payload["options"]=new JsonObject { ["num_ctx"]=n };
             using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(upstream, "api/generate")) {
                 Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json")
             };
             try {
                 using var response = await client.SendAsync(request, ct);
-                if (!response.IsSuccessStatusCode || !await CheckReady(ct) || !ReadyFor(requiredContext)) { RecordStage("load_failed"); return false; }
-                if(learnContext && requiredContext is int confirmed) { lock(sync) runnerContext?.Confirm(LocalModel,confirmed,loadedContext); }
+                _ = await CheckReady(ct);
+                if (!response.IsSuccessStatusCode || !ReadyFor(canonicalModel, loadContext)) { RecordStage("load_failed"); return false; }
+                string? digest; int? loadedCtx;
+                lock(sync) {
+                    var state = EnsureModelStateLocked(canonicalModel);
+                    digest = state.LoadedDigest; loadedCtx = state.LoadedContext;
+                }
+                if(learnContext && requiredContext is int confirmed) { lock(sync) runnerContext?.Confirm(canonicalModel,confirmed,loadedCtx,digest); }
                 if(before is not null && confirmColdLoad is not null) await confirmColdLoad(before,ct);
+                if(instant && !isProactivePrep && digest is not null) residentModels?.MarkUse(canonicalModel, digest, true, cfg.InstantModelResidencySeconds);
                 RecordStage("ready"); return true;
             } finally { if(ct.IsCancellationRequested) noteCancelledGpuWork(); }
         } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or System.Net.Sockets.SocketException) {
             RecordStage("warmup_failed"); log.LogWarning("Local warm-up failed: {Type}", ex.GetType().Name); return false;
-        } finally { lock(sync) { if(ReferenceEquals(warmupCancellation,timeout)) warmupCancellation=null; } if (held) localGate.Release(); localStateChanged?.Invoke(); }
+        } finally {
+            reservation?.Dispose();
+            lock(sync) {
+                if(ReferenceEquals(warmupCancellation,timeout)) warmupCancellation=null;
+                if(ReferenceEquals(warming, selfAccessor())) warmingIsProactive = false;
+            }
+            if (held) localGate.Release(); localStateChanged?.Invoke();
+        }
     }
     // Cloud permission is a captured request property, never derived from effective queue priority.
-    public async Task CloudAsync(HttpContext ctx, JsonObject input, string alias, RoutingProfile policy, Guid id, string reason, CancellationToken ct, bool relaySpeculativeStream=false)
+    public async Task CloudAsync(HttpContext ctx, JsonObject input, string alias, RoutingProfile policy, Guid id, string reason, CancellationToken ct, bool relaySpeculativeStream=false, ResolvedDeliveryPolicy? deliveryPolicy=null)
     {
-        if (!policy.AllowCloud || !CloudEnabled) { await Error(ctx, 503, "Local execution unavailable; cloud fallback prohibited or disabled."); return; }
+        if (RuntimeSettings.IsPrivateProfile(policy.Name) || !policy.AllowCloud || !CloudEnabled) { await Error(ctx, 503, "Local execution unavailable; cloud fallback prohibited or disabled."); return; }
         // Provider selection is limited to this profile's allowlist/order. No dispatch without captured consent.
         var path = ctx.Request.Path.Value!;
         if(!EndpointPolicy.For(path).CloudAdapter) { await Error(ctx,503,"No semantics-preserving cloud adapter for this endpoint."); return; }
@@ -330,15 +606,22 @@ public sealed class HybridRouter
                         success = true; return;
                     }
                     JsonNode? json;
-                    // Only ordinary native text can be translated and exposed early.
-                    // Tool/structured output is withheld until complete validation.
-                    bool relayNative=!openAi && stream && upstreamStream && input["format"] is null && input["tools"] is not JsonArray {Count:>0};
+                    bool allowEarlyTools = !openAi && deliveryPolicy?.AllowEarlyVisibleTextWithTools == true;
+                    // Only ordinary native text (or opt-in voice early-text-with-tools) can be
+                    // translated and exposed early. Tool calls and terminal are withheld until validation.
+                    bool relayNative=!openAi && stream && upstreamStream && input["format"] is null && input["response_format"] is null && (allowEarlyTools || input["tools"] is not JsonArray {Count:>0});
                     var relayedText=new StringBuilder();
                     if(upstreamStream) {
                         capture=new CloudStreamCapture();
                         if(relayNative) {
                             ctx.Response.ContentType="application/x-ndjson";
                             ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
+                            if(!relaySpeculativeStream && observation is not null && deliveryPolicy is not null) {
+                                observation.DeliveryMode=deliveryPolicy.EffectiveDeliveryLabel;
+                                observation.CommitRoute="cloud";
+                                observation.CommitReason=reason;
+                                observation.ArbitrationWaitSeconds??=0;
+                            }
                         }
                         await using var source=await response.Content.ReadAsStreamAsync(timeout.Token);
                         var bytes=new byte[16384]; int read;
@@ -346,10 +629,15 @@ public sealed class HybridRouter
                             observation?.FirstByte(); capture.Feed(bytes.AsSpan(0,read));
                             var text=capture.TakeText();
                             if(relayNative) {
-                                if(capture.HasCalls) throw new IOException("Unexpected tool call in plain cloud stream.");
+                                if(!allowEarlyTools && capture.HasCalls) throw new IOException("Unexpected tool call in plain cloud stream.");
                                 if(text.Length>0) {
                                     relayedText.Append(text);
                                     await WriteNativeFrame(ctx,NativeTextFrame(path,alias,text),true,timeout.Token);
+                                    if(!relaySpeculativeStream && observation is not null && deliveryPolicy is not null) {
+                                        observation.FirstVisibleUpstreamTextSeconds??=capture.FirstMeaningfulVisibleSeconds(started)??capture.FirstContentSeconds(started);
+                                        if(NativeChatCandidate.IsMeaningfulVisibleText(relayedText.ToString()))
+                                            observation.FirstDownstreamTextSeconds??=Stopwatch.GetElapsedTime(started).TotalSeconds;
+                                    }
                                 }
                             }
                         }
@@ -378,10 +666,20 @@ public sealed class HybridRouter
                     }
                     var result = NativeResponse(path, alias, json!);
                     var assistant=path=="/api/generate"?new JsonObject{["role"]="assistant",["content"]=result["response"]?.DeepClone()}:result["message"]?.AsObject();
-                    if(upstreamStream && (assistant is null || !new NativeChatCandidate(ReadOnlyMemory<byte>.Empty,assistant,false).ValidFor(input))) throw new IOException("Cloud stream failed output validation.");
+                    if((upstreamStream || deliveryPolicy is not null) && (assistant is null || !new NativeChatCandidate(ReadOnlyMemory<byte>.Empty,assistant,false).ValidFor(input))) throw new IOException("Cloud stream failed output validation.");
                     if(!relayNative) ctx.Response.ContentType = stream ? "application/x-ndjson" : "application/json";
                     observation?.FirstByte();
                     if(assistant is not null) observation?.ObserveAnswer(assistant);
+                    if(!upstreamStream && stream && observation is not null && deliveryPolicy is not null)
+                        observation.DeliveryMode="buffered_nonstream_provider";
+                    if(!relaySpeculativeStream && observation is not null && deliveryPolicy is not null) {
+                        observation.DeliveryMode??=deliveryPolicy.EffectiveDeliveryLabel;
+                        observation.CommitRoute??="cloud";
+                        observation.CommitReason??=!upstreamStream?"cloud_nonstream_buffered":(assistant?["tool_calls"] is JsonArray {Count:>0} && relayedText.Length==0?"cloud_validated_tool_batch":reason);
+                        observation.ArbitrationWaitSeconds??=0;
+                        if(upstreamStream) observation.FirstVisibleUpstreamTextSeconds??=capture!.FirstMeaningfulVisibleSeconds(started)??capture.FirstContentSeconds(started);
+                        if(assistant?["tool_calls"] is JsonArray {Count:>0}) observation.FirstUsableToolOfferSeconds??=Stopwatch.GetElapsedTime(started).TotalSeconds;
+                    }
                     if(relayNative) {
                         // The terminal frame carries usage and any remaining content,
                         // never a duplicate of text already sent to the client.
@@ -392,6 +690,13 @@ public sealed class HybridRouter
                         else result["message"]!["content"]=content[prefix.Length..];
                     }
                     await WriteNativeFrame(ctx,result,stream,timeout.Token); success = true;
+                    if(!relaySpeculativeStream && observation is not null && deliveryPolicy is not null) {
+                        if(observation.FirstDownstreamTextSeconds is null && assistant?["content"] is JsonValue cv && cv.TryGetValue<string>(out var ctText) && !string.IsNullOrEmpty(ctText))
+                            observation.FirstDownstreamTextSeconds=Stopwatch.GetElapsedTime(started).TotalSeconds;
+                        if(observation.FirstVisibleUpstreamTextSeconds is double up && observation.FirstDownstreamTextSeconds is double down)
+                            observation.BufferedDelaySeconds=Math.Max(0,down-up);
+                        observation.TerminalStatus="completed";
+                    }
                     return;
                 } finally {
                     // A losing/cancelled stream can have received usage already.
@@ -408,6 +713,10 @@ public sealed class HybridRouter
             }
             await Error(ctx, compatible ? 429 : 503, budgetBlocked ? "Eligible cloud models blocked by budget or unknown usage/pricing." : compatible ? "Eligible cloud providers busy or rate limited." : "No compatible cloud model; nothing sent to the cloud.");
         } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or JsonException or InvalidOperationException) {
+            if (!relaySpeculativeStream && RequestObservation.Get(ctx) is {} obs && ctx.Response.HasStarted) {
+                obs.TerminalStatus = "aborted";
+                obs.PostCommitFailureReason ??= ct.IsCancellationRequested ? "client_disconnected" : ex is IOException ? "upstream_stream_error" : "post_commit_failure";
+            }
             if (!ct.IsCancellationRequested && !ctx.Response.HasStarted) { ctx.Response.Clear(); await Error(ctx, 502, "Cloud inference failed."); }
             else if (ctx.Response.HasStarted) ctx.Abort();
         } finally { cloudSlots.Release(); }

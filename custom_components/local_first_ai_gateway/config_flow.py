@@ -118,11 +118,12 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
             ids = [s.strip() for s in user_input.get("voice_satellites", "").split(",") if s.strip()]
             fallback = [s.strip() for s in user_input.get("voice_estimate_only", "").split(",") if s.strip()]
             if len(set(ids)) <= 64 and all(re.fullmatch(r"assist_satellite\.[a-z0-9_]+", s) for s in ids) and set(fallback) <= set(ids):
-                return self.async_create_entry(title="", data={**self.config_entry.options, "voice_satellites": ",".join(dict.fromkeys(ids)), "voice_estimate_only": ",".join(dict.fromkeys(fallback))})
+                return self.async_create_entry(title="", data={**self.config_entry.options, "voice_satellites": ",".join(dict.fromkeys(ids)), "voice_estimate_only": ",".join(dict.fromkeys(fallback)), "voice_extended_events": bool(user_input.get("voice_extended_events", False))})
             errors["base"] = "invalid_value"
         return self.async_show_form(step_id="voice_satellites", data_schema=vol.Schema({
             vol.Optional("voice_satellites", default=self.config_entry.options.get("voice_satellites", "")): str,
-            vol.Optional("voice_estimate_only", default=self.config_entry.options.get("voice_estimate_only", "")): str}), errors=errors)
+            vol.Optional("voice_estimate_only", default=self.config_entry.options.get("voice_estimate_only", "")): str,
+            vol.Optional("voice_extended_events", default=bool(self.config_entry.options.get("voice_extended_events", False))): bool}), errors=errors)
 
     async def async_step_polling(self, user_input=None):
         if user_input is not None:

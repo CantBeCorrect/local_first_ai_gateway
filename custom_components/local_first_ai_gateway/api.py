@@ -130,7 +130,9 @@ class GatewayApi:
         fields = ("id", "submittedAt", "startedAt", "completedAt", "endpoint", "conversationId", "source",
                   "requestedModel", "profile", "priority", "cloudAllowed", "route", "provider", "actualModel", "reason",
                   "preDispatchSeconds", "executionSeconds", "totalSeconds", "inputTokens", "outputTokens", "estimatedApiCostUsd",
-                  "attempts", "httpStatus", "outcome", "conversationAttribution", "queueWaitSeconds", "localReadyWaitSeconds", "upstreamWaitSeconds", "firstByteSeconds", "reportedLoadSeconds", "reportedPromptEvalSeconds", "reportedEvalSeconds", "promptEvalCachedCount", "promptCacheHitPercent", "uncachedPromptTokensPerSecond", "cloudFirstContentSeconds", "cloudOutputWindowSeconds", "cloudReasoningTokens", "hasContent", "failureDetail", "upstreamStatus")
+                  "attempts", "httpStatus", "outcome", "conversationAttribution", "queueWaitSeconds", "localReadyWaitSeconds", "upstreamWaitSeconds", "firstByteSeconds", "reportedLoadSeconds", "reportedPromptEvalSeconds", "reportedEvalSeconds", "promptEvalCachedCount", "promptCacheHitPercent", "uncachedPromptTokensPerSecond", "cloudFirstContentSeconds", "cloudOutputWindowSeconds", "cloudReasoningTokens", "hasContent", "failureDetail", "upstreamStatus",
+                  "deliveryMode", "commitRoute", "commitReason", "firstVisibleUpstreamTextSeconds", "firstDownstreamTextSeconds", "firstUsableToolOfferSeconds", "arbitrationWaitSeconds", "bufferedDelaySeconds", "terminalStatus", "postCommitFailureReason", "cloudDispatchCount",
+                  "modelDigest", "effectiveContext", "contextSource", "residencyEpoch", "voiceRunKey", "voiceCorrelationQuality")
         def safe_row(row):
             value = {k: row[k] for k in fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
             trace = row.get("sharedWarmup")
@@ -167,6 +169,46 @@ class GatewayApi:
             raise GatewayError("invalid_value")
         path = "/gateway/manage/history?confirm=true" if request_id is None else "/gateway/manage/history/" + self.deferred_id(request_id)
         return await self.request(path, method="DELETE")
+
+    async def voice_runs(self, limit=50, offset=0, **filters):
+        from urllib.parse import urlencode
+        if type(limit) is not int or not 1 <= limit <= 200 or type(offset) is not int or not 0 <= offset <= 100000:
+            raise GatewayError("invalid_value")
+        query = {"limit": limit, "offset": offset}
+        for key, value in filters.items():
+            if key not in ("route", "outcome", "profile", "model") or not isinstance(value, str) or len(value) > 128:
+                raise GatewayError("invalid_value")
+            query[key] = value
+        result = await self.request("/gateway/manage/voice/runs?" + urlencode(query))
+        if not isinstance(result, dict) or not isinstance(result.get("runs"), list):
+            raise GatewayError("invalid_response")
+        run_fields = ("runKey", "satelliteKey", "sessionId", "runId", "groupKey", "phase", "quality", "profile",
+                      "arbitrationOutcome", "reason", "errorStage", "pipelinePath", "language", "createdAt", "updatedAt",
+                      "correlationQuality", "gatewayRequestId", "route", "actualModel", "modelDigest", "effectiveContext",
+                      "contextSource", "coldLoad", "isContinuation", "hasTools", "toolRoundCount", "toolDurationSeconds",
+                      "preparationOutcome", "wakeToListeningMs", "listeningToSpeechStartMs", "speechDurationMs",
+                      "speechEndToSttFinalMs", "sttFinalToIntentStartMs", "intentFirstProgressMs", "intentDurationMs",
+                      "intentEndToTtsStartMs", "ttsToFirstAudioMs", "firstAudioToPlaybackStartMs", "playbackDurationMs",
+                      "endToEndSpeechEndToAudioMs", "gatewayPreDispatchMs", "gatewayQueueWaitMs", "gatewayReadyWaitMs",
+                      "gatewayLoadMs", "gatewayPromptEvalMs", "gatewayEvalMs", "gatewayFirstByteMs",
+                      "gatewayFirstContentMs", "gatewayTotalMs", "inputTokens", "outputTokens", "promptCachedTokens",
+                      "estimatedApiCostUsd", "gatewayOutcome")
+        safe_runs = [{k: row[k] for k in run_fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
+                     for row in result["runs"] if isinstance(row, dict)]
+        summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+        return {"runs": safe_runs,
+                "nextOffset": result.get("nextOffset") if type(result.get("nextOffset")) is int else None,
+                "summary": summary}
+
+    async def delete_voice_runs(self, run_key=None, confirm=False):
+        if not confirm and run_key is None:
+            raise GatewayError("invalid_value")
+        if run_key is not None:
+            if not isinstance(run_key, str) or not 1 <= len(run_key) <= 256 or any(ord(c) < 32 for c in run_key):
+                raise GatewayError("invalid_value")
+            from urllib.parse import quote
+            return await self.request("/gateway/manage/voice/runs/" + quote(run_key, safe=""), method="DELETE")
+        return await self.request("/gateway/manage/voice/runs?confirm=true", method="DELETE")
 
     @staticmethod
     def deferred_metadata(value):
@@ -238,6 +280,7 @@ class GatewayApi:
         def entry(value):
             return {k: value[k] for k in fields if k in value and isinstance(value[k], (str, int, float, bool, type(None)))} if isinstance(value, dict) else None
         return {k: doc.get(k) for k in ("queue", "active", "queueLimit", "instantQueueReserve", "instantDisplacements", "instantRejections", "readyQueue", "displacedQueue", "instantRestorations", "durableQueue", "voiceHoldRemainingSeconds", "voiceSessionCount", "desktopWorkActive", "cloudActive", "localModelReady", "warmupStage")} | {
+            "voicePreparation": {k: doc["voicePreparation"][k] for k in ("mode", "profile", "targetModel", "active", "lastOutcome", "lastReason", "lastAttemptUtc", "startedCount", "coalescedCount", "cancelledCount", "blockedCount") if k in doc["voicePreparation"] and isinstance(doc["voicePreparation"][k], (str, bool, int, type(None)))} if isinstance(doc.get("voicePreparation"), dict) else {},
             "activeRequest": entry(doc.get("activeRequest")),
             "waiting": [entry(v) for v in doc["waiting"] if isinstance(v, dict)],
             "cloudRequests": [entry(v) for v in (doc.get("cloudRequests") or []) if isinstance(v, dict)]}
@@ -280,4 +323,16 @@ class GatewayApi:
         deployment = fields(doc.get("deployment"), ("maintenanceActive", "maintenanceRemainingSeconds", "deploymentActive", "deploymentRemainingSeconds", "installedVersion", "availableVersion", "failedVersion", "updateState", "lastCheckUtc", "checkRequested", "windowsUpdateActive", "windowsInstalledVersion", "windowsTargetVersion", "windowsUpdateState", "windowsLastCheckUtc", "windowsCheckRequested", "windowsLastVerifiedVersion", "windowsCertificateFingerprint", "windowsCertificateExpiry", "linuxLastVerifiedVersion", "linuxCertificateFingerprint", "linuxCertificateExpiry", "windowsUpdaterRuntimeVersion", "windowsFailureStage"))
         raw_events = doc.get("deployment", {}).get("updateEvents", []) if isinstance(doc.get("deployment"), dict) else []
         deployment["updateEvents"] = [fields(v, ("timestamp", "component", "state", "version")) for v in raw_events[:100] if isinstance(v, dict)] if isinstance(raw_events, list) else []
-        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "exchangeRate": fields(doc.get("exchangeRate"), ("displayCurrency", "usdToDisplay", "usdToEur", "source", "fixingDate", "fetchedAt", "stale")), "runnerContext": fields(doc.get("runnerContext"), ("requestedContext", "effectiveContext", "contextSource", "contextVerified", "loadedContext", "learnedContext", "warmingContext", "contextChanges", "preparationLoads", "lastLoadReason", "compatible", "preparationActive", "sharedPreparationJoins", "incompatiblePreparationWaits", "lastPreparationDecision")), "gamingEviction": fields(doc.get("gamingEviction"), ("state", "evictedCount", "model", "reason")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": fields(doc.get("modelHealth"), ("activeModelMissing", "jobFailed", "inventoryFresh")), "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "unidentifiedPercent", "protectedPercent", "attributionVersion", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}
+        runner_ctx = fields(doc.get("runnerContext"), ("requestedContext", "effectiveContext", "contextSource", "contextVerified", "loadedContext", "learnedContext", "warmingContext", "warmingModel", "contextChanges", "preparationLoads", "lastLoadReason", "compatible", "preparationActive", "sharedPreparationJoins", "incompatiblePreparationWaits", "lastPreparationDecision"))
+        raw_models = doc.get("runnerContext", {}).get("models", []) if isinstance(doc.get("runnerContext"), dict) else []
+        if isinstance(raw_models, list):
+            runner_ctx["models"] = [fields(m, ("model", "ready", "loadedContext", "loadedDigest", "learnedContext", "warming", "warmupStage", "lastLoadReason", "residencyEpoch", "confirmedUnloaded")) for m in raw_models[:32] if isinstance(m, dict)]
+        model_health = fields(doc.get("modelHealth"), ("activeModelMissing", "jobFailed", "inventoryFresh"))
+        if isinstance(doc.get("modelHealth"), dict) and isinstance(doc["modelHealth"].get("missingOverrideModels"), list):
+            model_health["missingOverrideModels"] = [m for m in doc["modelHealth"]["missingOverrideModels"][:32] if isinstance(m, str)]
+        voice_prep = fields(doc.get("voicePreparation"), ("mode", "profile", "targetModel", "active", "lastOutcome", "lastReason", "lastAttemptUtc", "startedCount", "coalescedCount", "cancelledCount", "blockedCount"))
+        raw_vt = doc.get("voiceTelemetry")
+        voice_telemetry = fields(raw_vt, ("totalRuns", "warmRuns", "coldRuns", "unknownWarmthRuns", "localRuns", "cloudRuns", "nativeFastPathRuns", "suppressedOrRejectedRuns", "failedRuns", "totalEstimatedCostUsd")) if isinstance(raw_vt, dict) else {}
+        if isinstance(raw_vt, dict) and isinstance(raw_vt.get("percentiles"), dict):
+            voice_telemetry["percentiles"] = {k: fields(v, ("count", "p50", "p90", "p95")) for k, v in raw_vt["percentiles"].items() if k in ("endToEndSpeechEndToAudioMs", "gatewayTotalMs", "gatewayFirstByteMs", "gatewayFirstContentMs", "gatewayLoadMs") and isinstance(v, dict)}
+        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "exchangeRate": fields(doc.get("exchangeRate"), ("displayCurrency", "usdToDisplay", "usdToEur", "source", "fixingDate", "fetchedAt", "stale")), "runnerContext": runner_ctx, "gamingEviction": fields(doc.get("gamingEviction"), ("state", "evictedCount", "model", "reason")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": model_health, "voicePreparation": voice_prep, "voiceTelemetry": voice_telemetry, "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "unidentifiedPercent", "protectedPercent", "attributionVersion", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}

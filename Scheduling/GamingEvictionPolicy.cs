@@ -15,7 +15,9 @@ public static class GamingEvictionPolicy {
         if(!ModelLibrary.ValidModel(model)) return false;
         var id=ModelLibrary.Canonical(model);
         return (!string.IsNullOrEmpty(cfg.LocalModel) && ModelLibrary.Canonical(cfg.LocalModel)==id) ||
-            cfg.Profiles.Values.Any(p=>ResidentModelManager.ParsePool(p.LocalPool).Contains(id,StringComparer.Ordinal));
+            cfg.Profiles.Values.Any(p=>
+                (!string.IsNullOrEmpty(p.LocalModelOverride) && ModelLibrary.Canonical(p.LocalModelOverride)==id) ||
+                ResidentModelManager.ParsePool(p.LocalPool).Contains(id,StringComparer.Ordinal));
     }
     public static bool Candidate(RuntimeSettings cfg,ModelLibrary.Model model,bool gatewayOwned) {
         if(!gatewayOwned || !model.Running || model.LoadedBytes is not >0 || model.VramBytes is not >0 || model.LoadedContext is not (>=1 and <=int.MaxValue) ||
