@@ -426,6 +426,7 @@ def main():
                 })
                 assert code == 200 and chat_resp['message']['content'] == 'model=qwen3.5:9b-mtp-q4_K_M', chat_resp
                 gw_req_id = chat_hdrs['X-Gateway-Request-Id']
+                until(lambda: not call('/gateway/queue')[1]['active'])
 
                 assert call('/gateway/manage/voice/session', {
                     'satellite': 'sat-a', 'session': 's-awake', 'phase': 'idle',
@@ -474,7 +475,7 @@ def main():
                 with lock:
                     loaded.clear()
                     residency_changes.clear()
-                until(lambda: not any(m['ready'] for m in call('/gateway/status')[1]['runnerContext']['models']))
+                until(lambda: not call('/gateway/queue')[1]['active'] and not any(m['ready'] for m in call('/gateway/status')[1]['runnerContext']['models']))
                 c1, r1, _ = call('/gateway/manage/voice/session', {
                     'satellite': 'sat-x', 'session': 's-coal-1', 'phase': 'listening',
                     'eventVersion': 1, 'runId': 'run-coal-1', 'sequence': 1,
