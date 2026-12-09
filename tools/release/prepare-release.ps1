@@ -16,13 +16,25 @@ if ($sha -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid commit.' }
 $head=(GitChecked ls-remote origin refs/heads/main).Split("`t")[0]
 if ($head -cne $sha) { throw 'Push the local main commit first.' }
 $repo='CantBeCorrect/local_first_ai_gateway'
-$runs=GhChecked api "repos/$repo/actions/workflows/release.yml/runs?branch=main&event=push&head_sha=$sha&status=success&per_page=20" | ConvertFrom-Json
+# Do not rely on server-side workflow/SHA/status filters for discovery.
+# Retain exact workflow and commit validation on every returned run.
+$pages=GhChecked api --paginate --slurp "repos/$repo/actions/runs?per_page=100" | ConvertFrom-Json
 $approved=$false
-foreach ($run in $runs.workflow_runs) {
-  if ($run.head_sha -cne $sha -or $run.head_branch -cne 'main' -or $run.event -cne 'push' -or $run.conclusion -cne 'success' -or $run.head_repository.full_name -cne $repo) { continue }
-  $jobs=GhChecked api "repos/$repo/actions/runs/$($run.id)/jobs?per_page=100" | ConvertFrom-Json
-  $required=@('build','home_assistant','frontend','windows_agent','verified_build')
-  if (@($required | Where-Object { $name=$_; @($jobs.jobs | Where-Object { $_.name -ceq $name -and $_.conclusion -ceq 'success' }).Count -ne 1 }).Count -eq 0) { $approved=$true; break }
+foreach ($page in $pages) {
+  foreach ($run in $page.workflow_runs) {
+    if ($run.path -cne '.github/workflows/release.yml' -or $run.status -cne 'completed' -or $run.head_sha -cne $sha -or $run.head_branch -cne 'main' -or $run.event -cne 'push' -or $run.conclusion -cne 'success' -or $run.head_repository.full_name -cne $repo) { continue }
+    if ($run.id -isnot [int] -and $run.id -isnot [long]) { continue }
+    if ($run.id -le 0) { continue }
+    $jobPages=GhChecked api --paginate --slurp "repos/$repo/actions/runs/$($run.id)/jobs?filter=latest&per_page=100" | ConvertFrom-Json
+    $jobs=@(foreach ($jobPage in $jobPages) { $jobPage.jobs })
+    $required=@('build','home_assistant','frontend','windows_agent','verified_build')
+    if (@($required | Where-Object { $name=$_; $matchesForJob=@($jobs | Where-Object { $_.name -ceq $name }); $matchesForJob.Count -ne 1 -or $matchesForJob[0].status -cne 'completed' -or $matchesForJob[0].conclusion -cne 'success' }).Count -ne 0) { continue }
+    $artifactPages=GhChecked api --paginate --slurp "repos/$repo/actions/runs/$($run.id)/artifacts?per_page=100" | ConvertFrom-Json
+    $verified=@(foreach ($artifactPage in $artifactPages) { $artifactPage.artifacts | Where-Object { $_.name -ceq 'verified-release' } })
+    if ($verified.Count -ne 1 -or $verified[0].expired -isnot [bool] -or $verified[0].expired) { continue }
+    $approved=$true; break
+  }
+  if ($approved) { break }
 }
 if (!$approved) { throw 'Exact main commit has not passed all required CI jobs.' }
 $public=Join-Path $PSScriptRoot 'release-public.cer'

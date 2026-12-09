@@ -1,7 +1,7 @@
 {
   "domain": "local_first_ai_gateway",
   "name": "Local First AI Gateway",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "config_flow": true,
   "documentation": "https://github.com/CantBeCorrect/local_first_ai_gateway/blob/main/docs/home-assistant.md",
   "issue_tracker": "https://github.com/CantBeCorrect/local_first_ai_gateway/issues",

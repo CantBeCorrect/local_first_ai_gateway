@@ -17,8 +17,9 @@ def api(path, **params):
 
 
 def eligible(run, repository, sha):
-    return (run.get("head_sha") == sha and run.get("head_branch") == "main"
-            and run.get("head_repository", {}).get("full_name") == repository
+    return (run.get("path") == ".github/workflows/release.yml"
+            and run.get("head_sha") == sha and run.get("head_branch") == "main"
+            and (run.get("head_repository") or {}).get("full_name") == repository
             and run.get("event") in {"push", "workflow_dispatch"}
             and run.get("status") == "completed" and run.get("conclusion") == "success"
             and type(run.get("id")) is int and run["id"] > 0)
@@ -38,9 +39,10 @@ def passed_jobs(jobs):
 
 def select(repository, sha, get=api):
     base = f"repos/{repository}/actions"
-    # Scope the query to this precise workflow; never use another workflow's run.
-    pages = get(f"{base}/workflows/release.yml/runs", branch="main", head_sha=sha,
-                status="success", per_page=100)
+    # Discover from the unfiltered repository listing: server-side workflow/
+    # SHA/status filters can omit a known successful run. Verify the precise
+    # workflow path and all other eligibility requirements locally.
+    pages = get(f"{base}/runs", per_page=100)
     for page in pages:
         for run in page["workflow_runs"]:
             if not eligible(run, repository, sha):

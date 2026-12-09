@@ -12,7 +12,7 @@ SHA = 'a'*40
 
 
 def run(**changes):
-    return dict(id=1, head_sha=SHA, head_branch='main', head_repository={'full_name': REPO},
+    return dict(id=1, path='.github/workflows/release.yml', head_sha=SHA, head_branch='main', head_repository={'full_name': REPO},
                 event='push', status='completed', conclusion='success') | changes
 
 
@@ -20,9 +20,9 @@ def fixtures(runs, artifacts=None, jobs=None):
     artifacts = [{'name':'verified-release','expired':False}] if artifacts is None else artifacts
     jobs = [{'name':n,'status':'completed','conclusion':'success'} for n in promotion.REQUIRED_JOBS] if jobs is None else jobs
     def get(path, **params):
-        if path.endswith('/workflows/release.yml/runs'):
-            assert params['head_sha']==SHA and params['branch']=='main' and params['status']=='success'
-            return [{'workflow_runs':runs}]
+        if path.endswith('/actions/runs'):
+            assert params == {'per_page':100}, params
+            return [{'workflow_runs':runs[:1]}, {'workflow_runs':runs[1:]}]
         if path.endswith('/artifacts'):
             return [{'artifacts':artifacts}]
         if path.endswith('/jobs'):
@@ -39,7 +39,9 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(promotion.select(REPO,SHA,fixtures([run(event='workflow_dispatch')])),1)
     def test_reject_invalid_runs(self):
         for change in ({'head_sha':'b'*40},{'head_branch':'other'},{'head_repository':{'full_name':'fork/repo'}},
-                       {'event':'pull_request'},{'conclusion':'failure'},{'status':'in_progress'}):
+                       {'event':'pull_request'},{'conclusion':'failure'},{'status':'in_progress'},
+                       {'path':'.github/workflows/other.yml'},{'path':None},{'head_repository':None},
+                       {'id':0},{'id':True},{'id':'1'}):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 promotion.select(REPO,SHA,fixtures([run(**change)]))
     def test_reject_missing_or_expired_artifact(self):
@@ -49,10 +51,11 @@ class PromotionTests(unittest.TestCase):
                 promotion.select(REPO,SHA,fixtures([run()],artifacts=assets))
     def test_reject_missing_or_skipped_job(self):
         jobs=[{'name':n,'status':'completed','conclusion':'success'} for n in promotion.REQUIRED_JOBS]
-        for invalid in (jobs[:-1], [dict(j,conclusion='skipped') if j['name']=='frontend' else j for j in jobs]):
+        for invalid in (jobs[:-1], jobs + [jobs[0]], [dict(j,conclusion='skipped') if j['name']=='frontend' else j for j in jobs],
+                        [dict(j,status='in_progress') if j['name']=='frontend' else j for j in jobs]):
             with self.assertRaises(RuntimeError):
                 promotion.select(REPO,SHA,fixtures([run()],jobs=invalid))
     def test_skip_wrong_commit_and_find_correct(self):
-        self.assertEqual(promotion.select(REPO,SHA,fixtures([run(id=2,head_sha='b'*40),run()])),1)
+        self.assertEqual(promotion.select(REPO,SHA,fixtures([run(id=2,head_sha='b'*40),run(id=3,path='.github/workflows/other.yml'),run()])),1)
 
 if __name__ == '__main__': unittest.main()
