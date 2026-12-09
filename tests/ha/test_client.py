@@ -97,7 +97,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.last = dict(request.query)
         if request.method == "DELETE":
             return web.json_response({"deleted": 1})
-        return web.json_response({"requests": [{"id": "test", "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt", "conversationAttribution": "inferred", "queueWaitSeconds": 0.25, "handover": {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference", "secret": "do not retain"}, "sharedWarmup": {"id": "warm", "stage": "ready", "loadSeconds": 3.2, "private": "do not retain"}}], "nextOffset": 5, "displayCurrency": "EUR", "usdToDisplay": 0.8, "exchangeRateDate": "2026-12-08"})
+        return web.json_response({"requests": [{"id": "test", "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt", "conversationAttribution": "inferred", "queueWaitSeconds": 0.25, "handover": {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "firstContentBudgetMilliseconds": 6000, "firstContentSampleCount": 3, "localCachedPromptTokens": 80, "localInputTokens": 100, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference", "secret": "do not retain"}, "sharedWarmup": {"id": "warm", "stage": "ready", "loadSeconds": 3.2, "private": "do not retain"}}], "nextOffset": 5, "displayCurrency": "EUR", "usdToDisplay": 0.8, "exchangeRateDate": "2026-12-08"})
 
     async def history_content(self, request):
         self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
@@ -144,7 +144,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                         "models": [{"provider": "p", "model": "a", "quote": {"input": 1, "output": 2, "source": "litellm", "stale": False, "secret": "hidden"}}]},
             "deployment": {"maintenanceActive": True, "installedVersion": "v0.8.0", "windowsInstalledVersion": "v1.2.0", "windowsTargetVersion": "v1.2.1", "windowsUpdateState": "installing", "windowsUpdateActive": True, "windowsLastCheckUtc": "2026-12-07T18:00:00Z", "windowsUpdaterRuntimeVersion": "v1.3.1", "updateEvents": [{"component": "windows", "state": "installed", "secret": "hidden"}], "reservationId": "hidden", "secret": "hidden"},
             "runnerContext": {"requestedContext": None, "effectiveContext": 16384, "contextSource": "learned", "contextVerified": True, "loadedContext": 16384, "sharedPreparationJoins": 2, "incompatiblePreparationWaits": 1, "lastPreparationDecision": "joined_compatible", "private": "hidden"},
-            "desktopProtection": {"state": "gateway_busy", "blockLocal": False, "externalPercent": 5, "managedOllamaPercent": 95, "ageSeconds": 1.5, "vramTotalBytes": 16000, "vramUsedBytes": 10000, "processNames": ["private.exe"]},
+            "desktopProtection": {"state": "gateway_busy", "blockLocal": False, "externalPercent": 5, "managedOllamaPercent": 95, "unidentifiedPercent": 2, "protectedPercent": 7, "attributionVersion": 2, "ageSeconds": 1.5, "vramTotalBytes": 16000, "vramUsedBytes": 10000, "processNames": ["private.exe"]},
             "deferred": {"waiting": 1, "healthy": True, "jobs": [{"id": "test", "state": "waiting", "prompt": "hidden", "result": "hidden"}]}})
 
     async def redirect_target(self, request):
@@ -241,6 +241,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         protection = (await self.client.status())["desktopProtection"]
         self.assertEqual(protection["state"], "gateway_busy")
         self.assertEqual(protection["managedOllamaPercent"], 95)
+        self.assertEqual((protection["unidentifiedPercent"], protection["protectedPercent"], protection["attributionVersion"]), (2, 7, 2))
         self.assertEqual(protection["vramTotalBytes"] - protection["vramUsedBytes"], 6000)
         self.assertFalse(protection["blockLocal"])
         self.assertNotIn("processNames", protection)
@@ -293,7 +294,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doc["requests"][0]["estimatedApiCostUsd"], 0.001)
         self.assertEqual(doc["requests"][0]["conversationAttribution"], "inferred")
         self.assertEqual(doc["requests"][0]["queueWaitSeconds"], 0.25)
-        self.assertEqual(doc["requests"][0]["handover"], {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference"})
+        self.assertEqual(doc["requests"][0]["handover"], {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "firstContentBudgetMilliseconds": 6000, "firstContentSampleCount": 3, "localCachedPromptTokens": 80, "localInputTokens": 100, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference"})
         self.assertEqual(doc["requests"][0]["sharedWarmup"], {"id": "warm", "stage": "ready", "loadSeconds": 3.2})
         with self.assertRaises(GatewayError):
             await self.client.delete_history()

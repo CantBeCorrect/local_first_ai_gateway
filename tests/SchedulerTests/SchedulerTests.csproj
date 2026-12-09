@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../LocalFirstAiGateway.csproj" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/GpuProcessIdentity.cs" Link="GpuProcessIdentity.cs" />
   </ItemGroup>
 </Project>

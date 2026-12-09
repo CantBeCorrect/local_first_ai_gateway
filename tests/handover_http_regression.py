@@ -169,7 +169,7 @@ class Local(Handler):
             return
         else:
             result = 'local result'
-        self.reply({'done': True,'message':msg('assistant',result),'prompt_eval_count':10,'eval_count':3,'load_duration':1000000,'prompt_eval_duration':2000000,'eval_duration':3000000})
+        self.reply({'done': True,'message':msg('assistant',result),'prompt_eval_count':10,'prompt_eval_cached_count':7,'eval_count':3,'load_duration':1000000,'prompt_eval_duration':2000000,'eval_duration':3000000})
 
 
 class Cloud(Handler):
@@ -286,6 +286,9 @@ def main():
                 count=len(cloud_calls)
                 takeover=row(success(chat(context_turn+[msg('assistant','Berlin'),msg('user','model now resident')],options=requested),'local','local result'))
                 assert takeover['handover']['mode']=='resident_local_first' and takeover['handover']['localAffinityAfter'] and len(cloud_calls)==count,takeover
+                assert takeover['promptEvalCachedCount']==7 and takeover['promptCacheHitPercent']==70 and takeover['uncachedPromptTokensPerSecond']==1500,takeover
+                assert takeover['handover']['localCachedPromptTokens']==7 and takeover['handover']['localInputTokens']==10,takeover
+                assert takeover['handover']['firstContentBudgetMilliseconds']==3000 and takeover['handover']['firstContentSampleCount']==0,takeover
                 until(idle)
                 with lock:
                     forwarded=next(body for body in reversed(local_calls) if body['messages'][-1]['content']=='model now resident')

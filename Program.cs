@@ -89,6 +89,7 @@ var power = new PowerCoordinator(agentHash is not null, log: message => log.LogI
 var exchangeRates=new ExchangeRates(Path.TrimEndingDirectorySeparator(cacheDir)+".exchange-rates.json",client,log);
 var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".usage.json", log,exchangeRate:cfg=>exchangeRates.View(cfg).UsdToEur);
 var conversations = new ConversationTracker();
+var localLatency = new LocalLatencyTracker();
 var runnerContext=new RunnerContext(Path.TrimEndingDirectorySeparator(cacheDir)+".runner-context.json",log);
 var history = new RequestHistory(builder.Configuration["Management:HistoryFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".history.sqlite3", log);
 var deferred = new DeferredStore(builder.Configuration["Management:DeferredFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".deferred.json", log);
@@ -248,7 +249,7 @@ IResult ApplySettings(SettingsDocument submitted) {
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
         var oldLifetime = pollLifetime; var oldPoll = readinessPoll;
         if (!updated.Settings.PowerManagementEnabled) power.Disable();
-        conversations.Clear(); // Settings changes invalidate routing affinity and prior correlation.
+        conversations.Clear(); localLatency.Clear(); // Settings changes invalidate routing affinity and prior correlation.
         if(settings.LocalModel!=updated.Settings.LocalModel) Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks);
         power.CancelManualRestore();
         settings = updated.Settings; residentModels=new ResidentModelManager(models,desktopProtection); scheduler = nextScheduler; defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
@@ -554,7 +555,7 @@ app.MapGet("/gateway/manage/windows-update", () => { lock(admission) return Resu
 app.MapPost("/gateway/manage/windows-update/release/{id:guid}", (Guid id) => { lock(admission) return Results.Json(new {released=operations.EndWindowsUpdate(id)}); });
 app.MapPost("/gateway/agent/gpu-attribution", (GpuAttribution sample) => {
     if(!desktopProtection.Report(sample,gpuWork.OverlappedRecentWork(TimeSpan.FromMilliseconds(Math.Clamp(sample.ObservationWindowMilliseconds,0,15000)+Math.Clamp(sample.CollectionMilliseconds,0,10000)+2000),settings.ExclusiveOllamaModelManagement),settings.ExternalGpuThresholdPercent,settings.GpuAttributionMaxAgeSeconds)) return Results.BadRequest(new {error="Invalid GPU attribution sample."});
-    if(sample.Reliable && sample.ExternalPercent is <=10 && sample.CollectionMilliseconds<=settings.GpuAttributionMaxAgeSeconds*1000 && sample.ManagedOllamaPercent is double managed) runnerCancellation.ObserveSample(System.Diagnostics.Stopwatch.GetTimestamp(),managed,sample.ObservationWindowMilliseconds,sample.CollectionMilliseconds);
+    if(sample.Reliable && sample.EffectiveProtectedPercent is <=10 && sample.CollectionMilliseconds<=settings.GpuAttributionMaxAgeSeconds*1000 && sample.ManagedOllamaPercent is double managed) runnerCancellation.ObserveSample(System.Diagnostics.Stopwatch.GetTimestamp(),managed,sample.ObservationWindowMilliseconds,sample.CollectionMilliseconds);
     else runnerCancellation.InvalidateSamples();
     lock(admission) {
         deferredLocalSignal.Pulse();
@@ -733,6 +734,11 @@ app.MapFallback("{**path}", async ctx => {
             if(!endpointPolicy.DurableText) { await Error(ctx,400,"Eventually is not supported for this endpoint; use a synchronous profile or an explicit local model."); return; }
             await SubmitSynchronousEventually(ctx,input!,profile,alias!,observation,ct); return;
         }
+        // A voice hint is only an opt-in presentation preference. It cannot grant
+        // cloud permission or change priority, and raw/private profiles are untouched.
+        if(input is not null && path=="/api/chat" && profile?.Name=="instant" && settings.VoiceResponseTargetWords>0 &&
+            (ctx.Request.Headers.TryGetValue("X-Gateway-Source",out var voiceSource) && voiceSource.Count==1 && voiceSource.ToString()=="voice" || scheduler.VoiceProcessingSession() is not null))
+            VoiceResponsePolicy.Apply(input,settings.VoiceResponseTargetWords);
         if (observation is not null) {
             observation.RequestedModel=alias is {Length:>0 and <=256} && !alias.Any(char.IsControl) ? alias : null;
             observation.Profile=profile?.Name ?? "local"; observation.Priority=priority.ToString().ToLowerInvariant(); observation.CloudAllowed=profile?.AllowCloud ?? false;
@@ -1584,6 +1590,9 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
     var endpoint=ctx.Request.Path.Value!;
     var requiredContext=contextSelection?.Effective;
     bool learnContext=contextSelection?.Authoritative==true;
+    var latencyKey=residentPool is null && endpoint=="/api/chat" && learnContext ? LocalLatencyTracker.For(router.LocalModel,requiredContext,localBody.Length,input,observed?.IsContinuation==true):null;
+    var adaptive=cfg.AdaptiveFirstContentEnabled ? localLatency.Budget(latencyKey,policy.LocalFallbackMilliseconds,cfg.AdaptiveFirstContentMaxMilliseconds):(policy.LocalFallbackMilliseconds,0);
+    policy=policy with {LocalFallbackMilliseconds=adaptive.Item1};
     // An actual continuation with a verified effective context gets an exclusive
     // head start even when the previous answer was cloud. No cache claim or
     // affinity is manufactured; ordinary new conversations still race.
@@ -1766,6 +1775,8 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             await Drain(localReady); await Drain(localAttempt.Completion);
         }
         await Drain(cloudReady); await Drain(cloudAttempt.Completion);
+        if(cfg.AdaptiveFirstContentEnabled && accepted && !detached && localAttempt.Outcome=="valid")
+            localLatency.Observe(latencyKey,localAttempt.FirstProgressSeconds,localAttempt.Observation.ReportedLoadSeconds);
         double? Elapsed(Task<HandoverCandidate<IsolatedChatAttempt>?>? task) => task is {IsCompletedSuccessfully:true} && task.Result is {} candidate ? System.Diagnostics.Stopwatch.GetElapsedTime(candidate.Started,candidate.Completed).TotalSeconds : null;
         string LocalOutcome() => winner?.Route==HandoverRoute.Cloud && localReady.IsCompletedSuccessfully && localReady.Result is {} discarded
             ? (discarded.Value.Early?"discarded_after_first_content":"discarded_valid") : localAttempt.Outcome;
@@ -1773,7 +1784,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             localAttempt.Observation.QueueWaitSeconds,localAttempt.Observation.ReportedLoadSeconds,localAttempt.Observation.FirstByteSeconds,localAttempt.Observation.UpstreamStatus,
             cloudAttempt.Observation.FirstByteSeconds,cloudAttempt.Observation.OutputTokens,cloudAttempt.Observation.CloudFirstContentSeconds,cloudAttempt.Observation.CloudOutputWindowSeconds,cloudAttempt.Observation.CloudReasoningTokens,
             winner is null?null:winner.Value.Early?"first_usable_content":"complete_response",
-            localAttempt.Observation.FailureDetail,localAttempt.Outcome=="cancelled"?cancellationReason:null,prepared,preparedAfter);
+            localAttempt.Observation.FailureDetail,localAttempt.Outcome=="cancelled"?cancellationReason:null,prepared,preparedAfter,localAttempt.Observation.PromptEvalCachedCount,localAttempt.Observation.InputTokens,policy.LocalFallbackMilliseconds,adaptive.Item2);
         observed?.AccountHandover(metrics,localAttempt.Observation,cloudAttempt.Observation);
         if(detached) {
             // No real response or accepted conversation state is accessed by this
@@ -1805,7 +1816,8 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
                     localCancellation.Cancel();
                     await Drain(localAttempt.Completion);
                     if(accepted && (localAttempt.Outcome=="valid" || prefixPrepared && cancellationReason=="prefix_prepared") && router.ResidencyEpoch==epoch && router.ReadyFor(requiredContext)) preparedAfter=observed?.MarkPrepared(epoch)==true;
-                    final=metrics with {LocalSeconds=Elapsed(localReady),LocalAttempted=localAttempt.Observation.Attempts>0,LocalOutcome=LocalOutcome(),LocalFirstProgressSeconds=localAttempt.FirstProgressSeconds,LocalPromptSeconds=localAttempt.Observation.ReportedPromptEvalSeconds,LocalGenerationSeconds=localAttempt.Observation.ReportedEvalSeconds,LocalOutputTokens=localAttempt.Observation.OutputTokens,LocalQueueSeconds=localAttempt.Observation.QueueWaitSeconds,LocalLoadSeconds=localAttempt.Observation.ReportedLoadSeconds,LocalFirstByteSeconds=localAttempt.Observation.FirstByteSeconds,LocalHttpStatus=localAttempt.Observation.UpstreamStatus,LocalFailureDetail=localAttempt.Observation.FailureDetail,LocalCancellationReason=localAttempt.Outcome=="cancelled"?cancellationReason:null,LocalPreparedAfter=preparedAfter};
+                    final=metrics with {LocalSeconds=Elapsed(localReady),LocalAttempted=localAttempt.Observation.Attempts>0,LocalOutcome=LocalOutcome(),LocalFirstProgressSeconds=localAttempt.FirstProgressSeconds,LocalPromptSeconds=localAttempt.Observation.ReportedPromptEvalSeconds,LocalGenerationSeconds=localAttempt.Observation.ReportedEvalSeconds,LocalOutputTokens=localAttempt.Observation.OutputTokens,LocalQueueSeconds=localAttempt.Observation.QueueWaitSeconds,LocalLoadSeconds=localAttempt.Observation.ReportedLoadSeconds,LocalFirstByteSeconds=localAttempt.Observation.FirstByteSeconds,LocalHttpStatus=localAttempt.Observation.UpstreamStatus,LocalFailureDetail=localAttempt.Observation.FailureDetail,LocalCancellationReason=localAttempt.Outcome=="cancelled"?cancellationReason:null,LocalPreparedAfter=preparedAfter,LocalCachedPromptTokens=localAttempt.Observation.PromptEvalCachedCount,LocalInputTokens=localAttempt.Observation.InputTokens};
+                    if(cfg.AdaptiveFirstContentEnabled && localAttempt.Outcome=="valid") localLatency.Observe(latencyKey,localAttempt.FirstProgressSeconds,localAttempt.Observation.ReportedLoadSeconds);
                     attempts+=localAttempt.Observation.Attempts;
                 } finally {
                     lock(admission) {
@@ -2042,6 +2054,7 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct) {
                 if(ctx.Request.Path=="/api/generate" && node?["done"]?.GetValue<bool>()==true) complete=true;
                 var found=UsageLedger.ReadUsage(node);
                 if(found.Input is not null) { tokens=found; return; }
+                if(node?["prompt_eval_cached_count"] is JsonValue cached && cached.TryGetValue<long>(out var cacheCount) && cacheCount is >=0 and <=1000000000) observation!.PromptEvalCachedCount=cacheCount;
                 var i=node?["prompt_eval_count"]?.GetValue<long>(); var o=node?["eval_count"]?.GetValue<long>();
                 if(i is >=0 and <=1000000000 && o is >=0 and <=1000000000) tokens=(i,o);
             }

@@ -260,6 +260,9 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `number.local_first_ai_gateway_keep_alive_seconds`
 - `number.local_first_ai_gateway_warmup_context_tokens`
 - `number.local_first_ai_gateway_local_fallback_milliseconds`
+- `switch.local_first_ai_gateway_adaptive_first_content_enabled`
+- `number.local_first_ai_gateway_adaptive_first_content_max_milliseconds`
+- `number.local_first_ai_gateway_voice_response_target_words`
 - `number.local_first_ai_gateway_local_generation_stall_seconds`
 - `number.local_first_ai_gateway_local_maximum_execution_seconds`
 - `number.local_first_ai_gateway_local_affinity_failure_tolerance`
@@ -449,6 +452,8 @@ Resident pools are comma-separated exact local tags. Leave empty to retain the l
 - `sensor.local_first_ai_gateway_external_gpu_utilization_percent`
 - `sensor.local_first_ai_gateway_gpu_attribution_age_seconds`
 - `sensor.local_first_ai_gateway_managed_ollama_gpu_utilization_percent`
+- `sensor.local_first_ai_gateway_unidentified_gpu_utilization_percent`
+- `sensor.local_first_ai_gateway_protected_gpu_utilization_percent`
 - `sensor.local_first_ai_gateway_pool_vram_free_mib`
 - `switch.local_first_ai_gateway_desktop_protection_enabled`
 - `text.local_first_ai_gateway_background_local_pool`

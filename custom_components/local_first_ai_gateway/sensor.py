@@ -68,6 +68,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "status", "desktop_protection_state", "Desktop protection state", lambda d: d.get("desktopProtection", {}).get("state"), lambda d: d.get("desktopProtection", {})),
         GatewaySensor(entry, "status", "external_gpu_utilization_percent", "External GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("externalPercent"), unit="%"),
         GatewaySensor(entry, "status", "managed_ollama_gpu_utilization_percent", "Managed Ollama GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("managedOllamaPercent"), unit="%"),
+        GatewaySensor(entry, "status", "unidentified_gpu_utilization_percent", "Unidentified GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("unidentifiedPercent"), unit="%"),
+        GatewaySensor(entry, "status", "protected_gpu_utilization_percent", "Protected GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("protectedPercent"), unit="%"),
         GatewaySensor(entry, "status", "gpu_attribution_age_seconds", "GPU attribution age seconds", lambda d: d.get("desktopProtection", {}).get("ageSeconds"), unit="s"),
         GatewaySensor(entry, "status", "pool_vram_free_mib", "Pool VRAM free MiB", lambda d: (d["desktopProtection"]["vramTotalBytes"]-d["desktopProtection"]["vramUsedBytes"])/1048576 if d.get("desktopProtection", {}).get("vramTotalBytes") is not None and d.get("desktopProtection", {}).get("vramUsedBytes") is not None else None, unit="MiB"),
         GatewaySensor(entry, "status", "usd_to_eur_rate", "USD to EUR rate", lambda d: d.get("exchangeRate", {}).get("usdToEur"), lambda d: d.get("exchangeRate", {})),

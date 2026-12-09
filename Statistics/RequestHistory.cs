@@ -44,6 +44,7 @@ public sealed class RequestObservation
     public double? FirstByteSeconds { get; private set; }
     public double? ReportedLoadSeconds { get; set; }
     public double? ReportedPromptEvalSeconds { get; set; }
+    public long? PromptEvalCachedCount {get;set;}
     public double? ReportedEvalSeconds { get; set; }
     public double? CloudFirstContentSeconds { get; private set; }
     public double? CloudOutputWindowSeconds { get; private set; }
@@ -121,7 +122,7 @@ public sealed class RequestObservation
         EstimatedApiCostUsd=winner.EstimatedApiCostUsd; DispatchSucceeded=winner.DispatchSucceeded;
         UpstreamStatus=winner.UpstreamStatus; FailureDetail=winner.FailureDetail; Attempts=attempts;
         FirstByteSeconds=winner.FirstByteSeconds; ReportedLoadSeconds=winner.ReportedLoadSeconds;
-        ReportedPromptEvalSeconds=winner.ReportedPromptEvalSeconds; ReportedEvalSeconds=winner.ReportedEvalSeconds;
+        PromptEvalCachedCount=winner.PromptEvalCachedCount; ReportedPromptEvalSeconds=winner.ReportedPromptEvalSeconds; ReportedEvalSeconds=winner.ReportedEvalSeconds;
         CloudFirstContentSeconds=winner.CloudFirstContentSeconds; CloudOutputWindowSeconds=winner.CloudOutputWindowSeconds; CloudReasoningTokens=winner.CloudReasoningTokens;
         QueueWaitSeconds=winner.QueueWaitSeconds; LocalReadyWaitSeconds=winner.LocalReadyWaitSeconds;
     }
@@ -135,7 +136,7 @@ public sealed class RequestObservation
         Route = route; Provider = provider; ActualModel = model; Reason = reason;
         StartedAt = DateTimeOffset.UtcNow; dispatched = Stopwatch.GetTimestamp();
         PreDispatchSeconds = Stopwatch.GetElapsedTime(submitted).TotalSeconds;
-        InputTokens = OutputTokens = null; EstimatedApiCostUsd = null; DispatchSucceeded = null; FirstByteSeconds=null; FailureDetail=null; UpstreamStatus=null; CloudFirstContentSeconds=null; CloudOutputWindowSeconds=null; CloudReasoningTokens=null; Attempts++;
+        InputTokens = OutputTokens = null; EstimatedApiCostUsd = null; DispatchSucceeded = null; FirstByteSeconds=null; FailureDetail=null; UpstreamStatus=null; CloudFirstContentSeconds=null; CloudOutputWindowSeconds=null; CloudReasoningTokens=null; PromptEvalCachedCount=null; ReportedLoadSeconds=null; ReportedPromptEvalSeconds=null; ReportedEvalSeconds=null; Attempts++;
     }
     public void LocalUsage(long? input, long? output) { InputTokens=input; OutputTokens=output; }
     public void FinishDispatch(bool success, long? input, long? output, decimal? cost) {
@@ -148,7 +149,7 @@ public sealed class RequestObservation
         RequestedModel, Profile, Priority, CloudAllowed, Route, Provider, ActualModel, Reason,
         PreDispatchSeconds, ExecutionSeconds, (delivered is long end ? Stopwatch.GetElapsedTime(submitted,end) : Stopwatch.GetElapsedTime(submitted)).TotalSeconds,
         InputTokens, OutputTokens, EstimatedApiCostUsd, Attempts, status,
-        aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens);
+        aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens,PromptEvalCachedCount);
 }
 public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOffset? StartedAt,
     DateTimeOffset CompletedAt, string Endpoint, string? ConversationId, string? Source,
@@ -157,12 +158,15 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     double? PreDispatchSeconds, double? ExecutionSeconds, double TotalSeconds,
     long? InputTokens, long? OutputTokens, decimal? EstimatedApiCostUsd, int Attempts, int HttpStatus, string Outcome, string? ConversationAttribution = null,
     double? QueueWaitSeconds = null, double? LocalReadyWaitSeconds = null, double? UpstreamWaitSeconds = null,
-    double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null, HandoverMetrics? Handover=null, double? ReportedPromptEvalSeconds=null, double? ReportedEvalSeconds=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null);
+    double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null, HandoverMetrics? Handover=null, double? ReportedPromptEvalSeconds=null, double? ReportedEvalSeconds=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,long? PromptEvalCachedCount=null) {
+    public double? PromptCacheHitPercent => Route=="local" && InputTokens is >0 && PromptEvalCachedCount is long cached && cached>=0 && cached<=InputTokens ? 100d*cached/InputTokens.Value:null;
+    public double? UncachedPromptTokensPerSecond => PromptCacheHitPercent is not null && ReportedPromptEvalSeconds is >0 && InputTokens is long count && PromptEvalCachedCount is long c ? (count-c)/ReportedPromptEvalSeconds.Value:null;
+}
 public sealed record HandoverMetrics(string Mode, double? LocalSeconds, double? CloudSeconds, int CloudPenaltyPercent, bool LocalAffinityBefore, bool LocalAffinityAfter, bool LocalAttempted, bool CloudAttempted, decimal? CloudCostUsd, string? CloudOutcome, bool LocalBackgroundWarmup=false, string? LocalOutcome=null,
     string? FallbackTrigger=null, string? AffinityDecision=null, int? ConsecutiveLocalFailures=null,
     double? LocalFirstProgressSeconds=null,double? LocalPromptSeconds=null,double? LocalGenerationSeconds=null,long? LocalOutputTokens=null,double? CloudFirstProgressSeconds=null,
     double? LocalQueueSeconds=null,double? LocalLoadSeconds=null,double? LocalFirstByteSeconds=null,int? LocalHttpStatus=null,
-    double? CloudFirstByteSeconds=null,long? CloudOutputTokens=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,string? WinnerSelectionBasis=null,string? LocalFailureDetail=null,string? LocalCancellationReason=null,bool LocalPreparedBefore=false,bool LocalPreparedAfter=false);
+    double? CloudFirstByteSeconds=null,long? CloudOutputTokens=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,string? WinnerSelectionBasis=null,string? LocalFailureDetail=null,string? LocalCancellationReason=null,bool LocalPreparedBefore=false,bool LocalPreparedAfter=false,long? LocalCachedPromptTokens=null,long? LocalInputTokens=null,int? FirstContentBudgetMilliseconds=null,int? FirstContentSampleCount=null);
 
 // Bounded, indexed metadata store. The existing usage ledger remains the billing authority.
 public sealed class RequestHistory
@@ -247,8 +251,8 @@ public sealed class RequestHistory
             while(reader.Read()) { var row=JsonSerializer.Deserialize<HistoryRow>(reader.GetString(0),json); if(row?.ActualModel is not null) rows.Add(row); }
             static double? Mean(IEnumerable<double?> values) { var v=values.OfType<double>().Where(double.IsFinite).ToArray(); return v.Length>0?v.Average():null; }
             modelPerformanceCache=rows.GroupBy(r=>new {r.Route,r.Provider,r.ActualModel}).Select(g=>(object)new {g.Key.Route,g.Key.Provider,model=g.Key.ActualModel,samples=g.Count(),
-                meanFirstByteSeconds=Mean(g.Select(r=>r.FirstByteSeconds)),meanTotalSeconds=Mean(g.Select(r=>(double?)r.TotalSeconds)),
-                meanLoadSeconds=Mean(g.Select(r=>r.ReportedLoadSeconds)),meanPromptSeconds=Mean(g.Select(r=>r.ReportedPromptEvalSeconds)),
+                meanFirstByteSeconds=Mean(g.Select(r=>r.FirstByteSeconds)),meanLocalFirstProgressSeconds=Mean(g.Select(r=>r.Route=="local"?r.Handover?.LocalFirstProgressSeconds:null)),meanTotalSeconds=Mean(g.Select(r=>(double?)r.TotalSeconds)),
+                meanPromptCacheHitPercent=Mean(g.Select(r=>r.PromptCacheHitPercent)),meanUncachedPromptTokensPerSecond=Mean(g.Select(r=>r.UncachedPromptTokensPerSecond)),meanLoadSeconds=Mean(g.Select(r=>r.ReportedLoadSeconds)),meanPromptSeconds=Mean(g.Select(r=>r.ReportedPromptEvalSeconds)),
                 meanTokensPerSecond=Mean(g.Select(r=>r.Route=="local" && r.ReportedEvalSeconds>0 && r.OutputTokens.HasValue?r.OutputTokens.Value/r.ReportedEvalSeconds:null)),
                 meanObservedCloudTokensPerSecond=Mean(g.Select(r=>r.Route=="cloud" && r.CloudOutputWindowSeconds>0 && r.OutputTokens.HasValue?r.OutputTokens.Value/r.CloudOutputWindowSeconds:null)),
                 meanEffectiveTokensPerSecond=Mean(g.Select(r=>r.TotalSeconds>0 && r.OutputTokens.HasValue?(double?)r.OutputTokens.Value/r.TotalSeconds:null)),

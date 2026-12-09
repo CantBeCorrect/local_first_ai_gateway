@@ -24,6 +24,7 @@ await DisplacedCancellationRace();
 ColdPlanValidation();
 ResourcePolicies();
 DesktopProtectionPolicies();
+ManagedGpuProcessIdentity();
 DeferredPersistence();
 EventuallyPersistence();
 ProfileMigration();
@@ -470,6 +471,32 @@ static void DurableChatPayload() {
         try { reopened.Submit(cfg,new("no cloud",Policy:"eventually",AllowCloud:true)); throw new Exception("Disabled policy accepted cloud consent"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
         Check(reopened.Submit(cfg,new("private",Policy:"eventually")).AllowCloud==false,"private job accepted regardless of cloud switch");
     } finally {Directory.Delete(dir,true);}
+}
+static void ManagedGpuProcessIdentity() {
+    const string supervisor=@"C:\Program Files\LocalFirstAiGateway\agent\LocalFirstAiGateway.Agent.exe";
+    const string server=@"C:\Program Files\LocalFirstAiGateway\ollama\ollama.exe";
+    const string runner=@"C:\Program Files\LocalFirstAiGateway\ollama\lib\ollama\llama-server.exe";
+    var tree=new Dictionary<int,GpuProcessIdentity> { [10]=new(10,1,supervisor,100),[20]=new(20,10,server,200),[30]=new(30,20,runner,300),[40]=new(40,1,@"C:\Other\llama-server.exe",250),[50]=new(50,1,null,null),[60]=new(60,40,runner,350) };
+    GpuProcessKind Classify(int pid,int service=10,long windowStart=400)=>GpuProcessClassifier.Classify(pid,service,supervisor,server,runner,tree,windowStart);
+    Check(Classify(30)==GpuProcessKind.Managed && Classify(20)==GpuProcessKind.Managed,"verified service descendants are managed");
+    Check(Classify(40)==GpuProcessKind.External && Classify(60)==GpuProcessKind.External,"same name or same image without ancestry is not managed");
+    Check(Classify(50)==GpuProcessKind.Unidentified && Classify(30,0)==GpuProcessKind.Unidentified,"unreadable identity fails closed");
+    Check(Classify(30,windowStart:250)==GpuProcessKind.Unidentified,"new/reused PID cannot be attributed over old interval");
+    tree[20]=new(20,10,server,500);
+    Check(Classify(30,windowStart:600)==GpuProcessKind.Unidentified,"reused parent PID rejected");
+    tree.Remove(30); tree[31]=new(31,20,runner,550);
+    Check(Classify(31,windowStart:600)==GpuProcessKind.Managed,"replacement runner verified afresh");
+    var protection=new DesktopProtection();
+    Check(protection.Report(new(true,2,100,UnidentifiedPercent:1,ProtectedPercent:2,AttributionVersion:2,ConfirmedExternalPercent:1),true),"managed runner telemetry accepted");
+    Check(!protection.Status(true,70,8,15,true).BlockLocal,"100 percent managed inference is allowed");
+    Check(protection.Report(new(true,80,10,UnidentifiedPercent:50,ProtectedPercent:80,AttributionVersion:2,ConfirmedExternalPercent:30),true),"combined unknown/external accepted");
+    var status=protection.Status(true,70,8,15,true);
+    Check(status.State=="unidentified_busy" && status.BlockLocal && status.ExternalPercent==30 && status.ProtectedPercent==80,"unknown work protected but not confirmed external");
+    Check(protection.Report(new(true,0,100,UnidentifiedPercent:0,ProtectedPercent:0,AttributionVersion:2,ConfirmedExternalPercent:0),true),"fresh verified sample");
+    Check(protection.Status(true,70,8,15,true).State=="gateway_busy","one unidentified startup sample does not create gaming recovery");
+    Check(protection.Report(new(true,95,0,UnidentifiedPercent:0,ProtectedPercent:95,AttributionVersion:2,ConfirmedExternalPercent:95),true),"external gaming sample accepted");
+    Check(protection.Status(true,70,8,15,true).State=="external_busy","genuine gaming still protected");
+    Check(!protection.Report(new(true,0,100,UnidentifiedPercent:90,ProtectedPercent:0,AttributionVersion:2,ConfirmedExternalPercent:0),true),"inconsistent report rejected");
 }
 static void DesktopProtectionPolicies() {
     var clock=new TestClock(); var tracker=new GpuWorkTracker(clock); var protection=new DesktopProtection(clock);

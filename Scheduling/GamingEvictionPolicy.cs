@@ -9,7 +9,7 @@ public static class GamingEvictionPolicy {
     public static bool Eligible(RuntimeSettings cfg,DesktopProtectionStatus status,bool gpuWorkActive,bool fenced) =>
         cfg.GamingModelEvictionEnabled && cfg.DesktopProtectionEnabled && cfg.ExclusiveOllamaModelManagement &&
         !gpuWorkActive && !fenced && status.State=="external_busy" && status.AgeSeconds is double age && age<=cfg.GpuAttributionMaxAgeSeconds &&
-        status.ExternalPercent is double external && external>=cfg.ExternalGpuThresholdPercent && status.ManagedOllamaPercent is >=0 and <=1;
+        status.ExternalPercent is double external && external>=cfg.ExternalGpuThresholdPercent && status.ManagedOllamaPercent is >=0 and <=1 && (status.UnidentifiedPercent is null or <=1);
 
     public static bool Configured(RuntimeSettings cfg,string model) {
         if(!ModelLibrary.ValidModel(model)) return false;
