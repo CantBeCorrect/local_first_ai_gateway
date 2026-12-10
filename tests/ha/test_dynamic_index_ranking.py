@@ -223,7 +223,7 @@ class DynamicIndexRankingTests(unittest.TestCase):
         res_state_only = rank_mod.search_entities(snap, is_visible=lambda _: True, query="Rohsensor")
         self.assertEqual(res_state_only.matches[0].record.entity_id, "sensor.hall_state_only")
 
-        # Network/Ping/Speedtest German conversational queries & compound words match public entities cleanly
+        # Compact public catalog fits small/medium homes; core ping & trigram morphological fallback match cleanly
         net_records = [
             *records,
             idx_mod.EntityRecord(
@@ -243,19 +243,48 @@ class DynamicIndexRankingTests(unittest.TestCase):
                 device_name="Speedtest.net",
                 area_id=None,
             ),
+            idx_mod.EntityRecord(
+                entity_id="sensor.office_temp",
+                domain="sensor",
+                name="Temperatur",
+                device_class="temperature",
+                area_id="office",
+                area_name="Büro",
+            ),
         ]
         net_snap = idx_mod.EntityMetadataIndex(lambda: net_records).rebuild_sync()
+        net_cfg = scope_mod.DynamicEntitiesConfig.from_options({
+            "dynamic_entity_api_enabled": True,
+            "dynamic_context_mode": "hybrid",
+            "dynamic_initial_context_bytes": 2048,
+        })
+        net_prompt, net_truncated = ctx_mod.build_initial_context(
+            net_snap,
+            net_cfg,
+            scope_mod.ScopeKind.PUBLIC,
+            is_visible=lambda r: r.entity_id != "light.hostile",
+        )
+        self.assertIn("Entities (complete static directory):", net_prompt)
+        self.assertIn("sensor.speedtest_download: Speedtest Download", net_prompt)
+        self.assertIn("sensor.1_1_1_1_round_trip_time_average: 1.1.1.1 Round trip time average", net_prompt)
+        self.assertNotIn("light.hostile", net_prompt)
+        self.assertFalse(net_truncated)
+        self.assertLessEqual(len(net_prompt.encode("utf-8")), 2048)
+
         for q, expected_eid in (
             ("aktueller Ping", "sensor.1_1_1_1_round_trip_time_average"),
             ("Ping", "sensor.1_1_1_1_round_trip_time_average"),
-            ("aktuelle Internetgeschwindigkeit", "sensor.speedtest_download"),
             ("Internetgeschwindigkeit oder Ping", "sensor.1_1_1_1_round_trip_time_average"),
             ("Netzwerk Ping", "sensor.1_1_1_1_round_trip_time_average"),
             ("Schreibtischlampe", "light.office_desk"),
+            ("Temperaturfühler", "sensor.office_temp"),
         ):
             r_net = rank_mod.search_entities(net_snap, is_visible=lambda _: True, query=q)
             self.assertGreater(len(r_net.matches), 0, f"Expected match for {q!r}")
             self.assertIn(expected_eid, [m.record.entity_id for m in r_net.matches], f"Query {q!r} missed {expected_eid}")
+
+        r_tri = rank_mod.search_entities(net_snap, is_visible=lambda _: True, query="Downlaod")
+        self.assertIn("sensor.speedtest_download", [m.record.entity_id for m in r_tri.matches])
 
         r_unassigned = rank_mod.search_entities(net_snap, is_visible=lambda _: True, query="", area="Unassigned")
         self.assertIn("sensor.1_1_1_1_round_trip_time_average", [m.record.entity_id for m in r_unassigned.matches])

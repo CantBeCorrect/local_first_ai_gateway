@@ -335,6 +335,27 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         hint_priv = pres_mod.resolve_presence_hint(cfg, scope_mod.ScopeKind.PRIVATE, fresh, now=now, known_area_ids={"office"})
         self.assertTrue(hint_priv.expose_text_in_prompt)
 
+    async def test_search_zero_hit_returns_public_browse_hint_without_private_entities(self):
+        suite, _, _, _, _ = make_fixture()
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", agent_id="conversation.pub")
+        res = await suite.call_tool("search_entities", {"query": "Internetgeschwindigkeit"}, caller)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["matches"], [])
+        hint = res.get("public_browse_hint")
+        self.assertIsInstance(hint, dict)
+        self.assertIn("sensor", hint["available_domains"])
+        sample_ids = {item["entity_id"] for item in hint["sample_entities"]}
+        self.assertNotIn("light.priv_member", sample_ids)
+        self.assertNotIn("light.all_group", sample_ids)
+
+        sensor_res = await suite.call_tool(
+            "search_entities",
+            {"query": "Internetgeschwindigkeit", "domain": "sensor"},
+            caller,
+        )
+        sensor_hint = sensor_res["public_browse_hint"]
+        self.assertIn("sensor.office_temp", {item["entity_id"] for item in sensor_hint["sample_entities"]})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

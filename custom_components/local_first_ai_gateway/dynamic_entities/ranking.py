@@ -13,6 +13,7 @@ MAX_QUERY_TOKENS = 16
 MAX_FILTER_CHARS = 96
 
 # Multilingual German + English domain / device-class synonyms mapped to canonical tokens.
+# Core Home Assistant domain & device-class multilingual equivalents only (DE/EN).
 SYNONYM_GROUPS: dict[str, tuple[str, ...]] = {
     "light": ("light", "lights", "lamp", "lamps", "lampe", "lampen", "licht", "lichter", "beleuchtung", "leuchte", "leuchten"),
     "switch": ("switch", "switches", "plug", "plugs", "outlet", "schalter", "steckdose", "steckdosen"),
@@ -28,10 +29,6 @@ SYNONYM_GROUPS: dict[str, tuple[str, ...]] = {
     "scene": ("scene", "scenes", "szene", "szenen"),
     "script": ("script", "scripts", "skript", "skripte"),
     "vacuum": ("vacuum", "staubsauger", "saugroboter"),
-    "lock": ("lock", "locks", "schloss", "schloesser", "tuerschloss", "haustuer"),
-    "power": ("power", "leistung", "watt", "strom", "stromverbrauch", "verbrauch", "energy", "energie", "kwh"),
-    "ping": ("ping", "latency", "latenz", "rtt", "round", "trip", "round_trip_time", "icmp", "antwortzeit", "response_time"),
-    "internet": ("internet", "internetgeschwindigkeit", "speedtest", "speedtestdotnet", "bandwidth", "bandbreite", "throughput", "durchsatz", "download", "upload", "downlink", "uplink", "geschwindigkeit", "speed", "netzwerk", "network", "wan", "dsl", "fritz", "fritzbox", "router", "wifi", "wlan", "data_rate"),
 }
 
 _TOKEN_TO_CANONICAL: dict[str, str] = {}
@@ -41,20 +38,14 @@ for _canon, _words in SYNONYM_GROUPS.items():
 
 _NON_WORD_RE = re.compile(r"[^\w]+", re.UNICODE)
 
+# Minimal syntactic stopwords (articles, prepositions, pronouns, conjunctions — never domain nouns).
 STOPWORDS = frozenset({
-    "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem",
+    "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer",
     "im", "in", "am", "an", "auf", "bei", "mit", "zu", "zum", "zur", "von",
     "welche", "welcher", "welches", "wie", "wo", "was", "ist", "sind", "war",
-    "es", "alle", "oder", "und", "auch", "aber", "nicht", "nee", "nein",
-    "entschuldigung", "denn", "mal", "noch", "bitte", "gerade", "momentan",
-    "derzeit", "jetzt", "heute", "aktuell", "aktuelle", "aktuellen", "aktueller",
-    "aktuelles", "mein", "meine", "meinen", "meiner", "meinem", "dein", "unsere",
-    "haus", "zuhause", "home", "status", "stand", "wert", "werte", "messwert",
-    "messwerte", "daten", "info", "zeige", "sag", "gib", "wieviel", "hoch",
-    "the", "a", "an", "is", "are", "were", "what", "which", "where", "on",
-    "at", "to", "for", "of", "my", "all", "and", "or", "not", "please", "now",
-    "current", "latest", "live", "value", "values", "data", "show", "get",
-    "find", "check",
+    "es", "oder", "und", "auch", "aber", "denn", "the", "a", "an", "is", "are",
+    "were", "what", "which", "where", "on", "at", "to", "for", "of", "my", "all",
+    "and", "or",
 })
 
 _UNASSIGNED_AREA_TOKENS = frozenset({"unassigned", "ohne bereich", "none", "unzugewiesen", "kein bereich"})
@@ -188,6 +179,38 @@ def _matches_floor_filter(rec: EntityRecord, floor_filter: str | None) -> bool:
     norm = normalize_text(floor_filter[:MAX_FILTER_CHARS])
     candidates = [rec.floor_id or "", rec.floor_name or "", *rec.floor_aliases]
     return any(normalize_text(c) == norm or (norm and norm in normalize_text(c)) for c in candidates if c)
+
+
+def _trigram_set(text: str) -> set[str]:
+    cleaned = f" {normalize_text(text)} "
+    if len(cleaned) < 3:
+        return set()
+    return {cleaned[i : i + 3] for i in range(len(cleaned) - 2)}
+
+
+def _trigram_similarity(query_grams: set[str], rec: EntityRecord) -> float:
+    if not query_grams:
+        return 0.0
+    cand_text = " ".join(
+        part
+        for part in (
+            rec.name,
+            rec.device_name or "",
+            *rec.aliases,
+            rec.area_name or "",
+            rec.platform or "",
+            rec.translation_key or "",
+            rec.entity_id.replace(".", " ").replace("_", " "),
+        )
+        if part
+    )
+    cand_grams = _trigram_set(cand_text)
+    if not cand_grams:
+        return 0.0
+    overlap = len(query_grams & cand_grams)
+    if overlap == 0:
+        return 0.0
+    return overlap / max(1, min(len(query_grams), len(cand_grams)))
 
 
 def _score_record(
@@ -346,6 +369,7 @@ def search_entities(
             effective_dc = None
 
     scored: list[RankedEntity] = []
+    filtered: list[EntityRecord] = []
     # Pre-filter strictly by live visibility and structural constraints before scoring/counting.
     for rec in snapshot.sorted_records:
         if not is_visible(rec):
@@ -358,6 +382,7 @@ def search_entities(
             continue
         if not _matches_floor_filter(rec, floor):
             continue
+        filtered.append(rec)
         ranked = _score_record(
             rec,
             norm_query,
@@ -368,6 +393,16 @@ def search_entities(
         )
         if ranked is not None:
             scored.append(ranked)
+
+    # Zero-hit morphological fallback via character trigrams on read-only queries.
+    if not scored and allow_partial and norm_query and len(norm_query) >= 4:
+        q_grams = _trigram_set(" ".join(query_tokens) or norm_query)
+        for rec in filtered:
+            sim = _trigram_similarity(q_grams, rec)
+            if sim >= 0.35:
+                bonus = 12.0 if (satellite_area_id and rec.area_id == satellite_area_id) else (6.0 if (presence_area_id and rec.area_id == presence_area_id) else 0.0)
+                avail_bonus = 1.0 if rec.available else 0.0
+                scored.append(RankedEntity(rec, 120.0 * sim + bonus + avail_bonus, "trigram", True))
 
     scored.sort(key=lambda item: (-item.score, item.record.name.casefold(), item.record.entity_id))
 

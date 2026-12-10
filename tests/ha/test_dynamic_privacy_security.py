@@ -241,7 +241,13 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
         for sentinel in SENTINELS:
             self.assertNotIn(sentinel, joined_wire, f"Sentinel leaked on cloud route: {sentinel}")
 
-        # Exact error for unknown vs private is indistinguishable
+        # Exact error/response for unknown vs private is indistinguishable
+        unknown_search = await pub_suite.call_tool("search_entities", {"query": "DOES_NOT_EXIST_XYZ_999"}, pub_caller)
+        priv_search = await pub_suite.call_tool("search_entities", {"query": SENTINELS[0]}, pub_caller)
+        self.assertEqual(unknown_search, priv_search)
+        self.assertNotIn("light.mixed_group", json.dumps(unknown_search))
+        self.assertNotIn("sensor.private_health", json.dumps(unknown_search))
+
         unknown_res = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.does_not_exist"]}, pub_caller)
         priv_res = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.private_health"]}, pub_caller)
         self.assertEqual(unknown_res, priv_res)

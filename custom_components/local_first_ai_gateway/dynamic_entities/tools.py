@@ -96,6 +96,19 @@ def enforce_result_byte_budget(payload: dict[str, Any], max_bytes: int) -> tuple
     trimmed = dict(payload)
     trimmed["truncated"] = True
     # Drop list items cleanly until within budget.
+    if isinstance(trimmed.get("public_browse_hint"), dict) and isinstance(
+        trimmed["public_browse_hint"].get("sample_entities"), list
+    ):
+        hint = dict(trimmed["public_browse_hint"])
+        items = list(hint["sample_entities"])
+        while items:
+            hint["sample_entities"] = items
+            trimmed["public_browse_hint"] = hint
+            if len(json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= max_bytes:
+                return trimmed, True
+            items.pop()
+        hint["sample_entities"] = []
+        trimmed["public_browse_hint"] = hint
     for list_key in ("matches", "entities", "results", "candidates"):
         if isinstance(trimmed.get(list_key), list):
             items = list(trimmed[list_key])
@@ -380,22 +393,58 @@ class DynamicToolSuite:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.metrics.record_search(elapsed_ms, count=len(res.matches), ambiguous=res.ambiguous)
             _LOGGER.debug("Dynamic tool search_entities returned %d matches (tainted=%s)", len(res.matches), tainted)
-            payload = {
+
+            def _serialize_match(rec: EntityRecord) -> dict[str, Any]:
+                return {
+                    "entity_id": rec.entity_id,
+                    "name": rec.name,
+                    "domain": rec.domain,
+                    "area": rec.area_name or rec.area_id,
+                    "available": rec.available,
+                }
+
+            payload: dict[str, Any] = {
                 "ok": True,
-                "matches": [
-                    {
-                        "entity_id": m.record.entity_id,
-                        "name": m.record.name,
-                        "domain": m.record.domain,
-                        "area": m.record.area_name or m.record.area_id,
-                        "available": m.record.available,
-                    }
-                    for m in res.matches
-                ],
+                "matches": [_serialize_match(m.record) for m in res.matches],
                 "ambiguous": res.ambiguous,
                 "has_more": res.has_more,
                 "next_cursor": res.next_cursor,
             }
+            if not res.matches and not tainted and not cursor_str:
+                def _public_browse_visible(rec: EntityRecord) -> bool:
+                    return _can_expose_and_read_id(rec.entity_id) and not _touches_priv(rec)
+
+                domain_counts: dict[str, int] = {}
+                for rec in snap.records_by_id.values():
+                    if _public_browse_visible(rec):
+                        domain_counts[rec.domain] = domain_counts.get(rec.domain, 0) + 1
+                sample_limit = max(1, min(limit_val, 10))
+                sample_res = search_entities(
+                    snap,
+                    is_visible=_public_browse_visible,
+                    query="",
+                    area=area_str,
+                    floor=floor_str,
+                    domain=domain_str,
+                    limit=sample_limit,
+                    satellite_area_id=sat_area_id,
+                    presence_area_id=pres_area_id,
+                )
+                if not sample_res.matches and (area_str or floor_str or domain_str):
+                    sample_res = search_entities(
+                        snap,
+                        is_visible=_public_browse_visible,
+                        query="",
+                        limit=sample_limit,
+                        satellite_area_id=sat_area_id,
+                        presence_area_id=pres_area_id,
+                    )
+                payload["public_browse_hint"] = {
+                    "available_domains": {k: domain_counts[k] for k in sorted(domain_counts)},
+                    "sample_entities": [_serialize_match(m.record) for m in sample_res.matches],
+                    "sample_has_more": sample_res.has_more,
+                    "sample_next_cursor": sample_res.next_cursor,
+                }
             return self._finalize(_stamp_taint(payload) if tainted else payload)
 
         if tool_name == "get_area_entities":
