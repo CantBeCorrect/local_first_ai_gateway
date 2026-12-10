@@ -14,8 +14,8 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
     private readonly object gate = new();
     private readonly Dictionary<string, Candidate> candidates = new(StringComparer.Ordinal);
     private const int Capacity = 4096, MaxBytes=256*1024;
-    private sealed record Candidate(string? Id, DateTimeOffset Expires, DateTimeOffset AffinityExpires, bool LocalAffinity, int Failures, Guid? PreparedEpoch=null, string? Model=null);
-    public sealed record Match(string Id, string Fingerprint, bool LocalAffinity = false, int Failures = 0, Guid? PreparedEpoch=null, bool Continued=false, string? Model=null) {
+    private sealed record Candidate(string? Id, DateTimeOffset Expires, DateTimeOffset AffinityExpires, bool LocalAffinity, int Failures, Guid? PreparedEpoch=null, string? Model=null, bool PrivacyTainted=false);
+    public sealed record Match(string Id, string Fingerprint, bool LocalAffinity = false, int Failures = 0, Guid? PreparedEpoch=null, bool Continued=false, string? Model=null, bool PrivacyTainted=false) {
         private int committed;
         internal string? AcceptedFingerprint { get; set; }
         internal bool TryCommit() => Interlocked.Exchange(ref committed,1)==0;
@@ -92,13 +92,13 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
             // Consume a unique continuation only. A branch, retry, duplicate answer or
             // competing candidate must not silently join another conversation.
             if(prefix is not null && candidates.Remove(prefix,out var candidate) && candidate.Id is not null)
-                return new(candidate.Id,chain,candidate.LocalAffinity && candidate.AffinityExpires>clock.GetUtcNow(),candidate.Failures,candidate.AffinityExpires>clock.GetUtcNow()?candidate.PreparedEpoch:null,true,candidate.Model);
+                return new(candidate.Id,chain,candidate.LocalAffinity && candidate.AffinityExpires>clock.GetUtcNow(),candidate.Failures,candidate.AffinityExpires>clock.GetUtcNow()?candidate.PreparedEpoch:null,true,candidate.Model,candidate.PrivacyTainted);
             return new("inferred-"+Guid.NewGuid().ToString("N"),chain);
         }
     }
     public void Finish(Match match,string answer,bool localAffinity=false) => Finish(match,new JsonObject { ["role"]="assistant",["content"]=answer },localAffinity);
     // Only call Finish with the accepted response, never a speculative candidate.
-    public void Finish(Match match,JsonObject message,bool localAffinity=false, int affinityMinutes=30, int failures=0, string? model=null)
+    public void Finish(Match match,JsonObject message,bool localAffinity=false, int affinityMinutes=30, int failures=0, string? model=null, bool privacyTainted=false)
     {
         string fingerprint;
         try {
@@ -113,12 +113,18 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
             var id=candidates.ContainsKey(fingerprint) ? null : match.Id;
             if(candidates.Count>=Capacity) candidates.Remove(candidates.MinBy(p=>p.Value.Expires).Key);
             match.AcceptedFingerprint=fingerprint;
-            candidates[fingerprint]=new(id,clock.GetUtcNow()+TimeSpan.FromMinutes(Math.Max(30,affinityMinutes)),clock.GetUtcNow()+TimeSpan.FromMinutes(affinityMinutes),id is not null && localAffinity,localAffinity?failures:0,null,model);
+            bool tainted=id is not null && (match.PrivacyTainted || privacyTainted);
+            candidates[fingerprint]=new(id,clock.GetUtcNow()+TimeSpan.FromMinutes(Math.Max(30,affinityMinutes)),clock.GetUtcNow()+TimeSpan.FromMinutes(affinityMinutes),id is not null && localAffinity,localAffinity?failures:0,null,model,tainted);
         }
     }
     public void InvalidateModel(string model) {
         if(string.IsNullOrWhiteSpace(model)) return;
-        lock(gate) foreach(var p in candidates.Where(kv=>string.Equals(kv.Value.Model,model,StringComparison.OrdinalIgnoreCase)).ToArray()) candidates.Remove(p.Key);
+        lock(gate) foreach(var p in candidates.Where(kv=>string.Equals(kv.Value.Model,model,StringComparison.OrdinalIgnoreCase)).ToArray()) {
+            if(p.Value.PrivacyTainted)
+                candidates[p.Key]=p.Value with { LocalAffinity=false, PreparedEpoch=null, Model=null };
+            else
+                candidates.Remove(p.Key);
+        }
     }
     // Attach preparation evidence ONLY to a uniquely committed, unconsumed accepted
     // prefix. The discarded response itself is never normalized or recorded here.

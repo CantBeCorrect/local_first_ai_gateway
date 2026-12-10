@@ -89,6 +89,7 @@ var power = new PowerCoordinator(agentHash is not null, log: message => log.LogI
 var exchangeRates=new ExchangeRates(Path.TrimEndingDirectorySeparator(cacheDir)+".exchange-rates.json",client,log);
 var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".usage.json", log,exchangeRate:cfg=>exchangeRates.View(cfg).UsdToEur);
 var conversations = new ConversationTracker();
+var toolRouteLedger = new ToolCallRouteLedger();
 var localLatency = new LocalLatencyTracker();
 var voiceLatency = new VoiceOfferLatencyTracker();
 var runnerContext=new RunnerContext(Path.TrimEndingDirectorySeparator(cacheDir)+".runner-context.json",log);
@@ -184,8 +185,9 @@ app.Use(async (ctx, next) => {
     RequestObservation? observation = null;
     var voiceSession = isWork ? scheduler.VoiceProcessingSession() : null;
     var voiceCorrelation = isWork ? scheduler.VoiceCorrelationSession() : null;
-    if (isWork && (voiceSession is not null || voiceCorrelation is not null || observed.HistoryEnabled || (observed.SpeculativeHandoverEnabled && (ctx.Request.Path=="/api/chat" || ctx.Request.Path=="/v1/chat/completions")))) {
+    if (isWork && (voiceSession is not null || voiceCorrelation is not null || observed.HistoryEnabled || ctx.Request.Path == "/api/chat" || ctx.Request.Path == "/v1/chat/completions")) {
         observation = new RequestObservation(ctx, observed.HistoryEnabled && observed.HistoryContentEnabled);
+        observation.SetToolRouteObserver((route, calls) => toolRouteLedger.RecordFromToolCalls(route, calls));
         if (voiceCorrelation is not null) {
             observation.VoiceRunKey = VoiceRunTelemetryStore.KeyFor(voiceCorrelation.Satellite, voiceCorrelation.Id, voiceCorrelation.RunId);
             observation.VoiceCorrelationQuality = "inferred_unique";
@@ -301,6 +303,26 @@ app.MapDelete("/gateway/manage/voice/runs/{runKey}", (string runKey) => {
     if (string.IsNullOrWhiteSpace(runKey) || runKey.Length > 256 || runKey.Any(char.IsControl))
         return Results.BadRequest(new { error = "Invalid voice run key." });
     return Results.Json(new { deleted = voiceRuns.Delete(runKey) });
+});
+app.MapPost("/gateway/manage/tool-route-check", async (HttpContext ctx) => {
+    var size = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
+    if (size is { IsReadOnly: false }) size.MaxRequestBodySize = 512;
+    if (ctx.Request.ContentLength is > 512) return Results.Json(new { error = "Tool route check request too large." }, statusCode: 413);
+    JsonObject? payload;
+    try {
+        using var buffer = new MemoryStream(); var bytes = new byte[512]; int n;
+        while ((n = await ctx.Request.Body.ReadAsync(bytes.AsMemory(), ctx.RequestAborted)) != 0) {
+            if (buffer.Length + n > 512) return Results.Json(new { error = "Tool route check request too large." }, statusCode: 413);
+            buffer.Write(bytes, 0, n);
+        }
+        payload = JsonNode.Parse(buffer.ToArray()) as JsonObject;
+    } catch (Exception ex) when (ex is JsonException or InvalidOperationException) {
+        return Results.BadRequest(new { error = "Invalid tool route check payload." });
+    }
+    var fingerprint = payload?["fingerprint"] is JsonValue fv && fv.TryGetValue<string>(out var fp) ? fp : null;
+    if (!ToolCallRouteLedger.IsValidFingerprint(fingerprint))
+        return Results.BadRequest(new { error = "Invalid tool call fingerprint." });
+    return Results.Json(new { route = toolRouteLedger.VerifyAndConsume(fingerprint) });
 });
 app.MapGet("/gateway/manage/settings", () => { lock (admission) return Results.Json(store.Public()); });
 app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
@@ -963,6 +985,8 @@ app.MapFallback("{**path}", async ctx => {
         }
         bool localOnly=ctx.Request.Headers.TryGetValue("X-Gateway-Privacy", out var privacy);
         if (localOnly && (privacy.Count != 1 || privacy.ToString() != "local-only")) { await Error(ctx, 400, "X-Gateway-Privacy only accepts local-only."); return; }
+        bool inputTainted = ConversationPrivacy.HasLocalOnlyTaint(input);
+        if (inputTainted) localOnly = true;
         var observation = RequestObservation.Get(ctx);
         var endpointPolicy=EndpointPolicy.For(path);
         (profile,priority)=endpointPolicy.ResolveAdmission(profile,priority,ctx.Request.Headers.ContainsKey("X-Gateway-Priority"),localOnly);
@@ -983,10 +1007,26 @@ app.MapFallback("{**path}", async ctx => {
             observation.RequestedModel=alias is {Length:>0 and <=256} && !alias.Any(char.IsControl) ? alias : null;
             observation.Profile=profile?.Name ?? "local"; observation.Priority=priority.ToString().ToLowerInvariant(); observation.CloudAllowed=profile?.AllowCloud ?? false;
             if(input is not null) observation.ObserveInput(input);
-            if(input is not null && (settings.HistoryInferConversations || settings.SpeculativeHandoverEnabled && settings.ConversationAffinityEnabled))
+            if(input is not null && (path is "/api/chat" or "/v1/chat/completions"))
                 observation.Correlate(conversations,input,$"{ctx.Connection.RemoteIpAddress}|{observation.Source}|{alias}|{target.CanonicalModel}",
                     settings.SpeculativeHandoverEnabled && settings.ConversationAffinityEnabled && profile?.AllowCloud==true,
                     settings.ConversationAffinityMinutes,settings.HistoryInferConversations);
+            bool privacyTainted = inputTainted || observation.InheritedPrivacyTaint;
+            if (privacyTainted) {
+                if (!localOnly) {
+                    localOnly = true;
+                    (profile, priority) = endpointPolicy.ResolveAdmission(profile, priority, ctx.Request.Headers.ContainsKey("X-Gateway-Priority"), true);
+                    target = router.ResolveTarget(profile, input, configRevision, alias);
+                    observation.ApplyTarget(target);
+                    observation.Profile = profile?.Name ?? "local";
+                    observation.Priority = priority.ToString().ToLowerInvariant();
+                }
+                observation.CloudAllowed = false;
+                observation.PrivacyTainted = true;
+                ctx.Response.Headers["X-Gateway-Privacy-Scope"] = "local-only";
+            }
+        } else if (inputTainted) {
+            ctx.Response.Headers["X-Gateway-Privacy-Scope"] = "local-only";
         }
         // Classify before deciding to interrupt a detached local attempt. The
         // current request still has its own admission, consent and deadline.
@@ -2383,6 +2423,7 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
             var candidate=sample is null?null:NativeChatCandidate.Parse(sample.ToArray(),true);
             if(candidate is null || (requestInput is not null && !candidate.ValidFor(requestInput)))
                 throw new IOException("Invalid voice local stream.");
+            observation?.ObserveToolCalls("local", candidate.Assistant);
             var tail=scanner.TakeOutbound(ref outboundRelayed);
             if(!tail.IsEmpty) {
                 await ctx.Response.Body.WriteAsync(tail,ct);
@@ -2408,14 +2449,67 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
             }
             ctx.Abort(); return;
         }
-    } else while ((read = await stream.ReadAsync(buffer.AsMemory(), ct)) != 0) {
-        if(sample is not null && !overflow) {
-            if(sample.Length+read<=4*1024*1024) sample.Write(buffer,0,read);
-            else { overflow=true; sample.SetLength(0); }
+    } else {
+        void TryRecordLocalToolCalls(ReadOnlySpan<byte> frameBytes) {
+            if(frameBytes.IsEmpty || observation is null) return;
+            try {
+                var parsed=JsonNode.Parse(frameBytes);
+                if(parsed?["message"]?["tool_calls"] is JsonArray {Count:>0} chatCalls)
+                    observation.ObserveStreamingToolCallChunk("local", chatCalls);
+                else if(parsed?["choices"]?[0]?["message"]?["tool_calls"] is JsonArray {Count:>0} openAiCalls)
+                    observation.ObserveStreamingToolCallChunk("local", openAiCalls);
+            } catch(Exception ex) when(ex is JsonException or InvalidOperationException or ArgumentException) { }
         }
-        observation?.FirstByte();
-        await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, read), ct);
-        await ctx.Response.Body.FlushAsync(ct);
+        var inspectMedia=response.Content.Headers.ContentType?.MediaType;
+        bool inspectNdjson=sample is not null && response.IsSuccessStatusCode && observation?.HasToolRouteObserver==true
+            && (ctx.Request.Path=="/api/chat" || ctx.Request.Path=="/v1/chat/completions")
+            && string.Equals(inspectMedia,"application/x-ndjson",StringComparison.OrdinalIgnoreCase);
+        bool inspectBuffered=!inspectNdjson && sample is not null && response.IsSuccessStatusCode && observation?.HasToolRouteObserver==true
+            && (ctx.Request.Path=="/api/chat" || ctx.Request.Path=="/v1/chat/completions")
+            && !string.Equals(inspectMedia,"text/event-stream",StringComparison.OrdinalIgnoreCase);
+        int ndjsonScanned=0;
+        while ((read = await stream.ReadAsync(buffer.AsMemory(), ct)) != 0) {
+            if(sample is not null && !overflow) {
+                if(sample.Length+read<=4*1024*1024) sample.Write(buffer,0,read);
+                else {
+                    if((inspectNdjson || inspectBuffered) && sample.Length>ndjsonScanned) {
+                        var pendingLen=checked((int)sample.Length)-ndjsonScanned;
+                        await ctx.Response.Body.WriteAsync(sample.GetBuffer().AsMemory(ndjsonScanned,pendingLen), ct);
+                        ndjsonScanned=checked((int)sample.Length);
+                    }
+                    inspectNdjson=false; inspectBuffered=false;
+                    overflow=true; sample.SetLength(0);
+                }
+            }
+            observation?.FirstByte();
+            if(inspectNdjson && sample is not null) {
+                var raw=sample.GetBuffer(); var total=checked((int)sample.Length); var emitStart=ndjsonScanned;
+                while(ndjsonScanned<total) {
+                    var end=Array.IndexOf(raw,(byte)'\n',ndjsonScanned,total-ndjsonScanned);
+                    if(end<0) break;
+                    TryRecordLocalToolCalls(raw.AsSpan(ndjsonScanned,end-ndjsonScanned));
+                    ndjsonScanned=end+1;
+                }
+                if(ndjsonScanned>emitStart) {
+                    await ctx.Response.Body.WriteAsync(raw.AsMemory(emitStart,ndjsonScanned-emitStart), ct);
+                    await ctx.Response.Body.FlushAsync(ct);
+                }
+            } else if(!inspectBuffered) {
+                await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, read), ct);
+                await ctx.Response.Body.FlushAsync(ct);
+            }
+        }
+        if(inspectNdjson && sample is not null && ndjsonScanned<sample.Length) {
+            var remaining=checked((int)sample.Length)-ndjsonScanned;
+            TryRecordLocalToolCalls(sample.GetBuffer().AsSpan(ndjsonScanned,remaining));
+            await ctx.Response.Body.WriteAsync(sample.GetBuffer().AsMemory(ndjsonScanned,remaining), ct);
+            await ctx.Response.Body.FlushAsync(ct);
+        } else if(inspectBuffered && sample is not null && sample.Length>0) {
+            var len=checked((int)sample.Length);
+            TryRecordLocalToolCalls(sample.GetBuffer().AsSpan(0,len));
+            await ctx.Response.Body.WriteAsync(sample.GetBuffer().AsMemory(0,len), ct);
+            await ctx.Response.Body.FlushAsync(ct);
+        }
     }
     if(sample is not null && !overflow && !response.IsSuccessStatusCode && observation is not null)
         observation.FailureDetail=UpstreamError.Classify((int)response.StatusCode,sample.ToArray());
