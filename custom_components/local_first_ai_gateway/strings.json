@@ -87,7 +87,7 @@
           "queue_control": "Cancel or reprioritize a waiting request",
           "clear_queue": "Clear waiting requests",
           "voice_satellites": "Voice satellites",
-          "dynamic_entities": "Dynamic entity discovery (v1.7.0)"
+          "dynamic_entities": "Dynamic entity discovery"
         }
       },
       "polling": {
@@ -185,14 +185,15 @@
         "description": "Comma-separated assist_satellite entity IDs that actually use this gateway. Leave empty to disable session tracking.",
         "data": {
           "voice_satellites": "Voice satellite entity IDs",
-          "voice_estimate_only": "Satellites with unreliable playback completion (optional comma-separated subset)"
+          "voice_estimate_only": "Satellites with unreliable playback completion (optional comma-separated subset)",
+          "voice_extended_events": "Emit extended privacy-safe voice run events (additive telemetry)"
         }
       },
       "dynamic_entities": {
         "title": "Dynamic entity discovery",
-        "description": "HA-local dynamic discovery API settings. Enabling registers the compact API so official Ollama can select it instead of eager Assist. Private-only entities remain excluded from public discovery.",
+        "description": "HA-local dynamic discovery API settings. Enabling registers one unified compact API so official Ollama can use it instead of eager Assist. Private-only entities are blocked on cloud routes and taint the conversation local-only once accessed.",
         "data": {
-          "dynamic_entity_api_enabled": "Enable public dynamic discovery LLM API",
+          "dynamic_entity_api_enabled": "Enable dynamic home control LLM API",
           "dynamic_context_mode": "Context mode",
           "dynamic_pinned_entities": "Pinned entity IDs (comma-separated, max 20)",
           "dynamic_search_limit": "Default search match limit",
@@ -204,7 +205,7 @@
           "dynamic_presence_max_age_seconds": "Presence freshness max age (seconds)",
           "dynamic_history_enabled": "Enable bounded read-only history tool (opt-in)",
           "dynamic_history_max_hours": "Max history interval (hours)",
-          "dynamic_private_entities": "Private-only entity IDs excluded from public discovery (comma-separated)"
+          "dynamic_private_entities": "Private-only entity IDs (local-only tainting; comma-separated)"
         }
       }
     },
