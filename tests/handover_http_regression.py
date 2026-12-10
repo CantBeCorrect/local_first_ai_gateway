@@ -1,4 +1,5 @@
 """Exercise the published gateway with two independent mock providers; no GPU/API charges."""
+from collections import deque
 import concurrent.futures
 from mock_http import read_request_body
 import http.server
@@ -35,6 +36,7 @@ local_calls, cloud_calls = [], []
 warm_contexts = []
 resident_context = 4096
 lock = threading.Lock()
+wire_log = deque(maxlen=80)
 
 
 def msg(role, content):
@@ -45,7 +47,14 @@ def ndjson(content, done=False, **extra):
     return (json.dumps({"message": msg("assistant", content), "done": done, **extra}) + "\n").encode()
 
 
+class MockServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 64
+    daemon_threads = True
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
     def log_message(self, *_):
         pass
 
@@ -54,14 +63,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def reply(self, body, status=200):
         data = json.dumps(body).encode()
+        wire_log.append((type(self).__name__, self.command, self.path, status))
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         try:
             self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
+    def start_stream(self, content_type, status=200):
+        wire_log.append((type(self).__name__, self.command, self.path, status, 'stream'))
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Connection', 'close')
+        self.end_headers()
 
 
 class Local(Handler):
@@ -91,15 +110,13 @@ class Local(Handler):
             local_calls.append(body)
         if self.path=='/v1/chat/completions':
             if prompt=='openai stream winner':
-                self.send_response(200)
-                self.send_header('Content-Type','text/event-stream')
-                self.end_headers()
+                self.start_stream('text/event-stream')
                 events=[{'choices':[{'index':0,'delta':{'role':'assistant','content':'openai local'},'finish_reason':None}]}, {'choices':[{'index':0,'delta':{},'finish_reason':'stop'}]}]
                 try:
                     for event in events:
                         self.wfile.write(('data: '+json.dumps(event)+'\n\n').encode()); self.wfile.flush()
                     self.wfile.write(b'data: [DONE]\n\n'); self.wfile.flush()
-                except (BrokenPipeError,ConnectionResetError): pass
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError): pass
             else:
                 self.reply({'choices':[{'index':0,'message':msg('assistant','openai local'),'finish_reason':'stop'}]})
             return
@@ -119,12 +136,12 @@ class Local(Handler):
             result = 'local pinned'
         elif prompt == 'long poem':
             assert body.get('stream') is True, body
-            self.send_response(200); self.send_header('Content-Type','application/x-ndjson'); self.end_headers()
+            self.start_stream('application/x-ndjson')
             try:
                 for part in ('First verse. ', 'Second verse. ', 'Third verse. '):
                     self.wfile.write(ndjson(part)); self.wfile.flush(); time.sleep(1.3)
                 self.wfile.write(ndjson('End.',True,prompt_eval_count=10,eval_count=20)); self.wfile.flush()
-            except (BrokenPipeError,ConnectionResetError): pass
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError): pass
             return
         elif prompt == 'pinned too slow':
             time.sleep(5)
@@ -137,12 +154,12 @@ class Local(Handler):
             prefix_started.set()
             if not prefix_release.wait(10):
                 self.reply({'error':'prefix fixture blocked'},503); return
-            self.send_response(200); self.send_header('Content-Type','application/x-ndjson'); self.end_headers()
+            self.start_stream('application/x-ndjson')
             try:
                 self.wfile.write(ndjson('Discard this text. ')); self.wfile.flush()
                 if prefix_finish.wait(10):
                     self.wfile.write(ndjson('End.',True,prompt_eval_count=10,eval_count=2)); self.wfile.flush()
-            except (BrokenPipeError,ConnectionResetError): pass
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError): pass
             return
         elif prompt == 'race tool':
             race_tool_started.set()
@@ -152,14 +169,12 @@ class Local(Handler):
             self.reply({'done': True, 'message': {'role':'assistant','content':'','tool_calls':[{'function':{'name':'turn_on','arguments':{'entity_id':'light.test'}}}]}})
             return
         elif prompt == 'stream winner':
-            self.send_response(200)
-            self.send_header('Content-Type','application/x-ndjson')
-            self.end_headers()
+            self.start_stream('application/x-ndjson')
             try:
                 self.wfile.write(ndjson('first ')); self.wfile.flush(); stream_first.set()
                 if stream_finish.wait(10):
                     self.wfile.write(ndjson('last',True,prompt_eval_count=10,eval_count=2)); self.wfile.flush()
-            except (BrokenPipeError,ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             return
         elif prompt == 'context overflow':
@@ -197,19 +212,19 @@ class Cloud(Handler):
         else:
             answer='Berlin'
         if body.get('stream'):
-            self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.end_headers()
+            self.start_stream('text/event-stream')
             try:
                 for event in [{'choices':[{'index':0,'delta':{'role':'assistant','content':answer},'finish_reason':None}]},{'choices':[{'index':0,'delta':{},'finish_reason':'stop'}]}]:
                     self.wfile.write(('data: '+json.dumps(event)+'\n\n').encode()); self.wfile.flush()
                 self.wfile.write(b'data: [DONE]\n\n'); self.wfile.flush()
-            except (BrokenPipeError,ConnectionResetError): pass
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError): pass
         else: self.reply({'choices':[{'message':msg('assistant',answer),'finish_reason':'stop'}], 'usage':{'prompt_tokens':5,'completion_tokens':2}})
 
 
 def main():
     global resident_context
     exe=pathlib.Path(sys.argv[1]).resolve()
-    servers=[http.server.ThreadingHTTPServer(('127.0.0.1',0),cls) for cls in (Local,Cloud)]
+    servers=[MockServer(('127.0.0.1',0),cls) for cls in (Local,Cloud)]
     for server in servers:
         threading.Thread(target=server.serve_forever,daemon=True).start()
     with socket.socket() as sock:
@@ -540,7 +555,9 @@ def main():
                 assert len(cloud_calls)==count
                 print('Speculative HTTP routing, accepted history, affinity, timeout, privacy, streaming, recovery and budget tests passed.')
             except BaseException:
-                log.seek(0); print(log.read(),file=sys.stderr); raise
+                log.seek(0); print(log.read(),file=sys.stderr)
+                print('Recent mock HTTP exchanges (metadata only):', list(wire_log), file=sys.stderr)
+                raise
             finally:
                 allow_warm.set(); stream_finish.set(); preempt_finish.set(); race_tool_release.set(); prefix_release.set(); prefix_finish.set(); proc.terminate()
                 try: proc.wait(timeout=5)
