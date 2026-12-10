@@ -990,7 +990,7 @@ app.MapFallback("{**path}", async ctx => {
         var observation = RequestObservation.Get(ctx);
         var endpointPolicy=EndpointPolicy.For(path);
         int privateFallbackWait = settings.Profiles.TryGetValue(profile?.Name is "instant" or "voice" ? "voice-private" : "private-interactive", out var privProf) ? privProf.LocalWaitSeconds : 180;
-        (profile,priority)=endpointPolicy.ResolveAdmission(profile,priority,ctx.Request.Headers.ContainsKey("X-Gateway-Priority"),localOnly,privateFallbackWait);
+        (profile,priority)=endpointPolicy.ResolveAdmission(profile,priority,ctx.Request.Headers.ContainsKey("X-Gateway-Priority"),localOnly,inputTainted ? privateFallbackWait : 0);
         long configRevision; lock(admission) configRevision=store.Current.Revision;
         var target = router.ResolveTarget(profile, input, configRevision, alias);
         observation?.ApplyTarget(target);
