@@ -111,6 +111,7 @@ def main():
                 until(lambda:terminal(j['id']), seconds=35)
                 result=job(j['id']); assert result['state']=='completed',result
                 # Explicit model load/unload management endpoints and status.localModels inventory.
+                with lock: transient_unidentified[0]=0
                 until(lambda:call('/gateway/status')[1]['desktopProtection'].get('state')=='available')
                 code,res=call('/gateway/manage/models/load',{'model':'cold-text:latest','confirm':True},token=admin)
                 assert code==200 and res.get('loaded') is True and res.get('model')=='cold-text:latest',(code,res)
