@@ -28,6 +28,7 @@ SUITES = (
     ('voice_streaming_http_regression.py', 180),
     ('voice_performance_http_regression.py', 180),
     ('v16_integration_http_regression.py', 180),
+    ('dynamic_privacy_http_regression.py', 180),
     ('handover_http_regression.py', 300),
     ('hybrid_regression.py', 300),
     ('deferred_http_regression.py', 300),

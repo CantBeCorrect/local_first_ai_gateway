@@ -13,11 +13,12 @@ from .scope import CallerInfo, STRICT_PRIVATE_MODELS, ScopeKind
 from .tools import DynamicToolSuite
 
 DOMAIN = "local_first_ai_gateway"
+CONF_URL = "url"
+CONF_MODEL = "model"
+CONF_LLM_HASS_API = "llm_hass_api"
 
 try:
-    from homeassistant.components.conversation import chat_log as ha_chat_log
     from homeassistant.components.homeassistant.exposed_entities import async_should_expose
-    from homeassistant.const import CONF_API_KEY, CONF_LLM_HASS_API, CONF_MODEL, CONF_URL
     from homeassistant.core import Context, HomeAssistant
     from homeassistant.exceptions import HomeAssistantError, Unauthorized
     from homeassistant.helpers import (
@@ -30,6 +31,10 @@ try:
     from homeassistant.helpers.entity_registry import RegistryEntryDisabler
 
     HA_AVAILABLE = True
+    try:
+        from homeassistant.components.conversation import chat_log as ha_chat_log
+    except ImportError:  # pragma: no cover - older HA Core releases
+        ha_chat_log = None  # type: ignore[assignment]
 except ImportError:  # pragma: no cover - pure Python unit-test mode
     HA_AVAILABLE = False
     ha_chat_log = None  # type: ignore[assignment]
