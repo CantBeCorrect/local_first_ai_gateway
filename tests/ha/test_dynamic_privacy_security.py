@@ -87,8 +87,20 @@ class _DummyHistory:
         }
 
 
+class _DummyRouteChecker:
+    def __init__(self, mode="cloud"):
+        self.mode = mode
+        self.calls = []
+
+    async def check_tool_route(self, fingerprint):
+        self.calls.append(fingerprint)
+        if self.mode == "raise":
+            raise TimeoutError("gateway offline")
+        return self.mode
+
+
 class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
-    def _build_env(self, *, partitioned=False, private_enabled=False):
+    def _build_env(self, *, partitioned=False, private_enabled=False, route_mode="cloud"):
         records = [
             idx_mod.EntityRecord(entity_id="light.public_lamp", domain="light", name="Public Lamp", area_id="office", area_name="Office"),
             idx_mod.EntityRecord(
@@ -135,6 +147,7 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
         metrics = metrics_mod.MetricsRecorder()
         hist = hist_mod.BoundedHistoryService(_DummyHistory(), cfg)
         ctrl = act_mod.ActionController(_DummyExec())
+        route_checker = _DummyRouteChecker(route_mode) if route_mode is not None else None
         pub_suite = tools_mod.DynamicToolSuite(
             scope=scope_mod.ScopeKind.PUBLIC,
             policy=policy,
@@ -143,6 +156,7 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
             action_controller=ctrl,
             history_service=hist,
             metrics=metrics,
+            route_checker=route_checker,
         )
         priv_suite = tools_mod.DynamicToolSuite(
             scope=scope_mod.ScopeKind.PRIVATE,
@@ -158,7 +172,10 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
             assistant="conversation",
             agent_id="conversation.public_agent",
             conversation_id="conv-pub",
+            agent_endpoint_url="http://127.0.0.1:11434",
+            agent_model="gateway-voice:latest",
             selected_api_ids=(scope_mod.PUBLIC_API_ID,),
+            allow_cloud=True,
             native_history_partitioned=partitioned,
         )
         priv_caller = scope_mod.CallerInfo(
@@ -172,14 +189,26 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
             allow_cloud=False,
             native_history_partitioned=partitioned,
         )
-        return cfg, index, policy, reader, metrics, pub_suite, priv_suite, pub_caller, priv_caller
+        return cfg, index, policy, reader, metrics, route_checker, pub_suite, priv_suite, pub_caller, priv_caller
+
+    def test_tool_call_fingerprint_matches_csharp_golden_vectors(self):
+        expected = [
+            (("search_entities", None), "259dbc48f8816864b6403c4e04f8ed8af3c6f00b721a83f76b3dc2ee2363560a"),
+            (("search_entities", {"area": "Wohnzimmer Tür", "query": "Fenster"}), "f9c1957777f74245b597af201f0f84f16fa931efb05e4445710c470ce4cb1b67"),
+            (("control_entities", {"params": {"b": 2, "a": 1}, "action": "turn_on", "entity_ids": ["light.a"]}), "7acb2df0bcc6446403bd243adc61ba90cb9647058ae8a4b209d8a0c7a75d0948"),
+            (("get_entity_states", {"entity_id": "lock.front_door", "empty": "", "unused": None}), "f8b8a646bd2369f58cc739a70e658d729c87ada15eb72fcad6a5ad2a0c2ef490"),
+            (("get_entity_states", {"entity_ids": '["light.a","light.b"]'}), "3339d55fc1acc9b28bff75a77519342062647f4a3155cb5b19087f7c9e2692dc"),
+            (("control_entities", {"action": "set_temperature", "params": {"temperature": 24.0, "step": 1.5}}), "3915919303ef828e0e4bd80751b996a0220229c655d15e8f763b3f4899312da2"),
+        ]
+        for (name, args), digest in expected:
+            self.assertEqual(scope_mod.tool_call_fingerprint(name, args), digest)
 
     async def test_public_scope_never_leaks_sentinels_to_prompt_tools_or_cloud_followups(self):
-        cfg, index, policy, _, metrics, pub_suite, _, pub_caller, _ = self._build_env()
+        cfg, index, policy, _, metrics, route_checker, pub_suite, _, pub_caller, _ = self._build_env(route_mode="cloud")
         snap = index.snapshot
         cloud_wire_log = []
 
-        # Initial prompt & pins exclude private entity and its area even though pinned
+        # Initial prompt & pins on cloud-capable agent exclude private entity and its area even though pinned
         prompt, _ = ctx_mod.build_initial_context(
             snap,
             cfg,
@@ -190,6 +219,12 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
         )
         cloud_wire_log.append(prompt)
 
+        # Pure public tool calls do NOT incur HTTP route check overhead or taint marker
+        pub_only = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["light.public_lamp"]}, pub_caller)
+        self.assertTrue(pub_only["ok"])
+        self.assertNotIn(scope_mod.TAINT_KEY, pub_only)
+        self.assertEqual(len(route_checker.calls), 0)
+
         for call_args in (
             ("search_entities", {"query": SENTINELS[0]}),
             ("search_entities", {"query": SENTINELS[1]}),
@@ -199,24 +234,86 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
             ("control_entities", {"action": "turn_off", "entity_ids": ["light.mixed_group"]}),
         ):
             res = await pub_suite.call_tool(call_args[0], call_args[1], pub_caller)
+            self.assertNotIn(scope_mod.TAINT_KEY, res)
             cloud_wire_log.append(json.dumps(res))
 
         joined_wire = "\n".join(cloud_wire_log)
         for sentinel in SENTINELS:
-            self.assertNotIn(sentinel, joined_wire, f"Sentinel leaked on public/cloud-eligible path: {sentinel}")
+            self.assertNotIn(sentinel, joined_wire, f"Sentinel leaked on cloud route: {sentinel}")
 
         # Exact error for unknown vs private is indistinguishable
         unknown_res = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.does_not_exist"]}, pub_caller)
         priv_res = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.private_health"]}, pub_caller)
         self.assertEqual(unknown_res, priv_res)
+        self.assertGreater(metrics.cloud_private_blocks, 0)
 
         # Metrics remain content-free
         m_dump = json.dumps(metrics.snapshot())
         for sentinel in SENTINELS:
             self.assertNotIn(sentinel, m_dump)
 
+    async def test_dynamic_tainting_allows_local_route_stamps_marker_and_preserves_under_truncation(self):
+        _, _, _, _, metrics, route_checker, pub_suite, _, pub_caller, _ = self._build_env(route_mode="local")
+
+        # Search matching private entity checks route once and stamps taint
+        s_res = await pub_suite.call_tool("search_entities", {"query": SENTINELS[0]}, pub_caller)
+        self.assertTrue(s_res["ok"], s_res)
+        self.assertEqual(s_res["matches"][0]["entity_id"], "sensor.private_health")
+        self.assertEqual(s_res[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
+        self.assertEqual(len(route_checker.calls), 1)
+        self.assertTrue(pub_suite.taint_tracker.is_tainted(pub_caller.conversation_id, 1))
+
+        # State lookup succeeds on verified local route and stamps taint
+        st_res = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.private_health"]}, pub_caller)
+        self.assertTrue(st_res["ok"])
+        self.assertEqual(st_res["entities"][0]["state"], SENTINELS[2])
+        self.assertEqual(st_res[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
+
+        # Mixed group control & private history succeed on verified local route and stamp taint
+        ctl_res = await pub_suite.call_tool("control_entities", {"action": "turn_off", "entity_ids": ["light.mixed_group"]}, pub_caller)
+        self.assertTrue(ctl_res["ok"], ctl_res)
+        self.assertEqual(ctl_res[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
+
+        hist_res = await pub_suite.call_tool("get_entity_history", {"entity_ids": ["sensor.private_health"], "hours": 4}, pub_caller)
+        self.assertTrue(hist_res["ok"], hist_res)
+        self.assertEqual(hist_res[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
+        self.assertEqual(metrics.private_tainted_responses, 4)
+
+        # Byte-budget truncation preserves taint marker
+        big_payload = {
+            "ok": True,
+            "matches": [{"entity_id": f"sensor.x_{i}", "name": "N" * 80} for i in range(40)],
+            scope_mod.TAINT_KEY: scope_mod.TAINT_VALUE,
+        }
+        trimmed, truncated = tools_mod.enforce_result_byte_budget(big_payload, 1024)
+        self.assertTrue(truncated)
+        self.assertEqual(trimmed[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
+
+    async def test_route_checker_unknown_or_offline_fails_closed(self):
+        for mode in ("unknown", "raise", None):
+            _, _, _, _, metrics, _, pub_suite, _, pub_caller, _ = self._build_env(route_mode=mode)
+            res = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.private_health"]}, pub_caller)
+            self.assertEqual(res, {"ok": False, "error": "not_found_or_unauthorized"})
+            self.assertNotIn(scope_mod.TAINT_KEY, res)
+            self.assertEqual(metrics.cloud_private_blocks, 1)
+            if mode == "raise":
+                self.assertEqual(metrics.route_check_failures, 1)
+
+    async def test_strict_local_caller_skips_route_check_on_unified_api(self):
+        _, _, _, _, _, route_checker, pub_suite, _, pub_caller, _ = self._build_env(route_mode="cloud")
+        strict_on_unified = replace(
+            pub_caller,
+            agent_model="gateway-voice-private:latest",
+            allow_cloud=False,
+        )
+        res = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.private_health"]}, strict_on_unified)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["entities"][0]["state"], SENTINELS[2])
+        self.assertEqual(res[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
+        self.assertEqual(len(route_checker.calls), 0)
+
     async def test_mcp_and_untrusted_callers_rejected(self):
-        _, _, _, _, _, pub_suite, priv_suite, pub_caller, priv_caller = self._build_env(partitioned=True, private_enabled=True)
+        _, _, _, _, _, _, pub_suite, priv_suite, pub_caller, priv_caller = self._build_env(partitioned=True, private_enabled=True)
 
         mcp_caller = scope_mod.CallerInfo(platform="mcp_server", assistant="conversation", agent_id=None, conversation_id="mcp-1")
         r_mcp = await pub_suite.call_tool("search_entities", {"query": "lamp"}, mcp_caller)
@@ -235,13 +332,13 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_comb["error"], "combined_public_private_apis_forbidden")
 
         # Default HA runtime without partitioned ChatLog rejects private API
-        _, _, _, _, _, _, unpart_priv, _, unpart_caller = self._build_env(partitioned=False, private_enabled=True)
+        _, _, _, _, _, _, _, unpart_priv, _, unpart_caller = self._build_env(partitioned=False, private_enabled=True)
         r_unpart = await unpart_priv.call_tool("search_entities", {"query": "health"}, unpart_caller)
         self.assertFalse(r_unpart["ok"])
         self.assertEqual(r_unpart["error"], "ha_chat_log_not_partitioned_by_agent")
 
     async def test_verified_private_binding_conversation_isolation_and_reclassification(self):
-        cfg, _, policy, _, _, pub_suite, priv_suite, pub_caller, priv_caller = self._build_env(partitioned=True, private_enabled=True)
+        cfg, _, policy, _, _, _, pub_suite, priv_suite, pub_caller, priv_caller = self._build_env(partitioned=True, private_enabled=True)
         cloud_dispatches = []
 
         # Valid private caller succeeds without touching cloud
@@ -320,10 +417,11 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
             "dynamic_private_entities": ["sensor.private_health"],
         })
         rt1 = await dyn_mod.DynamicEntityRuntime.async_attach(hass, "entry-1", cfg)
-        rt2 = await dyn_mod.DynamicEntityRuntime.async_attach(hass, "entry-2", cfg)
+        rt2 = await dyn_mod.DynamicEntityRuntime.async_attach(hass, "entry-2", cfg, api=object())
         self.assertIs(rt1, rt2)
         snap = rt1.diagnostics_snapshot()
         self.assertEqual(snap["public_state"], "disabled")
+        self.assertTrue(snap["dynamic_taint_enabled"])
         self.assertEqual(snap["private_classification_count"], 1)
         self.assertNotIn("sensor.private_health", json.dumps(snap))
 

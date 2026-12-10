@@ -268,6 +268,27 @@ def _parse_dt(raw: Any) -> datetime | None:
     return None
 
 
+class HaToolRouteChecker:
+    """Queries the local gateway to verify whether a tool call originated on a local route."""
+
+    def __init__(self, api: Any) -> None:
+        self._api = api
+
+    async def check_tool_route(self, fingerprint: str) -> str:
+        try:
+            res = await self._api.request(
+                "/gateway/manage/tool-route-check",
+                method="POST",
+                data={"fingerprint": fingerprint},
+                timeout=2,
+            )
+            if isinstance(res, dict):
+                return str(res.get("route", "unknown")).strip().lower()
+        except Exception:  # noqa: BLE001
+            return "unknown"
+        return "unknown"
+
+
 class HaActionExecutor(ActionExecutor):
     """Delegates validated allowlisted actions via HA native services preserving Context."""
 
@@ -476,9 +497,23 @@ if HA_AVAILABLE:
                     known_area_ids=self._suite.index.known_area_ids(),
                 )
 
+            prompt_scope = (
+                ScopeKind.PRIVATE
+                if (self._suite.scope is ScopeKind.PRIVATE or self._suite.policy.is_strict_local_caller(caller))
+                else ScopeKind.PUBLIC
+            )
+            if presence_hint is not None and prompt_scope is not self._suite.scope:
+                presence_hint = resolve_presence_hint(
+                    cfg,
+                    prompt_scope,
+                    reading,
+                    now=datetime.now(timezone.utc),
+                    known_area_ids=self._suite.index.known_area_ids(),
+                )
+
             def _visible(rec: EntityRecord) -> bool:
                 return self._suite.policy.is_entity_visible(
-                    self._suite.scope,
+                    prompt_scope,
                     rec.entity_id,
                     exposed=self._suite.state_reader.is_exposed(caller.assistant, rec.entity_id),
                     user_can_read=self._suite.state_reader.can_read(caller.user_id, rec.entity_id),
@@ -489,7 +524,7 @@ if HA_AVAILABLE:
             prompt, _ = build_initial_context(
                 snap,
                 cfg,
-                self._suite.scope,
+                prompt_scope,
                 is_visible=_visible,
                 satellite_area_name=sat_area_name or sat_area_id,
                 presence_hint=presence_hint,

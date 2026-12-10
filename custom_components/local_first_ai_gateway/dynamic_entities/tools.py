@@ -12,8 +12,16 @@ from .history import BoundedHistoryService
 from .index import EntityMetadataIndex, EntityRecord
 from .metrics import MetricsRecorder
 from .presence import PresenceReading, resolve_presence_hint
-from .ranking import search_entities
-from .scope import CallerInfo, ScopeKind, ScopePolicy
+from .ranking import resolve_action_targets, search_entities
+from .scope import (
+    TAINT_KEY,
+    TAINT_VALUE,
+    CallerInfo,
+    ConversationTaintTracker,
+    ScopeKind,
+    ScopePolicy,
+    tool_call_fingerprint,
+)
 
 STATE_ATTRIBUTE_ALLOWLIST = frozenset({
     "unit_of_measurement",
@@ -69,6 +77,13 @@ class StateReader(Protocol):
         ...
 
 
+class ToolRouteChecker(Protocol):
+    """Port for verifying with the gateway whether a tool call originated on a local route."""
+
+    async def check_tool_route(self, fingerprint: str) -> str:
+        ...
+
+
 def enforce_result_byte_budget(payload: dict[str, Any], max_bytes: int) -> tuple[dict[str, Any], bool]:
     """Ensure serialized JSON response stays within UTF-8 byte budget without breaking valid JSON."""
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -103,6 +118,8 @@ class DynamicToolSuite:
         action_controller: ActionController,
         history_service: BoundedHistoryService | None,
         metrics: MetricsRecorder,
+        route_checker: ToolRouteChecker | None = None,
+        taint_tracker: ConversationTaintTracker | None = None,
         now_provider: Callable[[], Any] | None = None,
     ) -> None:
         self.scope = scope
@@ -112,6 +129,8 @@ class DynamicToolSuite:
         self.action_controller = action_controller
         self.history_service = history_service
         self.metrics = metrics
+        self.route_checker = route_checker
+        self.taint_tracker = taint_tracker or ConversationTaintTracker()
         if now_provider is None:
             from datetime import datetime, timezone
             self._now = lambda: datetime.now(timezone.utc)
@@ -123,7 +142,7 @@ class DynamicToolSuite:
         history_on = (
             self.policy.config.history_enabled_private
             if self.scope is ScopeKind.PRIVATE
-            else self.policy.config.history_enabled_public
+            else (self.policy.config.history_enabled_public or self.policy.config.history_enabled_private)
         )
         if history_on and self.history_service is not None:
             names.append("get_entity_history")
@@ -146,6 +165,16 @@ class DynamicToolSuite:
             return visible
 
         return _visible
+
+    def _visibility_checker_all(self, caller: CallerInfo) -> Callable[[EntityRecord], bool]:
+        def _visible_all(rec: EntityRecord) -> bool:
+            return (
+                self.policy.config.config_valid
+                and self.state_reader.is_exposed(caller.assistant, rec.entity_id)
+                and self.state_reader.can_read(caller.user_id, rec.entity_id)
+            )
+
+        return _visible_all
 
     def _control_checker(self, caller: CallerInfo) -> Callable[[EntityRecord], bool]:
         def _can_control(rec: EntityRecord) -> bool:
@@ -221,14 +250,80 @@ class DynamicToolSuite:
             return self._finalize({"ok": False, "error": "index_not_ready"})
 
         clean_args = dict(args or {})
-        is_visible = self._visibility_checker(caller)
+        has_private_cfg = bool(
+            self.policy.config.private_entities or self.policy.config.quarantined_entity_ids
+        )
+        allow_all_visible = self._visibility_checker_all(caller)
+        is_visible_public = self._visibility_checker(caller)
+        private_decision: bool | None = None
+
+        def _is_priv_rec(rec: EntityRecord) -> bool:
+            return self.policy.is_private_entity(
+                rec.entity_id,
+                registry_id=rec.registry_id,
+                unique_id=rec.unique_id,
+            )
+
+        def _is_priv_id(eid: str) -> bool:
+            rec = snap.records_by_id.get(eid)
+            if rec is not None:
+                return _is_priv_rec(rec)
+            return self.policy.is_private_entity(eid)
+
+        def _touches_priv(rec: EntityRecord) -> bool:
+            if _is_priv_rec(rec):
+                return True
+            if rec.is_group and any(_is_priv_id(m) for m in rec.group_member_ids):
+                return True
+            return False
+
+        def _can_expose_and_read_id(eid: str) -> bool:
+            return (
+                self.policy.config.config_valid
+                and self.state_reader.is_exposed(caller.assistant, eid)
+                and self.state_reader.can_read(caller.user_id, eid)
+            )
+
+        async def _authorize_private() -> bool:
+            nonlocal private_decision
+            if private_decision is not None:
+                return private_decision
+            if self.scope is ScopeKind.PRIVATE or self.policy.is_strict_local_caller(caller):
+                private_decision = True
+                return True
+            if self.route_checker is None:
+                self.metrics.cloud_private_blocks += 1
+                private_decision = False
+                return False
+            fp = tool_call_fingerprint(tool_name, clean_args)
+            self.metrics.route_checks += 1
+            route = "unknown"
+            try:
+                route = str(await self.route_checker.check_tool_route(fp) or "unknown").strip().lower()
+            except Exception:  # noqa: BLE001
+                self.metrics.route_check_failures += 1
+                route = "unknown"
+            if route == "local":
+                private_decision = True
+                return True
+            self.metrics.cloud_private_blocks += 1
+            private_decision = False
+            return False
+
+        def _stamp_taint(payload: dict[str, Any]) -> dict[str, Any]:
+            stamped = dict(payload)
+            stamped[TAINT_KEY] = TAINT_VALUE
+            self.taint_tracker.mark_tainted(caller.conversation_id, self.policy.config.policy_generation)
+            self.metrics.private_tainted_responses += 1
+            return stamped
 
         if tool_name == "search_entities":
             t0 = time.perf_counter()
             sat_area_id, pres_area_id = self._contextual_areas(caller)
+            probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
             res = search_entities(
                 snap,
-                is_visible=is_visible,
+                is_visible=probe_visible,
                 query=str(clean_args.get("query", "")),
                 area=clean_args.get("area"),
                 floor=clean_args.get("floor"),
@@ -239,9 +334,28 @@ class DynamicToolSuite:
                 satellite_area_id=sat_area_id,
                 presence_area_id=pres_area_id,
             )
+            touched = any(_touches_priv(m.record) for m in res.matches)
+            tainted = False
+            if touched:
+                if await _authorize_private():
+                    tainted = True
+                else:
+                    res = search_entities(
+                        snap,
+                        is_visible=is_visible_public,
+                        query=str(clean_args.get("query", "")),
+                        area=clean_args.get("area"),
+                        floor=clean_args.get("floor"),
+                        domain=clean_args.get("domain"),
+                        device_class=clean_args.get("device_class"),
+                        limit=clean_args.get("limit", self.policy.config.search_limit),
+                        cursor=clean_args.get("cursor"),
+                        satellite_area_id=sat_area_id,
+                        presence_area_id=pres_area_id,
+                    )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.metrics.record_search(elapsed_ms, count=len(res.matches), ambiguous=res.ambiguous)
-            return self._finalize({
+            payload = {
                 "ok": True,
                 "matches": [
                     {
@@ -256,7 +370,8 @@ class DynamicToolSuite:
                 "ambiguous": res.ambiguous,
                 "has_more": res.has_more,
                 "next_cursor": res.next_cursor,
-            })
+            }
+            return self._finalize(_stamp_taint(payload) if tainted else payload)
 
         if tool_name == "get_area_entities":
             area_arg = clean_args.get("area")
@@ -265,9 +380,10 @@ class DynamicToolSuite:
                 return self._finalize({"ok": False, "error": "area_or_floor_required"})
             t0 = time.perf_counter()
             sat_area_id, pres_area_id = self._contextual_areas(caller)
+            probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
             res = search_entities(
                 snap,
-                is_visible=is_visible,
+                is_visible=probe_visible,
                 query="",
                 area=str(area_arg) if area_arg else None,
                 floor=str(floor_arg) if floor_arg else None,
@@ -277,8 +393,26 @@ class DynamicToolSuite:
                 satellite_area_id=sat_area_id,
                 presence_area_id=pres_area_id,
             )
+            touched = any(_touches_priv(m.record) for m in res.matches)
+            tainted = False
+            if touched:
+                if await _authorize_private():
+                    tainted = True
+                else:
+                    res = search_entities(
+                        snap,
+                        is_visible=is_visible_public,
+                        query="",
+                        area=str(area_arg) if area_arg else None,
+                        floor=str(floor_arg) if floor_arg else None,
+                        domain=clean_args.get("domain"),
+                        limit=clean_args.get("limit", 20),
+                        cursor=clean_args.get("cursor"),
+                        satellite_area_id=sat_area_id,
+                        presence_area_id=pres_area_id,
+                    )
             self.metrics.record_search((time.perf_counter() - t0) * 1000.0, count=len(res.matches), ambiguous=False)
-            return self._finalize({
+            payload = {
                 "ok": True,
                 "entities": [
                     {
@@ -293,21 +427,38 @@ class DynamicToolSuite:
                 "truncated": res.has_more,
                 "has_more": res.has_more,
                 "next_cursor": res.next_cursor,
-            })
+            }
+            return self._finalize(_stamp_taint(payload) if tainted else payload)
 
         if tool_name == "get_entity_states":
             t0 = time.perf_counter()
             raw_ids = clean_args.get("entity_ids")
             target_ids: tuple[str, ...] = ()
+            explicit_ids = False
             if isinstance(raw_ids, (list, tuple)):
                 target_ids = tuple(str(x).strip() for x in raw_ids if str(x).strip())
-            elif isinstance(clean_args.get("entity_id"), str):
+                explicit_ids = bool(target_ids)
+            elif isinstance(clean_args.get("entity_id"), str) and clean_args["entity_id"].strip():
                 target_ids = (clean_args["entity_id"].strip(),)
-            if not target_ids and clean_args.get("query"):
+                explicit_ids = True
+
+            tainted = False
+            effective_visible = is_visible_public if self.scope is ScopeKind.PUBLIC else allow_all_visible
+
+            if explicit_ids:
+                touched = any(_is_priv_id(eid) for eid in target_ids)
+                if touched:
+                    if await _authorize_private():
+                        effective_visible = allow_all_visible
+                        tainted = True
+                    else:
+                        return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+            elif clean_args.get("query"):
                 sat_area_id, pres_area_id = self._contextual_areas(caller)
+                probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
                 found = search_entities(
                     snap,
-                    is_visible=is_visible,
+                    is_visible=probe_visible,
                     query=str(clean_args["query"]),
                     area=clean_args.get("area"),
                     domain=clean_args.get("domain"),
@@ -315,7 +466,24 @@ class DynamicToolSuite:
                     satellite_area_id=sat_area_id,
                     presence_area_id=pres_area_id,
                 )
+                touched = any(_touches_priv(m.record) for m in found.matches)
+                if touched:
+                    if await _authorize_private():
+                        effective_visible = allow_all_visible
+                        tainted = True
+                    else:
+                        found = search_entities(
+                            snap,
+                            is_visible=is_visible_public,
+                            query=str(clean_args["query"]),
+                            area=clean_args.get("area"),
+                            domain=clean_args.get("domain"),
+                            limit=self.policy.config.search_limit,
+                            satellite_area_id=sat_area_id,
+                            presence_area_id=pres_area_id,
+                        )
                 target_ids = tuple(m.record.entity_id for m in found.matches)
+
             if not target_ids:
                 return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
             if len(target_ids) > MAX_STATE_LOOKUP_ENTITIES:
@@ -327,13 +495,13 @@ class DynamicToolSuite:
             states_out: list[dict[str, Any]] = []
             for eid in target_ids:
                 rec = snap.records_by_id.get(eid)
-                if rec is None or not is_visible(rec):
+                if rec is None or not effective_visible(rec):
                     return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
                 live = self.state_reader.get_state(eid)
                 if live is None:
                     return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
                 # Re-check visibility after reading live state in case exposure/scope changed.
-                if not is_visible(rec):
+                if not effective_visible(rec):
                     return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
                 filtered_attrs = {
                     k: v
@@ -349,7 +517,8 @@ class DynamicToolSuite:
                     "attributes": filtered_attrs,
                 })
             self.metrics.record_state((time.perf_counter() - t0) * 1000.0)
-            return self._finalize({"ok": True, "entities": states_out, "truncated": exceeded})
+            payload = {"ok": True, "entities": states_out, "truncated": exceeded}
+            return self._finalize(_stamp_taint(payload) if tainted else payload)
 
         if tool_name == "control_entities":
             t0 = time.perf_counter()
@@ -368,10 +537,41 @@ class DynamicToolSuite:
                 return self._finalize({"ok": False, "error": "missing_action"})
 
             sat_area_id, pres_area_id = self._contextual_areas(caller)
+            touched = False
+            if target_ids:
+                for eid in target_ids:
+                    rec = snap.records_by_id.get(eid)
+                    if _is_priv_id(eid) or (rec is not None and _touches_priv(rec)):
+                        touched = True
+                        break
+            elif has_private_cfg or self.scope is ScopeKind.PRIVATE:
+                probe = resolve_action_targets(
+                    snap,
+                    is_visible=allow_all_visible,
+                    is_private_or_unauthorized_id=lambda eid: not _can_expose_and_read_id(eid),
+                    target_ids=(),
+                    query=clean_args.get("query"),
+                    area=clean_args.get("area"),
+                    floor=clean_args.get("floor"),
+                    domain=clean_args.get("domain"),
+                    group_intent=bool(clean_args.get("group_intent", False)),
+                    target_limit=self.policy.config.action_target_limit,
+                    satellite_area_id=sat_area_id,
+                    presence_area_id=pres_area_id,
+                )
+                touched = any(_touches_priv(r) for r in (*probe.resolved, *probe.candidates))
+
+            tainted = False
+            use_private = False
+            if touched:
+                if await _authorize_private():
+                    use_private = True
+                    tainted = True
+
             res = await self.action_controller.execute_control(
                 snap,
                 self.policy.config,
-                scope_label=self.scope.value,
+                scope_label="private" if use_private else self.scope.value,
                 conversation_id=caller.conversation_id,
                 invocation_id=invocation_id,
                 action=action_name,
@@ -384,14 +584,20 @@ class DynamicToolSuite:
                 group_intent=bool(clean_args.get("group_intent", False)),
                 satellite_area_id=sat_area_id,
                 presence_area_id=pres_area_id,
-                is_visible=is_visible,
+                is_visible=allow_all_visible if use_private else is_visible_public,
                 can_control=self._control_checker(caller),
-                is_private_or_unauthorized_id=self._hidden_member_checker(caller),
+                is_private_or_unauthorized_id=(
+                    (lambda eid: not _can_expose_and_read_id(eid))
+                    if use_private
+                    else self._hidden_member_checker(caller)
+                ),
                 user_id=caller.user_id,
             )
             if res.get("replay_blocked"):
                 self.metrics.replay_blocks += 1
             self.metrics.record_action((time.perf_counter() - t0) * 1000.0)
+            if tainted and (res.get("ok") or res.get("candidates") or "entity_id" in res):
+                res = _stamp_taint(res)
             return self._finalize(res)
 
         if tool_name == "get_entity_history":
@@ -405,15 +611,29 @@ class DynamicToolSuite:
                 entity_ids = (clean_args["entity_id"].strip(),)
             else:
                 entity_ids = ()
+
+            touched = any(_is_priv_id(eid) for eid in entity_ids)
+            tainted = False
+            hist_scope = ScopeKind.PUBLIC
+            hist_visible = is_visible_public
+            if touched or self.scope is ScopeKind.PRIVATE:
+                if not await _authorize_private():
+                    return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+                hist_scope = ScopeKind.PRIVATE
+                hist_visible = allow_all_visible
+                tainted = touched
+
             res = await self.history_service.query(
                 snap,
-                self.scope,
+                hist_scope,
                 entity_ids=entity_ids,
                 hours=clean_args.get("hours", 24.0),
                 aggregation=clean_args.get("aggregation", "summary"),
-                is_visible=is_visible,
+                is_visible=hist_visible,
             )
             self.metrics.record_history((time.perf_counter() - t0) * 1000.0)
+            if tainted and res.get("ok"):
+                res = _stamp_taint(res)
             return self._finalize(res)
 
         return self._finalize({"ok": False, "error": f"unknown_tool:{tool_name}"})

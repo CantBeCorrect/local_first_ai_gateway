@@ -5,6 +5,9 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+import hashlib
+import json
+import math
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -13,6 +16,9 @@ PUBLIC_API_ID = "local_first_ai_gateway_dynamic"
 PUBLIC_API_NAME = "Local First AI Gateway \u2014 Dynamic Home Control"
 PRIVATE_API_ID = "local_first_ai_gateway_dynamic_private"
 PRIVATE_API_NAME = "Local First AI Gateway \u2014 Private Home Control"
+
+TAINT_KEY = "_gateway_privacy"
+TAINT_VALUE = "local_only"
 
 STRICT_PRIVATE_MODELS = frozenset({"gateway-voice-private", "gateway-voice-private:latest"})
 ENTITY_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
@@ -147,7 +153,7 @@ class DynamicEntitiesConfig:
         presence_priv = bool(raw.get("dynamic_presence_enabled_private", True))
 
         hist_pub = bool(raw.get("dynamic_history_enabled", raw.get("dynamic_history_enabled_public", False)))
-        hist_priv = bool(raw.get("dynamic_history_enabled_private", False))
+        hist_priv = bool(raw.get("dynamic_history_enabled_private", hist_pub))
         hist_hours = _coerce_int(raw.get("dynamic_history_max_hours", 24), 24, 1, 168)
 
         private_refs, quarantined, priv_err = _parse_private_entities(raw.get("dynamic_private_entities", ()))
@@ -329,12 +335,112 @@ class ConversationIsolationGuard:
         self._bindings.clear()
 
 
+def _canonical_json_value(value: Any, depth: int = 0) -> Any:
+    if depth > 32:
+        raise ValueError("Tool arguments too deep.")
+    if isinstance(value, Mapping):
+        return {
+            str(k): _canonical_json_value(v, depth + 1)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonical_json_value(v, depth + 1) for v in value]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer() and -9223372036854775808.0 <= value < 9223372036854775808.0:
+            return int(value)
+        return value
+    return value
+
+
+def tool_call_fingerprint(tool_name: str, args: Mapping[str, Any] | str | None) -> str:
+    """Compute canonical SHA-256 hex digest matching Gateway ConversationPrivacy.ToolCallFingerprint."""
+    raw_obj: Mapping[str, Any] | None = None
+    if isinstance(args, Mapping):
+        raw_obj = args
+    elif isinstance(args, str):
+        trimmed = args.strip()
+        if trimmed:
+            try:
+                parsed = json.loads(trimmed)
+                if isinstance(parsed, Mapping):
+                    raw_obj = parsed
+            except (TypeError, ValueError):
+                raw_obj = None
+
+    clean: dict[str, Any] = {}
+    if raw_obj is not None:
+        for k, v in raw_obj.items():
+            if v is None:
+                continue
+            val = v
+            if isinstance(val, str):
+                if val == "":
+                    continue
+                if (val.startswith("{") and val.endswith("}")) or (val.startswith("[") and val.endswith("]")):
+                    try:
+                        parsed = json.loads(val)
+                        if isinstance(parsed, (dict, list)):
+                            val = parsed
+                    except (TypeError, ValueError):
+                        pass
+            clean[str(k)] = val
+
+    canon = _canonical_json_value(clean, 0)
+    canon_json = json.dumps(canon, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(f"{tool_name}\n{canon_json}".encode("utf-8")).hexdigest()
+
+
+class ConversationTaintTracker:
+    """Bounded LRU tracking conversations dynamically tainted with private entity access."""
+
+    def __init__(self, max_entries: int = 2048) -> None:
+        self._max_entries = max(1, max_entries)
+        self._tainted: OrderedDict[str, int] = OrderedDict()
+
+    def mark_tainted(self, conversation_id: str | None, policy_generation: int) -> None:
+        if not conversation_id:
+            return
+        self._tainted[conversation_id] = policy_generation
+        self._tainted.move_to_end(conversation_id)
+        while len(self._tainted) > self._max_entries:
+            self._tainted.popitem(last=False)
+
+    def is_tainted(self, conversation_id: str | None, policy_generation: int) -> bool:
+        if not conversation_id:
+            return False
+        gen = self._tainted.get(conversation_id)
+        if gen is None or gen != policy_generation:
+            return False
+        self._tainted.move_to_end(conversation_id)
+        return True
+
+    def clear(self) -> None:
+        self._tainted.clear()
+
+
 class ScopePolicy:
     """Authoritative filter + trust verifier enforcing public/private boundaries."""
 
     def __init__(self, config: DynamicEntitiesConfig) -> None:
         self.config = config
         self._guard = ConversationIsolationGuard()
+
+    def is_strict_local_caller(self, caller: CallerInfo) -> bool:
+        """True only when caller uses a verified strict-local profile against the configured gateway."""
+        if (caller.agent_model or "").strip() not in STRICT_PRIVATE_MODELS:
+            return False
+        if caller.allow_cloud is not False:
+            return False
+        expected_origin = normalize_url_origin(self.config.gateway_local_url)
+        if expected_origin:
+            actual_origin = normalize_url_origin(caller.agent_endpoint_url or "")
+            if actual_origin != expected_origin:
+                return False
+        return True
 
     def is_private_entity(
         self,

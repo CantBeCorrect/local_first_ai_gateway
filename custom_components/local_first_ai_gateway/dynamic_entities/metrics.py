@@ -26,6 +26,10 @@ class MetricsRecorder:
     errors: int = 0
     rejected_callers: int = 0
     private_exclusions: int = 0
+    private_tainted_responses: int = 0
+    cloud_private_blocks: int = 0
+    route_checks: int = 0
+    route_check_failures: int = 0
     replay_blocks: int = 0
     last_initial_context_bytes: int = 0
     indexed_entity_count: int = 0
@@ -80,6 +84,10 @@ class MetricsRecorder:
                 "errors": self.errors,
                 "rejected_callers": self.rejected_callers,
                 "private_exclusions": self.private_exclusions,
+                "private_tainted_responses": self.private_tainted_responses,
+                "cloud_private_blocks": self.cloud_private_blocks,
+                "route_checks": self.route_checks,
+                "route_check_failures": self.route_check_failures,
                 "replay_blocks": self.replay_blocks,
                 "last_initial_context_bytes": self.last_initial_context_bytes,
                 "indexed_entity_count": self.indexed_entity_count,
@@ -106,6 +114,10 @@ class MetricsRecorder:
         self.errors = 0
         self.rejected_callers = 0
         self.private_exclusions = 0
+        self.private_tainted_responses = 0
+        self.cloud_private_blocks = 0
+        self.route_checks = 0
+        self.route_check_failures = 0
         self.replay_blocks = 0
         self.last_initial_context_bytes = 0
         self.indexed_entity_count = 0

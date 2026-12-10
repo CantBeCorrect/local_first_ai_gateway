@@ -104,7 +104,7 @@ async def async_setup_entry(hass, entry):
     dyn_cfg = DynamicEntitiesConfig.from_options(
         {**entry.options, "dynamic_gateway_local_url": entry.data[CONF_URL]}
     )
-    runtime.dynamic_entities = await DynamicEntityRuntime.async_attach(hass, entry.entry_id, dyn_cfg)
+    runtime.dynamic_entities = await DynamicEntityRuntime.async_attach(hass, entry.entry_id, dyn_cfg, api=api)
     from .repairs import register_repairs
     register_repairs(hass, entry)
     return True
