@@ -579,3 +579,5 @@ if HA_AVAILABLE:
                 tools=tools,
                 custom_serializer=getattr(llm, "selector_serializer", None),
             )
+else:
+    DynamicHomeControlAPI = None  # type: ignore[assignment,misc]

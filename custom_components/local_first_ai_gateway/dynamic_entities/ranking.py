@@ -37,6 +37,14 @@ for _canon, _words in SYNONYM_GROUPS.items():
 
 _NON_WORD_RE = re.compile(r"[^\w]+", re.UNICODE)
 
+STOPWORDS = frozenset({
+    "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem",
+    "im", "in", "am", "an", "auf", "bei", "mit", "zu", "zum", "zur", "von",
+    "welche", "welcher", "welches", "wie", "wo", "was", "ist", "sind", "war",
+    "es", "alle", "the", "a", "an", "is", "are", "was", "were", "what", "which",
+    "where", "on", "at", "to", "for", "of", "my", "all",
+})
+
 
 def normalize_text(value: str) -> str:
     """Normalize text deterministically with NFKC, casefold, and German transliteration."""
@@ -55,10 +63,13 @@ def fold_de_ascii(value: str) -> str:
     return normalize_text(value)
 
 
-def tokenize(value: str, *, max_tokens: int = MAX_QUERY_TOKENS) -> tuple[str, ...]:
+def tokenize(value: str, *, max_tokens: int = MAX_QUERY_TOKENS, strip_stopwords: bool = False) -> tuple[str, ...]:
     norm = normalize_text(value)
     raw = _NON_WORD_RE.sub(" ", norm).split()
-    return tuple(tok for tok in raw if tok)[:max_tokens]
+    tokens = [tok for tok in raw if tok and (not strip_stopwords or tok not in STOPWORDS)]
+    if not tokens and raw:
+        tokens = [tok for tok in raw if tok]
+    return tuple(tokens)[:max_tokens]
 
 
 def _edit_distance_bounded(a: str, b: str, limit: int) -> int:
@@ -221,7 +232,7 @@ def _score_record(
                 matched += 1
                 if qt in area_tokens:
                     area_hits += 1
-            elif qt in cand_tokens or any(qt in ct for ct in cand_tokens if len(qt) >= 3):
+            elif qt in cand_tokens or (len(qt) >= 3 and (qt in eid_norm or any(qt in ct for ct in cand_tokens))):
                 matched += 1
             elif q_canon and (
                 normalize_text(rec.domain) == q_canon
@@ -288,7 +299,7 @@ def search_entities(
             offset = 0
 
     norm_query = normalize_text(query)
-    query_tokens = tokenize(query)
+    query_tokens = tokenize(query, strip_stopwords=True)
 
     scored: list[RankedEntity] = []
     # Pre-filter strictly by live visibility and structural constraints before scoring/counting.
@@ -420,11 +431,11 @@ def resolve_action_targets(
         targets = tuple(m.record for m in matched_records)
         if not targets:
             return TargetResolution((), False, (), "not_found_or_unauthorized", used_group=True)
+        if len(targets) > target_limit:
+            return TargetResolution((), False, targets[:target_limit], "target_limit_exceeded", used_group=True)
         for rec in targets:
             if rec.is_group and any(is_private_or_unauthorized_id(mid) for mid in rec.group_member_ids):
                 return TargetResolution((), False, (), "not_found_or_unauthorized", used_group=True)
-        if len(targets) > target_limit:
-            return TargetResolution((), False, targets[:target_limit], "target_limit_exceeded", used_group=True)
         return TargetResolution(targets, False, targets, None, used_group=True)
 
     # Singular selector: reject fuzzy or presence-only disambiguation for mutations.

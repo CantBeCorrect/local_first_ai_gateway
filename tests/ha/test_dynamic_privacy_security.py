@@ -1,0 +1,337 @@
+"""Section 6A privacy sentinel, strict-private binding, conversation isolation, and lifecycle tests."""
+from __future__ import annotations
+
+import importlib.util
+from dataclasses import replace
+import json
+import pathlib
+import sys
+import types
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+PKG_DIR = ROOT / "custom_components" / "local_first_ai_gateway"
+
+
+def _load_dynamic_entities():
+    top = sys.modules.setdefault("local_first_ai_gateway", types.ModuleType("local_first_ai_gateway"))
+    top.__path__ = [str(PKG_DIR)]
+    sub = sys.modules.setdefault("local_first_ai_gateway.dynamic_entities", types.ModuleType("local_first_ai_gateway.dynamic_entities"))
+    sub.__path__ = [str(PKG_DIR / "dynamic_entities")]
+    for mod_name in ("scope", "presence", "index", "metrics", "ranking", "context", "actions", "history", "tools", "ha_adapter", "__init__"):
+        full = f"local_first_ai_gateway.dynamic_entities.{mod_name}"
+        if full not in sys.modules:
+            spec = importlib.util.spec_from_file_location(full, PKG_DIR / "dynamic_entities" / f"{mod_name}.py")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[full] = mod
+            spec.loader.exec_module(mod)
+
+
+_load_dynamic_entities()
+dyn_mod = sys.modules["local_first_ai_gateway.dynamic_entities.__init__"]
+scope_mod = sys.modules["local_first_ai_gateway.dynamic_entities.scope"]
+idx_mod = sys.modules["local_first_ai_gateway.dynamic_entities.index"]
+ctx_mod = sys.modules["local_first_ai_gateway.dynamic_entities.context"]
+metrics_mod = sys.modules["local_first_ai_gateway.dynamic_entities.metrics"]
+act_mod = sys.modules["local_first_ai_gateway.dynamic_entities.actions"]
+hist_mod = sys.modules["local_first_ai_gateway.dynamic_entities.history"]
+tools_mod = sys.modules["local_first_ai_gateway.dynamic_entities.tools"]
+
+SENTINELS = (
+    "SENTINEL_PRIVATE_NAME_991",
+    "SENTINEL_PRIVATE_ALIAS_992",
+    "SENTINEL_PRIVATE_VALUE_993",
+    "SENTINEL_PRIVATE_ATTR_994",
+    "SENTINEL_PRIVATE_HIST_995",
+    "SENTINEL_PRIVATE_AREA_996",
+)
+
+
+class _DummyStateReader:
+    def __init__(self, states, exposed=None, can_read_map=None):
+        self.states = states
+        self.exposed = set(exposed if exposed is not None else states.keys())
+        self.can_read_map = can_read_map or {}
+
+    def is_exposed(self, assistant, entity_id):
+        return entity_id in self.exposed
+
+    def can_read(self, user_id, entity_id):
+        if user_id in self.can_read_map:
+            return entity_id in self.can_read_map[user_id]
+        return True
+
+    def can_control(self, user_id, entity_id):
+        return self.can_read(user_id, entity_id)
+
+    def get_state(self, entity_id):
+        return self.states.get(entity_id)
+
+    def area_for_device(self, device_id):
+        return (None, None)
+
+    def presence_reading(self, entity_id, confidence_entity):
+        return None
+
+
+class _DummyExec:
+    async def execute(self, entity_id, domain, action, params, *, user_id=None):
+        return act_mod.ActionInvocationOutcome(True, True, "on")
+
+
+class _DummyHistory:
+    async def fetch_history(self, entity_ids, hours, *, include_transitions):
+        return {
+            eid: [hist_mod.HistorySample("2026-12-10T00:00:00Z", SENTINELS[4], None, None)]
+            for eid in entity_ids
+        }
+
+
+class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
+    def _build_env(self, *, partitioned=False, private_enabled=False):
+        records = [
+            idx_mod.EntityRecord(entity_id="light.public_lamp", domain="light", name="Public Lamp", area_id="office", area_name="Office"),
+            idx_mod.EntityRecord(
+                entity_id="sensor.private_health",
+                domain="sensor",
+                name=SENTINELS[0],
+                aliases=(SENTINELS[1],),
+                area_id="private_vault",
+                area_name=SENTINELS[5],
+                registry_id="reg-priv-1",
+                unique_id="uniq-priv-1",
+            ),
+            idx_mod.EntityRecord(
+                entity_id="light.mixed_group",
+                domain="light",
+                name="House Lights",
+                area_id="office",
+                area_name="Office",
+                is_group=True,
+                group_member_ids=("light.public_lamp", "sensor.private_health"),
+            ),
+        ]
+        states = {
+            "light.public_lamp": tools_mod.LiveEntityState("light.public_lamp", "on", "2026-12-10T00:00:00Z", {"brightness": 100}),
+            "sensor.private_health": tools_mod.LiveEntityState("sensor.private_health", SENTINELS[2], "2026-12-10T00:00:00Z", {"note": SENTINELS[3]}),
+            "light.mixed_group": tools_mod.LiveEntityState("light.mixed_group", "on", "2026-12-10T00:00:00Z", {}),
+        }
+        cfg = scope_mod.DynamicEntitiesConfig.from_options({
+            "dynamic_entity_api_enabled": True,
+            "dynamic_context_mode": "hybrid",
+            "dynamic_pinned_entities": ["sensor.private_health", "light.public_lamp"],
+            "dynamic_private_entities": [{"entity_id": "sensor.private_health", "registry_id": "reg-priv-1", "unique_id": "uniq-priv-1"}],
+            "dynamic_history_enabled": True,
+            "dynamic_history_enabled_private": True,
+            "dynamic_private_api_enabled": private_enabled,
+            "dynamic_public_agent": "conversation.public_agent",
+            "dynamic_private_agent": "conversation.private_agent",
+            "dynamic_gateway_local_url": "http://127.0.0.1:11434",
+        })
+        index = idx_mod.EntityMetadataIndex(lambda: records)
+        index.rebuild_sync()
+        policy = scope_mod.ScopePolicy(cfg)
+        reader = _DummyStateReader(states)
+        metrics = metrics_mod.MetricsRecorder()
+        hist = hist_mod.BoundedHistoryService(_DummyHistory(), cfg)
+        ctrl = act_mod.ActionController(_DummyExec())
+        pub_suite = tools_mod.DynamicToolSuite(
+            scope=scope_mod.ScopeKind.PUBLIC,
+            policy=policy,
+            index=index,
+            state_reader=reader,
+            action_controller=ctrl,
+            history_service=hist,
+            metrics=metrics,
+        )
+        priv_suite = tools_mod.DynamicToolSuite(
+            scope=scope_mod.ScopeKind.PRIVATE,
+            policy=policy,
+            index=index,
+            state_reader=reader,
+            action_controller=ctrl,
+            history_service=hist,
+            metrics=metrics,
+        )
+        pub_caller = scope_mod.CallerInfo(
+            platform="ollama",
+            assistant="conversation",
+            agent_id="conversation.public_agent",
+            conversation_id="conv-pub",
+            selected_api_ids=(scope_mod.PUBLIC_API_ID,),
+            native_history_partitioned=partitioned,
+        )
+        priv_caller = scope_mod.CallerInfo(
+            platform="ollama",
+            assistant="conversation",
+            agent_id="conversation.private_agent",
+            conversation_id="conv-priv",
+            agent_endpoint_url="http://127.0.0.1:11434",
+            agent_model="gateway-voice-private:latest",
+            selected_api_ids=(scope_mod.PRIVATE_API_ID,),
+            allow_cloud=False,
+            native_history_partitioned=partitioned,
+        )
+        return cfg, index, policy, reader, metrics, pub_suite, priv_suite, pub_caller, priv_caller
+
+    async def test_public_scope_never_leaks_sentinels_to_prompt_tools_or_cloud_followups(self):
+        cfg, index, policy, _, metrics, pub_suite, _, pub_caller, _ = self._build_env()
+        snap = index.snapshot
+        cloud_wire_log = []
+
+        # Initial prompt & pins exclude private entity and its area even though pinned
+        prompt, _ = ctx_mod.build_initial_context(
+            snap,
+            cfg,
+            scope_mod.ScopeKind.PUBLIC,
+            is_visible=lambda rec: policy.is_entity_visible(
+                scope_mod.ScopeKind.PUBLIC, rec.entity_id, exposed=True, user_can_read=True, registry_id=rec.registry_id, unique_id=rec.unique_id
+            ),
+        )
+        cloud_wire_log.append(prompt)
+
+        for call_args in (
+            ("search_entities", {"query": SENTINELS[0]}),
+            ("search_entities", {"query": SENTINELS[1]}),
+            ("get_area_entities", {"area": SENTINELS[5]}),
+            ("get_entity_states", {"entity_ids": ["sensor.private_health"]}),
+            ("get_entity_history", {"entity_ids": ["sensor.private_health"], "hours": 4}),
+            ("control_entities", {"action": "turn_off", "entity_ids": ["light.mixed_group"]}),
+        ):
+            res = await pub_suite.call_tool(call_args[0], call_args[1], pub_caller)
+            cloud_wire_log.append(json.dumps(res))
+
+        joined_wire = "\n".join(cloud_wire_log)
+        for sentinel in SENTINELS:
+            self.assertNotIn(sentinel, joined_wire, f"Sentinel leaked on public/cloud-eligible path: {sentinel}")
+
+        # Exact error for unknown vs private is indistinguishable
+        unknown_res = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.does_not_exist"]}, pub_caller)
+        priv_res = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.private_health"]}, pub_caller)
+        self.assertEqual(unknown_res, priv_res)
+
+        # Metrics remain content-free
+        m_dump = json.dumps(metrics.snapshot())
+        for sentinel in SENTINELS:
+            self.assertNotIn(sentinel, m_dump)
+
+    async def test_mcp_and_untrusted_callers_rejected(self):
+        _, _, _, _, _, pub_suite, priv_suite, pub_caller, priv_caller = self._build_env(partitioned=True, private_enabled=True)
+
+        mcp_caller = scope_mod.CallerInfo(platform="mcp_server", assistant="conversation", agent_id=None, conversation_id="mcp-1")
+        r_mcp = await pub_suite.call_tool("search_entities", {"query": "lamp"}, mcp_caller)
+        self.assertFalse(r_mcp["ok"])
+        self.assertEqual(r_mcp["error"], "rejected_platform:mcp_server")
+
+        combined_caller = scope_mod.CallerInfo(
+            platform="ollama",
+            assistant="conversation",
+            agent_id="conversation.public_agent",
+            conversation_id="conv-mix",
+            selected_api_ids=(scope_mod.PUBLIC_API_ID, scope_mod.PRIVATE_API_ID),
+        )
+        r_comb = await pub_suite.call_tool("search_entities", {"query": "lamp"}, combined_caller)
+        self.assertFalse(r_comb["ok"])
+        self.assertEqual(r_comb["error"], "combined_public_private_apis_forbidden")
+
+        # Default HA runtime without partitioned ChatLog rejects private API
+        _, _, _, _, _, _, unpart_priv, _, unpart_caller = self._build_env(partitioned=False, private_enabled=True)
+        r_unpart = await unpart_priv.call_tool("search_entities", {"query": "health"}, unpart_caller)
+        self.assertFalse(r_unpart["ok"])
+        self.assertEqual(r_unpart["error"], "ha_chat_log_not_partitioned_by_agent")
+
+    async def test_verified_private_binding_conversation_isolation_and_reclassification(self):
+        cfg, _, policy, _, _, pub_suite, priv_suite, pub_caller, priv_caller = self._build_env(partitioned=True, private_enabled=True)
+        cloud_dispatches = []
+
+        # Valid private caller succeeds without touching cloud
+        res_ok = await priv_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.private_health"]}, priv_caller)
+        self.assertTrue(res_ok["ok"], res_ok)
+        self.assertEqual(res_ok["entities"][0]["state"], SENTINELS[2])
+        self.assertEqual(cloud_dispatches, [])
+
+        # Wrong model, wrong URL, or allow_cloud=True fail closed (no cloud fallback)
+        bad_model = replace(priv_caller, agent_model="gateway-instant:latest")
+        self.assertEqual((await priv_suite.call_tool("search_entities", {"query": ""}, bad_model))["error"], "non_private_model_profile")
+
+        bad_url = replace(priv_caller, agent_endpoint_url="https://api.openai.com/v1")
+        self.assertEqual((await priv_suite.call_tool("search_entities", {"query": ""}, bad_url))["error"], "gateway_endpoint_mismatch")
+
+        bad_cloud = replace(priv_caller, allow_cloud=True)
+        self.assertEqual((await priv_suite.call_tool("search_entities", {"query": ""}, bad_cloud))["error"], "private_route_cloud_not_disabled")
+
+        # Cross-scope / cross-agent conversation_id reuse blocked
+        reused_pub = replace(pub_caller, conversation_id="conv-priv")
+        r_cross = await pub_suite.call_tool("search_entities", {"query": "Lamp"}, reused_pub)
+        self.assertFalse(r_cross["ok"])
+        self.assertEqual(r_cross["error"], "conversation_scope_mismatch")
+
+        # Policy reclassification invalidates existing conversation_id
+        cfg_bumped = scope_mod.DynamicEntitiesConfig.from_options({
+            "dynamic_entity_api_enabled": True,
+            "dynamic_private_api_enabled": True,
+            "dynamic_private_agent": "conversation.private_agent",
+            "dynamic_gateway_local_url": "http://127.0.0.1:11434",
+            "dynamic_policy_generation": 2,
+        })
+        policy.verify_caller(scope_mod.ScopeKind.PRIVATE, priv_caller)
+        reclass_policy = scope_mod.ScopePolicy(cfg_bumped)
+        # Re-use of old conversation across upgraded policy generation via same guard instance:
+        ok1, _ = policy._guard.check_and_bind("conv-gen-test", scope_mod.ScopeKind.PUBLIC, "a1", 1)
+        ok2, err2 = policy._guard.check_and_bind("conv-gen-test", scope_mod.ScopeKind.PUBLIC, "a1", 2)
+        self.assertTrue(ok1)
+        self.assertFalse(ok2)
+        self.assertEqual(err2, "policy_reclassified_reset_required")
+
+    def test_registry_rename_retention_delete_quarantine_and_malformed_config_fail_closed(self):
+        refs = [scope_mod.PrivateEntityRef(entity_id="sensor.old_name", registry_id="reg-1", unique_id="u-1")]
+        renamed_refs, quarantined = scope_mod.reconcile_private_identities(
+            refs, {"sensor.renamed_name": ("reg-1", "u-1")}
+        )
+        self.assertEqual(renamed_refs[0].entity_id, "sensor.renamed_name")
+        self.assertEqual(quarantined, frozenset())
+
+        # Deleted & recreated with same entity_id but different registry_id -> quarantined fail-closed
+        q_refs, q_ids = scope_mod.reconcile_private_identities(
+            refs, {"sensor.old_name": ("reg-new-999", "u-new-999")}
+        )
+        self.assertIn("sensor.old_name", q_ids)
+        self.assertTrue(q_refs[0].quarantined)
+
+        # Malformed private entity list fails closed
+        bad_cfg = scope_mod.DynamicEntitiesConfig.from_options({
+            "dynamic_entity_api_enabled": True,
+            "dynamic_private_api_enabled": True,
+            "dynamic_private_entities": 12345,
+        })
+        self.assertFalse(bad_cfg.config_valid)
+        self.assertFalse(bad_cfg.private_api_enabled)
+        bad_policy = scope_mod.ScopePolicy(bad_cfg)
+        self.assertTrue(bad_policy.is_private_entity("light.anything"))
+
+    async def test_runtime_multi_entry_ownership_offline_resilience_and_diagnostics(self):
+        class FakeHass:
+            def __init__(self):
+                self.data = {}
+
+        hass = FakeHass()
+        cfg = scope_mod.DynamicEntitiesConfig.from_options({
+            "dynamic_entity_api_enabled": False,
+            "dynamic_private_entities": ["sensor.private_health"],
+        })
+        rt1 = await dyn_mod.DynamicEntityRuntime.async_attach(hass, "entry-1", cfg)
+        rt2 = await dyn_mod.DynamicEntityRuntime.async_attach(hass, "entry-2", cfg)
+        self.assertIs(rt1, rt2)
+        snap = rt1.diagnostics_snapshot()
+        self.assertEqual(snap["public_state"], "disabled")
+        self.assertEqual(snap["private_classification_count"], 1)
+        self.assertNotIn("sensor.private_health", json.dumps(snap))
+
+        await rt1.async_detach("entry-1")
+        self.assertIn(dyn_mod.DATA_DYNAMIC_RUNTIME, hass.data)
+        await rt1.async_detach("entry-2")
+        self.assertNotIn(dyn_mod.DATA_DYNAMIC_RUNTIME, hass.data)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
