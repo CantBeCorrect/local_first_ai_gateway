@@ -391,3 +391,51 @@ unload_model:
     config_entry_id:
       selector:
         text:
+get_dynamic_entity_lists:
+  name: Get dynamic entity lists
+  description: Return configured private entities, pinned entities, presence sensor, voice satellites, and HA label matches.
+  fields:
+    config_entry_id:
+      selector:
+        text:
+set_dynamic_entity_lists:
+  name: Update dynamic entity lists
+  description: Update configured private entities, pinned entities, presence sensor, voice satellites, or HA label names and apply immediately.
+  fields:
+    private_entities:
+      description: Private-only entity IDs (blocked on cloud routes, local-only tainting).
+      selector:
+        entity:
+          multiple: true
+    pinned_entities:
+      description: Pinned entity IDs (max 20).
+      selector:
+        entity:
+          multiple: true
+    presence_entity:
+      description: Optional presence sensor entity ID (blank clears).
+      selector:
+        entity:
+    voice_satellites:
+      description: Assist satellite entity IDs using this gateway.
+      selector:
+        entity:
+          domain: assist_satellite
+          multiple: true
+    voice_estimate_only:
+      description: Subset of voice satellites with unreliable playback completion.
+      selector:
+        entity:
+          domain: assist_satellite
+          multiple: true
+    private_label:
+      description: HA Label ID or name marking private-only entities (blank disables).
+      selector:
+        text:
+    pinned_label:
+      description: HA Label ID or name marking pinned entities (blank disables).
+      selector:
+        text:
+    config_entry_id:
+      selector:
+        text:

@@ -5,13 +5,62 @@ from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from .api import GatewayError
-from .const import DOMAIN
+from .const import (
+    DOMAIN,
+    CONF_DYNAMIC_PINNED_ENTITIES,
+    CONF_DYNAMIC_PRIVATE_ENTITIES,
+    CONF_DYNAMIC_PRESENCE_ENTITY,
+    CONF_DYNAMIC_PRIVATE_LABEL,
+    CONF_DYNAMIC_PINNED_LABEL,
+)
+from .dynamic_entities.scope import ENTITY_ID_RE, DynamicEntitiesConfig
 from .settings_ops import provider_by_id, model_by_id, set_model_order
 from .sensor import provider_attributes
 
 
+def _as_entity_list(raw):
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        return []
+    return list(dict.fromkeys(items))
+
+
+def _dynamic_lists_snapshot(entry, runtime):
+    cfg = DynamicEntitiesConfig.from_options(entry.options)
+    satellites = [s for s in _as_entity_list(entry.options.get("voice_satellites")) if s.startswith("assist_satellite.")]
+    estimate_only = [s for s in _as_entity_list(entry.options.get("voice_estimate_only")) if s in satellites]
+    labeled_private = []
+    labeled_pinned = []
+    dyn = getattr(runtime, "dynamic_entities", None)
+    snap = dyn.index.snapshot if dyn is not None else None
+    if snap is not None:
+        priv_needle = cfg.private_label.casefold() if cfg.private_label else ""
+        pin_needle = cfg.pinned_label.casefold() if cfg.pinned_label else ""
+        for rec in snap.sorted_records:
+            if priv_needle and any(lb.casefold() == priv_needle for lb in rec.labels):
+                labeled_private.append(rec.entity_id)
+            if pin_needle and any(lb.casefold() == pin_needle for lb in rec.labels):
+                labeled_pinned.append(rec.entity_id)
+    return {
+        "private_entities": [ref.entity_id for ref in cfg.private_entities],
+        "pinned_entities": list(cfg.pinned_entities),
+        "presence_entity": cfg.presence_entity,
+        "voice_satellites": satellites,
+        "voice_estimate_only": estimate_only,
+        "private_label": cfg.private_label,
+        "pinned_label": cfg.pinned_label,
+        "labeled_private_entities": labeled_private,
+        "labeled_pinned_entities": labeled_pinned,
+    }
+
+
 def register_services(hass):
-    async def entry_runtime(call):
+    async def entry_and_runtime(call):
         # Management token authorizes all job contents. Restrict explicit user calls to admins;
         # trusted HA automations/scripts may run without a user_id.
         if call.context.user_id is not None:
@@ -23,12 +72,45 @@ def register_services(hass):
             entries = [e for e in entries if e.entry_id == entry_id]
         if len(entries) != 1:
             raise HomeAssistantError("Select exactly one loaded gateway configuration entry.")
-        return entries[0].runtime_data
+        return entries[0], entries[0].runtime_data
 
     async def handler(call):
-        runtime = await entry_runtime(call)
+        entry, runtime = await entry_and_runtime(call)
         api = runtime.status.api
         try:
+            if call.service == "get_dynamic_entity_lists":
+                return _dynamic_lists_snapshot(entry, runtime)
+            if call.service == "set_dynamic_entity_lists":
+                updated = dict(entry.options)
+                if "private_entities" in call.data:
+                    priv = _as_entity_list(call.data["private_entities"])
+                    if not all(ENTITY_ID_RE.match(x) for x in priv):
+                        raise HomeAssistantError("Invalid entity ID in private_entities.")
+                    updated[CONF_DYNAMIC_PRIVATE_ENTITIES] = priv
+                if "pinned_entities" in call.data:
+                    pinned = _as_entity_list(call.data["pinned_entities"])
+                    if len(pinned) > 20 or not all(ENTITY_ID_RE.match(x) for x in pinned):
+                        raise HomeAssistantError("pinned_entities allows at most 20 valid entity IDs.")
+                    updated[CONF_DYNAMIC_PINNED_ENTITIES] = pinned
+                if "presence_entity" in call.data:
+                    pres = str(call.data["presence_entity"] or "").strip()
+                    if pres and not ENTITY_ID_RE.match(pres):
+                        raise HomeAssistantError("Invalid presence_entity ID.")
+                    updated[CONF_DYNAMIC_PRESENCE_ENTITY] = pres
+                if "voice_satellites" in call.data or "voice_estimate_only" in call.data:
+                    sats = _as_entity_list(call.data.get("voice_satellites", updated.get("voice_satellites")))
+                    est = _as_entity_list(call.data.get("voice_estimate_only", updated.get("voice_estimate_only")))
+                    if len(sats) > 64 or not all(s.startswith("assist_satellite.") and ENTITY_ID_RE.match(s) for s in sats):
+                        raise HomeAssistantError("voice_satellites must contain at most 64 assist_satellite entity IDs.")
+                    est = [s for s in est if s in sats]
+                    updated["voice_satellites"] = sats
+                    updated["voice_estimate_only"] = est
+                if "private_label" in call.data:
+                    updated[CONF_DYNAMIC_PRIVATE_LABEL] = str(call.data["private_label"] or "").strip()[:64]
+                if "pinned_label" in call.data:
+                    updated[CONF_DYNAMIC_PINNED_LABEL] = str(call.data["pinned_label"] or "").strip()[:64]
+                hass.config_entries.async_update_entry(entry, options=updated)
+                return _dynamic_lists_snapshot(entry, runtime)
             if call.service == "revalidate_metadata":
                 return await api.manage_action("revalidate_metadata")
             if call.service == "load_model":
@@ -171,6 +253,16 @@ def register_services(hass):
             vol.Optional("hard_wait_seconds"): vol.All(vol.Coerce(int), vol.Range(min=2,max=612000))}),
         "list_deferred": vol.Schema(base), "get_deferred_result": by_id,
         "cancel_deferred": by_id, "delete_deferred": by_id,
+        "get_dynamic_entity_lists": vol.Schema(base),
+        "set_dynamic_entity_lists": vol.Schema(base | {
+            vol.Optional("private_entities"): [cv.string],
+            vol.Optional("pinned_entities"): [cv.string],
+            vol.Optional("presence_entity"): cv.string,
+            vol.Optional("voice_satellites"): [cv.string],
+            vol.Optional("voice_estimate_only"): [cv.string],
+            vol.Optional("private_label"): cv.string,
+            vol.Optional("pinned_label"): cv.string,
+        }),
     }
     for name, schema in schemas.items():
-        hass.services.async_register(DOMAIN, name, handler, schema=schema, supports_response=SupportsResponse.OPTIONAL if name in ("manage_waiting_request", "clear_waiting_queue", "delete_history", "desktop_power", "set_cloud_target_enabled", "set_profile_model_order", "revalidate_metadata", "load_model", "unload_model") else SupportsResponse.ONLY)
+        hass.services.async_register(DOMAIN, name, handler, schema=schema, supports_response=SupportsResponse.OPTIONAL if name in ("manage_waiting_request", "clear_waiting_queue", "delete_history", "desktop_power", "set_cloud_target_enabled", "set_profile_model_order", "revalidate_metadata", "load_model", "unload_model", "set_dynamic_entity_lists") else SupportsResponse.ONLY)

@@ -210,6 +210,7 @@ class DynamicToolSuite:
                 user_can_read=can_read,
                 registry_id=rec.registry_id,
                 unique_id=rec.unique_id,
+                labels=rec.labels,
             )
             if not visible and exposed and can_read and self.scope is ScopeKind.PUBLIC:
                 self.metrics.private_exclusions += 1
@@ -246,6 +247,7 @@ class DynamicToolSuite:
                     entity_id,
                     registry_id=rec.registry_id if rec else None,
                     unique_id=rec.unique_id if rec else None,
+                    labels=rec.labels if rec else (),
                 )
             return False
 
@@ -316,7 +318,9 @@ class DynamicToolSuite:
                 return default
 
         has_private_cfg = bool(
-            self.policy.config.private_entities or self.policy.config.quarantined_entity_ids
+            self.policy.config.private_entities
+            or self.policy.config.quarantined_entity_ids
+            or self.policy.config.private_label
         )
         allow_all_visible = self._visibility_checker_all(caller)
         is_visible_public = self._visibility_checker(caller)
@@ -327,6 +331,7 @@ class DynamicToolSuite:
                 rec.entity_id,
                 registry_id=rec.registry_id,
                 unique_id=rec.unique_id,
+                labels=rec.labels,
             )
 
         def _is_priv_id(eid: str) -> bool:

@@ -478,6 +478,76 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("conv-idle", hass.data[chat_logs_key])
         self.assertFalse(tracker.is_tainted("conv-idle", 1))
 
+    async def test_ha_labels_classify_private_and_pinned_entities(self):
+        records = [
+            idx_mod.EntityRecord(
+                entity_id="sensor.labeled_wallet",
+                domain="sensor",
+                name="Labeled Wallet",
+                labels=("ai_gateway_private",),
+            ),
+            idx_mod.EntityRecord(
+                entity_id="light.labeled_pin",
+                domain="light",
+                name="Labeled Pin Light",
+                labels=("ai_gateway_pinned",),
+            ),
+        ]
+        states = {
+            "sensor.labeled_wallet": tools_mod.LiveEntityState("sensor.labeled_wallet", "9999", "2026-12-10T00:00:00Z", {}),
+            "light.labeled_pin": tools_mod.LiveEntityState("light.labeled_pin", "on", "2026-12-10T00:00:00Z", {}),
+        }
+        cfg = scope_mod.DynamicEntitiesConfig.from_options({
+            "dynamic_entity_api_enabled": True,
+            "dynamic_context_mode": "hybrid",
+            "dynamic_private_label": "ai_gateway_private",
+            "dynamic_pinned_label": "ai_gateway_pinned",
+        })
+        index = idx_mod.EntityMetadataIndex(lambda: records)
+        index.rebuild_sync()
+        policy = scope_mod.ScopePolicy(cfg)
+        prompt, _ = ctx_mod.build_initial_context(
+            index.snapshot,
+            cfg,
+            scope_mod.ScopeKind.PUBLIC,
+            is_visible=lambda rec: policy.is_entity_visible(
+                scope_mod.ScopeKind.PUBLIC, rec.entity_id, exposed=True, user_can_read=True, labels=rec.labels
+            ),
+        )
+        self.assertIn("Pinned entities:", prompt)
+        self.assertIn("light.labeled_pin", prompt)
+        self.assertNotIn("sensor.labeled_wallet", prompt)
+
+        reader = _DummyStateReader(states)
+        metrics = metrics_mod.MetricsRecorder()
+        suite_cloud = tools_mod.DynamicToolSuite(
+            scope=scope_mod.ScopeKind.PUBLIC,
+            policy=policy,
+            index=index,
+            state_reader=reader,
+            action_controller=act_mod.ActionController(_DummyExec()),
+            history_service=None,
+            metrics=metrics,
+            route_checker=_DummyRouteChecker("cloud"),
+        )
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", agent_id="conversation.pub")
+        blocked = await suite_cloud.call_tool("get_entity_states", {"entity_ids": ["sensor.labeled_wallet"]}, caller)
+        self.assertEqual(blocked, {"ok": False, "error": "not_found_or_unauthorized"})
+
+        suite_local = tools_mod.DynamicToolSuite(
+            scope=scope_mod.ScopeKind.PUBLIC,
+            policy=policy,
+            index=index,
+            state_reader=reader,
+            action_controller=act_mod.ActionController(_DummyExec()),
+            history_service=None,
+            metrics=metrics,
+            route_checker=_DummyRouteChecker("local"),
+        )
+        allowed = await suite_local.call_tool("get_entity_states", {"entity_ids": ["sensor.labeled_wallet"]}, caller)
+        self.assertTrue(allowed["ok"])
+        self.assertEqual(allowed[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -13,6 +13,8 @@ PROVIDERS_URL = "/local_first_ai_gateway/frontend/providers-card.js"
 PROVIDERS_MODULE_URL = PROVIDERS_URL + "?v=" + _VERSION
 MODELS_URL = "/local_first_ai_gateway/frontend/models-card.js"
 MODELS_MODULE_URL = MODELS_URL + "?v=" + _VERSION
+DYNAMIC_ENTITIES_URL = "/local_first_ai_gateway/frontend/dynamic-entities-card.js"
+DYNAMIC_ENTITIES_MODULE_URL = DYNAMIC_ENTITIES_URL + "?v=" + _VERSION
 
 
 async def async_register_frontend(hass):
@@ -20,10 +22,16 @@ async def async_register_frontend(hass):
     if hass.data.get(marker):
         return
     path = Path(__file__).parent / "frontend" / "history-card.js"
-    await hass.http.async_register_static_paths([StaticPathConfig(URL, str(path), False), StaticPathConfig(PROVIDERS_URL, str(path.with_name("providers-card.js")), False), StaticPathConfig(MODELS_URL, str(path.with_name("models-card.js")), False)])
+    await hass.http.async_register_static_paths([
+        StaticPathConfig(URL, str(path), False),
+        StaticPathConfig(PROVIDERS_URL, str(path.with_name("providers-card.js")), False),
+        StaticPathConfig(MODELS_URL, str(path.with_name("models-card.js")), False),
+        StaticPathConfig(DYNAMIC_ENTITIES_URL, str(path.with_name("dynamic-entities-card.js")), False),
+    ])
     add_extra_js_url(hass, MODULE_URL)
     add_extra_js_url(hass, PROVIDERS_MODULE_URL)
     add_extra_js_url(hass, MODELS_MODULE_URL)
+    add_extra_js_url(hass, DYNAMIC_ENTITIES_MODULE_URL)
     hass.data[marker] = True
     import logging
-    logging.getLogger(__name__).info("Registered gateway frontend modules: %s, %s", MODULE_URL, PROVIDERS_MODULE_URL)
+    logging.getLogger(__name__).info("Registered gateway frontend modules: %s, %s, %s, %s", MODULE_URL, PROVIDERS_MODULE_URL, MODELS_MODULE_URL, DYNAMIC_ENTITIES_MODULE_URL)

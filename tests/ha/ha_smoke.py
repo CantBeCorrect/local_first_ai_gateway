@@ -13,7 +13,7 @@ flow = importlib.import_module(PREFIX + ".config_flow")
 services = importlib.import_module(PREFIX + ".services")
 assert callable(importlib.import_module(PREFIX + ".model_library").register_model_library)
 assert callable(services.register_services)
-assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())) == {"submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model"}
+assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())) == {"submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model", "get_dynamic_entity_lists", "set_dynamic_entity_lists"}
 settings = importlib.import_module(PREFIX + ".entities").SETTINGS
 from homeassistant.config_entries import OptionsFlow
 assert issubclass(flow.GatewayOptionsFlow, OptionsFlow)
@@ -66,14 +66,17 @@ async def validate_frontend_registration():
         await module.async_register_frontend(hass)
         await module.async_register_frontend(hass)
         hass.http.async_register_static_paths.assert_awaited_once()
-        assert add_url.call_count == 3
+        assert add_url.call_count == 4
         assert module.MODULE_URL.endswith("?v=" + manifest["version"])
         assert module.PROVIDERS_MODULE_URL.endswith("?v=" + manifest["version"])
         add_url.assert_any_call(hass, module.MODULE_URL)
         add_url.assert_any_call(hass, module.PROVIDERS_MODULE_URL)
         add_url.assert_any_call(hass, module.MODELS_MODULE_URL)
+        add_url.assert_any_call(hass, module.DYNAMIC_ENTITIES_MODULE_URL)
         assert module.MODELS_MODULE_URL.endswith("?v=" + manifest["version"])
+        assert module.DYNAMIC_ENTITIES_MODULE_URL.endswith("?v=" + manifest["version"])
         assert (ROOT / "custom_components/local_first_ai_gateway/frontend/history-card.js").is_file()
+        assert (ROOT / "custom_components/local_first_ai_gateway/frontend/dynamic-entities-card.js").is_file()
 
 asyncio.run(validate_frontend_registration())
 print("Home Assistant class imports, script schema and dashboard coverage passed.")

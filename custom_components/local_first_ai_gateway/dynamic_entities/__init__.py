@@ -167,6 +167,7 @@ class DynamicEntityRuntime:
             "device_registry_updated",
             "area_registry_updated",
             "floor_registry_updated",
+            "label_registry_updated",
         ):
             unsub = self.hass.bus.async_listen(event_name, lambda _ev: self.index.schedule_rebuild())
             self._listeners.append(unsub)

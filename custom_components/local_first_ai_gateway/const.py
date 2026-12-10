@@ -29,3 +29,7 @@ CONF_DYNAMIC_PRESENCE_ENTITY = "dynamic_presence_entity"
 CONF_DYNAMIC_PRESENCE_MAX_AGE = "dynamic_presence_max_age_seconds"
 CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS = "dynamic_conversation_idle_reset_seconds"
 DEFAULT_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS = 60
+CONF_DYNAMIC_PRIVATE_LABEL = "dynamic_private_label"
+DEFAULT_DYNAMIC_PRIVATE_LABEL = "ai_gateway_private"
+CONF_DYNAMIC_PINNED_LABEL = "dynamic_pinned_label"
+DEFAULT_DYNAMIC_PINNED_LABEL = "ai_gateway_pinned"

@@ -90,6 +90,8 @@ class DynamicEntitiesConfig:
     conversation_idle_reset_seconds: int = 60
     group_actions_enabled: bool = True
     private_entities: tuple[PrivateEntityRef, ...] = ()
+    private_label: str = "ai_gateway_private"
+    pinned_label: str = "ai_gateway_pinned"
     quarantined_entity_ids: frozenset[str] = field(default_factory=frozenset)
     private_api_enabled: bool = False
     public_agent: str = ""
@@ -159,6 +161,8 @@ class DynamicEntitiesConfig:
         idle_reset_seconds = _coerce_int(raw.get("dynamic_conversation_idle_reset_seconds", 60), 60, 0, 300)
 
         private_refs, quarantined, priv_err = _parse_private_entities(raw.get("dynamic_private_entities", ()))
+        private_label = str(raw.get("dynamic_private_label", "ai_gateway_private") or "").strip()[:64]
+        pinned_label = str(raw.get("dynamic_pinned_label", "ai_gateway_pinned") or "").strip()[:64]
         q_raw = raw.get("dynamic_quarantined_entity_ids", ())
         if isinstance(q_raw, Iterable) and not isinstance(q_raw, (str, bytes)):
             quarantined.update(str(x).strip() for x in q_raw if ENTITY_ID_RE.match(str(x).strip()))
@@ -192,6 +196,8 @@ class DynamicEntitiesConfig:
             conversation_idle_reset_seconds=idle_reset_seconds,
             group_actions_enabled=group_actions,
             private_entities=private_refs,
+            private_label=private_label,
+            pinned_label=pinned_label,
             quarantined_entity_ids=frozenset(quarantined),
             private_api_enabled=private_api_enabled if priv_err is None else False,
             public_agent=public_agent,
@@ -454,11 +460,16 @@ class ScopePolicy:
         entity_id: str,
         registry_id: str | None = None,
         unique_id: str | None = None,
+        labels: Iterable[str] = (),
     ) -> bool:
         if not self.config.config_valid:
             return True
         if entity_id in self.config.quarantined_entity_ids:
             return True
+        if self.config.private_label:
+            needle = self.config.private_label.casefold()
+            if any(str(lb).casefold() == needle for lb in labels):
+                return True
         return any(
             ref.matches(entity_id, registry_id=registry_id, unique_id=unique_id)
             for ref in self.config.private_entities
@@ -473,13 +484,16 @@ class ScopePolicy:
         user_can_read: bool,
         registry_id: str | None = None,
         unique_id: str | None = None,
+        labels: Iterable[str] = (),
     ) -> bool:
         if not self.config.config_valid:
             return False
         if not exposed or not user_can_read:
             return False
         if scope is ScopeKind.PUBLIC:
-            return not self.is_private_entity(entity_id, registry_id=registry_id, unique_id=unique_id)
+            return not self.is_private_entity(
+                entity_id, registry_id=registry_id, unique_id=unique_id, labels=labels
+            )
         return True
 
     def verify_caller(self, scope: ScopeKind, caller: CallerInfo) -> CallerVerificationResult:

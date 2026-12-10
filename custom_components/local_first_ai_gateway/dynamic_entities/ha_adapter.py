@@ -102,6 +102,12 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
     dev_reg = dr.async_get(hass)
     area_reg = ar.async_get(hass)
     floor_reg = fr.async_get(hass)
+    label_reg = None
+    try:
+        from homeassistant.helpers import label_registry as lr
+        label_reg = lr.async_get(hass)
+    except Exception:  # noqa: BLE001
+        label_reg = None
 
     states_by_id = {st.entity_id: st for st in hass.states.async_all()}
     seen_ids: set[str] = set()
@@ -143,7 +149,18 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
             or entry.entity_id
         )
         aliases = tuple(sorted(str(a) for a in (getattr(entry, "aliases", ()) or ()) if a))
-        labels = tuple(sorted(str(lb) for lb in (getattr(entry, "labels", ()) or ()) if lb))
+        raw_labels = getattr(entry, "labels", ()) or ()
+        label_values: set[str] = set()
+        for lb in raw_labels:
+            lb_str = str(lb).strip()
+            if not lb_str:
+                continue
+            label_values.add(lb_str)
+            if label_reg is not None:
+                lb_entry = label_reg.async_get_label(lb_str)
+                if lb_entry is not None and getattr(lb_entry, "name", None):
+                    label_values.add(str(lb_entry.name).strip())
+        labels = tuple(sorted(label_values))
         records.append(
             EntityRecord(
                 entity_id=entry.entity_id,
@@ -650,6 +667,7 @@ if HA_AVAILABLE:
                     user_can_read=self._suite.state_reader.can_read(caller.user_id, rec.entity_id),
                     registry_id=rec.registry_id,
                     unique_id=rec.unique_id,
+                    labels=rec.labels,
                 )
 
             prompt, _ = build_initial_context(

@@ -92,8 +92,17 @@ def build_initial_context(
             sections.append("Areas & domains:\n" + "\n".join(area_lines))
 
         pin_lines: list[str] = []
-        pinned_set = set(config.pinned_entities)
-        for pin_id in config.pinned_entities:
+        pinned_ids: list[str] = list(config.pinned_entities)
+        pinned_set = set(pinned_ids)
+        if config.pinned_label:
+            needle = config.pinned_label.casefold()
+            for rec in visible_records:
+                if len(pinned_ids) >= 20:
+                    break
+                if rec.entity_id not in pinned_set and any(lb.casefold() == needle for lb in rec.labels):
+                    pinned_ids.append(rec.entity_id)
+                    pinned_set.add(rec.entity_id)
+        for pin_id in pinned_ids:
             rec = snapshot.records_by_id.get(pin_id)
             if rec is None or not is_visible(rec):
                 continue
