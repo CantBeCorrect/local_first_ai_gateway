@@ -87,6 +87,41 @@ class ToolRouteChecker(Protocol):
         ...
 
 
+def _parse_entity_id_args(raw_ids: Any, raw_single: Any) -> tuple[str, ...]:
+    """Normalize entity_ids/entity_id tool arguments, accepting lists or comma-separated strings."""
+    items: list[str] = []
+    if isinstance(raw_ids, (list, tuple)):
+        for entry in raw_ids:
+            for part in str(entry).split(","):
+                s = part.strip()
+                if s:
+                    items.append(s)
+    elif isinstance(raw_ids, str) and raw_ids.strip():
+        s_raw = raw_ids.strip()
+        if s_raw.startswith("[") and s_raw.endswith("]"):
+            try:
+                parsed = json.loads(s_raw)
+                if isinstance(parsed, list):
+                    for entry in parsed:
+                        for part in str(entry).split(","):
+                            s = part.strip()
+                            if s:
+                                items.append(s)
+            except (ValueError, TypeError):
+                pass
+        if not items:
+            for part in s_raw.split(","):
+                s = part.strip()
+                if s:
+                    items.append(s)
+    elif isinstance(raw_single, str) and raw_single.strip():
+        for part in raw_single.split(","):
+            s = part.strip()
+            if s:
+                items.append(s)
+    return tuple(dict.fromkeys(items))
+
+
 def enforce_result_byte_budget(payload: dict[str, Any], max_bytes: int) -> tuple[dict[str, Any], bool]:
     """Ensure serialized JSON response stays within UTF-8 byte budget without breaking valid JSON."""
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -510,15 +545,8 @@ class DynamicToolSuite:
 
         if tool_name == "get_entity_states":
             t0 = time.perf_counter()
-            raw_ids = clean_args.get("entity_ids")
-            target_ids: tuple[str, ...] = ()
-            explicit_ids = False
-            if isinstance(raw_ids, (list, tuple)):
-                target_ids = tuple(str(x).strip() for x in raw_ids if str(x).strip())
-                explicit_ids = bool(target_ids)
-            elif isinstance(clean_args.get("entity_id"), str) and clean_args["entity_id"].strip():
-                target_ids = (clean_args["entity_id"].strip(),)
-                explicit_ids = True
+            target_ids = _parse_entity_id_args(clean_args.get("entity_ids"), clean_args.get("entity_id"))
+            explicit_ids = bool(target_ids)
 
             tainted = False
             effective_visible = is_visible_public if self.scope is ScopeKind.PUBLIC else allow_all_visible
@@ -600,15 +628,7 @@ class DynamicToolSuite:
 
         if tool_name == "control_entities":
             t0 = time.perf_counter()
-            raw_ids = clean_args.get("entity_ids")
-            if isinstance(raw_ids, str):
-                target_ids = (raw_ids.strip(),) if raw_ids.strip() else ()
-            elif isinstance(raw_ids, (list, tuple)):
-                target_ids = tuple(str(x).strip() for x in raw_ids if str(x).strip())
-            elif isinstance(clean_args.get("entity_id"), str) and clean_args["entity_id"].strip():
-                target_ids = (clean_args["entity_id"].strip(),)
-            else:
-                target_ids = ()
+            target_ids = _parse_entity_id_args(clean_args.get("entity_ids"), clean_args.get("entity_id"))
 
             action_name = str(clean_args.get("action", "")).strip()
             if not action_name:
@@ -682,13 +702,7 @@ class DynamicToolSuite:
             if self.history_service is None:
                 return self._finalize({"ok": False, "error": "history_disabled_for_scope"})
             t0 = time.perf_counter()
-            raw_ids = clean_args.get("entity_ids")
-            if isinstance(raw_ids, (list, tuple)):
-                entity_ids = tuple(str(x).strip() for x in raw_ids if str(x).strip())
-            elif isinstance(clean_args.get("entity_id"), str) and clean_args["entity_id"].strip():
-                entity_ids = (clean_args["entity_id"].strip(),)
-            else:
-                entity_ids = ()
+            entity_ids = _parse_entity_id_args(clean_args.get("entity_ids"), clean_args.get("entity_id"))
 
             touched = any(_is_priv_id(eid) for eid in entity_ids)
             tainted = False

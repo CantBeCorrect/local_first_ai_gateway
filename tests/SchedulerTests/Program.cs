@@ -721,6 +721,8 @@ static void EndpointPolicyChecks() {
         Check(adapter.Restrict(profile).AllowCloud && !adapter.Restrict(profile with {AllowCloud=false}).AllowCloud,"privacy remains captured");
         var capture=adapter.ResolveAdmission(profile,P.Background,true,true);
         Check(capture.Priority==P.Instant && capture.Profile?.AllowCloud==false,"Instant stays absolute; privacy cannot be upgraded by priority");
+        var taintedWait=adapter.ResolveAdmission(profile,P.Instant,false,true,180);
+        Check(taintedWait.Profile?.AllowCloud==false && taintedWait.Profile?.LocalWaitSeconds==180,"local-only downgrade promotes zero-wait profile to private local wait budget");
     }
 }
 static void GamingEvictionChecks() {

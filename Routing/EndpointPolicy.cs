@@ -17,10 +17,15 @@ public sealed record EndpointPolicy(bool CloudAdapter,bool DurableText,bool Chat
     public RoutingProfile Restrict(RoutingProfile profile)=>CloudAdapter?profile:profile with {AllowCloud=false};
     // Admission policy is independent of the wire format and never infers consent
     // from a caller-selected priority. Raw models remain local-only.
-    public (RoutingProfile? Profile, InferencePriority Priority) ResolveAdmission(RoutingProfile? profile, InferencePriority requested, bool explicitPriority, bool localOnly) {
+    public (RoutingProfile? Profile, InferencePriority Priority) ResolveAdmission(RoutingProfile? profile, InferencePriority requested, bool explicitPriority, bool localOnly, int privateFallbackWaitSeconds = 0) {
         if(profile is null) return (null,requested);
         var restricted=Restrict(profile);
-        if(localOnly || RuntimeSettings.IsPrivateProfile(restricted.Name)) restricted=restricted with {AllowCloud=false};
+        if(localOnly || RuntimeSettings.IsPrivateProfile(restricted.Name)) {
+            restricted=restricted with {
+                AllowCloud=false,
+                LocalWaitSeconds=restricted.LocalWaitSeconds>0?restricted.LocalWaitSeconds:Math.Max(0,privateFallbackWaitSeconds)
+            };
+        }
         var priority=restricted.Name is "instant" or "voice" or "voice-private" || !explicitPriority?restricted.Priority:requested;
         return (restricted,priority);
     }

@@ -1,10 +1,13 @@
 """Version-scoped Home Assistant adapter isolating HA Core dependencies and schema differences."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import inspect
 import logging
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
 
 from .actions import ALLOWED_ACTIONS, ActionExecutor, ActionInvocationOutcome
 from .context import build_initial_context
@@ -456,6 +459,90 @@ def inspect_ollama_caller(hass: Any, llm_context: Any) -> CallerInfo:
     )
 
 
+class ConversationIdleResetManager:
+    """Shortens HA's default 5-minute chat session timeout by expiring idle conversations cleanly."""
+
+    def __init__(self, hass: Any, *, taint_tracker: Any = None, max_tracked: int = 512) -> None:
+        self._hass = hass
+        self._taint_tracker = taint_tracker
+        self._max_tracked = max(1, max_tracked)
+        self._handles: dict[str, asyncio.TimerHandle] = {}
+        self._delays: dict[str, int] = {}
+
+    def touch(self, conversation_id: str | None, idle_seconds: int) -> None:
+        if not conversation_id or idle_seconds <= 0:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        prev = self._handles.pop(conversation_id, None)
+        if prev is not None:
+            prev.cancel()
+        if len(self._handles) >= self._max_tracked:
+            oldest_key = next(iter(self._handles))
+            oldest = self._handles.pop(oldest_key)
+            oldest.cancel()
+            self._delays.pop(oldest_key, None)
+        self._delays[conversation_id] = int(idle_seconds)
+        self._handles[conversation_id] = loop.call_later(
+            float(idle_seconds), self._on_idle_timeout, conversation_id
+        )
+
+    def _on_idle_timeout(self, conversation_id: str) -> None:
+        self._handles.pop(conversation_id, None)
+        delay = self._delays.get(conversation_id, 60)
+        if not self.expire_conversation(conversation_id):
+            # Conversation turn is still active; reschedule cleanly instead of interrupting it.
+            self.touch(conversation_id, delay)
+            return
+        self._delays.pop(conversation_id, None)
+
+    def expire_conversation(self, conversation_id: str) -> bool:
+        """Expire an idle HA chat session/log. Returns False if a turn is currently active."""
+        data = getattr(self._hass, "data", None)
+        if not isinstance(data, dict):
+            return True
+
+        chat_logs_key = getattr(ha_chat_log, "DATA_CHAT_LOGS", "chat_logs") if ha_chat_log is not None else "chat_logs"
+        all_logs = data.get(chat_logs_key)
+        if isinstance(all_logs, dict):
+            active_log = all_logs.get(conversation_id)
+            if active_log is not None and getattr(active_log, "turn_active", False):
+                return False
+
+        # Prefer HA Core's ChatSession.async_cleanup() so all registered listeners/logs clean up cleanly.
+        try:
+            from homeassistant.helpers import chat_session as ha_chat_session
+
+            for attr in ("DATA_CHAT_SESSION", "DATA_CHAT_SESSIONS"):
+                sess_key = getattr(ha_chat_session, attr, None)
+                if sess_key is None:
+                    continue
+                sessions = data.get(sess_key)
+                if isinstance(sessions, dict) and conversation_id in sessions:
+                    session = sessions.get(conversation_id)
+                    cleanup = getattr(session, "async_cleanup", None)
+                    if callable(cleanup):
+                        cleanup()
+                    sessions.pop(conversation_id, None)
+        except Exception:  # noqa: BLE001
+            pass
+
+        if isinstance(all_logs, dict):
+            all_logs.pop(conversation_id, None)
+        if self._taint_tracker is not None and hasattr(self._taint_tracker, "clear_conversation"):
+            self._taint_tracker.clear_conversation(conversation_id)
+        _LOGGER.debug("Expired idle conversation %s after configured timeout", conversation_id)
+        return True
+
+    def cancel_all(self) -> None:
+        for handle in self._handles.values():
+            handle.cancel()
+        self._handles.clear()
+        self._delays.clear()
+
+
 if HA_AVAILABLE:
 
     class _DynamicTool(llm.Tool):
@@ -497,9 +584,18 @@ if HA_AVAILABLE:
     class DynamicHomeControlAPI(llm.API):
         """HA LLM API exposing compact search/state/control/history tools for a verified scope."""
 
-        def __init__(self, hass: HomeAssistant, *, api_id: str, name: str, suite: DynamicToolSuite) -> None:
+        def __init__(
+            self,
+            hass: HomeAssistant,
+            *,
+            api_id: str,
+            name: str,
+            suite: DynamicToolSuite,
+            idle_reset: ConversationIdleResetManager | None = None,
+        ) -> None:
             super().__init__(hass=hass, id=api_id, name=name)
             self._suite = suite
+            self._idle_reset = idle_reset
 
         async def async_get_api_instance(self, llm_context: llm.LLMContext) -> llm.APIInstance:
             caller = inspect_ollama_caller(self.hass, llm_context)
@@ -507,6 +603,9 @@ if HA_AVAILABLE:
             if not ver.allowed:
                 self._suite.metrics.rejected_callers += 1
                 raise Unauthorized(context=llm_context.context)
+
+            if self._idle_reset is not None and caller.conversation_id:
+                self._idle_reset.touch(caller.conversation_id, self._suite.policy.config.conversation_idle_reset_seconds)
 
             if hasattr(self._suite.state_reader, "async_warm_user"):
                 await self._suite.state_reader.async_warm_user(caller.user_id)

@@ -1,9 +1,32 @@
 """One declarative list for all editable fields supported by broker v1.1."""
 from dataclasses import dataclass
+from typing import Any
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity import EntityCategory
+from homeassistant.helpers.entity import Entity, EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from .const import DOMAIN, PROFILE_NAMES, PRIORITIES
+from .const import (
+    DOMAIN,
+    PROFILE_NAMES,
+    PRIORITIES,
+    CONF_QUEUE_INTERVAL,
+    CONF_SETTINGS_INTERVAL,
+    CONF_STATUS_INTERVAL,
+    DEFAULT_QUEUE_INTERVAL,
+    DEFAULT_SETTINGS_INTERVAL,
+    DEFAULT_STATUS_INTERVAL,
+    CONF_DYNAMIC_ENTITY_API_ENABLED,
+    CONF_DYNAMIC_CONTEXT_MODE,
+    CONF_DYNAMIC_SEARCH_LIMIT,
+    CONF_DYNAMIC_INITIAL_CONTEXT_BYTES,
+    CONF_DYNAMIC_RESULT_BYTES,
+    CONF_DYNAMIC_ACTION_TARGET_LIMIT,
+    CONF_DYNAMIC_AREA_HINTS,
+    CONF_DYNAMIC_HISTORY_ENABLED,
+    CONF_DYNAMIC_HISTORY_MAX_HOURS,
+    CONF_DYNAMIC_PRESENCE_MAX_AGE,
+    CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS,
+    DEFAULT_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS,
+)
 
 
 @dataclass(frozen=True)
@@ -198,3 +221,69 @@ class SettingEntity(GatewayEntity):
 
     async def set_value(self, value):
         await self.coordinator.set_field(self.setting_path, value)
+
+
+@dataclass(frozen=True)
+class OptionSetting:
+    key: str
+    name: str
+    option_key: str
+    kind: str
+    default: Any
+    minimum: int = 0
+    maximum: int = 0
+    unit: str | None = None
+    choices: tuple[str, ...] = ()
+
+
+OPTION_SETTINGS = [
+    OptionSetting("dynamic_entity_api_enabled", "Dynamic entity discovery enabled", CONF_DYNAMIC_ENTITY_API_ENABLED, "switch", False),
+    OptionSetting("dynamic_context_mode", "Dynamic context mode", CONF_DYNAMIC_CONTEXT_MODE, "select", "hybrid", choices=("hybrid", "lookup_only")),
+    OptionSetting("dynamic_conversation_idle_reset_seconds", "Dynamic conversation idle reset seconds", CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS, "number", DEFAULT_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS, 0, 300, "s"),
+    OptionSetting("dynamic_search_limit", "Dynamic search limit", CONF_DYNAMIC_SEARCH_LIMIT, "number", 8, 1, 20, None),
+    OptionSetting("dynamic_initial_context_bytes", "Dynamic initial context bytes", CONF_DYNAMIC_INITIAL_CONTEXT_BYTES, "number", 2048, 256, 8192, "B"),
+    OptionSetting("dynamic_result_bytes", "Dynamic result bytes", CONF_DYNAMIC_RESULT_BYTES, "number", 8192, 1024, 32768, "B"),
+    OptionSetting("dynamic_action_target_limit", "Dynamic action target limit", CONF_DYNAMIC_ACTION_TARGET_LIMIT, "number", 20, 1, 100, None),
+    OptionSetting("dynamic_area_hints", "Dynamic area hints", CONF_DYNAMIC_AREA_HINTS, "switch", True),
+    OptionSetting("dynamic_presence_max_age_seconds", "Dynamic presence max age seconds", CONF_DYNAMIC_PRESENCE_MAX_AGE, "number", 60, 5, 600, "s"),
+    OptionSetting("dynamic_history_enabled", "Dynamic entity history enabled", CONF_DYNAMIC_HISTORY_ENABLED, "switch", False),
+    OptionSetting("dynamic_history_max_hours", "Dynamic history max hours", CONF_DYNAMIC_HISTORY_MAX_HOURS, "number", 24, 1, 168, "h"),
+    OptionSetting("voice_extended_events", "Voice extended run events", "voice_extended_events", "switch", False),
+    OptionSetting("queue_polling_interval", "Queue polling interval", CONF_QUEUE_INTERVAL, "number", DEFAULT_QUEUE_INTERVAL, 2, 300, "s"),
+    OptionSetting("settings_polling_interval", "Settings polling interval", CONF_SETTINGS_INTERVAL, "number", DEFAULT_SETTINGS_INTERVAL, 5, 300, "s"),
+    OptionSetting("status_polling_interval", "Status polling interval", CONF_STATUS_INTERVAL, "number", DEFAULT_STATUS_INTERVAL, 5, 300, "s"),
+]
+
+
+class OptionSettingEntity(Entity):
+    """HA-local config entity backed by config_entry.options for dashboard control."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_should_poll = False
+
+    def __init__(self, entry, spec: OptionSetting):
+        self._entry = entry
+        self.spec = spec
+        self._attr_unique_id = f"{entry.entry_id}_opt_{spec.key}"
+        self._attr_name = spec.name
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name="Local First AI Gateway",
+            manufacturer="Local First AI Gateway",
+        )
+
+    @property
+    def value(self):
+        return self._entry.options.get(self.spec.option_key, self.spec.default)
+
+    async def async_added_to_hass(self):
+        async def _updated(_hass, _entry):
+            self.async_write_ha_state()
+
+        self.async_on_remove(self._entry.add_update_listener(_updated))
+
+    async def set_value(self, value):
+        updated = {**self._entry.options, self.spec.option_key: value}
+        self.hass.config_entries.async_update_entry(self._entry, options=updated)
+        self.async_write_ha_state()

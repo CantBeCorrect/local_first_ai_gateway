@@ -356,6 +356,15 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         sensor_hint = sensor_res["public_browse_hint"]
         self.assertIn("sensor.office_temp", {item["entity_id"] for item in sensor_hint["sample_entities"]})
 
+        # Comma-separated entity_id string works cleanly without forcing an extra tool retry
+        comma_res = await suite.call_tool(
+            "get_entity_states",
+            {"entity_id": "light.desk_lamp, sensor.office_temp"},
+            caller,
+        )
+        self.assertTrue(comma_res["ok"])
+        self.assertEqual({e["entity_id"] for e in comma_res["entities"]}, {"light.desk_lamp", "sensor.office_temp"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

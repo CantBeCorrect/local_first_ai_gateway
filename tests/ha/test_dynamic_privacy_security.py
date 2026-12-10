@@ -449,6 +449,35 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
         await rt1.async_detach("entry-2")
         self.assertNotIn(dyn_mod.DATA_DYNAMIC_RUNTIME, hass.data)
 
+    def test_conversation_idle_reset_expires_idle_chat_log_and_skips_active_turn(self):
+        ha_mod = sys.modules["local_first_ai_gateway.dynamic_entities.ha_adapter"]
+
+        class FakeLog:
+            def __init__(self, turn_active=False):
+                self.turn_active = turn_active
+
+        class FakeHass:
+            def __init__(self):
+                self.data = {}
+
+        hass = FakeHass()
+        chat_logs_key = getattr(ha_mod.ha_chat_log, "DATA_CHAT_LOGS", "chat_logs") if ha_mod.ha_chat_log is not None else "chat_logs"
+        active = FakeLog(turn_active=True)
+        idle = FakeLog(turn_active=False)
+        hass.data[chat_logs_key] = {"conv-active": active, "conv-idle": idle}
+        tracker = scope_mod.ConversationTaintTracker()
+        tracker.mark_tainted("conv-idle", 1)
+        mgr = ha_mod.ConversationIdleResetManager(hass, taint_tracker=tracker)
+
+        # Active turn must NOT be expired
+        self.assertFalse(mgr.expire_conversation("conv-active"))
+        self.assertIn("conv-active", hass.data[chat_logs_key])
+
+        # Idle turn expires cleanly and clears taint tracker entry
+        self.assertTrue(mgr.expire_conversation("conv-idle"))
+        self.assertNotIn("conv-idle", hass.data[chat_logs_key])
+        self.assertFalse(tracker.is_tainted("conv-idle", 1))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

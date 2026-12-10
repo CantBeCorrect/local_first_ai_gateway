@@ -87,6 +87,7 @@ class DynamicEntitiesConfig:
     history_max_transitions: int = 100
     history_max_concurrent: int = 2
     history_timeout_seconds: float = 5.0
+    conversation_idle_reset_seconds: int = 60
     group_actions_enabled: bool = True
     private_entities: tuple[PrivateEntityRef, ...] = ()
     quarantined_entity_ids: frozenset[str] = field(default_factory=frozenset)
@@ -155,6 +156,7 @@ class DynamicEntitiesConfig:
         hist_pub = bool(raw.get("dynamic_history_enabled", raw.get("dynamic_history_enabled_public", False)))
         hist_priv = bool(raw.get("dynamic_history_enabled_private", hist_pub))
         hist_hours = _coerce_int(raw.get("dynamic_history_max_hours", 24), 24, 1, 168)
+        idle_reset_seconds = _coerce_int(raw.get("dynamic_conversation_idle_reset_seconds", 60), 60, 0, 300)
 
         private_refs, quarantined, priv_err = _parse_private_entities(raw.get("dynamic_private_entities", ()))
         q_raw = raw.get("dynamic_quarantined_entity_ids", ())
@@ -187,6 +189,7 @@ class DynamicEntitiesConfig:
             history_enabled_public=hist_pub,
             history_enabled_private=hist_priv,
             history_max_hours=hist_hours,
+            conversation_idle_reset_seconds=idle_reset_seconds,
             group_actions_enabled=group_actions,
             private_entities=private_refs,
             quarantined_entity_ids=frozenset(quarantined),
@@ -417,6 +420,10 @@ class ConversationTaintTracker:
             return False
         self._tainted.move_to_end(conversation_id)
         return True
+
+    def clear_conversation(self, conversation_id: str | None) -> None:
+        if conversation_id:
+            self._tainted.pop(conversation_id, None)
 
     def clear(self) -> None:
         self._tainted.clear()

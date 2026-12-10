@@ -5,7 +5,13 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
+from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 from .api import GatewayApi, GatewayError, normalize_url
 from .const import (DOMAIN, CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INTERVAL,
                     CONF_STATUS_INTERVAL, DEFAULT_QUEUE_INTERVAL, DEFAULT_SETTINGS_INTERVAL, DEFAULT_STATUS_INTERVAL, PROFILE_NAMES,
@@ -13,13 +19,28 @@ from .const import (DOMAIN, CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETT
                     CONF_DYNAMIC_SEARCH_LIMIT, CONF_DYNAMIC_INITIAL_CONTEXT_BYTES, CONF_DYNAMIC_RESULT_BYTES,
                     CONF_DYNAMIC_ACTION_TARGET_LIMIT, CONF_DYNAMIC_AREA_HINTS, CONF_DYNAMIC_HISTORY_ENABLED,
                     CONF_DYNAMIC_HISTORY_MAX_HOURS, CONF_DYNAMIC_PRIVATE_ENTITIES, CONF_DYNAMIC_PRESENCE_ENTITY,
-                    CONF_DYNAMIC_PRESENCE_MAX_AGE)
+                    CONF_DYNAMIC_PRESENCE_MAX_AGE, CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS)
 from .dynamic_entities.scope import ENTITY_ID_RE, DynamicEntitiesConfig
 from .settings_ops import provider_by_id, model_by_id, remove_provider, remove_model, set_model_order
 
 PASSWORD = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 MULTILINE = TextSelector(TextSelectorConfig(multiline=True))
+ENTITY_MULTI = EntitySelector(EntitySelectorConfig(multiple=True))
+ENTITY_SINGLE = EntitySelector(EntitySelectorConfig(multiple=False))
+SATELLITE_MULTI = EntitySelector(EntitySelectorConfig(domain="assist_satellite", multiple=True))
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+
+
+def _parse_entity_selection(raw):
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        return []
+    return list(dict.fromkeys(items))
 
 
 def connection_schema(url="http://127.0.0.1:11434"):
@@ -122,9 +143,9 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
         errors = {}
         current = DynamicEntitiesConfig.from_options(self.config_entry.options)
         if user_input is not None:
-            pinned = [x.strip() for x in user_input.get(CONF_DYNAMIC_PINNED_ENTITIES, "").split(",") if x.strip()]
-            priv_raw = [x.strip() for x in user_input.get(CONF_DYNAMIC_PRIVATE_ENTITIES, "").split(",") if x.strip()]
-            pres_ent = user_input.get(CONF_DYNAMIC_PRESENCE_ENTITY, "").strip()
+            pinned = _parse_entity_selection(user_input.get(CONF_DYNAMIC_PINNED_ENTITIES))
+            priv_raw = _parse_entity_selection(user_input.get(CONF_DYNAMIC_PRIVATE_ENTITIES))
+            pres_ent = str(user_input.get(CONF_DYNAMIC_PRESENCE_ENTITY) or "").strip()
             valid_pins = len(pinned) <= 20 and all(ENTITY_ID_RE.match(x) for x in pinned)
             valid_priv = all(ENTITY_ID_RE.match(x) for x in priv_raw)
             valid_pres = (not pres_ent) or bool(ENTITY_ID_RE.match(pres_ent))
@@ -133,7 +154,8 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
                     **self.config_entry.options,
                     CONF_DYNAMIC_ENTITY_API_ENABLED: bool(user_input[CONF_DYNAMIC_ENTITY_API_ENABLED]),
                     CONF_DYNAMIC_CONTEXT_MODE: user_input[CONF_DYNAMIC_CONTEXT_MODE],
-                    CONF_DYNAMIC_PINNED_ENTITIES: list(dict.fromkeys(pinned)),
+                    CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS: int(user_input[CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS]),
+                    CONF_DYNAMIC_PINNED_ENTITIES: pinned,
                     CONF_DYNAMIC_SEARCH_LIMIT: int(user_input[CONF_DYNAMIC_SEARCH_LIMIT]),
                     CONF_DYNAMIC_INITIAL_CONTEXT_BYTES: int(user_input[CONF_DYNAMIC_INITIAL_CONTEXT_BYTES]),
                     CONF_DYNAMIC_RESULT_BYTES: int(user_input[CONF_DYNAMIC_RESULT_BYTES]),
@@ -143,40 +165,48 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
                     CONF_DYNAMIC_PRESENCE_MAX_AGE: int(user_input[CONF_DYNAMIC_PRESENCE_MAX_AGE]),
                     CONF_DYNAMIC_HISTORY_ENABLED: bool(user_input[CONF_DYNAMIC_HISTORY_ENABLED]),
                     CONF_DYNAMIC_HISTORY_MAX_HOURS: int(user_input[CONF_DYNAMIC_HISTORY_MAX_HOURS]),
-                    CONF_DYNAMIC_PRIVATE_ENTITIES: list(dict.fromkeys(priv_raw)),
+                    CONF_DYNAMIC_PRIVATE_ENTITIES: priv_raw,
                 }
                 return self.async_create_entry(title="", data=updated)
             errors["base"] = "invalid_value"
-        priv_default = ",".join(ref.entity_id for ref in current.private_entities)
-        pins_default = ",".join(current.pinned_entities)
+        priv_default = [ref.entity_id for ref in current.private_entities]
+        pins_default = list(current.pinned_entities)
+        pres_key = (
+            vol.Optional(CONF_DYNAMIC_PRESENCE_ENTITY, description={"suggested_value": current.presence_entity})
+            if current.presence_entity
+            else vol.Optional(CONF_DYNAMIC_PRESENCE_ENTITY)
+        )
         schema = vol.Schema({
             vol.Required(CONF_DYNAMIC_ENTITY_API_ENABLED, default=current.enabled): bool,
             vol.Required(CONF_DYNAMIC_CONTEXT_MODE, default=current.context_mode): vol.In(["hybrid", "lookup_only"]),
-            vol.Optional(CONF_DYNAMIC_PINNED_ENTITIES, default=pins_default): str,
+            vol.Required(CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS, default=current.conversation_idle_reset_seconds): vol.All(vol.Coerce(int), vol.Range(min=0, max=300)),
+            vol.Optional(CONF_DYNAMIC_PINNED_ENTITIES, default=pins_default): ENTITY_MULTI,
             vol.Required(CONF_DYNAMIC_SEARCH_LIMIT, default=current.search_limit): vol.All(vol.Coerce(int), vol.Range(min=1, max=20)),
             vol.Required(CONF_DYNAMIC_INITIAL_CONTEXT_BYTES, default=current.initial_context_bytes): vol.All(vol.Coerce(int), vol.Range(min=256, max=8192)),
             vol.Required(CONF_DYNAMIC_RESULT_BYTES, default=current.result_bytes): vol.All(vol.Coerce(int), vol.Range(min=1024, max=32768)),
             vol.Required(CONF_DYNAMIC_ACTION_TARGET_LIMIT, default=current.action_target_limit): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
             vol.Required(CONF_DYNAMIC_AREA_HINTS, default=current.area_hints): bool,
-            vol.Optional(CONF_DYNAMIC_PRESENCE_ENTITY, default=current.presence_entity): str,
+            pres_key: ENTITY_SINGLE,
             vol.Required(CONF_DYNAMIC_PRESENCE_MAX_AGE, default=current.presence_max_age_seconds): vol.All(vol.Coerce(int), vol.Range(min=5, max=600)),
             vol.Required(CONF_DYNAMIC_HISTORY_ENABLED, default=current.history_enabled_public): bool,
             vol.Required(CONF_DYNAMIC_HISTORY_MAX_HOURS, default=current.history_max_hours): vol.All(vol.Coerce(int), vol.Range(min=1, max=168)),
-            vol.Optional(CONF_DYNAMIC_PRIVATE_ENTITIES, default=priv_default): str,
+            vol.Optional(CONF_DYNAMIC_PRIVATE_ENTITIES, default=priv_default): ENTITY_MULTI,
         })
         return self.async_show_form(step_id="dynamic_entities", data_schema=schema, errors=errors)
 
     async def async_step_voice_satellites(self, user_input=None):
         errors = {}
         if user_input is not None:
-            ids = [s.strip() for s in user_input.get("voice_satellites", "").split(",") if s.strip()]
-            fallback = [s.strip() for s in user_input.get("voice_estimate_only", "").split(",") if s.strip()]
+            ids = _parse_entity_selection(user_input.get("voice_satellites"))
+            fallback = _parse_entity_selection(user_input.get("voice_estimate_only"))
             if len(set(ids)) <= 64 and all(re.fullmatch(r"assist_satellite\.[a-z0-9_]+", s) for s in ids) and set(fallback) <= set(ids):
-                return self.async_create_entry(title="", data={**self.config_entry.options, "voice_satellites": ",".join(dict.fromkeys(ids)), "voice_estimate_only": ",".join(dict.fromkeys(fallback)), "voice_extended_events": bool(user_input.get("voice_extended_events", False))})
+                return self.async_create_entry(title="", data={**self.config_entry.options, "voice_satellites": ids, "voice_estimate_only": fallback, "voice_extended_events": bool(user_input.get("voice_extended_events", False))})
             errors["base"] = "invalid_value"
+        sat_default = _parse_entity_selection(self.config_entry.options.get("voice_satellites"))
+        est_default = _parse_entity_selection(self.config_entry.options.get("voice_estimate_only"))
         return self.async_show_form(step_id="voice_satellites", data_schema=vol.Schema({
-            vol.Optional("voice_satellites", default=self.config_entry.options.get("voice_satellites", "")): str,
-            vol.Optional("voice_estimate_only", default=self.config_entry.options.get("voice_estimate_only", "")): str,
+            vol.Optional("voice_satellites", default=sat_default): SATELLITE_MULTI,
+            vol.Optional("voice_estimate_only", default=est_default): SATELLITE_MULTI,
             vol.Optional("voice_extended_events", default=bool(self.config_entry.options.get("voice_extended_events", False))): bool}), errors=errors)
 
     async def async_step_polling(self, user_input=None):

@@ -7,6 +7,7 @@ from typing import Any
 from .actions import ActionController, ActionReplayGuard
 from .ha_adapter import (
     HA_AVAILABLE,
+    ConversationIdleResetManager,
     DynamicHomeControlAPI,
     HaActionExecutor,
     HaHistoryProvider,
@@ -45,6 +46,7 @@ class DynamicEntityRuntime:
         self.policy = ScopePolicy(config)
         self.replay_guard = ActionReplayGuard()
         self.taint_tracker = ConversationTaintTracker()
+        self.idle_reset = ConversationIdleResetManager(hass, taint_tracker=self.taint_tracker)
         self.index = EntityMetadataIndex(
             lambda: load_entity_records_from_hass(hass) if HA_AVAILABLE else ()
         )
@@ -138,7 +140,11 @@ class DynamicEntityRuntime:
             taint_tracker=self.taint_tracker,
         )
         pub_api = DynamicHomeControlAPI(
-            self.hass, api_id=PUBLIC_API_ID, name=PUBLIC_API_NAME, suite=self._public_suite
+            self.hass,
+            api_id=PUBLIC_API_ID,
+            name=PUBLIC_API_NAME,
+            suite=self._public_suite,
+            idle_reset=self.idle_reset,
         )
         self._unregisters.append(llm.async_register_api(self.hass, pub_api))
         self.public_state = CapabilityState.PUBLIC_READY
@@ -195,6 +201,7 @@ class DynamicEntityRuntime:
         self._unregister_apis()
         self.index.invalidate()
         self.policy.reset_isolation()
+        self.idle_reset.cancel_all()
         self.taint_tracker.clear()
         self.public_state = CapabilityState.DISABLED
         self.private_state = CapabilityState.DISABLED

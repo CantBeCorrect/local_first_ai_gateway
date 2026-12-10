@@ -27,3 +27,5 @@ CONF_DYNAMIC_PRIVATE_ENTITIES = "dynamic_private_entities"
 CONF_DYNAMIC_PRIVATE_API_ENABLED = "dynamic_private_api_enabled"
 CONF_DYNAMIC_PRESENCE_ENTITY = "dynamic_presence_entity"
 CONF_DYNAMIC_PRESENCE_MAX_AGE = "dynamic_presence_max_age_seconds"
+CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS = "dynamic_conversation_idle_reset_seconds"
+DEFAULT_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS = 60

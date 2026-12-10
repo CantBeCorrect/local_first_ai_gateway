@@ -989,7 +989,8 @@ app.MapFallback("{**path}", async ctx => {
         if (inputTainted) localOnly = true;
         var observation = RequestObservation.Get(ctx);
         var endpointPolicy=EndpointPolicy.For(path);
-        (profile,priority)=endpointPolicy.ResolveAdmission(profile,priority,ctx.Request.Headers.ContainsKey("X-Gateway-Priority"),localOnly);
+        int privateFallbackWait = settings.Profiles.TryGetValue(profile?.Name is "instant" or "voice" ? "voice-private" : "private-interactive", out var privProf) ? privProf.LocalWaitSeconds : 180;
+        (profile,priority)=endpointPolicy.ResolveAdmission(profile,priority,ctx.Request.Headers.ContainsKey("X-Gateway-Priority"),localOnly,privateFallbackWait);
         long configRevision; lock(admission) configRevision=store.Current.Revision;
         var target = router.ResolveTarget(profile, input, configRevision, alias);
         observation?.ApplyTarget(target);
@@ -1015,7 +1016,7 @@ app.MapFallback("{**path}", async ctx => {
             if (privacyTainted) {
                 if (!localOnly) {
                     localOnly = true;
-                    (profile, priority) = endpointPolicy.ResolveAdmission(profile, priority, ctx.Request.Headers.ContainsKey("X-Gateway-Priority"), true);
+                    (profile, priority) = endpointPolicy.ResolveAdmission(profile, priority, ctx.Request.Headers.ContainsKey("X-Gateway-Priority"), true, privateFallbackWait);
                     target = router.ResolveTarget(profile, input, configRevision, alias);
                     observation.ApplyTarget(target);
                     observation.Profile = profile?.Name ?? "local";
