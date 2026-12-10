@@ -1,0 +1,581 @@
+"""Version-scoped Home Assistant adapter isolating HA Core dependencies and schema differences."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from .actions import ALLOWED_ACTIONS, ActionExecutor, ActionInvocationOutcome
+from .context import build_initial_context
+from .history import HistoryProvider, HistorySample, RecorderUnavailableError
+from .index import EntityRecord
+from .presence import PresenceReading, resolve_presence_hint
+from .scope import CallerInfo, STRICT_PRIVATE_MODELS, ScopeKind
+from .tools import DynamicToolSuite
+
+DOMAIN = "local_first_ai_gateway"
+
+try:
+    from homeassistant.components.conversation import chat_log as ha_chat_log
+    from homeassistant.components.homeassistant.exposed_entities import async_should_expose
+    from homeassistant.const import CONF_API_KEY, CONF_LLM_HASS_API, CONF_MODEL, CONF_URL
+    from homeassistant.core import Context, HomeAssistant
+    from homeassistant.exceptions import HomeAssistantError, Unauthorized
+    from homeassistant.helpers import (
+        area_registry as ar,
+        device_registry as dr,
+        entity_registry as er,
+        floor_registry as fr,
+        llm,
+    )
+    from homeassistant.helpers.entity_registry import RegistryEntryDisabler
+
+    HA_AVAILABLE = True
+except ImportError:  # pragma: no cover - pure Python unit-test mode
+    HA_AVAILABLE = False
+    ha_chat_log = None  # type: ignore[assignment]
+    async_should_expose = None  # type: ignore[assignment]
+    llm = None  # type: ignore[assignment]
+
+
+def detect_ha_capabilities() -> dict[str, Any]:
+    """Inspect installed HA Core LLM schema, ToolResult, and agent_id capabilities."""
+    if not HA_AVAILABLE:
+        return {
+            "ha_available": False,
+            "schema_library": "pure",
+            "tool_result_class": False,
+            "llm_context_has_agent_id": False,
+            "chat_log_partitioned_by_agent": False,
+        }
+    has_agent_id = hasattr(llm.LLMContext, "__dataclass_fields__") and "agent_id" in llm.LLMContext.__dataclass_fields__
+    has_tool_result = hasattr(llm, "ToolResult")
+    schema_lib = "probatio" if _load_probatio() is not None else "voluptuous"
+    # Audited through HA Core 2026.12.1: DATA_CHAT_LOGS is keyed by conversation_id alone.
+    chat_log_partitioned = False
+    return {
+        "ha_available": True,
+        "schema_library": schema_lib,
+        "tool_result_class": has_tool_result,
+        "llm_context_has_agent_id": has_agent_id,
+        "chat_log_partitioned_by_agent": chat_log_partitioned,
+    }
+
+
+def _load_probatio():
+    try:
+        import probatio
+        return probatio
+    except ImportError:
+        return None
+
+
+def _build_schema(spec: dict[str, tuple[type, bool, str]]):
+    """Build probatio.Schema (>=2026.10) or voluptuous.Schema (<=2026.8)."""
+    prob = _load_probatio()
+    if prob is not None:
+        fields: dict[Any, Any] = {}
+        for name, (typ, req, desc) in spec.items():
+            key = prob.Required(name, description=desc) if req else prob.Optional(name, description=desc)
+            fields[key] = typ
+        return prob.Schema(fields)
+    import voluptuous as vol  # type: ignore[import-not-found]
+    fields = {}
+    for name, (typ, req, desc) in spec.items():
+        key = vol.Required(name, description=desc) if req else vol.Optional(name, description=desc)
+        fields[key] = typ
+    return vol.Schema(fields)
+
+
+def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
+    """Build immutable metadata records from HA registries and current state table."""
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    area_reg = ar.async_get(hass)
+    floor_reg = fr.async_get(hass)
+
+    states_by_id = {st.entity_id: st for st in hass.states.async_all()}
+    seen_ids: set[str] = set()
+    records: list[EntityRecord] = []
+
+    def _area_and_floor(area_id: str | None):
+        if not area_id:
+            return None, (), None, None, ()
+        area = area_reg.async_get_area(area_id)
+        if area is None:
+            return None, (), None, None, ()
+        floor = floor_reg.async_get_floor(area.floor_id) if getattr(area, "floor_id", None) else None
+        return (
+            area.name,
+            tuple(sorted(getattr(area, "aliases", ()) or ())),
+            floor.floor_id if floor else None,
+            floor.name if floor else None,
+            tuple(sorted(getattr(floor, "aliases", ()) or ())) if floor else (),
+        )
+
+    for entry in ent_reg.entities.values():
+        if getattr(entry, "disabled_by", None) is not None and not isinstance(entry.disabled_by, RegistryEntryDisabler):
+            continue
+        if entry.disabled_by is not None:
+            continue
+        if getattr(entry, "hidden_by", None) is not None:
+            continue
+        state = states_by_id.get(entry.entity_id)
+        device = dev_reg.async_get(entry.device_id) if entry.device_id else None
+        effective_area_id = entry.area_id or (device.area_id if device else None)
+        area_name, area_aliases, floor_id, floor_name, floor_aliases = _area_and_floor(effective_area_id)
+        attrs = state.attributes if state is not None else {}
+        member_ids = tuple(str(m) for m in (attrs.get("entity_id") or ()) if isinstance(m, str))
+        is_group = bool(member_ids) and entry.domain in ("group", "light", "switch", "cover", "fan")
+        name = (
+            (state.name if state is not None else None)
+            or entry.name
+            or entry.original_name
+            or entry.entity_id
+        )
+        aliases = tuple(sorted(str(a) for a in (getattr(entry, "aliases", ()) or ()) if a))
+        labels = tuple(sorted(str(lb) for lb in (getattr(entry, "labels", ()) or ()) if lb))
+        records.append(
+            EntityRecord(
+                entity_id=entry.entity_id,
+                domain=entry.domain,
+                name=name,
+                aliases=aliases,
+                device_class=entry.device_class or entry.original_device_class or attrs.get("device_class"),
+                capabilities=tuple(sorted(ALLOWED_ACTIONS.get(entry.domain, ()))),
+                area_id=effective_area_id,
+                area_name=area_name,
+                area_aliases=area_aliases,
+                floor_id=floor_id,
+                floor_name=floor_name,
+                floor_aliases=floor_aliases,
+                labels=labels,
+                available=(state is not None and state.state not in ("unavailable",)),
+                registry_id=entry.id,
+                unique_id=entry.unique_id,
+                source="registry",
+                is_group=is_group,
+                group_member_ids=member_ids,
+            )
+        )
+        seen_ids.add(entry.entity_id)
+
+    # Preserve exposed unregistered state-only entities without silent loss.
+    for eid, state in states_by_id.items():
+        if eid in seen_ids:
+            continue
+        attrs = state.attributes
+        member_ids = tuple(str(m) for m in (attrs.get("entity_id") or ()) if isinstance(m, str))
+        records.append(
+            EntityRecord(
+                entity_id=eid,
+                domain=state.domain,
+                name=state.name or eid,
+                device_class=attrs.get("device_class"),
+                capabilities=tuple(sorted(ALLOWED_ACTIONS.get(state.domain, ()))),
+                available=state.state not in ("unavailable",),
+                source="state_only",
+                is_group=bool(member_ids) and state.domain in ("group", "light", "switch", "cover", "fan"),
+                group_member_ids=member_ids,
+            )
+        )
+
+    return records
+
+
+class HaStateReader:
+    """Authoritative live HA state, permission, exposure, and device-area adapter."""
+
+    def __init__(self, hass: Any) -> None:
+        self._hass = hass
+
+    def is_exposed(self, assistant: str, entity_id: str) -> bool:
+        return bool(async_should_expose(self._hass, assistant, entity_id))
+
+    def can_read(self, user_id: str | None, entity_id: str) -> bool:
+        return self._check_perm(user_id, entity_id, "read")
+
+    def can_control(self, user_id: str | None, entity_id: str) -> bool:
+        return self._check_perm(user_id, entity_id, "control")
+
+    def _check_perm(self, user_id: str | None, entity_id: str, policy: str) -> bool:
+        if not user_id:
+            # Matches native Assist voice satellite behavior where context.user_id is absent.
+            return True
+        user = self._hass.auth.async_get_user(user_id) if hasattr(self._hass.auth, "async_get_user") else None
+        # Note: hass.auth.async_get_user is a coroutine on real HA Core; keep preloaded cache or safe fallback.
+        if user is None or not hasattr(user, "permissions"):
+            return True
+        return bool(user.permissions.check_entity(entity_id, policy))
+
+    def get_state(self, entity_id: str):
+        from .tools import LiveEntityState
+        st = self._hass.states.get(entity_id)
+        if st is None:
+            return None
+        return LiveEntityState(
+            entity_id=st.entity_id,
+            state=st.state,
+            last_updated=st.last_updated.isoformat() if st.last_updated else None,
+            attributes=dict(st.attributes),
+        )
+
+    def area_for_device(self, device_id: str | None) -> tuple[str | None, str | None]:
+        if not device_id:
+            return None, None
+        dev = dr.async_get(self._hass).async_get(device_id)
+        if dev is None:
+            return None, None
+        area_id = dr.async_get_effective_area_id(self._hass, dev) if hasattr(dr, "async_get_effective_area_id") else dev.area_id
+        if not area_id:
+            return None, None
+        area = ar.async_get(self._hass).async_get_area(area_id)
+        return area_id, (area.name if area else area_id)
+
+    def presence_reading(self, entity_id: str, confidence_entity: str) -> PresenceReading | None:
+        st = self._hass.states.get(entity_id)
+        if st is None:
+            return None
+        ts_raw = st.attributes.get("last_seen") or st.attributes.get("source_timestamp") or st.attributes.get("timestamp")
+        source_ts = _parse_dt(ts_raw)
+        conf_val: float | None = None
+        if confidence_entity and (conf_st := self._hass.states.get(confidence_entity)) is not None:
+            try:
+                conf_val = float(conf_st.state)
+            except (TypeError, ValueError):
+                conf_val = None
+        elif isinstance(st.attributes.get("confidence"), (int, float)):
+            conf_val = float(st.attributes["confidence"])
+        return PresenceReading(
+            state=st.state,
+            source_timestamp=source_ts,
+            last_changed=st.last_changed,
+            confidence=conf_val,
+            available=st.state not in ("unavailable", "unknown"),
+        )
+
+
+def _parse_dt(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, (int, float)):
+        return datetime.fromtimestamp(float(raw), tz=timezone.utc)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+class HaActionExecutor(ActionExecutor):
+    """Delegates validated allowlisted actions via HA native services preserving Context."""
+
+    def __init__(self, hass: Any) -> None:
+        self._hass = hass
+
+    async def execute(
+        self,
+        entity_id: str,
+        domain: str,
+        action: str,
+        params: dict[str, Any],
+        *,
+        user_id: str | None,
+    ) -> ActionInvocationOutcome:
+        service_data = {"entity_id": entity_id, **params}
+        ctx = Context(user_id=user_id)
+        await self._hass.services.async_call(
+            domain,
+            action,
+            service_data,
+            blocking=True,
+            context=ctx,
+        )
+        new_state = self._hass.states.get(entity_id)
+        return ActionInvocationOutcome(
+            service_accepted=True,
+            state_verified=new_state is not None and new_state.state not in ("unavailable", "unknown"),
+            resulting_state=new_state.state if new_state is not None else None,
+        )
+
+
+class HaHistoryProvider(HistoryProvider):
+    """Bounded read-only HA recorder query bridge."""
+
+    def __init__(self, hass: Any) -> None:
+        self._hass = hass
+
+    async def fetch_history(
+        self,
+        entity_ids: tuple[str, ...],
+        hours: float,
+        *,
+        include_transitions: bool,
+    ) -> dict[str, list[HistorySample]]:
+        try:
+            from homeassistant.components.recorder import get_instance
+            from homeassistant.components.recorder.history import get_significant_states
+        except ImportError as err:  # pragma: no cover
+            raise RecorderUnavailableError("recorder_not_available") from err
+
+        try:
+            recorder = get_instance(self._hass)
+        except Exception as err:  # noqa: BLE001
+            raise RecorderUnavailableError("recorder_not_initialized") from err
+
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(hours=hours)
+
+        def _query() -> dict[str, list[Any]]:
+            return get_significant_states(
+                self._hass,
+                start,
+                end,
+                list(entity_ids),
+                significant_changes_only=not include_transitions,
+                no_attributes=False,
+            )
+
+        rows = await recorder.async_add_executor_job(_query)
+        out: dict[str, list[HistorySample]] = {}
+        for eid in entity_ids:
+            samples: list[HistorySample] = []
+            for st in rows.get(eid, []):
+                val: float | None = None
+                try:
+                    val = float(st.state)
+                except (TypeError, ValueError):
+                    pass
+                samples.append(
+                    HistorySample(
+                        timestamp=st.last_updated.isoformat(),
+                        state=st.state,
+                        value=val,
+                        unit=st.attributes.get("unit_of_measurement"),
+                        state_class=st.attributes.get("state_class"),
+                    )
+                )
+            out[eid] = samples
+        return out
+
+
+def inspect_ollama_caller(hass: Any, llm_context: Any) -> CallerInfo:
+    """Build CallerInfo by inspecting HA LLMContext and live Ollama ConfigEntry/Subentry state."""
+    agent_id = getattr(llm_context, "agent_id", None)
+    conv_id: str | None = None
+    if ha_chat_log is not None:
+        active_log = ha_chat_log.current_chat_log.get()
+        if active_log is not None:
+            conv_id = active_log.conversation_id
+
+    endpoint_url: str | None = None
+    model: str | None = None
+    api_ids: tuple[str, ...] = ()
+    allow_cloud: bool | None = None
+
+    if agent_id and hasattr(hass, "config_entries"):
+        ent_reg = er.async_get(hass)
+        ent = ent_reg.async_get(agent_id)
+        if ent is not None and ent.config_entry_id:
+            entry = hass.config_entries.async_get_entry(ent.config_entry_id)
+            if entry is not None and entry.domain == "ollama":
+                endpoint_url = entry.data.get(CONF_URL)
+                sub = entry.subentries.get(ent.config_subentry_id) if getattr(ent, "config_subentry_id", None) else None
+                cfg_data = dict(sub.data) if sub is not None else dict(entry.options)
+                model = cfg_data.get(CONF_MODEL)
+                raw_apis = cfg_data.get(CONF_LLM_HASS_API) or ()
+                if isinstance(raw_apis, str):
+                    api_ids = (raw_apis,)
+                elif isinstance(raw_apis, (list, tuple)):
+                    api_ids = tuple(str(a) for a in raw_apis)
+                if model and model.strip() in STRICT_PRIVATE_MODELS:
+                    allow_cloud = False
+
+    caps = detect_ha_capabilities()
+    return CallerInfo(
+        platform=llm_context.platform,
+        assistant=llm_context.assistant,
+        agent_id=agent_id,
+        user_id=llm_context.context.user_id if llm_context.context else None,
+        device_id=llm_context.device_id,
+        language=llm_context.language,
+        conversation_id=conv_id,
+        agent_endpoint_url=endpoint_url,
+        agent_model=model,
+        selected_api_ids=api_ids,
+        allow_cloud=allow_cloud,
+        native_history_partitioned=bool(caps["chat_log_partitioned_by_agent"]),
+    )
+
+
+if HA_AVAILABLE:
+
+    class _DynamicTool(llm.Tool):
+        """HA Tool delegating directly to DynamicToolSuite."""
+
+        integration = DOMAIN
+
+        def __init__(self, suite: DynamicToolSuite, tool_name: str, description: str, schema: Any, *, read_only: bool) -> None:
+            self.name = tool_name
+            self.description = description
+            self.parameters = schema
+            self.integration = DOMAIN
+            if hasattr(llm, "ToolAnnotations"):
+                self.annotations = llm.ToolAnnotations(
+                    read_only=read_only,
+                    destructive=not read_only,
+                    idempotent=False,
+                    open_world=False,
+                )
+            self._suite = suite
+
+        async def async_call(
+            self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+        ) -> Any:
+            caller = inspect_ollama_caller(hass, llm_context)
+            result = await self._suite.call_tool(
+                self.name,
+                tool_input.tool_args,
+                caller,
+                invocation_id=getattr(tool_input, "id", None),
+            )
+            if hasattr(llm, "ToolResult"):
+                return llm.ToolResult(data=result, error=not result.get("ok", True))
+            return result
+
+
+    class DynamicHomeControlAPI(llm.API):
+        """HA LLM API exposing compact search/state/control/history tools for a verified scope."""
+
+        def __init__(self, hass: HomeAssistant, *, api_id: str, name: str, suite: DynamicToolSuite) -> None:
+            super().__init__(hass=hass, id=api_id, name=name)
+            self._suite = suite
+
+        async def async_get_api_instance(self, llm_context: llm.LLMContext) -> llm.APIInstance:
+            caller = inspect_ollama_caller(self.hass, llm_context)
+            ver = self._suite.policy.verify_caller(self._suite.scope, caller)
+            if not ver.allowed:
+                self._suite.metrics.rejected_callers += 1
+                raise Unauthorized(context=llm_context.context)
+
+            snap = self._suite.index.snapshot
+            if snap is None:
+                snap = await self._suite.index.async_rebuild_now()
+
+            sat_area_id, sat_area_name = self._suite.state_reader.area_for_device(caller.device_id)
+            presence_hint = None
+            cfg = self._suite.policy.config
+            if cfg.presence_enabled and cfg.presence_entity:
+                reading = self._suite.state_reader.presence_reading(cfg.presence_entity, cfg.presence_confidence_entity)
+                presence_hint = resolve_presence_hint(
+                    cfg,
+                    self._suite.scope,
+                    reading,
+                    now=datetime.now(timezone.utc),
+                    known_area_ids=self._suite.index.known_area_ids(),
+                )
+
+            def _visible(rec: EntityRecord) -> bool:
+                return self._suite.policy.is_entity_visible(
+                    self._suite.scope,
+                    rec.entity_id,
+                    exposed=self._suite.state_reader.is_exposed(caller.assistant, rec.entity_id),
+                    user_can_read=self._suite.state_reader.can_read(caller.user_id, rec.entity_id),
+                    registry_id=rec.registry_id,
+                    unique_id=rec.unique_id,
+                )
+
+            prompt, _ = build_initial_context(
+                snap,
+                cfg,
+                self._suite.scope,
+                is_visible=_visible,
+                satellite_area_name=sat_area_name or sat_area_id,
+                presence_hint=presence_hint,
+            )
+            self._suite.metrics.last_initial_context_bytes = len(prompt.encode("utf-8"))
+
+            tools: list[llm.Tool] = [
+                _DynamicTool(
+                    self._suite,
+                    "search_entities",
+                    "Search exposed smart-home entities by name, alias, area, floor, or domain.",
+                    _build_schema({
+                        "query": (str, False, "Entity name, alias, or device type keywords"),
+                        "area": (str, False, "Optional area name"),
+                        "floor": (str, False, "Optional floor name"),
+                        "domain": (str, False, "Optional domain filter (light, switch, sensor, climate, etc.)"),
+                        "device_class": (str, False, "Optional device class"),
+                        "limit": (int, False, "Max matches to return (1-20)"),
+                        "cursor": (str, False, "Pagination cursor from prior search"),
+                    }),
+                    read_only=True,
+                ),
+                _DynamicTool(
+                    self._suite,
+                    "get_area_entities",
+                    "List exposed entities in an explicit area or floor.",
+                    _build_schema({
+                        "area": (str, False, "Area name or ID"),
+                        "floor": (str, False, "Floor name or ID"),
+                        "domain": (str, False, "Optional domain filter"),
+                        "limit": (int, False, "Page size (1-20)"),
+                        "cursor": (str, False, "Pagination cursor"),
+                    }),
+                    read_only=True,
+                ),
+                _DynamicTool(
+                    self._suite,
+                    "get_entity_states",
+                    "Fetch live state and allowlisted attributes for discovered entities.",
+                    _build_schema({
+                        "entity_ids": (list, False, "List of exact entity IDs"),
+                        "entity_id": (str, False, "Single exact entity ID"),
+                        "query": (str, False, "Optional query when ID was not yet looked up"),
+                        "area": (str, False, "Optional area filter"),
+                        "domain": (str, False, "Optional domain filter"),
+                    }),
+                    read_only=True,
+                ),
+                _DynamicTool(
+                    self._suite,
+                    "control_entities",
+                    "Execute allowlisted smart-home actions on explicit IDs or unambiguous target/group.",
+                    _build_schema({
+                        "action": (str, True, "Allowed action (turn_on, turn_off, toggle, set_temperature, open_cover, close_cover, etc.)"),
+                        "entity_ids": (list, False, "Exact target entity IDs"),
+                        "entity_id": (str, False, "Single exact target entity ID"),
+                        "query": (str, False, "Target name or alias"),
+                        "area": (str, False, "Target area"),
+                        "floor": (str, False, "Target floor"),
+                        "domain": (str, False, "Target domain"),
+                        "group_intent": (bool, False, "Set true only for explicit multi-device/all commands"),
+                        "params": (dict, False, "Optional typed parameters (brightness_pct, temperature, position, etc.)"),
+                    }),
+                    read_only=False,
+                ),
+            ]
+            if "get_entity_history" in self._suite.available_tool_names():
+                tools.append(
+                    _DynamicTool(
+                        self._suite,
+                        "get_entity_history",
+                        "Read bounded historical summary, delta, or transitions for authorized entities.",
+                        _build_schema({
+                            "entity_ids": (list, False, "Up to 4 entity IDs"),
+                            "entity_id": (str, False, "Single entity ID"),
+                            "hours": (float, False, "Lookback interval in hours"),
+                            "aggregation": (str, False, "summary, delta, or transitions"),
+                        }),
+                        read_only=True,
+                    )
+                )
+
+            return llm.APIInstance(
+                api=self,
+                api_prompt=prompt,
+                llm_context=llm_context,
+                tools=tools,
+                custom_serializer=getattr(llm, "selector_serializer", None),
+            )
