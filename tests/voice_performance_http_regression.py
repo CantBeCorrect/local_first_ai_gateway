@@ -2,6 +2,7 @@
 proactive preparation modes (off / awake_only / wake_and_prepare), hold=0 independence,
 model-aware learned context & digest isolation, and VoiceRunEvent telemetry.
 """
+from collections import deque
 import concurrent.futures
 import http.server
 import json
@@ -18,6 +19,7 @@ import urllib.request
 import uuid
 
 from http_regression import until
+from mock_http import read_request_body
 
 G = 1024**3
 DIGEST_QWEN4 = '4' * 64
@@ -38,23 +40,36 @@ generate_calls = []
 residency_changes = []
 slow_chat_started = threading.Event()
 allow_slow_chat = threading.Event()
+wire_log = deque(maxlen=80)
+
+
+class MockServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 64
+    daemon_threads = True
 
 
 class MockOllama(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
     def log_message(self, *_):
         pass
 
     def reply(self, body, status=200):
         data = json.dumps(body).encode()
+        wire_log.append((type(self).__name__, self.command, self.path, status))
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def body(self):
-        n = int(self.headers.get('Content-Length', '0'))
-        return json.loads(self.rfile.read(n)) if n else {}
+        raw = read_request_body(self)
+        return json.loads(raw) if raw else {}
 
     def do_GET(self):
         if not ollama_reachable.is_set():
@@ -130,11 +145,16 @@ class MockOllama(http.server.BaseHTTPRequestHandler):
                     json.dumps(dict(reply, done=False)) + '\n' +
                     json.dumps(dict(reply, message={'role': 'assistant', 'content': ''})) + '\n'
                 ).encode()
+                wire_log.append((type(self).__name__, self.command, self.path, 200, 'stream'))
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/x-ndjson')
                 self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
             else:
                 self.reply(reply)
             return
@@ -144,6 +164,7 @@ class MockOllama(http.server.BaseHTTPRequestHandler):
 class MockCloud(MockOllama):
     def do_POST(self):
         doc = self.body()
+        time.sleep(0.4)
         self.reply({
             'id': 'cloud-1',
             'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'cloud-fallback'}, 'finish_reason': 'stop'}],
@@ -153,8 +174,8 @@ class MockCloud(MockOllama):
 
 def main():
     exe = pathlib.Path(sys.argv[1]).resolve()
-    local = http.server.ThreadingHTTPServer(('127.0.0.1', 0), MockOllama)
-    cloud = http.server.ThreadingHTTPServer(('127.0.0.1', 0), MockCloud)
+    local = MockServer(('127.0.0.1', 0), MockOllama)
+    cloud = MockServer(('127.0.0.1', 0), MockCloud)
     for srv in (local, cloud):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
@@ -499,6 +520,7 @@ def main():
             except BaseException:
                 log.seek(0)
                 print(log.read(), file=sys.stderr)
+                print('Recent mock HTTP exchanges (metadata only):', list(wire_log), file=sys.stderr)
                 raise
             finally:
                 stop.set()
