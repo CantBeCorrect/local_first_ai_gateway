@@ -180,6 +180,10 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(area_res["ok"])
         self.assertGreaterEqual(len(area_res["entities"]), 2)
 
+        null_args = await suite.call_tool("search_entities", {"query": None, "domain": "sensor", "limit": None}, caller)
+        self.assertTrue(null_args["ok"], null_args)
+        self.assertGreaterEqual(len(null_args["matches"]), 2)
+
     async def test_actions_ambiguity_groups_sensitivity_side_effects_and_replay(self):
         executor = FakeExecutor()
         now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)

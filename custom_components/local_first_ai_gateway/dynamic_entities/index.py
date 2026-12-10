@@ -32,6 +32,9 @@ class EntityRecord:
     source: str = "registry"  # "registry" or "state_only"
     is_group: bool = False
     group_member_ids: tuple[str, ...] = ()
+    device_name: str | None = None
+    platform: str | None = None
+    translation_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

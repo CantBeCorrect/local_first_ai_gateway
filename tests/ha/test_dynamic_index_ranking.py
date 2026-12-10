@@ -223,6 +223,44 @@ class DynamicIndexRankingTests(unittest.TestCase):
         res_state_only = rank_mod.search_entities(snap, is_visible=lambda _: True, query="Rohsensor")
         self.assertEqual(res_state_only.matches[0].record.entity_id, "sensor.hall_state_only")
 
+        # Network/Ping/Speedtest German conversational queries & compound words match public entities cleanly
+        net_records = [
+            *records,
+            idx_mod.EntityRecord(
+                entity_id="sensor.1_1_1_1_round_trip_time_average",
+                domain="sensor",
+                name="1.1.1.1 Round trip time average",
+                platform="ping",
+                translation_key="round_trip_time_average",
+                device_name="1.1.1.1",
+                area_id=None,
+            ),
+            idx_mod.EntityRecord(
+                entity_id="sensor.speedtest_download",
+                domain="sensor",
+                name="Speedtest Download",
+                platform="speedtestdotnet",
+                device_name="Speedtest.net",
+                area_id=None,
+            ),
+        ]
+        net_snap = idx_mod.EntityMetadataIndex(lambda: net_records).rebuild_sync()
+        for q, expected_eid in (
+            ("aktueller Ping", "sensor.1_1_1_1_round_trip_time_average"),
+            ("Ping", "sensor.1_1_1_1_round_trip_time_average"),
+            ("aktuelle Internetgeschwindigkeit", "sensor.speedtest_download"),
+            ("Internetgeschwindigkeit oder Ping", "sensor.1_1_1_1_round_trip_time_average"),
+            ("Netzwerk Ping", "sensor.1_1_1_1_round_trip_time_average"),
+            ("Schreibtischlampe", "light.office_desk"),
+        ):
+            r_net = rank_mod.search_entities(net_snap, is_visible=lambda _: True, query=q)
+            self.assertGreater(len(r_net.matches), 0, f"Expected match for {q!r}")
+            self.assertIn(expected_eid, [m.record.entity_id for m in r_net.matches], f"Query {q!r} missed {expected_eid}")
+
+        r_unassigned = rank_mod.search_entities(net_snap, is_visible=lambda _: True, query="", area="Unassigned")
+        self.assertIn("sensor.1_1_1_1_round_trip_time_average", [m.record.entity_id for m in r_unassigned.matches])
+        self.assertNotIn("light.office_desk", [m.record.entity_id for m in r_unassigned.matches])
+
         # Oversized query safely bounded & hostile name does not expand scope
         huge_query = "Büro " * 200
         res_huge = rank_mod.search_entities(snap, is_visible=lambda _: True, query=huge_query)

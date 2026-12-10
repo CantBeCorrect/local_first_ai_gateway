@@ -419,7 +419,18 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
         rt1 = await dyn_mod.DynamicEntityRuntime.async_attach(hass, "entry-1", cfg)
         rt2 = await dyn_mod.DynamicEntityRuntime.async_attach(hass, "entry-2", cfg, api=object())
         if importlib.util.find_spec("homeassistant") is not None:
-            self.assertTrue(sys.modules["local_first_ai_gateway.dynamic_entities.ha_adapter"].HA_AVAILABLE)
+            ha_mod = sys.modules["local_first_ai_gateway.dynamic_entities.ha_adapter"]
+            self.assertTrue(ha_mod.HA_AVAILABLE)
+            # Verify schema builds and serializes cleanly in real HA Core runtime (probatio or voluptuous).
+            schema = ha_mod._build_schema({
+                "query": (str, False, "q"),
+                "entity_ids": (list, False, "ids"),
+                "params": (dict, False, "p"),
+            })
+            prob = ha_mod._load_probatio()
+            if prob is not None:
+                oa = prob.to_openapi(schema, openapi_version="3.1.0")
+                self.assertEqual(oa["type"], "object")
         self.assertIs(rt1, rt2)
         snap = rt1.diagnostics_snapshot()
         self.assertEqual(snap["public_state"], "disabled")

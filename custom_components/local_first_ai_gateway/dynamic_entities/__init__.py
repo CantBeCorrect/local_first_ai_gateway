@@ -156,6 +156,7 @@ class DynamicEntityRuntime:
         if not HA_AVAILABLE or not hasattr(self.hass, "bus"):
             return
         for event_name in (
+            "homeassistant_started",
             "entity_registry_updated",
             "device_registry_updated",
             "area_registry_updated",

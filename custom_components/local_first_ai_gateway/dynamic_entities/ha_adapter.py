@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import inspect
+import logging
 from typing import Any
 
 from .actions import ALLOWED_ACTIONS, ActionExecutor, ActionInvocationOutcome
@@ -160,6 +162,9 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
                 source="registry",
                 is_group=is_group,
                 group_member_ids=member_ids,
+                device_name=(device.name_by_user or device.name) if device is not None else None,
+                platform=getattr(entry, "platform", None),
+                translation_key=getattr(entry, "translation_key", None),
             )
         )
         seen_ids.add(entry.entity_id)
@@ -192,6 +197,23 @@ class HaStateReader:
 
     def __init__(self, hass: Any) -> None:
         self._hass = hass
+        self._users: dict[str, Any] = {}
+
+    async def async_warm_user(self, user_id: str | None) -> None:
+        if not user_id or user_id in self._users:
+            return
+        auth = getattr(self._hass, "auth", None)
+        getter = getattr(auth, "async_get_user", None)
+        if getter is None:
+            return
+        try:
+            user = getter(user_id)
+            if inspect.isawaitable(user):
+                user = await user
+            if user is not None:
+                self._users[user_id] = user
+        except Exception:  # noqa: BLE001
+            pass
 
     def is_exposed(self, assistant: str, entity_id: str) -> bool:
         return bool(async_should_expose(self._hass, assistant, entity_id))
@@ -206,8 +228,7 @@ class HaStateReader:
         if not user_id:
             # Matches native Assist voice satellite behavior where context.user_id is absent.
             return True
-        user = self._hass.auth.async_get_user(user_id) if hasattr(self._hass.auth, "async_get_user") else None
-        # Note: hass.auth.async_get_user is a coroutine on real HA Core; keep preloaded cache or safe fallback.
+        user = self._users.get(user_id)
         if user is None or not hasattr(user, "permissions"):
             return True
         return bool(user.permissions.check_entity(entity_id, policy))
@@ -460,6 +481,8 @@ if HA_AVAILABLE:
             self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
         ) -> Any:
             caller = inspect_ollama_caller(hass, llm_context)
+            if hasattr(self._suite.state_reader, "async_warm_user"):
+                await self._suite.state_reader.async_warm_user(caller.user_id)
             result = await self._suite.call_tool(
                 self.name,
                 tool_input.tool_args,
@@ -485,8 +508,12 @@ if HA_AVAILABLE:
                 self._suite.metrics.rejected_callers += 1
                 raise Unauthorized(context=llm_context.context)
 
+            if hasattr(self._suite.state_reader, "async_warm_user"):
+                await self._suite.state_reader.async_warm_user(caller.user_id)
+
             snap = self._suite.index.snapshot
-            if snap is None:
+            age = self._suite.index.age_seconds()
+            if snap is None or self._suite.index._dirty or (age is not None and age > 30.0):
                 snap = await self._suite.index.async_rebuild_now()
 
             sat_area_id, sat_area_name = self._suite.state_reader.area_for_device(caller.device_id)

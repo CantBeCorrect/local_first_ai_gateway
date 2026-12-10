@@ -28,6 +28,10 @@ SYNONYM_GROUPS: dict[str, tuple[str, ...]] = {
     "scene": ("scene", "scenes", "szene", "szenen"),
     "script": ("script", "scripts", "skript", "skripte"),
     "vacuum": ("vacuum", "staubsauger", "saugroboter"),
+    "lock": ("lock", "locks", "schloss", "schloesser", "tuerschloss", "haustuer"),
+    "power": ("power", "leistung", "watt", "strom", "stromverbrauch", "verbrauch", "energy", "energie", "kwh"),
+    "ping": ("ping", "latency", "latenz", "rtt", "round", "trip", "round_trip_time", "icmp", "antwortzeit", "response_time"),
+    "internet": ("internet", "internetgeschwindigkeit", "speedtest", "speedtestdotnet", "bandwidth", "bandbreite", "throughput", "durchsatz", "download", "upload", "downlink", "uplink", "geschwindigkeit", "speed", "netzwerk", "network", "wan", "dsl", "fritz", "fritzbox", "router", "wifi", "wlan", "data_rate"),
 }
 
 _TOKEN_TO_CANONICAL: dict[str, str] = {}
@@ -41,9 +45,21 @@ STOPWORDS = frozenset({
     "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem",
     "im", "in", "am", "an", "auf", "bei", "mit", "zu", "zum", "zur", "von",
     "welche", "welcher", "welches", "wie", "wo", "was", "ist", "sind", "war",
-    "es", "alle", "the", "a", "an", "is", "are", "was", "were", "what", "which",
-    "where", "on", "at", "to", "for", "of", "my", "all",
+    "es", "alle", "oder", "und", "auch", "aber", "nicht", "nee", "nein",
+    "entschuldigung", "denn", "mal", "noch", "bitte", "gerade", "momentan",
+    "derzeit", "jetzt", "heute", "aktuell", "aktuelle", "aktuellen", "aktueller",
+    "aktuelles", "mein", "meine", "meinen", "meiner", "meinem", "dein", "unsere",
+    "haus", "zuhause", "home", "status", "stand", "wert", "werte", "messwert",
+    "messwerte", "daten", "info", "zeige", "sag", "gib", "wieviel", "hoch",
+    "the", "a", "an", "is", "are", "were", "what", "which", "where", "on",
+    "at", "to", "for", "of", "my", "all", "and", "or", "not", "please", "now",
+    "current", "latest", "live", "value", "values", "data", "show", "get",
+    "find", "check",
 })
+
+_UNASSIGNED_AREA_TOKENS = frozenset({"unassigned", "ohne bereich", "none", "unzugewiesen", "kein bereich"})
+_GLOBAL_AREA_TOKENS = frozenset({"all", "alle", "home", "zuhause", "haus", "house", "*"})
+_GLOBAL_DOMAIN_TOKENS = frozenset({"all", "any", "alle", "*"})
 
 
 def normalize_text(value: str) -> str:
@@ -137,6 +153,8 @@ def _matches_domain_filter(rec: EntityRecord, domain_filter: str | None) -> bool
     if not domain_filter:
         return True
     norm = normalize_text(domain_filter[:MAX_FILTER_CHARS])
+    if not norm or norm in _GLOBAL_DOMAIN_TOKENS:
+        return True
     canon = _TOKEN_TO_CANONICAL.get(norm, norm)
     return normalize_text(rec.domain) == canon or normalize_text(rec.domain) == norm
 
@@ -145,6 +163,8 @@ def _matches_device_class_filter(rec: EntityRecord, dc_filter: str | None) -> bo
     if not dc_filter:
         return True
     norm = normalize_text(dc_filter[:MAX_FILTER_CHARS])
+    if not norm or norm in _GLOBAL_DOMAIN_TOKENS:
+        return True
     canon = _TOKEN_TO_CANONICAL.get(norm, norm)
     dc = normalize_text(rec.device_class or "")
     return bool(dc) and (dc == norm or dc == canon)
@@ -154,6 +174,10 @@ def _matches_area_filter(rec: EntityRecord, area_filter: str | None) -> bool:
     if not area_filter:
         return True
     norm = normalize_text(area_filter[:MAX_FILTER_CHARS])
+    if not norm or norm in _GLOBAL_AREA_TOKENS:
+        return True
+    if norm in _UNASSIGNED_AREA_TOKENS:
+        return not (rec.area_id or rec.area_name)
     candidates = [rec.area_id or "", rec.area_name or "", *rec.area_aliases]
     return any(normalize_text(c) == norm or (norm and norm in normalize_text(c)) for c in candidates if c)
 
@@ -173,6 +197,7 @@ def _score_record(
     *,
     satellite_area_id: str | None,
     presence_area_id: str | None,
+    allow_partial: bool = True,
 ) -> RankedEntity | None:
     if not norm_query:
         # Filter-only listing (e.g. "all lights in kitchen")
@@ -204,6 +229,7 @@ def _score_record(
 
     field_texts = (
         rec.name,
+        rec.device_name or "",
         *rec.aliases,
         rec.area_name or "",
         *rec.area_aliases,
@@ -211,11 +237,14 @@ def _score_record(
         *rec.floor_aliases,
         rec.domain,
         rec.device_class or "",
+        (rec.platform or "").replace("_", " "),
+        (rec.translation_key or "").replace("_", " "),
         *rec.labels,
         rec.entity_id.replace(".", " ").replace("_", " "),
     )
     cand_tokens = tuple(dict.fromkeys(tok for text in field_texts if text for tok in tokenize(text, max_tokens=32)))
-    name_tokens = set(tokenize(rec.name)) | {tok for a in rec.aliases for tok in tokenize(a)}
+    cand_canons = {_TOKEN_TO_CANONICAL[ct] for ct in cand_tokens if ct in _TOKEN_TO_CANONICAL}
+    name_tokens = set(tokenize(rec.name)) | set(tokenize(rec.device_name or "")) | {tok for a in rec.aliases for tok in tokenize(a)}
     area_tokens = set(tokenize(rec.area_name or "")) | {tok for a in rec.area_aliases for tok in tokenize(a)}
 
     if not exact_text:
@@ -232,7 +261,9 @@ def _score_record(
                 matched += 1
                 if qt in area_tokens:
                     area_hits += 1
-            elif qt in cand_tokens or (len(qt) >= 3 and (qt in eid_norm or any(qt in ct for ct in cand_tokens))):
+            elif qt in cand_tokens or (q_canon and q_canon in cand_canons) or (
+                len(qt) >= 3 and (qt in eid_norm or any(qt in ct or (len(ct) >= 5 and (qt.startswith(ct) or qt.endswith(ct))) for ct in cand_tokens))
+            ):
                 matched += 1
             elif q_canon and (
                 normalize_text(rec.domain) == q_canon
@@ -245,8 +276,11 @@ def _score_record(
 
         if matched == 0:
             return None
-        # Require all tokens unless fuzzy/synonym partial hit >= half for >=3 tokens
-        min_required = len(query_tokens) if len(query_tokens) <= 2 else max(2, (len(query_tokens) + 1) // 2)
+        if allow_partial:
+            min_required = 1
+        else:
+            # Strict mode for single-target mutations: require all tokens unless >=3 tokens
+            min_required = len(query_tokens) if len(query_tokens) <= 2 else max(2, (len(query_tokens) + 1) // 2)
         if matched < min_required:
             return None
 
@@ -288,9 +322,13 @@ def search_entities(
     cursor: str | None = None,
     satellite_area_id: str | None = None,
     presence_area_id: str | None = None,
+    allow_partial: bool = True,
 ) -> SearchResult:
     """Filter live-visible entities first, then score, rank, and paginate deterministically."""
-    bounded_limit = max(1, min(20, int(limit)))
+    try:
+        bounded_limit = max(1, min(20, int(limit)))
+    except (TypeError, ValueError):
+        bounded_limit = 8
     offset = 0
     if cursor is not None:
         try:
@@ -301,6 +339,12 @@ def search_entities(
     norm_query = normalize_text(query)
     query_tokens = tokenize(query, strip_stopwords=True)
 
+    # Ignore ungrounded device_class (e.g. LLM guessing device_class="ping") when query exists.
+    effective_dc = device_class
+    if effective_dc and norm_query:
+        if not any(_matches_device_class_filter(rec, effective_dc) for rec in snapshot.sorted_records if is_visible(rec)):
+            effective_dc = None
+
     scored: list[RankedEntity] = []
     # Pre-filter strictly by live visibility and structural constraints before scoring/counting.
     for rec in snapshot.sorted_records:
@@ -308,7 +352,7 @@ def search_entities(
             continue
         if not _matches_domain_filter(rec, domain):
             continue
-        if not _matches_device_class_filter(rec, device_class):
+        if not _matches_device_class_filter(rec, effective_dc):
             continue
         if not _matches_area_filter(rec, area):
             continue
@@ -320,6 +364,7 @@ def search_entities(
             query_tokens,
             satellite_area_id=satellite_area_id,
             presence_area_id=presence_area_id,
+            allow_partial=allow_partial,
         )
         if ranked is not None:
             scored.append(ranked)
@@ -451,6 +496,7 @@ def resolve_action_targets(
         limit=8,
         satellite_area_id=satellite_area_id,
         presence_area_id=presence_area_id,
+        allow_partial=False,
     )
     if not res.matches:
         return TargetResolution((), False, (), "not_found_or_unauthorized")

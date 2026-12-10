@@ -4,8 +4,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import json
+import logging
 import time
 from typing import Any, Protocol
+
+_LOGGER = logging.getLogger(__name__)
 
 from .actions import ActionController
 from .history import BoundedHistoryService
@@ -250,6 +253,20 @@ class DynamicToolSuite:
             return self._finalize({"ok": False, "error": "index_not_ready"})
 
         clean_args = dict(args or {})
+        def _opt_str(val: Any) -> str | None:
+            if val is None:
+                return None
+            s = str(val).strip()
+            return s if s else None
+
+        def _opt_limit(val: Any, default: int) -> int:
+            if val is None:
+                return default
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return default
+
         has_private_cfg = bool(
             self.policy.config.private_entities or self.policy.config.quarantined_entity_ids
         )
@@ -320,17 +337,24 @@ class DynamicToolSuite:
         if tool_name == "search_entities":
             t0 = time.perf_counter()
             sat_area_id, pres_area_id = self._contextual_areas(caller)
+            q_str = _opt_str(clean_args.get("query")) or ""
+            area_str = _opt_str(clean_args.get("area"))
+            floor_str = _opt_str(clean_args.get("floor"))
+            domain_str = _opt_str(clean_args.get("domain"))
+            dc_str = _opt_str(clean_args.get("device_class"))
+            limit_val = _opt_limit(clean_args.get("limit"), self.policy.config.search_limit)
+            cursor_str = _opt_str(clean_args.get("cursor"))
             probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
             res = search_entities(
                 snap,
                 is_visible=probe_visible,
-                query=str(clean_args.get("query", "")),
-                area=clean_args.get("area"),
-                floor=clean_args.get("floor"),
-                domain=clean_args.get("domain"),
-                device_class=clean_args.get("device_class"),
-                limit=clean_args.get("limit", self.policy.config.search_limit),
-                cursor=clean_args.get("cursor"),
+                query=q_str,
+                area=area_str,
+                floor=floor_str,
+                domain=domain_str,
+                device_class=dc_str,
+                limit=limit_val,
+                cursor=cursor_str,
                 satellite_area_id=sat_area_id,
                 presence_area_id=pres_area_id,
             )
@@ -343,18 +367,19 @@ class DynamicToolSuite:
                     res = search_entities(
                         snap,
                         is_visible=is_visible_public,
-                        query=str(clean_args.get("query", "")),
-                        area=clean_args.get("area"),
-                        floor=clean_args.get("floor"),
-                        domain=clean_args.get("domain"),
-                        device_class=clean_args.get("device_class"),
-                        limit=clean_args.get("limit", self.policy.config.search_limit),
-                        cursor=clean_args.get("cursor"),
+                        query=q_str,
+                        area=area_str,
+                        floor=floor_str,
+                        domain=domain_str,
+                        device_class=dc_str,
+                        limit=limit_val,
+                        cursor=cursor_str,
                         satellite_area_id=sat_area_id,
                         presence_area_id=pres_area_id,
                     )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.metrics.record_search(elapsed_ms, count=len(res.matches), ambiguous=res.ambiguous)
+            _LOGGER.debug("Dynamic tool search_entities returned %d matches (tainted=%s)", len(res.matches), tainted)
             payload = {
                 "ok": True,
                 "matches": [
@@ -374,22 +399,25 @@ class DynamicToolSuite:
             return self._finalize(_stamp_taint(payload) if tainted else payload)
 
         if tool_name == "get_area_entities":
-            area_arg = clean_args.get("area")
-            floor_arg = clean_args.get("floor")
+            area_arg = _opt_str(clean_args.get("area"))
+            floor_arg = _opt_str(clean_args.get("floor"))
             if not area_arg and not floor_arg:
                 return self._finalize({"ok": False, "error": "area_or_floor_required"})
             t0 = time.perf_counter()
             sat_area_id, pres_area_id = self._contextual_areas(caller)
+            domain_str = _opt_str(clean_args.get("domain"))
+            limit_val = _opt_limit(clean_args.get("limit"), 20)
+            cursor_str = _opt_str(clean_args.get("cursor"))
             probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
             res = search_entities(
                 snap,
                 is_visible=probe_visible,
                 query="",
-                area=str(area_arg) if area_arg else None,
-                floor=str(floor_arg) if floor_arg else None,
-                domain=clean_args.get("domain"),
-                limit=clean_args.get("limit", 20),
-                cursor=clean_args.get("cursor"),
+                area=area_arg,
+                floor=floor_arg,
+                domain=domain_str,
+                limit=limit_val,
+                cursor=cursor_str,
                 satellite_area_id=sat_area_id,
                 presence_area_id=pres_area_id,
             )
@@ -403,15 +431,16 @@ class DynamicToolSuite:
                         snap,
                         is_visible=is_visible_public,
                         query="",
-                        area=str(area_arg) if area_arg else None,
-                        floor=str(floor_arg) if floor_arg else None,
-                        domain=clean_args.get("domain"),
-                        limit=clean_args.get("limit", 20),
-                        cursor=clean_args.get("cursor"),
+                        area=area_arg,
+                        floor=floor_arg,
+                        domain=domain_str,
+                        limit=limit_val,
+                        cursor=cursor_str,
                         satellite_area_id=sat_area_id,
                         presence_area_id=pres_area_id,
                     )
             self.metrics.record_search((time.perf_counter() - t0) * 1000.0, count=len(res.matches), ambiguous=False)
+            _LOGGER.debug("Dynamic tool get_area_entities returned %d entities (tainted=%s)", len(res.matches), tainted)
             payload = {
                 "ok": True,
                 "entities": [
