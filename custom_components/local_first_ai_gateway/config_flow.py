@@ -8,7 +8,13 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 from .api import GatewayApi, GatewayError, normalize_url
 from .const import (DOMAIN, CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INTERVAL,
-                    CONF_STATUS_INTERVAL, DEFAULT_QUEUE_INTERVAL, DEFAULT_SETTINGS_INTERVAL, DEFAULT_STATUS_INTERVAL, PROFILE_NAMES)
+                    CONF_STATUS_INTERVAL, DEFAULT_QUEUE_INTERVAL, DEFAULT_SETTINGS_INTERVAL, DEFAULT_STATUS_INTERVAL, PROFILE_NAMES,
+                    CONF_DYNAMIC_ENTITY_API_ENABLED, CONF_DYNAMIC_CONTEXT_MODE, CONF_DYNAMIC_PINNED_ENTITIES,
+                    CONF_DYNAMIC_SEARCH_LIMIT, CONF_DYNAMIC_INITIAL_CONTEXT_BYTES, CONF_DYNAMIC_RESULT_BYTES,
+                    CONF_DYNAMIC_ACTION_TARGET_LIMIT, CONF_DYNAMIC_AREA_HINTS, CONF_DYNAMIC_HISTORY_ENABLED,
+                    CONF_DYNAMIC_HISTORY_MAX_HOURS, CONF_DYNAMIC_PRIVATE_ENTITIES, CONF_DYNAMIC_PRESENCE_ENTITY,
+                    CONF_DYNAMIC_PRESENCE_MAX_AGE)
+from .dynamic_entities.scope import ENTITY_ID_RE, DynamicEntitiesConfig
 from .settings_ops import provider_by_id, model_by_id, remove_provider, remove_model, set_model_order
 
 PASSWORD = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
@@ -110,7 +116,55 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
         return self.async_create_entry(title="", data=dict(self.config_entry.options))
 
     async def async_step_init(self, user_input=None):
-        return self.async_show_menu(step_id="init", menu_options=["polling", "voice_satellites", "add_provider", "edit_provider", "delete_provider", "add_model", "edit_model", "delete_model", "profile_order"])
+        return self.async_show_menu(step_id="init", menu_options=["polling", "voice_satellites", "dynamic_entities", "add_provider", "edit_provider", "delete_provider", "add_model", "edit_model", "delete_model", "profile_order"])
+
+    async def async_step_dynamic_entities(self, user_input=None):
+        errors = {}
+        current = DynamicEntitiesConfig.from_options(self.config_entry.options)
+        if user_input is not None:
+            pinned = [x.strip() for x in user_input.get(CONF_DYNAMIC_PINNED_ENTITIES, "").split(",") if x.strip()]
+            priv_raw = [x.strip() for x in user_input.get(CONF_DYNAMIC_PRIVATE_ENTITIES, "").split(",") if x.strip()]
+            pres_ent = user_input.get(CONF_DYNAMIC_PRESENCE_ENTITY, "").strip()
+            valid_pins = len(pinned) <= 20 and all(ENTITY_ID_RE.match(x) for x in pinned)
+            valid_priv = all(ENTITY_ID_RE.match(x) for x in priv_raw)
+            valid_pres = (not pres_ent) or bool(ENTITY_ID_RE.match(pres_ent))
+            if valid_pins and valid_priv and valid_pres:
+                updated = {
+                    **self.config_entry.options,
+                    CONF_DYNAMIC_ENTITY_API_ENABLED: bool(user_input[CONF_DYNAMIC_ENTITY_API_ENABLED]),
+                    CONF_DYNAMIC_CONTEXT_MODE: user_input[CONF_DYNAMIC_CONTEXT_MODE],
+                    CONF_DYNAMIC_PINNED_ENTITIES: list(dict.fromkeys(pinned)),
+                    CONF_DYNAMIC_SEARCH_LIMIT: int(user_input[CONF_DYNAMIC_SEARCH_LIMIT]),
+                    CONF_DYNAMIC_INITIAL_CONTEXT_BYTES: int(user_input[CONF_DYNAMIC_INITIAL_CONTEXT_BYTES]),
+                    CONF_DYNAMIC_RESULT_BYTES: int(user_input[CONF_DYNAMIC_RESULT_BYTES]),
+                    CONF_DYNAMIC_ACTION_TARGET_LIMIT: int(user_input[CONF_DYNAMIC_ACTION_TARGET_LIMIT]),
+                    CONF_DYNAMIC_AREA_HINTS: bool(user_input[CONF_DYNAMIC_AREA_HINTS]),
+                    CONF_DYNAMIC_PRESENCE_ENTITY: pres_ent,
+                    CONF_DYNAMIC_PRESENCE_MAX_AGE: int(user_input[CONF_DYNAMIC_PRESENCE_MAX_AGE]),
+                    CONF_DYNAMIC_HISTORY_ENABLED: bool(user_input[CONF_DYNAMIC_HISTORY_ENABLED]),
+                    CONF_DYNAMIC_HISTORY_MAX_HOURS: int(user_input[CONF_DYNAMIC_HISTORY_MAX_HOURS]),
+                    CONF_DYNAMIC_PRIVATE_ENTITIES: list(dict.fromkeys(priv_raw)),
+                }
+                return self.async_create_entry(title="", data=updated)
+            errors["base"] = "invalid_value"
+        priv_default = ",".join(ref.entity_id for ref in current.private_entities)
+        pins_default = ",".join(current.pinned_entities)
+        schema = vol.Schema({
+            vol.Required(CONF_DYNAMIC_ENTITY_API_ENABLED, default=current.enabled): bool,
+            vol.Required(CONF_DYNAMIC_CONTEXT_MODE, default=current.context_mode): vol.In(["hybrid", "lookup_only"]),
+            vol.Optional(CONF_DYNAMIC_PINNED_ENTITIES, default=pins_default): str,
+            vol.Required(CONF_DYNAMIC_SEARCH_LIMIT, default=current.search_limit): vol.All(vol.Coerce(int), vol.Range(min=1, max=20)),
+            vol.Required(CONF_DYNAMIC_INITIAL_CONTEXT_BYTES, default=current.initial_context_bytes): vol.All(vol.Coerce(int), vol.Range(min=256, max=8192)),
+            vol.Required(CONF_DYNAMIC_RESULT_BYTES, default=current.result_bytes): vol.All(vol.Coerce(int), vol.Range(min=1024, max=32768)),
+            vol.Required(CONF_DYNAMIC_ACTION_TARGET_LIMIT, default=current.action_target_limit): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
+            vol.Required(CONF_DYNAMIC_AREA_HINTS, default=current.area_hints): bool,
+            vol.Optional(CONF_DYNAMIC_PRESENCE_ENTITY, default=current.presence_entity): str,
+            vol.Required(CONF_DYNAMIC_PRESENCE_MAX_AGE, default=current.presence_max_age_seconds): vol.All(vol.Coerce(int), vol.Range(min=5, max=600)),
+            vol.Required(CONF_DYNAMIC_HISTORY_ENABLED, default=current.history_enabled_public): bool,
+            vol.Required(CONF_DYNAMIC_HISTORY_MAX_HOURS, default=current.history_max_hours): vol.All(vol.Coerce(int), vol.Range(min=1, max=168)),
+            vol.Optional(CONF_DYNAMIC_PRIVATE_ENTITIES, default=priv_default): str,
+        })
+        return self.async_show_form(step_id="dynamic_entities", data_schema=schema, errors=errors)
 
     async def async_step_voice_satellites(self, user_input=None):
         errors = {}

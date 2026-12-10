@@ -8,4 +8,7 @@ async def async_get_config_entry_diagnostics(hass, config_entry):
     arbitration = getattr(runtime, "arbitration", None)
     if arbitration is not None:
         result["satellite_arbitration"] = arbitration.diagnostics_snapshot()
+    dyn = getattr(runtime, "dynamic_entities", None)
+    if dyn is not None:
+        result["dynamic_entities"] = dyn.diagnostics_snapshot()
     return result

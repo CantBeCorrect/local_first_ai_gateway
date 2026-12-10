@@ -86,7 +86,8 @@
           "profile_order": "Edit profile cloud model order",
           "queue_control": "Cancel or reprioritize a waiting request",
           "clear_queue": "Clear waiting requests",
-          "voice_satellites": "Voice satellites"
+          "voice_satellites": "Voice satellites",
+          "dynamic_entities": "Dynamic entity discovery (v1.7.0)"
         }
       },
       "polling": {
@@ -185,6 +186,25 @@
         "data": {
           "voice_satellites": "Voice satellite entity IDs",
           "voice_estimate_only": "Satellites with unreliable playback completion (optional comma-separated subset)"
+        }
+      },
+      "dynamic_entities": {
+        "title": "Dynamic entity discovery",
+        "description": "HA-local dynamic discovery API settings. Enabling registers the compact API so official Ollama can select it instead of eager Assist. Private-only entities remain excluded from public discovery.",
+        "data": {
+          "dynamic_entity_api_enabled": "Enable public dynamic discovery LLM API",
+          "dynamic_context_mode": "Context mode",
+          "dynamic_pinned_entities": "Pinned entity IDs (comma-separated, max 20)",
+          "dynamic_search_limit": "Default search match limit",
+          "dynamic_initial_context_bytes": "Initial context budget (UTF-8 bytes)",
+          "dynamic_result_bytes": "Tool response budget (UTF-8 bytes)",
+          "dynamic_action_target_limit": "Max targets per group command",
+          "dynamic_area_hints": "Include satellite area hint",
+          "dynamic_presence_entity": "Optional presence sensor entity ID",
+          "dynamic_presence_max_age_seconds": "Presence freshness max age (seconds)",
+          "dynamic_history_enabled": "Enable bounded read-only history tool (opt-in)",
+          "dynamic_history_max_hours": "Max history interval (hours)",
+          "dynamic_private_entities": "Private-only entity IDs excluded from public discovery (comma-separated)"
         }
       }
     },

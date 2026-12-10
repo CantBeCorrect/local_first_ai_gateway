@@ -20,6 +20,7 @@ class RuntimeData:
     queue: GatewayCoordinator
     status: GatewayCoordinator
     arbitration: Any = None
+    dynamic_entities: Any = None
 
 
 async def async_setup(hass, config):
@@ -97,10 +98,21 @@ async def async_setup_entry(hass, entry):
             runtime.arbitration = arb_coordinator
             HaDryRunStateObserver(hass, entry, arb_coordinator, satellites).start()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    from .dynamic_entities import DynamicEntityRuntime
+    from .dynamic_entities.scope import DynamicEntitiesConfig
+
+    dyn_cfg = DynamicEntitiesConfig.from_options(
+        {**entry.options, "dynamic_gateway_local_url": entry.data[CONF_URL]}
+    )
+    runtime.dynamic_entities = await DynamicEntityRuntime.async_attach(hass, entry.entry_id, dyn_cfg)
     from .repairs import register_repairs
     register_repairs(hass, entry)
     return True
 
 
 async def async_unload_entry(hass, entry):
+    runtime = getattr(entry, "runtime_data", None)
+    dyn = getattr(runtime, "dynamic_entities", None)
+    if dyn is not None:
+        await dyn.async_detach(entry.entry_id)
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
