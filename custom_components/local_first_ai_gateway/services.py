@@ -31,6 +31,25 @@ def register_services(hass):
         try:
             if call.service == "revalidate_metadata":
                 return await api.manage_action("revalidate_metadata")
+            if call.service == "load_model":
+                if not call.data["confirm"]:
+                    raise HomeAssistantError("Confirm the model load operation first.")
+                result = await api.load_model(
+                    call.data["model"],
+                    context=call.data.get("context"),
+                    keep_alive_seconds=call.data.get("keep_alive_seconds"),
+                    wake=call.data.get("wake", False),
+                    unload_others=call.data.get("unload_others", False),
+                    confirm=True,
+                )
+                await runtime.status.async_request_refresh()
+                return result
+            if call.service == "unload_model":
+                if not call.data["confirm"]:
+                    raise HomeAssistantError("Confirm the model unload operation first.")
+                result = await api.unload_model(call.data.get("model"), confirm=True)
+                await runtime.status.async_request_refresh()
+                return result
             if call.service == "get_history_content":
                 # Explicit user retrieval only; do not allow background automations to leak conversation text.
                 if call.context.user_id is None or not call.data["confirm"]:
@@ -118,6 +137,18 @@ def register_services(hass):
     by_id = vol.Schema(base | {vol.Required("job_id"): cv.string})
     schemas = {
         "revalidate_metadata": vol.Schema(base),
+        "load_model": vol.Schema(base | {
+            vol.Required("model"): cv.string,
+            vol.Optional("context"): vol.All(vol.Coerce(int), vol.Range(min=128, max=65536)),
+            vol.Optional("keep_alive_seconds"): vol.All(vol.Coerce(int), vol.Range(min=1, max=86400)),
+            vol.Optional("wake", default=False): cv.boolean,
+            vol.Optional("unload_others", default=False): cv.boolean,
+            vol.Optional("confirm", default=True): cv.boolean,
+        }),
+        "unload_model": vol.Schema(base | {
+            vol.Optional("model"): cv.string,
+            vol.Optional("confirm", default=True): cv.boolean,
+        }),
         "get_history_content": vol.Schema(base | {vol.Required("request_id"): cv.string, vol.Required("confirm"): cv.boolean}),
         "desktop_power": vol.Schema(base | {vol.Required("operation"): vol.In(["wake", "sleep", "shutdown"]), vol.Required("confirm"): cv.boolean}),
         "list_provider_configuration": vol.Schema(base),
@@ -142,4 +173,4 @@ def register_services(hass):
         "cancel_deferred": by_id, "delete_deferred": by_id,
     }
     for name, schema in schemas.items():
-        hass.services.async_register(DOMAIN, name, handler, schema=schema, supports_response=SupportsResponse.OPTIONAL if name in ("manage_waiting_request", "clear_waiting_queue", "delete_history", "desktop_power", "set_cloud_target_enabled", "set_profile_model_order", "revalidate_metadata") else SupportsResponse.ONLY)
+        hass.services.async_register(DOMAIN, name, handler, schema=schema, supports_response=SupportsResponse.OPTIONAL if name in ("manage_waiting_request", "clear_waiting_queue", "delete_history", "desktop_power", "set_cloud_target_enabled", "set_profile_model_order", "revalidate_metadata", "load_model", "unload_model") else SupportsResponse.ONLY)

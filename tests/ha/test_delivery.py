@@ -69,7 +69,7 @@ other_top_level: keep
         self.assertFalse(views[0].get('subview', False))
         self.assertTrue(all(v.get('subview') for v in views[1:]))
         ids = set(inventory())
-        self.assertEqual(len(ids), 286)
+        self.assertEqual(len(ids), 287)
         self.assertEqual(len(setting_specs()), 163)
         self.assertEqual(set(re.findall(ENTITY_PATTERN, VIEW)), ids)
         docs = (ROOT / 'docs/home-assistant-entities.md').read_text().split('## Complete default native entity ID index (v1.1)', 1)[1]
@@ -78,7 +78,7 @@ other_top_level: keep
         self.assertNotIn('optional YAML package', VIEW)
         self.assertNotIn('/config/integrations', VIEW)
         actions = set(yaml.safe_load((ROOT/'custom_components/local_first_ai_gateway/services.yaml').read_text()))
-        self.assertEqual(len(actions), 17)
+        self.assertEqual(len(actions), 19)
         self.assertTrue(set(re.findall(r'local_first_ai_gateway\.([a-z_]+)', VIEW)) <= actions)
         for view in views:
             nav = view['sections'][0]['cards'][1]['cards']

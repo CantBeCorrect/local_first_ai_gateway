@@ -42,11 +42,12 @@ public sealed class DesktopProtection(TimeProvider? timeProvider=null)
     }
     // Timestamp identifies a distinct accepted agent sample; never count repeated reads
     // as independent measurements. This is sampled memory, not a hardware peak counter.
-    public (long Stamp,long Total,long Used,double External,double Managed)? CalibrationMemory(int maxAge) {
+    public (long Stamp,long Total,long Used,double External,double Managed,double ConfirmedExternal,double Unidentified)? CalibrationMemory(int maxAge) {
         lock(gate) {
             if(received is not long t || clock.GetElapsedTime(t).TotalSeconds+(sample?.CollectionMilliseconds??0)/1000d>maxAge ||
                 sample?.Reliable!=true || sample.VramTotalBytes is not long total || sample.VramUsedBytes is not long used) return null;
-            return (t,total,used,sample.EffectiveProtectedPercent!.Value,sample.ManagedOllamaPercent!.Value);
+            return (t,total,used,sample.EffectiveProtectedPercent!.Value,sample.ManagedOllamaPercent!.Value,
+                sample.EffectiveExternalPercent!.Value,sample.UnidentifiedPercent??0);
         }
     }
     public DesktopProtectionStatus Status(bool enabled,int threshold,int maxAge,int recovery,bool ownExecutionActive) {

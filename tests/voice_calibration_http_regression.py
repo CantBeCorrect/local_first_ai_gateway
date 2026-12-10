@@ -39,10 +39,15 @@ def main():
     def generate(prompt,priority): return call('/api/generate',{'model':'fake:latest','prompt':prompt,'stream':False},priority=priority)
     def queue(): return call('/gateway/queue')[1]
     stop=threading.Event()
+    transient_unidentified=[0]
     def telemetry():
         while not stop.is_set():
-            with lock: used=G+sum(TAG[m]['size'] for m in loaded)
-            try: call('/gateway/agent/gpu-attribution',{'reliable':True,'externalPercent':0,'managedOllamaPercent':0,'vramTotalBytes':16*G,'vramUsedBytes':used},token=agent)
+            with lock:
+                used=G+sum(TAG[m]['size'] for m in loaded)
+                spike=bool(loaded) and transient_unidentified[0]>0
+                if spike: transient_unidentified[0]-=1
+            sample={'reliable':True,'externalPercent':85 if spike else 0,'managedOllamaPercent':0 if spike else (30 if used>G else 0),'vramTotalBytes':16*G,'vramUsedBytes':used,'attributionVersion':2,'unidentifiedPercent':85 if spike else 0,'protectedPercent':85 if spike else 0,'confirmedExternalPercent':0}
+            try: call('/gateway/agent/gpu-attribution',sample,token=agent)
             except OSError: pass
             stop.wait(0.25)
     def submit(**overrides):
@@ -99,7 +104,30 @@ def main():
                 assert result['calibrationApplied'] is True,result
                 assert call('/gateway/manage/settings',token=admin)[1]['settings']['localPoolColdLoadPlans']==result['calibrationPlan']
                 with lock: assert not loaded and ('unload','cold-text:latest') in changes
-                print('Voice hold, cold-load calibration, preexisting runner protection and plan application passed.')
+                # Transient unidentified GPU spike during newly-spawned runner startup must not abort calibration.
+                until(lambda:call('/gateway/status')[1]['desktopProtection'].get('managedOllamaPercent')==0)
+                with lock: transient_unidentified[0]=2
+                code,j=submit(applyCalibration=False); assert code==200,(code,j)
+                until(lambda:terminal(j['id']), seconds=35)
+                result=job(j['id']); assert result['state']=='completed',result
+                # Explicit model load/unload management endpoints and status.localModels inventory.
+                until(lambda:call('/gateway/status')[1]['desktopProtection'].get('state')=='available')
+                code,res=call('/gateway/manage/models/load',{'model':'cold-text:latest','confirm':True},token=admin)
+                assert code==200 and res.get('loaded') is True and res.get('model')=='cold-text:latest',(code,res)
+                st=call('/gateway/status')[1]
+                lm={m['id']:m for m in st.get('localModels',[])}
+                assert lm['cold-text:latest']['running'] is True and lm['fake:latest']['running'] is False,lm
+                code,res=call('/gateway/manage/models/load',{'model':'fake:latest','confirm':True,'unloadOthers':True},token=admin)
+                assert code==200 and res.get('loaded') is True and 'cold-text:latest' in res.get('evicted',[]),(code,res)
+                code,res=call('/gateway/manage/models/unload',{'model':'fake:latest','confirm':True},token=admin)
+                assert code==200 and res.get('unloaded')==['fake:latest'],(code,res)
+                code,res=call('/gateway/manage/models/load',{'model':'cold-text:latest','confirm':True},token=admin)
+                assert code==200 and res.get('loaded') is True,(code,res)
+                code,res=call('/gateway/manage/models/unload',{'confirm':True},token=admin)
+                assert code==200 and res.get('unloaded')==['cold-text:latest'],(code,res)
+                st=call('/gateway/status')[1]
+                assert all(not m['running'] for m in st.get('localModels',[])),st.get('localModels')
+                print('Voice hold, cold-load calibration, transient runner attribution, load/unload endpoints and plan application passed.')
             except BaseException:
                 log.seek(0); print(log.read(),file=sys.stderr); raise
             finally:

@@ -8,7 +8,7 @@ from .api import GatewayError
 
 @websocket_api.websocket_command({
     vol.Required("type"): DOMAIN + "/models",
-    vol.Required("operation"): vol.In(("list", "discover", "add", "detail", "job", "cancel", "browse", "remote_size")),
+    vol.Required("operation"): vol.In(("list", "discover", "add", "detail", "job", "cancel", "browse", "remote_size", "load", "unload")),
     vol.Optional("config_entry_id"): str,
     vol.Optional("provider"): str,
     vol.Optional("model"): str,
@@ -27,6 +27,9 @@ from .api import GatewayError
     vol.Optional("calibration_budget_mib"): vol.All(int, vol.Range(min=1, max=131072)),
     vol.Optional("apply_calibration", default=False): bool,
     vol.Optional("scenario", default="simple"): vol.In(("simple", "json", "tool", "context")),
+    vol.Optional("context"): vol.All(int, vol.Range(min=128, max=65536)),
+    vol.Optional("keep_alive_seconds"): vol.All(int, vol.Range(min=1, max=86400)),
+    vol.Optional("unload_others", default=False): bool,
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -61,6 +64,19 @@ async def async_models(hass, connection, msg):
             result = await api.request("/gateway/manage/models/detail", method="POST", data={"model": msg.get("model")}, timeout=15)
         elif op == "job":
             result = await api.request("/gateway/manage/models/job", method="POST", data={"model": msg.get("model"), "kind": msg.get("kind"), "confirm": msg["confirm"], "wake": msg["wake"], "benchmark": msg["benchmark"], "scenario": msg["scenario"], "calibrationContext": msg.get("calibration_context"), "calibrationBudgetMiB": msg.get("calibration_budget_mib"), "applyCalibration": msg["apply_calibration"]})
+        elif op == "load":
+            result = await api.load_model(
+                msg.get("model"),
+                context=msg.get("context"),
+                keep_alive_seconds=msg.get("keep_alive_seconds"),
+                wake=msg["wake"],
+                unload_others=msg["unload_others"],
+                confirm=msg["confirm"],
+            )
+            await runtime.status.async_request_refresh()
+        elif op == "unload":
+            result = await api.unload_model(msg.get("model"), confirm=msg["confirm"])
+            await runtime.status.async_request_refresh()
         else:
             job = api.deferred_id(msg.get("job_id"))
             result = await api.request("/gateway/manage/models/job/" + job + "/cancel", method="POST")

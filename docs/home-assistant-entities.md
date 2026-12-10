@@ -385,6 +385,7 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `sensor.local_first_ai_gateway_update_security_events`
 - `sensor.local_first_ai_gateway_update_state`
 - `sensor.local_first_ai_gateway_warmup_stage`
+- `sensor.local_first_ai_gateway_loaded_local_models`
 - `sensor.local_first_ai_gateway_runner_loaded_context`
 - `sensor.local_first_ai_gateway_runner_requested_context`
 - `sensor.local_first_ai_gateway_runner_preparation_loads`

@@ -13,7 +13,7 @@ flow = importlib.import_module(PREFIX + ".config_flow")
 services = importlib.import_module(PREFIX + ".services")
 assert callable(importlib.import_module(PREFIX + ".model_library").register_model_library)
 assert callable(services.register_services)
-assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())) == {"submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata"}
+assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())) == {"submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model"}
 settings = importlib.import_module(PREFIX + ".entities").SETTINGS
 from homeassistant.config_entries import OptionsFlow
 assert issubclass(flow.GatewayOptionsFlow, OptionsFlow)

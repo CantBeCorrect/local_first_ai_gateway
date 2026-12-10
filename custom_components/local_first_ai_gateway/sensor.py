@@ -6,7 +6,7 @@ from .frontend import _VERSION
 
 class GatewaySensor(GatewayEntity, SensorEntity):
     # Queue changes can be frequent; never write request lists to recorder history.
-    _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons", "sources", "jobs", "update_events"})
+    _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons", "sources", "jobs", "update_events", "loaded_models", "unloaded_models"})
 
     def __init__(self, entry, source, key, name, getter, attributes=None, unit=None):
         super().__init__(getattr(entry.runtime_data, source), entry, key, name)
@@ -109,6 +109,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "queue", "cloud_active", "Cloud active", lambda d: d["cloudActive"]),
         GatewaySensor(entry, "queue", "warmup_stage", "Warmup stage", lambda d: d["warmupStage"]),
         GatewaySensor(entry, "status", "runner_loaded_context", "Runner loaded context", lambda d: d.get("runnerContext", {}).get("loadedContext"), lambda d: d.get("runnerContext", {})),
+        GatewaySensor(entry, "status", "loaded_local_models", "Loaded local models", lambda d: sum(1 for m in d.get("localModels", []) if m.get("running")), lambda d: {"loaded_models": [m for m in d.get("localModels", []) if m.get("running")], "unloaded_models": [m["id"] for m in d.get("localModels", []) if not m.get("running")]}),
         GatewaySensor(entry, "status", "runner_requested_context", "Runner requested context", lambda d: d.get("runnerContext", {}).get("requestedContext")),
         GatewaySensor(entry, "status", "runner_preparation_loads", "Runner preparation loads", lambda d: d.get("runnerContext", {}).get("preparationLoads")),
         GatewaySensor(entry, "queue", "execution_route", "Execution route", lambda d: "local and cloud" if d["activeRequest"] and d["cloudActive"] else "local" if d["activeRequest"] else "cloud" if d["cloudActive"] else "warming" if d["active"] else "idle"),

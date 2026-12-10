@@ -335,3 +335,59 @@ revalidate_metadata:
     config_entry_id:
       selector:
         text:
+load_model:
+  name: Load local Ollama model
+  description: Load an installed local Ollama model into VRAM. Respects desktop protection and optional calibrated VRAM eviction.
+  fields:
+    model:
+      required: true
+      description: Installed Ollama model tag (e.g. qwen3.5:9b-mtp-q4_K_M).
+      selector:
+        text:
+    context:
+      description: Optional context window size (num_ctx). Blank uses the calibrated plan context if available, or Ollama's default.
+      selector:
+        number:
+          min: 128
+          max: 65536
+          mode: box
+    keep_alive_seconds:
+      description: Optional keep-alive duration in seconds. Blank uses the gateway default.
+      selector:
+        number:
+          min: 1
+          max: 86400
+          mode: box
+          unit_of_measurement: s
+    wake:
+      description: Wake the desktop via Wake-on-LAN if it is currently offline.
+      default: false
+      selector:
+        boolean:
+    unload_others:
+      description: Unload any other currently loaded Ollama models before loading this model.
+      default: false
+      selector:
+        boolean:
+    confirm:
+      default: true
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:
+unload_model:
+  name: Unload local Ollama model
+  description: Unload a specific loaded Ollama model from VRAM, or unload all loaded models when model is left blank.
+  fields:
+    model:
+      description: Optional loaded Ollama model tag to unload. Leave blank to unload all loaded models.
+      selector:
+        text:
+    confirm:
+      default: true
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:

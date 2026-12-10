@@ -164,6 +164,31 @@ class GatewayApi:
         path = "wake" if action == "wake" else "manual/" + action.removeprefix("manual_") if action.startswith("manual_") else "restore/" + action
         return await self.request("/gateway/manage/power/" + path + "?confirm=true", method="POST")
 
+    async def load_model(self, model, *, context=None, keep_alive_seconds=None, wake=False, unload_others=False, confirm=True):
+        if not confirm or not isinstance(model, str) or not 1 <= len(model.strip()) <= 200:
+            raise GatewayError("invalid_value")
+        if context is not None and (type(context) is not int or not 128 <= context <= 65536):
+            raise GatewayError("invalid_value")
+        if keep_alive_seconds is not None and (type(keep_alive_seconds) is not int or not 1 <= keep_alive_seconds <= 86400):
+            raise GatewayError("invalid_value")
+        if type(wake) is not bool or type(unload_others) is not bool:
+            raise GatewayError("invalid_value")
+        data = {"model": model.strip(), "confirm": True, "wake": wake, "unloadOthers": unload_others}
+        if context is not None:
+            data["context"] = context
+        if keep_alive_seconds is not None:
+            data["keepAliveSeconds"] = keep_alive_seconds
+        return await self.request("/gateway/manage/models/load", method="POST", data=data, timeout=120)
+
+    async def unload_model(self, model=None, *, confirm=True):
+        if not confirm:
+            raise GatewayError("invalid_value")
+        if model is not None:
+            if not isinstance(model, str) or not 1 <= len(model.strip()) <= 200:
+                raise GatewayError("invalid_value")
+            model = model.strip()
+        return await self.request("/gateway/manage/models/unload", method="POST", data={"model": model, "confirm": True}, timeout=35)
+
     async def delete_history(self, request_id=None, confirm=False):
         if not confirm:
             raise GatewayError("invalid_value")
@@ -330,9 +355,11 @@ class GatewayApi:
         model_health = fields(doc.get("modelHealth"), ("activeModelMissing", "jobFailed", "inventoryFresh"))
         if isinstance(doc.get("modelHealth"), dict) and isinstance(doc["modelHealth"].get("missingOverrideModels"), list):
             model_health["missingOverrideModels"] = [m for m in doc["modelHealth"]["missingOverrideModels"][:32] if isinstance(m, str)]
+        raw_local_models = doc.get("localModels")
+        local_models = [fields(m, ("id", "running", "vramBytes", "loadedContext")) for m in raw_local_models[:64] if isinstance(m, dict) and isinstance(m.get("id"), str)] if isinstance(raw_local_models, list) else []
         voice_prep = fields(doc.get("voicePreparation"), ("mode", "profile", "targetModel", "active", "lastOutcome", "lastReason", "lastAttemptUtc", "startedCount", "coalescedCount", "cancelledCount", "blockedCount"))
         raw_vt = doc.get("voiceTelemetry")
         voice_telemetry = fields(raw_vt, ("totalRuns", "warmRuns", "coldRuns", "unknownWarmthRuns", "localRuns", "cloudRuns", "nativeFastPathRuns", "suppressedOrRejectedRuns", "failedRuns", "totalEstimatedCostUsd")) if isinstance(raw_vt, dict) else {}
         if isinstance(raw_vt, dict) and isinstance(raw_vt.get("percentiles"), dict):
             voice_telemetry["percentiles"] = {k: fields(v, ("count", "p50", "p90", "p95")) for k, v in raw_vt["percentiles"].items() if k in ("endToEndSpeechEndToAudioMs", "gatewayTotalMs", "gatewayFirstByteMs", "gatewayFirstContentMs", "gatewayLoadMs") and isinstance(v, dict)}
-        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "exchangeRate": fields(doc.get("exchangeRate"), ("displayCurrency", "usdToDisplay", "usdToEur", "source", "fixingDate", "fetchedAt", "stale")), "runnerContext": runner_ctx, "gamingEviction": fields(doc.get("gamingEviction"), ("state", "evictedCount", "model", "reason")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": model_health, "voicePreparation": voice_prep, "voiceTelemetry": voice_telemetry, "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "unidentifiedPercent", "protectedPercent", "attributionVersion", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}
+        return {k: doc.get(k) for k in ("ollamaReachable", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "exchangeRate": fields(doc.get("exchangeRate"), ("displayCurrency", "usdToDisplay", "usdToEur", "source", "fixingDate", "fetchedAt", "stale")), "runnerContext": runner_ctx, "gamingEviction": fields(doc.get("gamingEviction"), ("state", "evictedCount", "model", "reason")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": model_health, "localModels": local_models, "voicePreparation": voice_prep, "voiceTelemetry": voice_telemetry, "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "unidentifiedPercent", "protectedPercent", "attributionVersion", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}

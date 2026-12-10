@@ -451,7 +451,7 @@ app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
                 if(job.Kind is "select" or "pull") await models.CheckDiskSpace(job.Model,token);
                 if(job.Kind=="calibrate") {
                     RuntimeSettings cfg; lock(admission) { cfg=settings; calibrationRevision=store.Current.Revision; }
-                    bool CalibrationAllowed() { lock(admission) return !operations.Blocked && !power.Pending && inferenceAdmitted==1 && !scheduler.Snapshot().Active && !ProtectionStatus().BlockLocal; }
+                    bool CalibrationAllowed() { lock(admission) { var st=ProtectionStatus(); return !operations.Blocked && !power.Pending && inferenceAdmitted==1 && !scheduler.Snapshot().Active && (!st.BlockLocal || st.State=="unidentified_busy"); } }
                     using var trackedGpuWork=gpuWork.Enter();
                     result=await models.Calibrate(job,cfg,desktopProtection,CalibrationAllowed,token);
                 } else using(var trackedGpuWork=job.Kind=="benchmark"?gpuWork.Enter():null) result=await models.Execute(job,token);
@@ -506,6 +506,134 @@ app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
     }
 });
 app.MapPost("/gateway/manage/models/job/{id:guid}/cancel", (Guid id) => models.Cancel(id)?Results.Json(new {cancelled=true}):Results.Conflict(new {error="Job no longer running."}));
+app.MapPost("/gateway/manage/models/load", async (ModelLoadRequest request, CancellationToken ct) => {
+    if(!request.Confirm || !ModelLibrary.ValidModel(request.Model) ||
+       request.Context is not (null or (>=128 and <=65536)) ||
+       request.KeepAliveSeconds is not (null or (>=1 and <=86400)))
+        return Results.BadRequest(new {error="Confirm a valid local model load request."});
+    var canonical=ModelLibrary.Canonical(request.Model);
+    RuntimeSettings cfg;
+    bool held=false;
+    using var gateWait=CancellationTokenSource.CreateLinkedTokenSource(ct,app.Lifetime.ApplicationStopping);
+    gateWait.CancelAfter(TimeSpan.FromSeconds(5));
+    try {
+        await localGate.WaitAsync(gateWait.Token); held=true;
+    } catch(OperationCanceledException) when(!ct.IsCancellationRequested) {
+        return Results.Conflict(new {error="Local execution slot is busy."});
+    }
+    lock(admission) {
+        if(operations.Blocked || power.Pending) { localGate.Release(); return Results.Conflict(new {error="Gateway is in maintenance or power transition."}); }
+        cfg=settings; admitted++; inferenceAdmitted++; power.ObserveWork(true);
+    }
+    IDisposable? reservation=null;
+    try {
+        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct,app.Lifetime.ApplicationStopping);
+        timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(cfg.WarmupTimeoutSeconds,60)));
+        var token=timeout.Token;
+        if(!(request.Wake ? await EnsureAwake(token,null) : await Probe(token)))
+            return Results.Json(new {error="Desktop Ollama is unavailable."},statusCode:503);
+        if(ProtectionStatus().BlockLocal)
+            return Results.Conflict(new {error="Desktop GPU is currently protected."});
+        try { _=await models.Detail(canonical,token); }
+        catch(SettingsException e) { return Results.BadRequest(new {error=e.Message}); }
+        var inventory=await models.Local(token,strictRunning:true);
+        var target=inventory.FirstOrDefault(m=>ModelLibrary.Canonical(m.Id)==canonical);
+        if(target is null) return Results.BadRequest(new {error="Model is not installed locally."});
+        var evicted=new List<string>();
+        int keepAlive=request.KeepAliveSeconds ?? cfg.KeepAliveSeconds;
+        int? effectiveContext=request.Context;
+        if(effectiveContext is null) {
+            try {
+                var plans=ColdLoadPlan.Parse(cfg.LocalPoolColdLoadPlans);
+                if(plans.TryGetValue(canonical,out var calPlan) && calPlan.Matches(target.Digest)) effectiveContext=calPlan.Context;
+            } catch(SettingsException) { }
+        }
+        bool alreadyLoaded=target.Running && (effectiveContext is null || target.LoadedContext==effectiveContext);
+        if(request.UnloadOthers) {
+            foreach(var other in inventory.Where(m=>m.Running && ModelLibrary.Canonical(m.Id)!=canonical)) {
+                var otherId=ModelLibrary.Canonical(other.Id);
+                using(var work=gpuWork.Enter()) await models.ChangeResidency(otherId,(int?)other.LoadedContext,0,token);
+                residentModels.ForgetOwnership(otherId);
+                router.InvalidateReadiness(otherId);
+                evicted.Add(otherId);
+            }
+        }
+        ModelLibrary.Model? before=null;
+        if(!alreadyLoaded) {
+            if(!request.UnloadOthers && cfg.ExclusiveOllamaModelManagement && cfg.DesktopProtectionEnabled) {
+                bool StillAllowed()=>!ProtectionStatus().BlockLocal;
+                var plan=await residentModels.PrepareSingleModelLoad(canonical,effectiveContext,cfg,instant:true,isProactivePrep:false,StillAllowed,gpuWork.Enter,token);
+                foreach(var ev in plan.EvictedModels) { router.InvalidateReadiness(ev); evicted.Add(ev); }
+                if(!plan.Proceed) return Results.Conflict(new {error=plan.BlockReason ?? "vram_blocked",evicted=evicted.ToArray()});
+                before=plan.ColdLoadTarget;
+                reservation=plan.Reservation;
+                effectiveContext=plan.EffectiveContext ?? effectiveContext;
+            } else {
+                before=await CaptureGamingColdLoad(canonical,token);
+            }
+            if(ProtectionStatus().BlockLocal) return Results.Conflict(new {error="Desktop GPU is currently protected.",evicted=evicted.ToArray()});
+            using(var work=gpuWork.Enter()) await models.ChangeResidency(canonical,effectiveContext,keepAlive,token);
+            if(before is not null) await ConfirmGamingColdLoad(before,token);
+        } else if(request.KeepAliveSeconds is not null) {
+            using(var work=gpuWork.Enter()) await models.ChangeResidency(canonical,(int?)target.LoadedContext,keepAlive,token);
+        }
+        var after=await models.Local(token,strictRunning:true);
+        await router.RefreshReadiness(token);
+        var loaded=after.FirstOrDefault(m=>ModelLibrary.Canonical(m.Id)==canonical);
+        return Results.Json(new {loaded=loaded?.Running==true,model=canonical,alreadyLoaded,context=loaded?.LoadedContext ?? effectiveContext,keepAliveSeconds=keepAlive,vramBytes=loaded?.VramBytes,evicted=evicted.ToArray()});
+    } catch(SettingsException e) {
+        return Results.BadRequest(new {error=e.Message});
+    } catch(Exception e) when(e is HttpRequestException or IOException or OperationCanceledException or JsonException) {
+        return Results.Json(new {error="Model load failed."},statusCode:503);
+    } finally {
+        reservation?.Dispose();
+        if(held) lock(admission) { localGate.Release(); admitted--; inferenceAdmitted--; power.ObserveWork(PowerBusy()); SignalDeferred(); }
+    }
+});
+app.MapPost("/gateway/manage/models/unload", async (ModelUnloadRequest request, CancellationToken ct) => {
+    if(!request.Confirm || (!string.IsNullOrWhiteSpace(request.Model) && !ModelLibrary.ValidModel(request.Model)))
+        return Results.BadRequest(new {error="Confirm a valid local model unload request."});
+    string? canonical=string.IsNullOrWhiteSpace(request.Model) ? null : ModelLibrary.Canonical(request.Model);
+    bool held=false;
+    using var gateWait=CancellationTokenSource.CreateLinkedTokenSource(ct,app.Lifetime.ApplicationStopping);
+    gateWait.CancelAfter(TimeSpan.FromSeconds(5));
+    try {
+        await localGate.WaitAsync(gateWait.Token); held=true;
+    } catch(OperationCanceledException) when(!ct.IsCancellationRequested) {
+        return Results.Conflict(new {error="Local execution slot is busy."});
+    }
+    lock(admission) {
+        if(operations.Blocked || power.Pending) { localGate.Release(); return Results.Conflict(new {error="Gateway is in maintenance or power transition."}); }
+        admitted++; inferenceAdmitted++; power.ObserveWork(true);
+    }
+    try {
+        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct,app.Lifetime.ApplicationStopping);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var token=timeout.Token;
+        if(!await Probe(token)) return Results.Json(new {error="Desktop Ollama is unavailable."},statusCode:503);
+        var inventory=await models.Local(token,strictRunning:true);
+        var targets=canonical is not null
+            ? inventory.Where(m=>m.Running && ModelLibrary.Canonical(m.Id)==canonical).ToArray()
+            : inventory.Where(m=>m.Running).ToArray();
+        var unloaded=new List<string>();
+        foreach(var target in targets) {
+            var id=ModelLibrary.Canonical(target.Id);
+            using(var work=gpuWork.Enter()) await models.ChangeResidency(id,(int?)target.LoadedContext,0,token);
+            residentModels.ForgetOwnership(id);
+            router.InvalidateReadiness(id);
+            unloaded.Add(id);
+        }
+        await models.Local(token,strictRunning:true);
+        await router.RefreshReadiness(token);
+        return Results.Json(new {unloaded=unloaded.ToArray(),alreadyUnloaded=unloaded.Count==0,model=canonical});
+    } catch(SettingsException e) {
+        return Results.BadRequest(new {error=e.Message});
+    } catch(Exception e) when(e is HttpRequestException or IOException or OperationCanceledException or JsonException) {
+        return Results.Json(new {error="Model unload failed."},statusCode:503);
+    } finally {
+        if(held) lock(admission) { localGate.Release(); admitted--; inferenceAdmitted--; power.ObserveWork(PowerBusy()); SignalDeferred(); }
+    }
+});
 // Waiting requests only: active local/cloud work is never interrupted by these controls.
 app.MapPost("/gateway/manage/queue/{id:guid}/cancel", (Guid id) => {
     lock(admission) return scheduler.Cancel(id) ? Results.Json(new {cancelled=true}) : Results.Conflict(new {error="Request is no longer waiting."});
@@ -683,7 +811,7 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
     return Results.Json(new { ollamaReachable = reachable, queue = snapshot.Queue,
         active = workActive || powerPending, desktopWorkActive,
         localModelReady = router.LatestReady, warmupStage = router.WarmupStage, runnerContext=router.RunnerStatus(),
-        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), desktopProtection=ProtectionStatus(), voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,router.TargetModelForProfile(observed.VoicePreparationProfile)), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
+        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=ProtectionStatus(), voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,router.TargetModelForProfile(observed.VoicePreparationProfile)), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {

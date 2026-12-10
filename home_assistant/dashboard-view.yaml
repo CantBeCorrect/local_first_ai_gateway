@@ -73,6 +73,7 @@ views:
       - sensor.local_first_ai_gateway_runner_cancellation_evidence
       - sensor.local_first_ai_gateway_cloud_active
       - sensor.local_first_ai_gateway_warmup_stage
+      - sensor.local_first_ai_gateway_loaded_local_models
       - sensor.local_first_ai_gateway_runner_loaded_context
       - sensor.local_first_ai_gateway_runner_requested_context
       - type: attribute
@@ -127,6 +128,76 @@ views:
           entity: sensor.local_first_ai_gateway_cloud_today_known_cost_eur
       - sensor.local_first_ai_gateway_cloud_today_unknown_cost
       - sensor.local_first_ai_gateway_deferred_waiting
+      grid_options:
+        columns: 12
+        rows: auto
+    - type: custom:auto-entities
+      card:
+        type: grid
+        title: Loaded in VRAM (tap to unload)
+        columns: 2
+        square: false
+      card_param: cards
+      show_empty: false
+      filter:
+        template: >
+          {% set loaded = state_attr('sensor.local_first_ai_gateway_loaded_local_models', 'loaded_models') or [] %}
+          {% set ns = namespace(cards=[]) %}
+          {% for m in loaded %}
+            {% set vram = ((m.vramBytes | float(0)) / 1073741824) | round(2) if m.vramBytes is not none else none %}
+            {% set label = 'Unload ' ~ m.id ~ (' (' ~ vram ~ ' GiB)' if vram is not none else '') %}
+            {% set ns.cards = ns.cards + [{
+              'type': 'button',
+              'name': label,
+              'icon': 'mdi:eject',
+              'tap_action': {
+                'action': 'perform-action',
+                'perform_action': 'local_first_ai_gateway.unload_model',
+                'data': {'model': m.id, 'confirm': true}
+              }
+            }] %}
+          {% endfor %}
+          {% if loaded | length > 1 %}
+            {% set ns.cards = ns.cards + [{
+              'type': 'button',
+              'name': 'Unload all models',
+              'icon': 'mdi:eject-outline',
+              'tap_action': {
+                'action': 'perform-action',
+                'perform_action': 'local_first_ai_gateway.unload_model',
+                'data': {'confirm': true}
+              }
+            }] %}
+          {% endif %}
+          {{ ns.cards | to_json }}
+      grid_options:
+        columns: 12
+        rows: auto
+    - type: custom:auto-entities
+      card:
+        type: grid
+        title: Available to load
+        columns: 2
+        square: false
+      card_param: cards
+      show_empty: false
+      filter:
+        template: >
+          {% set unloaded = state_attr('sensor.local_first_ai_gateway_loaded_local_models', 'unloaded_models') or [] %}
+          {% set ns = namespace(cards=[]) %}
+          {% for m in unloaded %}
+            {% set ns.cards = ns.cards + [{
+              'type': 'button',
+              'name': 'Load ' ~ m,
+              'icon': 'mdi:play-box-outline',
+              'tap_action': {
+                'action': 'perform-action',
+                'perform_action': 'local_first_ai_gateway.load_model',
+                'data': {'model': m, 'confirm': true}
+              }
+            }] %}
+          {% endfor %}
+          {{ ns.cards | to_json }}
       grid_options:
         columns: 12
         rows: auto

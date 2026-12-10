@@ -111,10 +111,14 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
     }
     // Caller owns the gateway's exclusive local execution slot. Empty prompts
     // only: no user text, no synthetic generation, and no arbitrary endpoint.
-    public async Task ChangeResidency(string model,int context,int keepAlive,CancellationToken ct) {
-        if(!ValidModel(model) || context<1 || keepAlive<0) throw new SettingsException("Invalid residency request.");
+    public async Task ChangeResidency(string model,int? context,int keepAlive,CancellationToken ct) {
+        if(!ValidModel(model) || (context is int c && c<1) || keepAlive<0) throw new SettingsException("Invalid residency request.");
+        string payload;
+        if(keepAlive==0) payload=JsonSerializer.Serialize(new {model,prompt="",stream=false,keep_alive=0});
+        else if(context is int ctx) payload=JsonSerializer.Serialize(new {model,prompt="",stream=false,keep_alive=$"{keepAlive}s",options=new {num_ctx=ctx}});
+        else payload=JsonSerializer.Serialize(new {model,prompt="",stream=false,keep_alive=$"{keepAlive}s"});
         var response=await Read(new(HttpMethod.Post,new Uri(upstream,"api/generate")) {
-            Content=new StringContent(keepAlive==0?JsonSerializer.Serialize(new {model,prompt="",stream=false,keep_alive=0}):JsonSerializer.Serialize(new {model,prompt="",stream=false,keep_alive=$"{keepAlive}s",options=new {num_ctx=context}}),Encoding.UTF8,"application/json")
+            Content=new StringContent(payload,Encoding.UTF8,"application/json")
         },ct);
         if(response["done"]?.GetValue<bool>()!=true) throw new SettingsException("Residency request incomplete.");
     }
@@ -226,9 +230,12 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         if(detail.Context is not long supported || supported<context || detail.Capabilities?.Contains("completion")!=true) throw new SettingsException("Model does not confirm the requested context or completion capability.");
         // Validate digest and plan syntax before any GPU operation.
         _=ColdLoadPlan.Parse($"{job.Model}@{context}@{budget}@{digest}");
-        if(!allowed() || protection.CalibrationMemory(cfg.GpuAttributionMaxAgeSeconds) is not {} baseline ||
-            baseline.External>10 || baseline.Managed>10 || baseline.Total-baseline.Used-(long)cfg.LocalPoolHeadroomMiB*MiB<(long)budget*MiB) throw new SettingsException("Insufficient fresh idle VRAM for calibration budget and headroom.");
-        long peak=0,last=baseline.Stamp; int samples=0; bool invalid=false;
+        if(!allowed()) throw new SettingsException("Calibration blocked by desktop protection or active gateway work.");
+        if(protection.CalibrationMemory(cfg.GpuAttributionMaxAgeSeconds) is not {} baseline) throw new SettingsException("Fresh GPU telemetry is unavailable for calibration.");
+        if(baseline.External>10 || baseline.Managed>10) throw new SettingsException($"GPU not idle for calibration (external {baseline.External:0.#}%, ollama {baseline.Managed:0.#}%).");
+        long headroomBytes=(long)cfg.LocalPoolHeadroomMiB*MiB;
+        if(baseline.Total-baseline.Used-headroomBytes<(long)budget*MiB) throw new SettingsException($"Insufficient fresh idle VRAM for calibration budget and headroom ({(baseline.Total-baseline.Used-headroomBytes)/MiB} MiB available vs {budget} MiB budget).");
+        long peak=0,last=baseline.Stamp,lastUnidentifiedStamp=0; int samples=0,unidentifiedStreak=0; bool invalid=false; string? abortReason=null;
         using var monitorStop=CancellationTokenSource.CreateLinkedTokenSource(token);
         using var workStop=CancellationTokenSource.CreateLinkedTokenSource(token);
         var workToken=workStop.Token;
@@ -236,8 +243,20 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
             try {
                 while(!monitorStop.IsCancellationRequested) {
                     var sample=protection.CalibrationMemory(cfg.GpuAttributionMaxAgeSeconds);
-                    if(!allowed() || sample is null || sample.Value.Total!=baseline.Total || sample.Value.External>10 || sample.Value.Used>baseline.Total-(long)cfg.LocalPoolHeadroomMiB*MiB ||
-                        sample.Value.Used-baseline.Used>(long)budget*MiB) {invalid=true;workStop.Cancel();return;}
+                    if(!allowed()) {abortReason="Calibration stopped: desktop protection, maintenance, power, or another request interrupted calibration.";invalid=true;workStop.Cancel();return;}
+                    if(sample is null) {abortReason="Calibration stopped: GPU telemetry became stale or unreliable.";invalid=true;workStop.Cancel();return;}
+                    if(sample.Value.Total!=baseline.Total) {abortReason="Calibration stopped: GPU total VRAM changed.";invalid=true;workStop.Cancel();return;}
+                    if(sample.Value.ConfirmedExternal>10) {abortReason=$"Calibration stopped: external GPU activity ({sample.Value.ConfirmedExternal:0.#}% > 10%).";invalid=true;workStop.Cancel();return;}
+                    if(sample.Value.Unidentified>10) {
+                        if(sample.Value.Stamp!=lastUnidentifiedStamp) {lastUnidentifiedStamp=sample.Value.Stamp;unidentifiedStreak++;}
+                        // A newly spawned Ollama runner is classified Unidentified for its first PDH window (born > windowStart).
+                        // Allow up to 2 distinct samples for process attribution to settle; abort if it persists.
+                        if(unidentifiedStreak>2) {abortReason=$"Calibration stopped: persistent unidentified GPU activity ({sample.Value.Unidentified:0.#}% across {unidentifiedStreak} samples).";invalid=true;workStop.Cancel();return;}
+                    } else if(sample.Value.Stamp!=lastUnidentifiedStamp) {
+                        unidentifiedStreak=0;
+                    }
+                    if(sample.Value.Used>baseline.Total-headroomBytes) {abortReason=$"Calibration stopped: VRAM headroom exceeded ({(baseline.Total-sample.Value.Used)/MiB} MiB free < {cfg.LocalPoolHeadroomMiB} MiB headroom).";invalid=true;workStop.Cancel();return;}
+                    if(sample.Value.Used-baseline.Used>(long)budget*MiB) {abortReason=$"Calibration stopped: incremental VRAM ({(sample.Value.Used-baseline.Used)/MiB} MiB) exceeded {budget} MiB budget.";invalid=true;workStop.Cancel();return;}
                     if(sample.Value.Stamp!=last) {last=sample.Value.Stamp;samples++;peak=Math.Max(peak,Math.Max(0,sample.Value.Used-baseline.Used));}
                     await Task.Delay(100,monitorStop.Token);
                 }
@@ -258,9 +277,10 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
             resident=(await Local(workToken,true)).SingleOrDefault(x=>Canonical(x.Id)==job.Model);
             if(resident is null || !resident.Running || resident.Digest!=digest || resident.LoadedDigest!=digest || resident.LoadedContext!=context ||
                 resident.LoadedBytes is not long bytes || bytes<=0 || resident.VramBytes is not long vram || vram<bytes) throw new SettingsException("Calibration runner digest, context or full GPU residency not verified.");
-        } catch(OperationCanceledException) when(!ct.IsCancellationRequested && invalid) { throw new SettingsException("Calibration stopped: GPU protection, budget or Instant admission changed."); }
+        } catch(OperationCanceledException) when(!ct.IsCancellationRequested && invalid) { throw new SettingsException(abortReason ?? "Calibration stopped: GPU protection, budget or Instant admission changed."); }
         finally { monitorStop.Cancel(); await monitor; }
-        if(invalid || !allowed() || samples<2 || resident?.VramBytes is not long footprint) throw new SettingsException("Insufficient valid calibration samples or desktop no longer idle.");
+        if(invalid) throw new SettingsException(abortReason ?? "Calibration stopped: GPU protection, budget or Instant admission changed.");
+        if(!allowed() || samples<2 || resident?.VramBytes is not long footprint) throw new SettingsException("Insufficient valid calibration samples or desktop no longer idle.");
         // No cleanup of interrupted or ambiguous runners: their bounded keepalive
         // expires naturally. On successful verified operation only, unload under
         // the same exclusive gate and recheck identity immediately before mutation.
@@ -327,6 +347,8 @@ public sealed record ModelDiscoveryRequest(string Provider,string? ApiKey);
 public sealed record ModelAddRequest(string Provider,string Model,string? ApiKey,bool Confirm,bool Enable=false,bool? SupportsTools=null,bool? SupportsJson=null);
 public sealed record ModelDetailRequest(string Model);
 public sealed record ModelJobRequest(string Model,string Kind,bool Confirm,bool Wake=false,bool Benchmark=false,string Scenario="simple",int? CalibrationContext=null,int? CalibrationBudgetMiB=null,bool ApplyCalibration=false);
+public sealed record ModelLoadRequest(string Model,bool Confirm,int? Context=null,int? KeepAliveSeconds=null,bool Wake=false,bool UnloadOthers=false);
+public sealed record ModelUnloadRequest(string? Model=null,bool Confirm=false);
 
 public sealed record AgentGpu(string Name,long? VramTotalBytes,long? VramUsedBytes,int? TemperatureC,int? UtilizationPercent);
 public sealed record AgentHardware(long? RamTotalBytes,long? RamFreeBytes,long? DiskTotalBytes,long? DiskFreeBytes,AgentGpu[] Gpus);
