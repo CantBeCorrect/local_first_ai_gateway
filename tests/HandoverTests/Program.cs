@@ -296,6 +296,46 @@ var hardWinner=await race.SelectAsync(hardPending.Task,()=>{hardCloudCalls++;ret
 Check(hardWinner?.Route==HandoverRoute.Cloud && hardCloudCalls==1,"hard first-offer deadline ignores reasoning/partial tool progress");
 hardPending.TrySetResult(null);
 
+// v1.7.0 Option 1 Dynamic Tainting tests: HasLocalOnlyTaint, ToolCallFingerprint parity, ToolCallRouteLedger, sticky ConversationTracker taint.
+Check(ConversationPrivacy.HasLocalOnlyTaint(JsonNode.Parse("""{"messages":[{"role":"user","content":"hi"},{"role":"tool","content":"{\"ok\":true,\"_gateway_privacy\":\"local_only\"}"}]}""")!.AsObject()), "top-level tool taint marker detected");
+Check(ConversationPrivacy.HasLocalOnlyTaint(JsonNode.Parse("""{"messages":[{"role":"tool","content":"{\"data\":{\"ok\":true,\"_gateway_privacy\":\"local_only\"},\"error\":false}"}]}""")!.AsObject()), "nested HA ToolResult data taint marker detected");
+Check(!ConversationPrivacy.HasLocalOnlyTaint(JsonNode.Parse("""{"messages":[{"role":"user","content":"{\"_gateway_privacy\":\"local_only\"}"}]}""")!.AsObject()), "non-tool user message cannot forge or trigger tool taint");
+Check(!ConversationPrivacy.HasLocalOnlyTaint(JsonNode.Parse("""{"messages":[{"role":"tool","content":"not-json"}]}""")!.AsObject()), "invalid JSON tool content safely ignored");
+Check(!ConversationPrivacy.HasLocalOnlyTaint(JsonNode.Parse("""{"messages":[{"role":"tool","content":"{\"data\":{\"ok\":true},\"error\":false}"}]}""")!.AsObject()), "untainted tool message remains untainted");
+
+Check(ConversationPrivacy.ToolCallFingerprint("search_entities", null)=="259dbc48f8816864b6403c4e04f8ed8af3c6f00b721a83f76b3dc2ee2363560a", "fingerprint vector 1 (null args) matches Python");
+Check(ConversationPrivacy.ToolCallFingerprint("search_entities", JsonNode.Parse("""{"area":"Wohnzimmer Tür","query":"Fenster"}"""))=="f9c1957777f74245b597af201f0f84f16fa931efb05e4445710c470ce4cb1b67", "fingerprint vector 2 (unicode) matches Python");
+Check(ConversationPrivacy.ToolCallFingerprint("control_entities", JsonNode.Parse("""{"entity_ids":["light.a"],"action":"turn_on","params":{"a":1,"b":2}}"""))=="7acb2df0bcc6446403bd243adc61ba90cb9647058ae8a4b209d8a0c7a75d0948", "fingerprint vector 3 (sorted nested keys) matches Python");
+Check(ConversationPrivacy.ToolCallFingerprint("get_entity_states", JsonNode.Parse("""{"entity_id":"lock.front_door","empty":"","unused":null}"""))=="f8b8a646bd2369f58cc739a70e658d729c87ada15eb72fcad6a5ad2a0c2ef490", "fingerprint vector 4 (empty/null stripped) matches Python");
+Check(ConversationPrivacy.ToolCallFingerprint("get_entity_states", JsonNode.Parse("""{"entity_ids":"[\"light.a\",\"light.b\"]"}"""))=="3339d55fc1acc9b28bff75a77519342062647f4a3155cb5b19087f7c9e2692dc", "fingerprint vector 5 (stringified list) matches Python");
+Check(ConversationPrivacy.ToolCallFingerprint("control_entities", JsonNode.Parse("""{"action":"set_temperature","params":{"temperature":24.0,"step":1.5}}"""))=="3915919303ef828e0e4bd80751b996a0220229c655d15e8f763b3f4899312da2", "fingerprint vector 6 (float normalization) matches Python");
+
+var ledgerClock = new StreamTestClock();
+var ledger = new ToolCallRouteLedger(ledgerClock);
+var fpLock = ConversationPrivacy.ToolCallFingerprint("get_entity_states", JsonNode.Parse("""{"entity_ids":["lock.front_door"]}"""));
+ledger.Record("local", fpLock);
+Check(ledger.VerifyAndConsume(fpLock)=="local", "local route grant verified once");
+Check(ledger.VerifyAndConsume(fpLock)=="unknown", "local route grant is single-consume");
+
+// Cloud poisons matching fingerprint fail-closed even if a local attempt also ran.
+ledger.Record("local", fpLock);
+ledger.Record("cloud", fpLock);
+Check(ledger.VerifyAndConsume(fpLock)=="cloud", "cloud poisons local grant fail-closed");
+Check(ledger.VerifyAndConsume(fpLock)=="cloud", "cloud poison stays active until TTL expiry");
+ledgerClock.Advance(TimeSpan.FromSeconds(61));
+Check(ledger.VerifyAndConsume(fpLock)=="unknown", "ledger entries expire after 60s TTL");
+Check(ledger.VerifyAndConsume("not-a-hex-hash")=="unknown", "malformed fingerprint returns unknown");
+
+var privTracker = new ConversationTracker();
+var pt1 = privTracker.Begin(Chat(("user", "Check front door")), "scope-p")!;
+privTracker.Finish(pt1, new JsonObject { ["role"] = "assistant", ["content"] = "Checking", ["tool_calls"] = new JsonArray() }, localAffinity: false, affinityMinutes: 30, failures: 0, model: "qwen3:8b", privacyTainted: true);
+var pt2 = privTracker.Begin(Chat(("user", "Check front door"), ("assistant", "Checking"), ("user", "Unlock it")), "scope-p")!;
+Check(pt2.Id == pt1.Id && pt2.PrivacyTainted, "ConversationTracker propagates sticky privacy taint across continuations");
+privTracker.Finish(pt2, "Refused", localAffinity: false);
+privTracker.InvalidateModel("qwen3:8b");
+var pt3 = privTracker.Begin(Chat(("user", "Check front door"), ("assistant", "Checking"), ("user", "Unlock it"), ("assistant", "Refused"), ("user", "Really?")), "scope-p")!;
+Check(pt3.Id == pt1.Id && pt3.PrivacyTainted, "InvalidateModel preserves sticky privacy taint");
+
 sealed class StreamTestClock : TimeProvider {
     private long ticks;
     public override long TimestampFrequency=>TimeSpan.TicksPerSecond;

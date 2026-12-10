@@ -25,6 +25,23 @@ public sealed class RequestObservation
     private ConversationTracker.Match? match;
     private bool affinityEnabled;
     private int affinityMinutes=30;
+    private Action<string, System.Text.Json.Nodes.JsonArray>? toolCallsObserver;
+    private bool toolCallsRecorded;
+    public bool PrivacyTainted { get; set; }
+    public bool InheritedPrivacyTaint => match?.PrivacyTainted == true;
+    public bool HasToolRouteObserver => toolCallsObserver is not null;
+    public void SetToolRouteObserver(Action<string, System.Text.Json.Nodes.JsonArray> observer) => toolCallsObserver = observer;
+    public void ObserveToolCalls(string route, System.Text.Json.Nodes.JsonObject? assistant) {
+        if(toolCallsObserver is null || toolCallsRecorded) return;
+        if(assistant?["tool_calls"] is not System.Text.Json.Nodes.JsonArray { Count: > 0 } calls) return;
+        toolCallsRecorded = true;
+        toolCallsObserver(route, calls);
+    }
+    public void ObserveStreamingToolCallChunk(string route, System.Text.Json.Nodes.JsonArray calls) {
+        if(toolCallsObserver is null || calls.Count == 0) return;
+        toolCallsRecorded = true;
+        toolCallsObserver(route, calls);
+    }
     public bool LocalAffinity => affinityEnabled && match?.LocalAffinity==true;
     public bool CanTrackAffinity => affinityEnabled && match is not null;
     public bool IsContinuation => affinityEnabled && match?.Continued==true;
@@ -135,7 +152,8 @@ public sealed class RequestObservation
     }
     public void ObserveAnswer(System.Text.Json.Nodes.JsonObject answer) {
         if(answer["content"] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var text) && text is not null) AnswerWordCount=text.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries).Length;
-        if(match is not null) tracker?.Finish(match,answer,affinityEnabled && (AffinityAfter??(Route=="local")),affinityMinutes,AffinityFailuresAfter,ActualModel);
+        ObserveToolCalls(Route ?? "local", answer);
+        if(match is not null) tracker?.Finish(match,answer,affinityEnabled && (AffinityAfter??(Route=="local")),affinityMinutes,AffinityFailuresAfter,ActualModel,PrivacyTainted || InheritedPrivacyTaint);
         if(captureContent && (Endpoint is "/api/chat" or "/api/generate")) responseText=BoundedText(answer["content"]);
     }
     // Copy only the winning isolated transport observation. Losing attempts cannot commit content.
