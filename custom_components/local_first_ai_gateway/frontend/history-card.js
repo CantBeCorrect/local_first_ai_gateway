@@ -17,6 +17,21 @@ const fields = [
 function element(tag, text, cls) {
   const node=document.createElement(tag); if(text!==undefined && text!==null) node.textContent=String(text); if(cls) node.className=cls; return node;
 }
+function appendText(parent, label, value, cls) {
+  const block=element('div',null,cls);
+  block.append(element('h3',label),element('pre',value));
+  parent.append(block);
+}
+function appendTools(parent, title, entries, valueKey) {
+  if(!Array.isArray(entries) || entries.length===0) return;
+  const details=element('details',null,'request');
+  details.append(element('summary',title));
+  for(const entry of entries) {
+    appendText(details,entry.name||'Unnamed tool',entry[valueKey]??'Unavailable');
+    if(entry.id) details.append(element('div',`Call ID: ${entry.id}`,'muted'));
+  }
+  parent.append(details);
+}
 function groups(rows, grouped) {
   const result=new Map();
   for(const row of rows) {
@@ -28,11 +43,11 @@ function groups(rows, grouped) {
 }
 class GatewayHistoryCard extends HTMLElement {
   constructor() {
-    super(); this.attachShadow({mode:'open'}); this.config={page_size:30}; this.filters={}; this.offset=0; this.rows=[]; this.next=null; this.grouped=true; this.requestSeq=0; this.loading=false; this.initialized=false; this.currency="USD"; this.usdToDisplay=1; this.exchangeRateDate=null;
+    super(); this.attachShadow({mode:'open'}); this.config={page_size:30}; this.filters={}; this.offset=0; this.rows=[]; this.next=null; this.grouped=true; this.view='technical'; this.requestSeq=0; this.loading=false; this.initialized=false; this.currency="USD"; this.usdToDisplay=1; this.exchangeRateDate=null;
   }
   setConfig(config) {
     const size=config.page_size??30; if(!Number.isInteger(size)||size<1||size>100) throw Error('page_size must be 1–100');
-    this.config={...config,page_size:size}; this.offset=0; this.rows=[]; this.initialized=false; this.requestSeq++; this.loading=false; if(this.isConnected && this._hass) this.initialize();
+    this.config={...config,page_size:size}; this.view='technical'; this.offset=0; this.rows=[]; this.initialized=false; this.requestSeq++; this.loading=false; if(this.isConnected && this._hass) this.initialize();
   }
   set hass(value) {
     const previous=this._hass?.user; this._hass=value;
@@ -51,10 +66,15 @@ class GatewayHistoryCard extends HTMLElement {
   }
   initialize() {
     this.initialized=true;
-    const style=element('style',`ha-card{padding:16px;box-sizing:border-box}h2{font-size:1.15rem;margin:0 0 12px}h3{font-size:1rem;margin:0}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:8px 0}.toolbar label{display:flex;flex-direction:column;gap:4px;flex:1;min-width:110px;font-size:.82rem;color:var(--secondary-text-color)}input,select,button{font:inherit;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:8px;min-width:0;box-sizing:border-box}button{cursor:pointer}button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--primary-color)}.muted{color:var(--secondary-text-color);font-size:.84rem;overflow-wrap:anywhere}.error{color:var(--error-color,#c33)}.group{border:1px solid var(--divider-color);border-radius:12px;padding:10px;margin:10px 0}.request{border-top:1px solid var(--divider-color);margin-top:8px;padding:8px 0 0}summary{cursor:pointer;overflow-wrap:anywhere}.kv{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 10px;font-size:.84rem;margin:8px 0}.kv span{overflow-wrap:anywhere}.kv span:nth-child(odd){color:var(--secondary-text-color)}.danger{color:var(--error-color,#c33)}.status{margin-top:8px;min-height:1.3em}.page{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}.page .muted{flex:1}label.check{flex-direction:row;align-items:center;min-width:0;flex:0 1 auto}`);
+    const style=element('style',`ha-card{padding:16px;box-sizing:border-box}h2{font-size:1.15rem;margin:0 0 12px}h3{font-size:1rem;margin:0}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:8px 0}.toolbar label{display:flex;flex-direction:column;gap:4px;flex:1;min-width:110px;font-size:.82rem;color:var(--secondary-text-color)}input,select,button{font:inherit;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:8px;min-width:0;box-sizing:border-box}button{cursor:pointer}button[aria-pressed="true"]{border-color:var(--primary-color);font-weight:600}button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--primary-color)}.muted{color:var(--secondary-text-color);font-size:.84rem;overflow-wrap:anywhere}.error{color:var(--error-color,#c33)}.group{border:1px solid var(--divider-color);border-radius:12px;padding:10px;margin:10px 0}.request{border-top:1px solid var(--divider-color);margin-top:8px;padding:8px 0 0}summary{cursor:pointer;overflow-wrap:anywhere}.kv{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 10px;font-size:.84rem;margin:8px 0}.kv span{overflow-wrap:anywhere}.kv span:nth-child(odd){color:var(--secondary-text-color)}.danger{color:var(--error-color,#c33)}.status{margin-top:8px;min-height:1.3em}.page{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}.page .muted{flex:1}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:4px 0 12px}.transcript{margin-top:12px}.message{width:fit-content;max-width:90%;border:1px solid var(--divider-color);border-radius:12px;padding:8px 12px;margin:8px 0}.message.user{margin-left:auto;background:var(--secondary-background-color)}.message pre{margin-bottom:0}label.check{flex-direction:row;align-items:center;min-width:0;flex:0 1 auto}`);
     this.card=element('ha-card'); this.shadowRoot.replaceChildren(style,this.card);
     this.card.append(element('h2',this.config.title||'Request history'));
     if(!this._hass?.user?.is_admin) { this.card.append(element('p','Request history is available only to Home Assistant administrators.','muted')); return; }
+    const modes=element('div',null,'toolbar');
+    this.technicalMode=this.button('Technical history',()=>this.switchView('technical'));
+    this.conversationMode=this.button('Conversation log',()=>this.switchView('conversation'));
+    modes.append(this.technicalMode,this.conversationMode);
+    this.card.append(modes);
     const filters=element('div',null,'toolbar'); this.card.append(filters);
     this.controls={};
     const select=(key,label,options)=>{const wrapper=element('label',label);const control=element('select');for(const [v,t] of options){const o=element('option',t);o.value=v;control.append(o);}control.value=this.filters[key]||'';wrapper.append(control);filters.append(wrapper);this.controls[key]=control;};
@@ -67,9 +87,31 @@ class GatewayHistoryCard extends HTMLElement {
     const refresh=this.button('Refresh',()=>{this.offset=0;this.load();});
     const groupLabel=element('label',null,'check');const check=element('input');check.type='checkbox';check.checked=this.grouped;check.addEventListener('change',()=>{this.grouped=check.checked;this.renderRows();});groupLabel.append(check,element('span','Group conversations'));actions.append(apply,refresh,groupLabel);
     this.exportButton=this.button('Export displayed JSON',()=>this.exportPage()); actions.append(this.exportButton);
-    this.card.append(element('p','Lists and exports are metadata only. Retained text (if enabled at execution time) is fetched separately on demand. Inferred groups are estimates and may split on retries, unsupported or modified tool calls, history trimming or restarts. Totals and groups below describe this page only.','muted'));
+    this.technicalHelp=element('p','Lists and exports contain metadata. Retained text and tool details are fetched on demand. Inferred groups can split on retries, tool calls, history trimming or restarts. Totals and groups describe this page.','muted');
+    this.card.append(this.technicalHelp);
+    this.technicalControls=[groupLabel,this.exportButton,this.technicalHelp,this.controls.route.parentElement,this.controls.outcome.parentElement];
+    this.updateViewControls();
     this.status=element('div',null,'status muted'); this.status.setAttribute('role','status'); this.status.setAttribute('aria-live','polite');
     this.results=element('div');this.pager=element('div',null,'page');this.card.append(this.status,this.results,this.pager);this.load();
+  }
+  switchView(view) {
+    if(this.view===view) return;
+    this.view=view;
+    this.updateViewControls();
+    // Refresh the page when switching modes so hidden route/outcome filters never affect the log.
+    this.filters={};
+    for(const [key,control] of Object.entries(this.controls)) {
+      if(view==='conversation' && (key==='route' || key==='outcome')) control.value='';
+      if(control.value.trim()) this.filters[key]=control.value.trim();
+    }
+    this.offset=0;
+    this.load();
+  }
+  updateViewControls() {
+    const technical=this.view==='technical';
+    this.technicalMode.setAttribute('aria-pressed',String(technical));
+    this.conversationMode.setAttribute('aria-pressed',String(!technical));
+    for(const control of this.technicalControls) control.style.display=technical?'':'none';
   }
   button(label, fn, cls) { const button=element('button',label,cls);button.type='button';button.addEventListener('click',fn);return button; }
   async load() {
@@ -81,7 +123,7 @@ class GatewayHistoryCard extends HTMLElement {
       if(!Array.isArray(result.requests)) throw Error('Invalid history response.');
       this.currency=result.displayCurrency==='EUR'?'EUR':'USD'; this.usdToDisplay=this.currency==='USD'?1:(typeof result.usdToDisplay==='number'&&Number.isFinite(result.usdToDisplay)&&result.usdToDisplay>0?result.usdToDisplay:null); this.exchangeRateDate=result.exchangeRateDate??null;
       this.rows=result.requests.filter(r=>r && typeof r.id==='string');this.next=Number.isInteger(result.nextOffset)?result.nextOffset:null;
-      this.status.textContent=`${this.rows.length} requests on this page`;
+      this.status.textContent=this.view==='technical' ? `${this.rows.length} requests on this page`:'';
     } catch(error) { if(seq===this.requestSeq) {this.status.textContent='History unavailable. '+(error.message||'Check the integration and gateway.');this.status.className='status error';} }
     finally {if(seq===this.requestSeq){this.loading=false;this.renderRows();}}
   }
@@ -89,6 +131,61 @@ class GatewayHistoryCard extends HTMLElement {
   renderRows() {
     if(!this.results) return;this.results.replaceChildren();this.pager.replaceChildren();
     this.exportButton.disabled=this.loading || this.rows.length===0;
+    if(this.view==='conversation') this.renderConversationLog();
+    else this.renderTechnicalHistory();
+    this.renderPager();
+  }
+  renderConversationLog() {
+    if(this.loading) return;
+    const retained=this.rows.filter(row=>row.hasContent===true);
+    if(!retained.length) {
+      this.results.append(element('p','No retained conversation text on this page. Enable History content to capture future messages.','muted'));
+      return;
+    }
+    const transcript=element('div',null,'transcript');
+    let revealed=false;
+    const show=this.button('Show conversations',async()=>{
+      if(revealed) {
+        transcript.replaceChildren();
+        revealed=false;
+        show.textContent='Show conversations';
+        return;
+      }
+      const seq=this.requestSeq;
+      show.disabled=true;
+      transcript.textContent='Loading conversations…';
+      const conversations=groups(retained,true);
+      const content=new Map();
+      let unavailable=0;
+      // Use the existing confirmed per-request service without flooding Home Assistant.
+      for(const row of retained) {
+        try {
+          const result=await this.service('get_history_content',{request_id:row.id,confirm:true});
+          content.set(row.id,result);
+        } catch { unavailable++; }
+        if(seq!==this.requestSeq || !transcript.isConnected) return;
+      }
+      transcript.replaceChildren();
+      for(const rows of conversations) {
+        const section=element('section',null,'group');
+        for(const row of [...rows].reverse()) {
+          const message=content.get(row.id);
+          if(message?.promptText) appendText(section,'You',message.promptText,'message user');
+          if(message?.responseText) appendText(section,'Assistant',message.responseText,'message');
+        }
+        if(!section.childElementCount) continue;
+        section.prepend(element('div',fmtTime(rows[0].completedAt),'muted'));
+        transcript.append(section);
+      }
+      if(!transcript.childElementCount) transcript.append(element('p','No conversation messages available on this page.','muted'));
+      if(unavailable) transcript.append(element('p','Some retained messages could not be loaded.','error'));
+      revealed=true;
+      show.textContent='Hide conversations';
+      show.disabled=false;
+    });
+    this.results.append(show,transcript);
+  }
+  renderTechnicalHistory() {
     if(!this.loading && !this.rows.length) this.results.append(element('p','No requests to display.','muted'));
     if(this.rows.length && this.currency==='EUR')this.results.append(element('p',this.usdToDisplay===null?'EUR exchange rate unavailable; costs unknown.':`EUR estimates at ${this.exchangeRateDate||'configured'} exchange rate (USD ledger retained).`,'muted'));
     for(const rows of groups(this.rows,this.grouped)) {
@@ -110,15 +207,16 @@ class GatewayHistoryCard extends HTMLElement {
           const box=element('div');let revealed=false;
           const show=this.button('Show retained text',async()=>{
             if(revealed){box.replaceChildren();revealed=false;show.textContent='Show retained text';return;}
-            if(!window.confirm('Reveal potentially sensitive retained conversation text?'))return;
             const seq=this.requestSeq;show.disabled=true;
             try {
               const content=await this.service('get_history_content',{request_id:row.id,confirm:true});
               if(seq!==this.requestSeq || !box.isConnected || !this._hass?.user?.is_admin)return;
               box.replaceChildren();
-              for(const [label,key] of [['Latest user text','promptText'],['Assistant text','responseText']]){
-                box.append(element('h3',label));const pre=element('pre',content[key]??'Not retained');pre.style.whiteSpace='pre-wrap';pre.style.overflowWrap='anywhere';box.append(pre);
-              }
+              if(content.promptText) appendText(box,'Latest user text',content.promptText);
+              appendTools(box,'Tool results received',content.toolResults,'content');
+              if(content.responseText) appendText(box,'Assistant text',content.responseText);
+              appendTools(box,'Tool calls returned',content.toolCalls,'arguments');
+              if(!box.childElementCount) box.append(element('p','Retained content unavailable.','muted'));
               revealed=true;show.textContent='Hide retained text';
             }catch(error){if(box.isConnected)box.replaceChildren(element('p','Retained text unavailable.','error'));}
             finally{show.disabled=false;}
@@ -128,10 +226,13 @@ class GatewayHistoryCard extends HTMLElement {
       }
       this.results.append(section);
     }
+  }
+  renderPager() {
     const prev=this.button('Previous',()=>{this.offset=Math.max(0,this.offset-this.config.page_size);this.load();});prev.disabled=this.loading||this.offset===0;
     const next=this.button('Next',()=>{if(this.next!==null){this.offset=this.next;this.load();}});next.disabled=this.loading||this.next===null;
     const clear=this.button('Delete all history',async()=>{if(window.confirm('Permanently delete ALL history records, not just this page? Usage totals are retained.'))await this.remove();},'danger');clear.disabled=this.loading;
-    this.pager.append(prev,element('span',`Page ${Math.floor(this.offset/this.config.page_size)+1}`,'muted'),next,clear);
+    this.pager.append(prev,element('span',`Page ${Math.floor(this.offset/this.config.page_size)+1}`,'muted'),next);
+    if(this.view==='technical') this.pager.append(clear);
   }
   async remove(id) {
     try {await this.service('delete_history',{confirm:true,...(id?{request_id:id}:{})});this.offset=0;await this.load();}

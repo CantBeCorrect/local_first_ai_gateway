@@ -92,6 +92,7 @@ def main():
                 code, _, headers = chat([msg('user','synthetic tool question'), tool_doc['message'], msg('tool','synthetic tool result')], tools=tool_def)
                 assert code == 200
                 tool_second = row(headers['X-Gateway-Request-Id'])
+                assert not tool_first['hasContent'] and not tool_second['hasContent']
                 assert tool_second['route'] == 'local' and tool_second['conversationId'] == tool_first['conversationId']
                 code, _, headers = chat([msg('user','standalone')], **{'X-Gateway-Conversation-Id': 'explicit-123'})
                 assert code == 200
@@ -119,6 +120,21 @@ def main():
                 assert 'old-user-text' not in json.dumps(content) and 'do-not-retain-system' not in json.dumps(content)
                 assert call('/gateway/manage/history/' + captured['id'], headers=admin_auth, method='DELETE')[0] == 200
                 assert call(content_path, headers=admin_auth)[0] == 404
+                code, _, headers = chat([
+                    msg('user', 'synthetic tool question'),
+                    tool_doc['message'],
+                    msg('tool', 'private-tool-result' + 'x' * 3000),
+                ], tools=tool_def)
+                assert code == 200
+                followup = row(headers['X-Gateway-Request-Id'])
+                assert followup['hasContent'] and followup['toolResults'] is None
+                assert 'private-tool-result' not in json.dumps(history())
+                path = '/gateway/manage/history/' + followup['id'] + '/content'
+                status, content, _ = call(path, headers=admin_auth)
+                assert status == 200 and content['promptText'] is None
+                result = content['toolResults'][0]
+                assert result['name'] == 'read_test'
+                assert result['content'] == ('private-tool-result' + 'x' * 3000)[:2048] + ' [truncated]'
                 print('Request timing, conversation correlation, inference auth separation and opt-in content retention passed.')
             except BaseException:
                 log.seek(0)

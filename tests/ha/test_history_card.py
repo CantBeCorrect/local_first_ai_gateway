@@ -27,7 +27,7 @@ def main():
           window.hassMock={user:{id:'admin',is_admin:true},callWS:async req=>{
             window.calls.push(req); const data=req.service_data;
             if(req.service==='list_history')return {response:{requests:window.records.filter(r=>(!data.conversation || r.conversationId===data.conversation)&&(!data.route || r.route===data.route)),nextOffset:null,displayCurrency:"EUR",usdToDisplay:0.8,exchangeRateDate:"2026-12-08"}};
-            if(req.service==='get_history_content')return {response:{id:data.request_id,hasContent:true,promptText:'<img src=x onerror=alert(1)>',responseText:'retained synthetic response'}};
+            if(req.service==='get_history_content')return {response:{id:data.request_id,hasContent:true,promptText:'<img src=x onerror=alert(1)>',responseText:'retained synthetic response',toolCalls:[{name:'read_test',arguments:'{"entity":"lamp"}'}],toolResults:[{name:'read_test',content:'<img src=x onerror=alert(2)> tool result'}]}};
             if(req.service==='delete_history'){window.records=data.request_id?window.records.filter(r=>r.id!==data.request_id):[];return {response:{deleted:1}};}
             throw Error('Unexpected request');
           }};
@@ -52,17 +52,34 @@ def main():
         page.get_by_text('Fallback trigger', exact=True).wait_for()
         page.get_by_text('retained_after_cloud_win', exact=True).wait_for()
         assert not page.evaluate('window.calls.some(c=>c.service==="get_history_content")')
-        page.once('dialog', lambda d: d.accept())
         page.get_by_role('button', name='Show retained text').click()
         page.get_by_text('retained synthetic response', exact=True).wait_for()
+        assert page.locator('img').count() == 0
+        page.get_by_text('Tool calls returned', exact=True).click()
+        page.get_by_text('{"entity":"lamp"}', exact=True).wait_for()
+        page.get_by_text('Tool results received', exact=True).click()
+        page.get_by_text('<img src=x onerror=alert(2)> tool result', exact=True).wait_for()
         assert page.locator('img').count() == 0
         assert page.evaluate('window.calls.find(c=>c.service==="get_history_content").service_data.confirm') is True
         with page.expect_download() as downloaded:
             page.get_by_role('button', name='Export displayed JSON').click()
         assert downloaded.value.suggested_filename == 'gateway-request-history-page.json'
-        assert 'retained synthetic response' not in downloaded.value.path().read_text()
+        export = downloaded.value.path().read_text()
+        assert 'retained synthetic response' not in export and 'read_test' not in export
         page.get_by_role('button', name='Hide retained text').click()
         assert page.get_by_text('retained synthetic response', exact=True).count() == 0
+        page.get_by_role('button', name='Conversation log', exact=True).click()
+        count = page.evaluate('window.calls.filter(c=>c.service==="get_history_content").length')
+        page.get_by_role('button', name='Show conversations').wait_for()
+        assert page.evaluate('window.calls.filter(c=>c.service==="get_history_content").length') == count
+        page.get_by_role('button', name='Show conversations').click()
+        page.get_by_text('retained synthetic response', exact=True).wait_for()
+        assert page.locator('.message h3').all_text_contents() == ['You', 'Assistant']
+        assert page.get_by_text('Tool calls returned', exact=True).count() == 0
+        page.get_by_role('button', name='Hide conversations').click()
+        assert page.locator('.message').count() == 0
+        page.get_by_role('button', name='Technical history', exact=True).click()
+        page.locator('summary').first.click()
         page.once('dialog', lambda d: d.accept())
         page.get_by_role('button', name='Delete request', exact=True).first.click()
         page.get_by_text('1 requests on this page').wait_for()

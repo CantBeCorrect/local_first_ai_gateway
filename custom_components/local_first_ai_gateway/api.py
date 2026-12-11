@@ -153,10 +153,27 @@ class GatewayApi:
         doc = await self.request("/gateway/manage/history/" + self.deferred_id(request_id) + "/content")
         if not isinstance(doc, dict) or type(doc.get("hasContent")) is not bool:
             raise GatewayError("invalid_response")
-        for k in ("promptText", "responseText"):
-            if not isinstance(doc.get(k), (str, type(None))) or isinstance(doc.get(k), str) and len(doc[k]) > 8250:
+        def bounded_text(value, limit):
+            if value is not None and (not isinstance(value, str) or len(value) > limit):
                 raise GatewayError("invalid_response")
-        return {k: doc.get(k) for k in ("id", "hasContent", "promptText", "responseText")}
+            return value
+
+        content = {"id": doc.get("id"), "hasContent": doc["hasContent"]}
+        for key in ("promptText", "responseText"):
+            content[key] = bounded_text(doc.get(key), 8250)
+        for key, value_key in (("toolCalls", "arguments"), ("toolResults", "content")):
+            entries = doc.get(key)
+            if entries is None:
+                continue
+            if not isinstance(entries, list) or len(entries) > 16 or not all(isinstance(entry, dict) for entry in entries):
+                raise GatewayError("invalid_response")
+            content[key] = [
+                {"name": bounded_text(entry.get("name"), 270),
+                 "id": bounded_text(entry.get("id"), 270),
+                 value_key: bounded_text(entry.get(value_key), 2062)}
+                for entry in entries
+            ]
+        return content
 
     async def power_action(self, action, confirm=False):
         if not confirm or action not in ("wake", "sleep", "shutdown", "manual_sleep", "manual_shutdown"):

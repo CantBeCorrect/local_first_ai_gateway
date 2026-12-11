@@ -626,7 +626,7 @@ views:
   - type: grid
     cards:
     - type: heading
-      heading: Request and conversation history
+      heading: Request history and conversation log
       heading_style: title
     - type: custom:local-first-ai-gateway-history
       title: Request history
@@ -653,9 +653,9 @@ views:
         columns: 12
         rows: auto
     - type: markdown
-      content: History is metadata-only by default. Optional text capture stores bounded native user/assistant text locally
-        without encryption. Turning capture off stops future capture, not deletion. Inferred groups are best-effort; exact
-        HA caller attribution requires explicit client identifiers.
+      content: The Conversation log shows retained user and assistant messages. Technical history also shows retained tool calls
+        and results. Enable History content to capture future messages and tool details. The gateway stores this content
+        locally without encryption. Inferred conversation groups are best-effort.
       grid_options:
         columns: 12
         rows: auto

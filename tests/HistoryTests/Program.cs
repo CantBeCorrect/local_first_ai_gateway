@@ -70,6 +70,27 @@ try {
     var toolAnswer=JsonNode.Parse("""{"role":"assistant","content":"","tool_calls":[{"function":{"name":"read_test","arguments":{"b":2,"a":1}}}]}""")!.AsObject();
     tracker.Finish(toolStart,toolAnswer);
     var toolNext=JsonNode.Parse("""{"messages":[{"role":"user","content":"tool question"},{"role":"assistant","tool_calls":[{"id":"changed","function":{"name":"read_test","arguments":{"a":1,"b":2}}}]},{"role":"tool","content":"synthetic result"}]}""")!.AsObject();
+    var context=new Microsoft.AspNetCore.Http.DefaultHttpContext();
+    context.Request.Path="/api/chat";
+    var observation=new RequestObservation(context,true);
+    observation.ObserveAnswer(toolAnswer);
+    var toolOnly=observation.Complete(200,false,false);
+    if(!toolOnly.HasContent || toolOnly.ResponseText is not null || toolOnly.ToolCalls?.Single().Name!="read_test")
+        throw new Exception("Tool-only response was not retained");
+    reopened.Record(toolOnly,30,100);
+    var toolContent=JsonSerializer.SerializeToElement(reopened.Content(toolOnly.Id,30,100),new JsonSerializerOptions(JsonSerializerDefaults.Web));
+    if(toolContent.GetProperty("toolCalls")[0].GetProperty("arguments").GetString()!="{\"b\":2,\"a\":1}")
+        throw new Exception("Tool arguments did not round-trip");
+    var continuationObservation=new RequestObservation(context,true);
+    continuationObservation.ObserveInput(toolNext);
+    var toolResult=continuationObservation.Complete(200,false,false);
+    if(!toolResult.HasContent || toolResult.PromptText is not null || toolResult.ToolResults?.Single() is not {Name:"read_test",Content:"synthetic result"})
+        throw new Exception("Current tool result was not retained");
+    var disabledObservation=new RequestObservation(context);
+    disabledObservation.ObserveInput(toolNext);
+    disabledObservation.ObserveAnswer(toolAnswer);
+    if(disabledObservation.Complete(200,false,false).HasContent)
+        throw new Exception("Tool capture bypassed opt-in");
     var toolMatch=tracker.Begin(toolNext,"scope");
     if(toolMatch?.Id!=toolStart.Id) throw new Exception("Canonical tool continuation not grouped");
     var manualClock=new TestClock(); var expiring=new ConversationTracker(manualClock);

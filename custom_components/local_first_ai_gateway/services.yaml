@@ -192,7 +192,7 @@ clear_waiting_queue:
         text:
 
 get_history_content:
-  name: Get retained request text
+  name: Get retained request content
   description: Explicit administrator-only retrieval. May contain sensitive content; avoid traces and exports.
   fields:
     request_id:

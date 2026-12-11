@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using LocalFirstAiGateway.Routing;
 using LocalFirstAiGateway.Pricing;
@@ -118,6 +119,9 @@ public sealed class RequestObservation
     public bool HasToolsInput { get; private set; }
     private readonly bool captureContent;
     private string? promptText, responseText;
+    private const int MaxToolEntries = 16, MaxToolValueLength = 2048, MaxToolLabelLength = 256;
+    private IReadOnlyList<RetainedToolCall>? toolCalls;
+    private IReadOnlyList<RetainedToolResult>? toolResults;
     public RequestObservation(HttpContext ctx,bool captureContent=false) {
         this.captureContent=captureContent;
         Endpoint = ctx.Request.Path.Value ?? "";
@@ -137,24 +141,64 @@ public sealed class RequestObservation
         match=index.Begin(input,scope+"|"+Endpoint+"|"+(ConversationId??"")); tracker=index;
         if(match is not null && ConversationId is null && attribute) { ConversationId=match.Id; ConversationAttribution="inferred"; }
     }
-    private static string? BoundedText(System.Text.Json.Nodes.JsonNode? node) {
-        if(node is not System.Text.Json.Nodes.JsonValue v || !v.TryGetValue<string>(out var text) || string.IsNullOrEmpty(text)) return null;
-        const int max=8192;
-        if(text.Length<=max) return text;
-        var n=char.IsHighSurrogate(text[max-1]) ? max-1 : max;
-        return text[..n]+" [truncated]";
+    private static string? BoundedText(JsonNode? node, int max=8192) =>
+        node is JsonValue value && value.TryGetValue<string>(out var text) && !string.IsNullOrEmpty(text)
+            ? Bound(text,max) : null;
+
+    private static string? Bound(string? text, int max) {
+        if(text is null || text.Length<=max) return text;
+        var length=char.IsHighSurrogate(text[max-1]) ? max-1 : max;
+        return text[..length]+" [truncated]";
     }
-    public void ObserveInput(System.Text.Json.Nodes.JsonObject input) {
-        HasToolsInput = input["tools"] is System.Text.Json.Nodes.JsonArray { Count: > 0 };
+
+    private static string? ToolValue(JsonNode? node) =>
+        node is JsonValue value && value.TryGetValue<string>(out var text)
+            ? Bound(text,MaxToolValueLength)
+            : Bound(node?.ToJsonString(),MaxToolValueLength);
+
+    private static JsonObject? ToolFunction(JsonNode? call) =>
+        call is JsonObject obj ? obj["function"] as JsonObject : null;
+
+    public void ObserveInput(JsonObject input) {
+        HasToolsInput = input["tools"] is JsonArray { Count: > 0 };
         if(!captureContent) return;
         if(Endpoint=="/api/generate") promptText=BoundedText(input["prompt"]);
-        else if(Endpoint=="/api/chat" && input["messages"] is System.Text.Json.Nodes.JsonArray messages && messages.Count>0 && messages[^1] is System.Text.Json.Nodes.JsonObject msg && msg["role"]?.ToString()=="user") promptText=BoundedText(msg["content"]);
+        if(Endpoint!="/api/chat" || input["messages"] is not JsonArray {Count: >0} messages) return;
+        if(messages[^1] is JsonObject last && BoundedText(last["role"])=="user")
+            promptText=BoundedText(last["content"]);
+
+        // Only the result batch submitted for this round, excluding earlier tool exchanges.
+        var start=messages.Count;
+        while(start>0 && messages[start-1] is JsonObject message && BoundedText(message["role"])=="tool") start--;
+        if(start==messages.Count) return;
+        var precedingCalls=start>0 && messages[start-1] is JsonObject previous && BoundedText(previous["role"])=="assistant"
+            ? previous["tool_calls"] as JsonArray : null;
+        var results=new List<RetainedToolResult>();
+        for(var i=start;i<messages.Count && results.Count<MaxToolEntries;i++) {
+            var message=(JsonObject)messages[i]!;
+            var id=BoundedText(message["tool_call_id"],MaxToolLabelLength);
+            var name=BoundedText(message["tool_name"],MaxToolLabelLength) ?? BoundedText(message["name"],MaxToolLabelLength);
+            // Native Ollama clients can return results in call order without IDs or names.
+            if(name is null && id is null && precedingCalls?.Count==messages.Count-start)
+                name=BoundedText(ToolFunction(precedingCalls[i-start])?["name"],MaxToolLabelLength);
+            results.Add(new(name,id,ToolValue(message["content"])));
+        }
+        toolResults=results;
     }
     public void ObserveAnswer(System.Text.Json.Nodes.JsonObject answer) {
         if(answer["content"] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var text) && text is not null) AnswerWordCount=text.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries).Length;
         ObserveToolCalls(Route ?? "local", answer);
         if(match is not null) tracker?.Finish(match,answer,affinityEnabled && (AffinityAfter??(Route=="local")),affinityMinutes,AffinityFailuresAfter,ActualModel,PrivacyTainted || InheritedPrivacyTaint);
-        if(captureContent && (Endpoint is "/api/chat" or "/api/generate")) responseText=BoundedText(answer["content"]);
+        if(!captureContent || Endpoint is not ("/api/chat" or "/api/generate")) return;
+        responseText=BoundedText(answer["content"]);
+        if(Endpoint!="/api/chat" || answer["tool_calls"] is not JsonArray {Count: >0} calls) return;
+        var retained=new List<RetainedToolCall>();
+        foreach(var call in calls.Take(MaxToolEntries)) {
+            var function=ToolFunction(call);
+            if(function is null || BoundedText(function["name"],MaxToolLabelLength) is not {} name) continue;
+            retained.Add(new(name,BoundedText(((JsonObject)call!)["id"],MaxToolLabelLength),ToolValue(function["arguments"])));
+        }
+        if(retained.Count>0) toolCalls=retained;
     }
     // Copy only the winning isolated transport observation. Losing attempts cannot commit content.
     public void AdoptWinner(RequestObservation winner, string reason, int attempts) {
@@ -200,9 +244,9 @@ public sealed class RequestObservation
         RequestedModel, Profile, Priority, CloudAllowed, Route, Provider, ActualModel, Reason,
         PreDispatchSeconds, ExecutionSeconds, (delivered is long end ? Stopwatch.GetElapsedTime(submitted,end) : Stopwatch.GetElapsedTime(submitted)).TotalSeconds,
         InputTokens, OutputTokens, EstimatedApiCostUsd, Attempts, status,
-        aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens,PromptEvalCachedCount,
+        aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null || toolCalls is not null || toolResults is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens,PromptEvalCachedCount,
         DeliveryMode, CommitRoute, CommitReason, FirstVisibleUpstreamTextSeconds, FirstDownstreamTextSeconds, FirstUsableToolOfferSeconds, ArbitrationWaitSeconds, BufferedDelaySeconds, TerminalStatus, PostCommitFailureReason, CloudDispatchCount,
-        ModelDigest, EffectiveContext, ContextSource, ResidencyEpoch, VoiceRunKey, VoiceCorrelationQuality);
+        ModelDigest, EffectiveContext, ContextSource, ResidencyEpoch, VoiceRunKey, VoiceCorrelationQuality, toolCalls, toolResults);
 }
 public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOffset? StartedAt,
     DateTimeOffset CompletedAt, string Endpoint, string? ConversationId, string? Source,
@@ -213,10 +257,13 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     double? QueueWaitSeconds = null, double? LocalReadyWaitSeconds = null, double? UpstreamWaitSeconds = null,
     double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null, HandoverMetrics? Handover=null, double? ReportedPromptEvalSeconds=null, double? ReportedEvalSeconds=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,long? PromptEvalCachedCount=null,
     string? DeliveryMode = null, string? CommitRoute = null, string? CommitReason = null, double? FirstVisibleUpstreamTextSeconds = null, double? FirstDownstreamTextSeconds = null, double? FirstUsableToolOfferSeconds = null, double? ArbitrationWaitSeconds = null, double? BufferedDelaySeconds = null, string? TerminalStatus = null, string? PostCommitFailureReason = null, int? CloudDispatchCount = null,
-    string? ModelDigest=null,int? EffectiveContext=null,string? ContextSource=null,Guid? ResidencyEpoch=null,string? VoiceRunKey=null,string? VoiceCorrelationQuality=null) {
+    string? ModelDigest=null,int? EffectiveContext=null,string? ContextSource=null,Guid? ResidencyEpoch=null,string? VoiceRunKey=null,string? VoiceCorrelationQuality=null,
+    IReadOnlyList<RetainedToolCall>? ToolCalls=null, IReadOnlyList<RetainedToolResult>? ToolResults=null) {
     public double? PromptCacheHitPercent => Route=="local" && InputTokens is >0 && PromptEvalCachedCount is long cached && cached>=0 && cached<=InputTokens ? 100d*cached/InputTokens.Value:null;
     public double? UncachedPromptTokensPerSecond => PromptCacheHitPercent is not null && ReportedPromptEvalSeconds is >0 && InputTokens is long count && PromptEvalCachedCount is long c ? (count-c)/ReportedPromptEvalSeconds.Value:null;
 }
+public sealed record RetainedToolCall(string Name, string? Id, string? Arguments);
+public sealed record RetainedToolResult(string? Name, string? Id, string? Content);
 public sealed record HandoverMetrics(string Mode, double? LocalSeconds, double? CloudSeconds, int CloudPenaltyPercent, bool LocalAffinityBefore, bool LocalAffinityAfter, bool LocalAttempted, bool CloudAttempted, decimal? CloudCostUsd, string? CloudOutcome, bool LocalBackgroundWarmup=false, string? LocalOutcome=null,
     string? FallbackTrigger=null, string? AffinityDecision=null, int? ConsecutiveLocalFailures=null,
     double? LocalFirstProgressSeconds=null,double? LocalPromptSeconds=null,double? LocalGenerationSeconds=null,long? LocalOutputTokens=null,double? CloudFirstProgressSeconds=null,
@@ -334,7 +381,7 @@ public sealed class RequestHistory
             cmd.CommandText = "SELECT payload FROM request_history WHERE ($conversation IS NULL OR conversation=$conversation) AND ($source IS NULL OR source=$source) AND ($route IS NULL OR route=$route) AND ($outcome IS NULL OR outcome=$outcome) ORDER BY completed DESC,id DESC LIMIT $limit OFFSET $offset";
             Param(cmd,"$conversation",conversation); Param(cmd,"$source",source); Param(cmd,"$route",route); Param(cmd,"$outcome",outcome); Param(cmd,"$limit",limit+1); Param(cmd,"$offset",offset);
             using var reader=cmd.ExecuteReader(); var rows=new List<HistoryRow>();
-            while(reader.Read()) { var row=JsonSerializer.Deserialize<HistoryRow>(reader.GetString(0),json)!; rows.Add(row with { PromptText=null,ResponseText=null }); }
+            while(reader.Read()) { var row=JsonSerializer.Deserialize<HistoryRow>(reader.GetString(0),json)!; rows.Add(row with { PromptText=null,ResponseText=null,ToolCalls=null,ToolResults=null }); }
             return new { requests=rows.Take(limit).ToArray(), nextOffset=rows.Count>limit ? (int?)(offset+limit) : null, displayCurrency=currency?.DisplayCurrency??"USD", usdToDisplay=currency is null?1m:currency.UsdToDisplay, exchangeRateDate=currency?.FixingDate };
         }
     }
@@ -372,7 +419,7 @@ public sealed class RequestHistory
             cmd.CommandText="SELECT payload FROM request_history WHERE id=$id"; Param(cmd,"$id",id.ToString());
             if(cmd.ExecuteScalar() is not string payload) return null;
             var row=JsonSerializer.Deserialize<HistoryRow>(payload,json)!;
-            return new {id=row.Id,hasContent=row.HasContent,promptText=row.PromptText,responseText=row.ResponseText};
+            return new {id=row.Id,hasContent=row.HasContent,promptText=row.PromptText,responseText=row.ResponseText,toolCalls=row.ToolCalls,toolResults=row.ToolResults};
         }
     }
     public int Delete(Guid? id) {
