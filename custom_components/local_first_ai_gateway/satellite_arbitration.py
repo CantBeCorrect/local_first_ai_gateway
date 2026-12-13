@@ -32,6 +32,7 @@ class CandidateState(str, Enum):
     PROVISIONAL_WINNER = "provisional_winner"
     PROVISIONAL_LOSER = "provisional_loser"
     ADMISSION_GRANTED = "admission_granted"
+    PROCESSING = "processing"
     RESPONDING = "responding"
     RELEASED = "released"
     EXPIRED = "expired"
@@ -116,6 +117,7 @@ class PresenceSignal:
     observed_monotonic: float = 0.0
     source: str = "ha_presence"
     is_resident: bool = True
+    is_instant_occupancy: bool = False
 
 
 @dataclass(frozen=True)
@@ -155,6 +157,7 @@ class ArbitrationConfig:
     collection_window_ms: int = 200
     recent_grant_ttl_seconds: float = 2.5
     wake_overlap_window_seconds: float = 0.35
+    listening_overlap_window_seconds: float = 2.0
     presence_stale_seconds: float = 120.0
     fail_closed_gate_ttl_seconds: float = 5.0
     startup_guard_seconds: float = 2.0
@@ -178,6 +181,8 @@ class ArbitrationConfig:
             raise ValueError("recent_grant_ttl_seconds must be >= 0")
         if self.wake_overlap_window_seconds < 0:
             raise ValueError("wake_overlap_window_seconds must be >= 0")
+        if self.listening_overlap_window_seconds < 0:
+            raise ValueError("listening_overlap_window_seconds must be >= 0")
         if self.presence_stale_seconds < 0:
             raise ValueError("presence_stale_seconds must be >= 0")
         if self.fail_closed_gate_ttl_seconds < 0:
@@ -318,6 +323,7 @@ class _RecentGrant:
     wake_word_norm: str
     transcript_digest: str | None
     transcript_token_digests: frozenset[str]
+    winner_processing_started_at: float | None = None
     winner_finished_at: float | None = None
 
 
@@ -406,6 +412,7 @@ class SatelliteArbitrationCoordinator:
             "dry_run_observations": 0,
             "simulated_suppressions": 0,
             "pre_grant_promotions": 0,
+            "pre_intent_preemptions": 0,
             "post_grant_failures": 0,
             "gate_errors": 0,
             "sink_errors": 0,
@@ -673,6 +680,81 @@ class SatelliteArbitrationCoordinator:
                                                 now=now,
                                                 cluster_id=grant.cluster_id,
                                             )
+                                    elif match_kind == "preempt_listening_winner":
+                                        if self.active_enforcement_enabled:
+                                            if self._is_gate_degraded_locked(group_key, now):
+                                                self._counters["fail_closed_rejections"] += 1
+                                                decision = self._record_immediate_decision_locked(
+                                                    candidate,
+                                                    group_key=group_key,
+                                                    outcome=ArbitrationOutcome.REJECTED_FAIL_CLOSED,
+                                                    admitted=False,
+                                                    reason="protected_gate_degraded_preempt",
+                                                    events_out=events_to_emit,
+                                                    now=now,
+                                                    cluster_id=grant.cluster_id,
+                                                )
+                                            else:
+                                                prev_winner_rec = self._records.get(grant.winner_run_id)
+                                                self._counters["admitted_count"] += 1
+                                                self._counters["pre_intent_preemptions"] += 1
+                                                self._winner_reasons[uncertainty] = self._winner_reasons.get(uncertainty, 0) + 1
+                                                decision = self._record_immediate_decision_locked(
+                                                    candidate,
+                                                    group_key=group_key,
+                                                    outcome=ArbitrationOutcome.ADMITTED,
+                                                    admitted=True,
+                                                    winner_run_id=candidate.run_id,
+                                                    winner_satellite_key=candidate.satellite_key,
+                                                    winner_reason=uncertainty,
+                                                    reason=f"preempted_listening_winner:{uncertainty}",
+                                                    events_out=events_to_emit,
+                                                    now=now,
+                                                    cluster_id=grant.cluster_id,
+                                                )
+                                                if prev_winner_rec is not None:
+                                                    self._counters["duplicate_suppressions"] += 1
+                                                    prev_winner_rec.state = CandidateState.SUPPRESSED_DUPLICATE
+                                                    prev_loser_decision = self._finalize_record_decision_locked(
+                                                        prev_winner_rec,
+                                                        outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
+                                                        admitted=False,
+                                                        winner_run_id=candidate.run_id,
+                                                        winner_satellite_key=candidate.satellite_key,
+                                                        winner_reason=uncertainty,
+                                                        reason=f"preempted_while_listening:{uncertainty}",
+                                                        now=now,
+                                                        events_out=events_to_emit,
+                                                        phase="suppressed",
+                                                    )
+                                                    suppress_notify = (prev_winner_rec.candidate, prev_loser_decision, group_key, now)
+                                                cand_onset = candidate.onset_monotonic if candidate.onset_monotonic is not None else candidate.monotonic_arrival
+                                                grant.winner_run_id = candidate.run_id
+                                                grant.winner_satellite_key = candidate.satellite_key
+                                                grant.granted_at = now
+                                                grant.expires_at = now + self._config.recent_grant_ttl_seconds
+                                                grant.onset_monotonic = cand_onset
+                                                grant.wake_word_norm = normalize_phrase(candidate.wake_word_phrase)
+                                                grant.transcript_digest = candidate.transcript_digest
+                                                grant.transcript_token_digests = candidate.transcript_token_digests
+                                                grant.winner_processing_started_at = None
+                                                grant.winner_finished_at = None
+                                        else:
+                                            self._counters["dry_run_observations"] += 1
+                                            self._counters["simulated_suppressions"] += 1
+                                            decision = self._record_immediate_decision_locked(
+                                                candidate,
+                                                group_key=group_key,
+                                                outcome=ArbitrationOutcome.OBSERVED_DRY_RUN,
+                                                admitted=True,
+                                                winner_run_id=candidate.run_id,
+                                                winner_satellite_key=candidate.satellite_key,
+                                                winner_reason=uncertainty,
+                                                reason=f"dry_run_would_preempt_listening_winner:{uncertainty}",
+                                                events_out=events_to_emit,
+                                                now=now,
+                                                cluster_id=grant.cluster_id,
+                                            )
                                     elif match_kind == "uncertain_independent":
                                         self._counters["admitted_count"] += 1
                                         self._counters["uncertain_admitted_count"] += 1
@@ -801,7 +883,7 @@ class SatelliteArbitrationCoordinator:
             rec = self._records.get(run_id)
             if rec is None:
                 return False
-            if rec.state in (CandidateState.ADMISSION_GRANTED, CandidateState.RESPONDING, CandidateState.RELEASED):
+            if rec.state in (CandidateState.ADMISSION_GRANTED, CandidateState.PROCESSING, CandidateState.RESPONDING, CandidateState.RELEASED):
                 return False
             cluster = self._clusters.get(rec.cluster_id or "")
             if cluster is not None and cluster.finalized:
@@ -836,15 +918,44 @@ class SatelliteArbitrationCoordinator:
         await self._emit_events(events_to_emit)
         return promoted
 
-    async def mark_responding(self, run_id: str) -> bool:
-        """Transition an admitted winner into RESPONDING state."""
+    async def mark_processing(self, run_id: str) -> bool:
+        """Transition an admitted winner into PROCESSING (intent-start); locks out preemption."""
         events_to_emit: list[VoiceRunEvent] = []
         async with self._lock:
             now = self._clock()
             rec = self._records.get(run_id)
             if rec is None or rec.state != CandidateState.ADMISSION_GRANTED:
                 return False
+            rec.state = CandidateState.PROCESSING
+            for grant in self._recent_grants:
+                if grant.winner_run_id == run_id and grant.winner_processing_started_at is None:
+                    grant.winner_processing_started_at = now
+            events_to_emit.append(
+                self._build_event(
+                    candidate=rec.candidate,
+                    session_id=rec.session_id,
+                    group_key=rec.group_key,
+                    phase="processing",
+                    outcome=ArbitrationOutcome.ADMITTED.value,
+                    reason="intent_started",
+                    now=now,
+                )
+            )
+        await self._emit_events(events_to_emit)
+        return True
+
+    async def mark_responding(self, run_id: str) -> bool:
+        """Transition an admitted winner into RESPONDING state."""
+        events_to_emit: list[VoiceRunEvent] = []
+        async with self._lock:
+            now = self._clock()
+            rec = self._records.get(run_id)
+            if rec is None or rec.state not in (CandidateState.ADMISSION_GRANTED, CandidateState.PROCESSING):
+                return False
             rec.state = CandidateState.RESPONDING
+            for grant in self._recent_grants:
+                if grant.winner_run_id == run_id and grant.winner_processing_started_at is None:
+                    grant.winner_processing_started_at = now
             events_to_emit.append(
                 self._build_event(
                     candidate=rec.candidate,
@@ -1071,12 +1182,15 @@ class SatelliteArbitrationCoordinator:
             if cand_wake and grant.wake_word_norm and cand_wake != grant.wake_word_norm:
                 return grant, "uncertain_independent", "distinct_wake_word_phrase"
 
-            # Same wake overlap window -> strong duplicate match.
+            # Same wake overlap window -> strong duplicate match (or pre-intent preemption if winner still listening).
             if onset_delta <= self._config.wake_overlap_window_seconds:
                 if candidate.transcript_token_digests and grant.transcript_token_digests:
                     overlap = _token_overlap_ratio(candidate.transcript_token_digests, grant.transcript_token_digests)
                     if overlap == 0.0 and candidate.transcript_digest != grant.transcript_digest:
                         return grant, "uncertain_independent", "same_window_zero_token_overlap"
+                preempt_reason = self._check_listening_preemption_locked(grant, candidate, group_key, now)
+                if preempt_reason is not None:
+                    return grant, "preempt_listening_winner", preempt_reason
                 return grant, "duplicate", "same_wake_overlap_window"
 
             # Delayed candidate within recent_grant_ttl_seconds (> wake_overlap_window_seconds):
@@ -1101,11 +1215,99 @@ class SatelliteArbitrationCoordinator:
                         return grant, "duplicate", "late_token_overlap_match"
                     return grant, "uncertain_independent", "distinct_late_transcript"
 
+            # Active-listening overlap across satellites (handles server-side wake-word verification lag
+            # such as Voice PE beta / Next-Gen Voice entering listening 0.3s-1.5s after VACA while
+            # the earlier satellite is still actively in listening or processing).
+            if (
+                candidate.satellite_key != grant.winner_satellite_key
+                and grant.winner_finished_at is None
+                and onset_delta <= self._config.listening_overlap_window_seconds
+            ):
+                if grant.winner_processing_started_at is not None:
+                    return grant, "duplicate", "winner_already_processing"
+                preempt_reason = self._check_listening_preemption_locked(grant, candidate, group_key, now)
+                if preempt_reason is not None:
+                    return grant, "preempt_listening_winner", preempt_reason
+                return grant, "duplicate", "active_listening_overlap"
+
             # Borderline delayed arrival with no transcript digest on a different satellite:
             # Uncertain whether late duplicate or independent simultaneous speaker -> prefer not suppressing.
             if candidate.satellite_key != grant.winner_satellite_key:
                 return grant, "uncertain_independent", "ambiguous_delayed_arrival_no_transcript"
 
+        return None
+
+    def _check_listening_preemption_locked(
+        self,
+        grant: _RecentGrant,
+        candidate: ArbitrationCandidate,
+        group_key: str,
+        now: float,
+    ) -> str | None:
+        """Return winner_reason if a late-listening candidate should preempt an in-flight listening winner.
+
+        Strictly forbidden once the existing winner has started processing/responding or finished.
+        """
+        if (
+            candidate.satellite_key == grant.winner_satellite_key
+            or grant.winner_finished_at is not None
+            or grant.winner_processing_started_at is not None
+        ):
+            return None
+        winner_rec = self._records.get(grant.winner_run_id)
+        if winner_rec is None or winner_rec.state != CandidateState.ADMISSION_GRANTED:
+            return None
+        # Evaluate both satellites with the freshest live presence reading if the late candidate carries one.
+        winner_eval_rec = winner_rec
+        if candidate.presence_signal is not None:
+            w_ps = winner_rec.candidate.presence_signal
+            if (
+                w_ps is None
+                or candidate.presence_signal.observed_monotonic >= w_ps.observed_monotonic
+                or (candidate.presence_signal.is_instant_occupancy and not w_ps.is_instant_occupancy)
+            ):
+                updated_cand = ArbitrationCandidate(
+                    run_id=winner_rec.candidate.run_id,
+                    satellite_key=winner_rec.candidate.satellite_key,
+                    monotonic_arrival=winner_rec.candidate.monotonic_arrival,
+                    sequence=winner_rec.candidate.sequence,
+                    trigger_type=winner_rec.candidate.trigger_type,
+                    entity_id=winner_rec.candidate.entity_id,
+                    device_id=winner_rec.candidate.device_id,
+                    group_key=winner_rec.candidate.group_key,
+                    generation=winner_rec.candidate.generation,
+                    conversation_id=winner_rec.candidate.conversation_id,
+                    session_id=winner_rec.candidate.session_id,
+                    profile=winner_rec.candidate.profile,
+                    wake_word_phrase=winner_rec.candidate.wake_word_phrase,
+                    onset_monotonic=winner_rec.candidate.onset_monotonic,
+                    audio_metric=winner_rec.candidate.audio_metric,
+                    presence_signal=candidate.presence_signal,
+                    transcript_digest=winner_rec.candidate.transcript_digest,
+                    transcript_token_digests=winner_rec.candidate.transcript_token_digests,
+                    explicit_independent=winner_rec.candidate.explicit_independent,
+                    already_responding=winner_rec.candidate.already_responding,
+                    observation_quality=winner_rec.candidate.observation_quality,
+                )
+                winner_eval_rec = _CandidateRecord(
+                    candidate=updated_cand,
+                    group_key=winner_rec.group_key,
+                    session_id=winner_rec.session_id,
+                    state=winner_rec.state,
+                    registered_at=winner_rec.registered_at,
+                    cluster_id=winner_rec.cluster_id,
+                )
+        temp_rec = _CandidateRecord(
+            candidate=candidate,
+            group_key=group_key,
+            session_id=candidate.session_id or f"arb-{candidate.run_id}",
+            state=CandidateState.COLLECTING,
+            registered_at=now,
+            cluster_id=grant.cluster_id,
+        )
+        ranking = self._rank_candidates_locked([winner_eval_rec, temp_rec], now)
+        if ranking.ordered_run_ids and ranking.ordered_run_ids[0] == candidate.run_id:
+            return ranking.winner_reason
         return None
 
     async def _finalize_cluster_locked(
@@ -1363,7 +1565,7 @@ class SatelliteArbitrationCoordinator:
             if age < 0 or age > self._config.presence_stale_seconds:
                 return 0
             if ps.area_id and sat_cfg.area_id and ps.area_id == sat_cfg.area_id:
-                return 2
+                return 3 if ps.is_instant_occupancy else 2
             if ps.floor_id and sat_cfg.floor_id and ps.floor_id == sat_cfg.floor_id:
                 return 1
             return 0
@@ -1398,7 +1600,11 @@ class SatelliteArbitrationCoordinator:
 
         w_pres, r_pres = presence_rank(winner), presence_rank(runner_up)
         if w_pres != r_pres:
-            reason = "fresh_presence_area" if w_pres == 2 else "fresh_presence_floor"
+            reason = (
+                "instant_occupancy_area"
+                if w_pres == 3
+                else ("fresh_presence_area" if w_pres == 2 else "fresh_presence_floor")
+            )
         elif priority_of(winner) != priority_of(runner_up):
             reason = "configured_priority"
         elif onset_of(winner) != onset_of(runner_up):

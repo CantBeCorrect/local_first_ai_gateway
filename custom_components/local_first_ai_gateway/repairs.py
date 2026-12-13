@@ -6,6 +6,25 @@ from homeassistant.helpers.event import async_call_later
 from .const import DOMAIN
 from .health import ISSUES, assess
 
+ARBITRATION_DEGRADED_ISSUE = "satellite_arbitration_degraded"
+
+
+def report_arbitration_degraded(hass, entry_id: str, degraded: bool, *, reason: str = "") -> None:
+    """Create or clear the HA repair warning when active satellite arbitration is degraded."""
+    issue_id = f"{entry_id}_{ARBITRATION_DEGRADED_ISSUE}"
+    if degraded:
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ARBITRATION_DEGRADED_ISSUE,
+            translation_placeholders={"reason": reason or "unknown"},
+        )
+    else:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+
 
 def register_repairs(hass, entry):
     coordinator = entry.runtime_data.status
@@ -61,4 +80,5 @@ def register_repairs(hass, entry):
         remove()
         if cancel_offline is not None: cancel_offline()
         for key in ISSUES: ir.async_delete_issue(hass, DOMAIN, f"{entry.entry_id}_{key}")
+        ir.async_delete_issue(hass, DOMAIN, f"{entry.entry_id}_{ARBITRATION_DEGRADED_ISSUE}")
     entry.async_on_unload(unload)

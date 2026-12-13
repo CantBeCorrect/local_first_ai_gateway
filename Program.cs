@@ -89,6 +89,7 @@ var power = new PowerCoordinator(agentHash is not null, log: message => log.LogI
 var exchangeRates=new ExchangeRates(Path.TrimEndingDirectorySeparator(cacheDir)+".exchange-rates.json",client,log);
 var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".usage.json", log,exchangeRate:cfg=>exchangeRates.View(cfg).UsdToEur);
 var conversations = new ConversationTracker();
+var utteranceDeduplicator = new VoiceUtteranceDeduplicator();
 var toolRouteLedger = new ToolCallRouteLedger();
 var localLatency = new LocalLatencyTracker();
 var voiceLatency = new VoiceOfferLatencyTracker();
@@ -1028,6 +1029,49 @@ app.MapFallback("{**path}", async ctx => {
             }
         } else if (inputTainted) {
             ctx.Response.Headers["X-Gateway-Privacy-Scope"] = "local-only";
+        }
+        // Layer 2 defense-in-depth: suppress duplicate voice utterances arriving from a second
+        // satellite/conversation within the configured window (zero GPU work, €0 cloud cost).
+        bool isVoiceDedupEligible = settings.VoiceDuplicateUtteranceWindowMilliseconds > 0
+            && path == "/api/chat"
+            && input is not null
+            && (profile?.Name is "voice" or "voice-private"
+                || (profile?.Name == "instant"
+                    && ((ctx.Request.Headers.TryGetValue("X-Gateway-Source", out var dedupSrc) && dedupSrc.Count == 1 && dedupSrc.ToString() == "voice")
+                        || scheduler.Snapshot().VoiceSessionCount > 0)));
+        if (isVoiceDedupEligible) {
+            var dedupConversationKey = observation?.ConversationId
+                ?? (ctx.Request.Headers.TryGetValue("X-Gateway-Conversation-Id", out var explicitConv) && explicitConv.Count == 1 ? explicitConv.ToString() : null)
+                ?? Guid.NewGuid().ToString("N");
+            if (utteranceDeduplicator.TryCheckAndRecord(input, dedupConversationKey, settings.VoiceDuplicateUtteranceWindowMilliseconds, out var dedupMatch)) {
+                ctx.Response.Headers["X-Gateway-Deduplicated"] = "duplicate-utterance";
+                ctx.Response.Headers["X-Gateway-Route"] = "deduplicated";
+                if (observation is not null) {
+                    observation.Reason = "duplicate_utterance_suppressed";
+                    observation.CommitRoute = "deduplicated";
+                    observation.CommitReason = dedupMatch ?? "duplicate";
+                    observation.CloudDispatchCount = 0;
+                    observation.TerminalStatus = "completed";
+                }
+                var nowUtc = DateTimeOffset.UtcNow;
+                var emptyPayload = new {
+                    model = alias ?? target.CanonicalModel ?? "",
+                    created_at = nowUtc,
+                    message = new { role = "assistant", content = "" },
+                    done = true,
+                    done_reason = "stop",
+                    prompt_eval_count = 0,
+                    eval_count = 0
+                };
+                bool wantsStream = input!["stream"] is not JsonValue sv || !sv.TryGetValue<bool>(out var sb) || sb;
+                if (wantsStream) {
+                    ctx.Response.ContentType = "application/x-ndjson";
+                    await ctx.Response.WriteAsync(JsonSerializer.Serialize(emptyPayload) + "\n", ct);
+                } else {
+                    await ctx.Response.WriteAsJsonAsync(emptyPayload, ct);
+                }
+                return;
+            }
         }
         // Classify before deciding to interrupt a detached local attempt. The
         // current request still has its own admission, consent and deadline.

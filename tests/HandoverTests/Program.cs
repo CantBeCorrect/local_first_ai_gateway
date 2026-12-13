@@ -336,6 +336,38 @@ privTracker.InvalidateModel("qwen3:8b");
 var pt3 = privTracker.Begin(Chat(("user", "Check front door"), ("assistant", "Checking"), ("user", "Unlock it"), ("assistant", "Refused"), ("user", "Really?")), "scope-p")!;
 Check(pt3.Id == pt1.Id && pt3.PrivacyTainted, "InvalidateModel preserves sticky privacy taint");
 
+// Layer 2 VoiceUtteranceDeduplicator tests (exact German traces, continuous-speech prefix clipping, exemptions)
+var dedupClock = new StreamTestClock();
+var dedup = new VoiceUtteranceDeduplicator(dedupClock);
+var turn1Vaca = Chat(("user", "Erzähl mir eine kurze Geschichte."));
+var turn1Vpe = Chat(("user", "Erzähl mir eine kurze Geschichte."));
+Check(!dedup.TryCheckAndRecord(turn1Vaca, "conv-vaca-1", 4000, out var m1) && m1 is null, "first satellite utterance admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(1123));
+Check(dedup.TryCheckAndRecord(turn1Vpe, "conv-vpe-1", 4000, out var m2) && m2 == "exact", "second satellite exact German duplicate suppressed at 1.12s");
+Check(!dedup.TryCheckAndRecord(turn1Vaca, "conv-vaca-1", 4000, out _), "same-conversation retry is never suppressed");
+
+// Continuous-speech prefix clipping (VACA clips first words while Voice PE gets full sentence)
+dedupClock.Advance(TimeSpan.FromSeconds(10));
+var clippedVaca = Chat(("user", "eine kurze Geschichte."));
+var fullVpe = Chat(("user", "Erzähl mir eine kurze Geschichte."));
+Check(!dedup.TryCheckAndRecord(clippedVaca, "conv-vaca-2", 4000, out _), "clipped first utterance admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(1270));
+Check(dedup.TryCheckAndRecord(fullVpe, "conv-vpe-2", 4000, out var m3) && m3 == "containment", "continuous-speech prefix-clipped duplicate suppressed via containment");
+
+// Single-word utterance should NOT trigger false containment against a longer unrelated sentence
+dedupClock.Advance(TimeSpan.FromSeconds(10));
+Check(!dedup.TryCheckAndRecord(Chat(("user", "Licht")), "conv-a", 4000, out _), "single-word utterance admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(500));
+Check(!dedup.TryCheckAndRecord(Chat(("user", "Schalte das Licht im Wohnzimmer ein")), "conv-b", 4000, out _), "single-word utterance does not falsely match longer sentence");
+
+// Tool-call follow-up (role == tool) is never suppressed
+var toolTurn = JsonNode.Parse("""{"messages":[{"role":"user","content":"Erzähl mir eine kurze Geschichte."},{"role":"assistant","tool_calls":[{"function":{"name":"search_entities","arguments":{}}}]},{"role":"tool","content":"ok"}]}""")!.AsObject();
+Check(!dedup.TryCheckAndRecord(toolTurn, "conv-tool", 4000, out _), "tool follow-up turn is never suppressed");
+
+// Window expiration allows fresh utterance after 4000ms
+dedupClock.Advance(TimeSpan.FromMilliseconds(4500));
+Check(!dedup.TryCheckAndRecord(Chat(("user", "Schalte das Licht im Wohnzimmer ein")), "conv-c", 4000, out _), "utterance after window expiration admitted");
+
 sealed class StreamTestClock : TimeProvider {
     private long ticks;
     public override long TimestampFrequency=>TimeSpan.TicksPerSecond;

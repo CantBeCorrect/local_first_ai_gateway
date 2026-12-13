@@ -8,12 +8,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .satellite_arbitration import (
     ArbitrationCandidate,
     ArbitrationConfig,
     OverlapGroupConfig,
+    PresenceSignal,
     SatelliteArbitrationCoordinator,
     SatelliteConfig,
     VoiceRunEvent,
@@ -268,11 +270,356 @@ def make_voice_bridge_event_sink(
     return _sink
 
 
-class HaDryRunStateObserver:
-    """Opt-in HA state observer that feeds DryRunObserverAdapter diagnostics only.
+class HaActiveSatelliteAdapter(SatelliteArbitrationAdapter):
+    """Opt-in HA-local active pipeline cancellation adapter.
+
+    Resolves the losing AssistSatelliteEntity via HA's assist_satellite EntityComponent,
+    emits a duplicate_wake_up_detected PipelineEvent (so ESPHome/Voice PE aborts silently
+    without error chimes), and cancels the active _pipeline_task during STT.
+
+    All internal HA accesses are runtime-probed and fail-safe; any missing hook or runtime
+    cancellation failure invokes on_degraded(True, reason) to raise a native HA Repair warning.
+    """
+
+    name = "ha_active_satellite_gate"
+    is_simulated = False
+
+    def __init__(
+        self,
+        hass: Any,
+        *,
+        on_degraded: Callable[[bool, str], None] | None = None,
+        max_records: int = 100,
+    ) -> None:
+        self._hass = hass
+        self._on_degraded = on_degraded
+        self.actions: deque[dict[str, Any]] = deque(maxlen=max(1, max_records))
+        component = self._get_component()
+        supported = component is not None and hasattr(component, "get_entity")
+        self.capabilities = AdapterCapabilities(
+            observed_only=not supported,
+            supported_active_arbitration=supported,
+            pre_intent_gate=supported,
+            early_cancel=supported,
+            silent_loser=supported,
+            comparable_audio_metrics=False,
+            playback_metrics=True,
+            native_intents_preserved=True,
+            notes=(
+                "Opt-in HA-local early pipeline cancellation via AssistSatelliteEntity._pipeline_task "
+                "with duplicate_wake_up_detected event emission."
+                if supported
+                else "assist_satellite EntityComponent unavailable; degraded to Layer 2 gateway fallback."
+            ),
+        )
+        if not supported:
+            self._notify_degraded(True, "assist_satellite_component_unavailable")
+        else:
+            self._notify_degraded(False, "")
+
+    def _notify_degraded(self, degraded: bool, reason: str) -> None:
+        if self._on_degraded is None:
+            return
+        try:
+            self._on_degraded(degraded, reason)
+        except Exception:
+            return
+
+    def _get_component(self) -> Any:
+        data = getattr(self._hass, "data", None)
+        if not isinstance(data, dict):
+            return None
+        entity_components = data.get("entity_components")
+        if isinstance(entity_components, dict):
+            comp = entity_components.get("assist_satellite")
+            if comp is not None:
+                return comp
+        return data.get("assist_satellite")
+
+    @staticmethod
+    def _emit_duplicate_wake_event(entity: Any) -> bool:
+        on_event = getattr(entity, "on_pipeline_event", None)
+        if not callable(on_event):
+            return False
+        try:
+            from homeassistant.components.assist_pipeline import PipelineEvent, PipelineEventType
+
+            event = PipelineEvent(
+                PipelineEventType.ERROR,
+                {
+                    "code": "duplicate_wake_up_detected",
+                    "message": "Duplicate wake-up detected by satellite arbitration",
+                },
+            )
+            on_event(event)
+            return True
+        except Exception:
+            return False
+
+    async def admit_run(self, candidate: ArbitrationCandidate, group_key: str) -> bool:
+        self.actions.append(
+            {
+                "action": "admit",
+                "run_id": candidate.run_id,
+                "satellite_key": candidate.satellite_key,
+                "group_key": group_key,
+            }
+        )
+        return True
+
+    async def cancel_run(
+        self,
+        candidate: ArbitrationCandidate,
+        group_key: str,
+        *,
+        winner_run_id: str | None,
+    ) -> None:
+        component = self._get_component()
+        if component is None or not hasattr(component, "get_entity"):
+            self._notify_degraded(True, "assist_satellite_component_unavailable")
+            raise RuntimeError("assist_satellite_component_unavailable")
+
+        entity_id = candidate.entity_id or candidate.satellite_key
+        entity = component.get_entity(entity_id)
+        if entity is None:
+            self.actions.append(
+                {
+                    "action": "cancel_skipped_entity_missing",
+                    "run_id": candidate.run_id,
+                    "satellite_key": candidate.satellite_key,
+                    "group_key": group_key,
+                    "winner_run_id": winner_run_id,
+                }
+            )
+            return
+
+        cancel_method = getattr(entity, "_cancel_running_pipeline", None)
+        has_task_attr = hasattr(entity, "_pipeline_task")
+        if not callable(cancel_method) and not has_task_attr:
+            self._notify_degraded(True, f"pipeline_cancel_hook_missing:{entity_id}")
+            raise RuntimeError("pipeline_cancel_hook_missing")
+
+        task = getattr(entity, "_pipeline_task", None)
+        task_active = task is not None and (not callable(getattr(task, "done", None)) or not task.done())
+        event_emitted = False
+        cancelled = False
+
+        try:
+            if task_active:
+                event_emitted = self._emit_duplicate_wake_event(entity)
+                if callable(cancel_method):
+                    cancel_method()
+                    cancelled = True
+                elif callable(getattr(task, "cancel", None)):
+                    task.cancel()
+                    cancelled = True
+            elif callable(cancel_method) and not has_task_attr:
+                event_emitted = self._emit_duplicate_wake_event(entity)
+                cancel_method()
+                cancelled = True
+        except Exception as exc:
+            self._notify_degraded(True, f"pipeline_cancel_failed:{type(exc).__name__}")
+            raise
+
+        self._notify_degraded(False, "")
+        self.actions.append(
+            {
+                "action": "cancel_active_pipeline" if cancelled else "cancel_noop_no_active_task",
+                "run_id": candidate.run_id,
+                "satellite_key": candidate.satellite_key,
+                "group_key": group_key,
+                "winner_run_id": winner_run_id,
+                "duplicate_event_emitted": event_emitted,
+            }
+        )
+
+
+def resolve_satellite_areas(hass: Any, entities: list[str]) -> dict[str, tuple[str | None, str | None]]:
+    """Resolve (area_id, floor_id) for each assist_satellite entity using HA registries."""
+    result: dict[str, tuple[str | None, str | None]] = {e: (None, None) for e in entities}
+    try:
+        from homeassistant.helpers import (
+            area_registry as ar,
+            device_registry as dr,
+            entity_registry as er,
+        )
+
+        ent_reg = er.async_get(hass)
+        dev_reg = dr.async_get(hass)
+        area_reg = ar.async_get(hass)
+    except Exception:
+        return result
+
+    for entity_id in entities:
+        area_id: str | None = None
+        floor_id: str | None = None
+        try:
+            ent = ent_reg.async_get(entity_id)
+            if ent is not None:
+                area_id = getattr(ent, "area_id", None)
+                if not area_id and getattr(ent, "device_id", None):
+                    dev = dev_reg.async_get(ent.device_id)
+                    if dev is not None:
+                        area_id = getattr(dev, "area_id", None)
+            if area_id:
+                area = area_reg.async_get_area(area_id)
+                if area is not None:
+                    floor_id = getattr(area, "floor_id", None)
+        except Exception:
+            area_id, floor_id = None, None
+        result[entity_id] = (area_id, floor_id)
+    return result
+
+
+_OCCUPANCY_DEVICE_CLASSES = frozenset({"motion", "occupancy", "presence"})
+_UNSET_STATES = frozenset({"", "unknown", "unavailable", "none"})
+
+
+def _parse_area_lookup(hass: Any) -> tuple[dict[str, tuple[str, str | None]], dict[str, str]]:
+    """Return (by_area_id -> (area_id, floor_id), by_casefold_name -> area_id)."""
+    by_id: dict[str, tuple[str, str | None]] = {}
+    by_name: dict[str, str] = {}
+    try:
+        from homeassistant.helpers import area_registry as ar
+
+        area_reg = ar.async_get(hass)
+        for area in area_reg.async_list_areas():
+            aid = getattr(area, "id", None)
+            if not aid:
+                continue
+            fid = getattr(area, "floor_id", None)
+            by_id[aid] = (aid, fid)
+            by_name[aid.casefold()] = aid
+            name = getattr(area, "name", None)
+            if isinstance(name, str) and name.strip():
+                by_name[name.strip().casefold()] = aid
+    except Exception:
+        pass
+    return by_id, by_name
+
+
+def _state_age_seconds(state: Any, now_utc: datetime) -> float | None:
+    for attr in ("last_changed", "last_updated"):
+        ts = getattr(state, attr, None)
+        if isinstance(ts, datetime):
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            return max(0.0, (now_utc - ts).total_seconds())
+    return None
+
+
+def resolve_live_presence_signal(
+    hass: Any,
+    *,
+    presence_mode: str,
+    presence_entity_id: str | None,
+    satellite_areas: dict[str, tuple[str | None, str | None]],
+    now_monotonic: float,
+    occupancy_entry_window_seconds: float = 15.0,
+    presence_max_age_seconds: float = 120.0,
+    now_utc: datetime | None = None,
+) -> PresenceSignal | None:
+    """Resolve live room presence, optionally overriding lagging Bermuda with instant room-entry occupancy."""
+    if presence_mode == "off":
+        return None
+    utc_now = now_utc or datetime.now(timezone.utc)
+    area_by_id, area_by_name = _parse_area_lookup(hass)
+    tracked_areas = {aid for aid, _ in satellite_areas.values() if aid}
+
+    # Step 1 (occupancy_then_presence): check instant HA Area motion/occupancy/presence binary_sensors
+    # so walking into a room overrides Bermuda's 3-10s BLE smoothing lag.
+    if presence_mode == "occupancy_then_presence" and tracked_areas:
+        freshest_match: tuple[float, str, str | None] | None = None
+        try:
+            from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+            ent_reg = er.async_get(hass)
+            dev_reg = dr.async_get(hass)
+            states_all = hass.states.async_all("binary_sensor") if hasattr(hass.states, "async_all") else []
+            for st in states_all:
+                if getattr(st, "state", None) != "on":
+                    continue
+                attrs = getattr(st, "attributes", None) or {}
+                dclass = str(attrs.get("device_class") or "").casefold()
+                if dclass not in _OCCUPANCY_DEVICE_CLASSES:
+                    continue
+                age = _state_age_seconds(st, utc_now)
+                if age is None or age > occupancy_entry_window_seconds:
+                    continue
+                ent = ent_reg.async_get(st.entity_id)
+                if ent is None:
+                    continue
+                aid = getattr(ent, "area_id", None)
+                if not aid and getattr(ent, "device_id", None):
+                    dev = dev_reg.async_get(ent.device_id)
+                    if dev is not None:
+                        aid = getattr(dev, "area_id", None)
+                if not aid or aid not in tracked_areas:
+                    continue
+                fid = area_by_id.get(aid, (aid, None))[1]
+                if freshest_match is None or age < freshest_match[0]:
+                    freshest_match = (age, aid, fid)
+        except Exception:
+            freshest_match = None
+
+        if freshest_match is not None:
+            age, aid, fid = freshest_match
+            return PresenceSignal(
+                area_id=aid,
+                floor_id=fid,
+                observed_monotonic=max(0.0, now_monotonic - age),
+                source="ha_area_occupancy",
+                is_resident=True,
+                is_instant_occupancy=True,
+            )
+
+    # Step 2: live reading of configured presence entity (e.g. Bermuda area sensor)
+    if not presence_entity_id:
+        return None
+    st = hass.states.get(presence_entity_id)
+    if st is None:
+        return None
+    raw_state = str(getattr(st, "state", "") or "").strip()
+    if raw_state.casefold() in _UNSET_STATES:
+        return None
+    ts = getattr(st, "last_updated", None) or getattr(st, "last_changed", None)
+    age = 0.0
+    if isinstance(ts, datetime):
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        age = max(0.0, (utc_now - ts).total_seconds())
+        if age > presence_max_age_seconds:
+            return None
+    aid = area_by_name.get(raw_state.casefold())
+    if aid is None:
+        # Allow matching against known satellite areas even in pure-Python mocks without area_registry.
+        for sat_aid, sat_fid in satellite_areas.values():
+            if sat_aid and sat_aid.casefold() == raw_state.casefold():
+                return PresenceSignal(
+                    area_id=sat_aid,
+                    floor_id=sat_fid,
+                    observed_monotonic=max(0.0, now_monotonic - age),
+                    source="ha_presence",
+                    is_resident=True,
+                    is_instant_occupancy=False,
+                )
+        return None
+    fid = area_by_id.get(aid, (aid, None))[1]
+    return PresenceSignal(
+        area_id=aid,
+        floor_id=fid,
+        observed_monotonic=max(0.0, now_monotonic - age),
+        source="ha_presence",
+        is_resident=True,
+        is_instant_occupancy=False,
+    )
+
+
+class HaSatelliteArbitrationObserver:
+    """HA state observer driving SatelliteArbitrationCoordinator for both dry-run and active modes.
 
     Uses lazy Home Assistant imports so this module stays pure-Python testable.
-    Does not modify voice_sessions.py or intercept active pipelines.
+    Tracks listening -> processing -> responding -> idle across any number of configured satellites.
     """
 
     def __init__(
@@ -283,12 +630,24 @@ class HaDryRunStateObserver:
         entities: list[str],
         *,
         clock: Callable[[], float] | None = None,
+        presence_mode: str = "off",
+        presence_entity_id: str | None = None,
+        presence_max_age_seconds: float = 120.0,
+        occupancy_entry_window_seconds: float = 15.0,
+        satellite_areas: dict[str, tuple[str | None, str | None]] | None = None,
+        presence_resolver: Callable[..., PresenceSignal | None] | None = None,
     ) -> None:
         self.hass = hass
         self.entry = entry
         self.coordinator = coordinator
         self.entities = list(entities)
         self._clock = clock or coordinator._clock
+        self._presence_mode = presence_mode
+        self._presence_entity_id = presence_entity_id
+        self._presence_max_age_seconds = float(presence_max_age_seconds)
+        self._occupancy_entry_window_seconds = float(occupancy_entry_window_seconds)
+        self._satellite_areas = dict(satellite_areas or {})
+        self._presence_resolver = presence_resolver or resolve_live_presence_signal
         self._unsubscribe: Any = None
         self._seq_by_entity: dict[str, int] = {}
         self._active_run_by_entity: dict[str, str] = {}
@@ -326,6 +685,15 @@ class HaDryRunStateObserver:
             self._seq_by_entity[entity_id] = seq
             run_id = f"obs-{self.coordinator.generation}-{entity_id}-{seq}"
             self._active_run_by_entity[entity_id] = run_id
+            presence_signal = self._presence_resolver(
+                self.hass,
+                presence_mode=self._presence_mode,
+                presence_entity_id=self._presence_entity_id,
+                satellite_areas=self._satellite_areas,
+                now_monotonic=now,
+                occupancy_entry_window_seconds=self._occupancy_entry_window_seconds,
+                presence_max_age_seconds=self._presence_max_age_seconds,
+            )
             candidate = ArbitrationCandidate(
                 run_id=run_id,
                 satellite_key=entity_id,
@@ -334,9 +702,14 @@ class HaDryRunStateObserver:
                 sequence=seq,
                 trigger_type="wake_word",
                 generation=self.coordinator.generation,
+                presence_signal=presence_signal,
                 observation_quality="measured",
             )
             await self.coordinator.submit_and_wait(candidate)
+        elif phase == "processing":
+            run_id = self._active_run_by_entity.get(entity_id)
+            if run_id:
+                await self.coordinator.mark_processing(run_id)
         elif phase == "responding":
             run_id = self._active_run_by_entity.get(entity_id)
             if run_id:
@@ -355,6 +728,56 @@ class HaDryRunStateObserver:
         self.hass.async_create_task(self.coordinator.unload())
 
 
+# Backward-compatible alias for existing callers/tests.
+HaDryRunStateObserver = HaSatelliteArbitrationObserver
+
+
+def build_arbitration_config(
+    entry_id: str,
+    satellites: list[str],
+    *,
+    mode: str = "dry_run",
+    collection_window_ms: int = 250,
+    listening_overlap_window_seconds: float = 2.0,
+    preferred_satellites: list[str] | tuple[str, ...] | set[str] = (),
+    satellite_areas: dict[str, tuple[str | None, str | None]] | None = None,
+    presence_stale_seconds: float = 120.0,
+    group_key: str = "default",
+) -> ArbitrationConfig:
+    """Build an ArbitrationConfig for dry_run or opt-in active early-cancellation mode."""
+    clamped_ms = max(0, min(500, int(collection_window_ms)))
+    sat_tuple = tuple(dict.fromkeys(s for s in satellites if s))
+    preferred_set = set(preferred_satellites or ())
+    areas = satellite_areas or {}
+    sat_configs = {
+        s: SatelliteConfig(
+            satellite_key=s,
+            entity_id=s,
+            group_key=group_key,
+            area_id=areas.get(s, (None, None))[0],
+            floor_id=areas.get(s, (None, None))[1],
+            priority=1 if s in preferred_set else 0,
+        )
+        for s in sat_tuple
+    }
+    groups = (
+        {group_key: OverlapGroupConfig(group_key=group_key, satellites=sat_tuple, enabled=True)}
+        if sat_tuple
+        else {}
+    )
+    active = mode == "active"
+    return ArbitrationConfig(
+        enabled=active,
+        dry_run=not active,
+        collection_window_ms=clamped_ms,
+        listening_overlap_window_seconds=max(0.0, float(listening_overlap_window_seconds)),
+        presence_stale_seconds=max(0.0, float(presence_stale_seconds)),
+        groups=groups,
+        satellites=sat_configs,
+        entry_scope_id=entry_id,
+    )
+
+
 def build_dry_run_arbitration_config(
     entry_id: str,
     satellites: list[str],
@@ -363,22 +786,10 @@ def build_dry_run_arbitration_config(
     group_key: str = "default",
 ) -> ArbitrationConfig:
     """Build an explicitly diagnostics-only dry-run ArbitrationConfig from HA options."""
-    clamped_ms = max(0, min(500, int(collection_window_ms)))
-    sat_tuple = tuple(dict.fromkeys(s for s in satellites if s))
-    sat_configs = {
-        s: SatelliteConfig(satellite_key=s, entity_id=s, group_key=group_key)
-        for s in sat_tuple
-    }
-    groups = (
-        {group_key: OverlapGroupConfig(group_key=group_key, satellites=sat_tuple, enabled=True)}
-        if sat_tuple
-        else {}
-    )
-    return ArbitrationConfig(
-        enabled=False,
-        dry_run=True,
-        collection_window_ms=clamped_ms,
-        groups=groups,
-        satellites=sat_configs,
-        entry_scope_id=entry_id,
+    return build_arbitration_config(
+        entry_id,
+        satellites,
+        mode="dry_run",
+        collection_window_ms=collection_window_ms,
+        group_key=group_key,
     )

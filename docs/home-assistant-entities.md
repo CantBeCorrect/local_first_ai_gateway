@@ -484,6 +484,7 @@ Queue diagnostics include process-local Instant displacement and rejection count
 ### v1.6 voice streaming, dedicated model overrides and telemetry
 
 - `select.local_first_ai_gateway_voice_delivery_mode`
+- `number.local_first_ai_gateway_voice_duplicate_utterance_window_milliseconds`
 - `number.local_first_ai_gateway_voice_first_content_milliseconds`
 - `switch.local_first_ai_gateway_voice_adaptive_first_content_enabled`
 - `number.local_first_ai_gateway_voice_adaptive_first_content_max_milliseconds`

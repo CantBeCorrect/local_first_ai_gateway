@@ -181,12 +181,18 @@
         }
       },
       "voice_satellites": {
-        "title": "Playback-aware voice hold",
-        "description": "Select the assist_satellite entities that use this gateway. Leave empty to disable session tracking.",
+        "title": "Voice satellites & multi-satellite arbitration",
+        "description": "Select the assist_satellite entities that use this gateway. Leave empty to disable session tracking. Active arbitration cancels overlapping loser pipelines during STT before intent execution.",
         "data": {
           "voice_satellites": "Voice satellites",
           "voice_estimate_only": "Satellites with unreliable playback completion (optional subset)",
-          "voice_extended_events": "Emit extended privacy-safe voice run events (additive telemetry)"
+          "voice_extended_events": "Emit extended privacy-safe voice run events (additive telemetry)",
+          "arbitration_mode": "Multi-satellite arbitration mode (off / dry_run / active)",
+          "arbitration_window_ms": "Overlap collection window (ms, 0-500)",
+          "arbitration_preferred_satellites": "Preferred satellites (optional subset, e.g., continuous-speech Voice PEs)",
+          "arbitration_presence_mode": "Room presence ranking mode (off / occupancy_then_presence / presence_only)",
+          "arbitration_presence_entity": "Optional room presence sensor entity (e.g., Bermuda area sensor; defaults to Dynamic presence entity if blank)",
+          "arbitration_presence_max_age_seconds": "Presence freshness max age (seconds)"
         }
       },
       "dynamic_entities": {
@@ -300,6 +306,10 @@
     "model_job_failed": {
       "title": "Model operation needs attention",
       "description": "The latest model operation failed, was interrupted, or could not activate the downloaded model. Review the Model Library job history and retry if appropriate."
+    },
+    "satellite_arbitration_degraded": {
+      "title": "Active satellite arbitration degraded",
+      "description": "Active early pipeline cancellation could not access Home Assistant's internal assist_satellite pipeline hook ({reason}). Voice pipelines continue safely and Gateway-side LLM deduplication remains active as a fallback. Check Home Assistant Core compatibility or switch Satellite arbitration mode to off or dry_run."
     }
   }
 }

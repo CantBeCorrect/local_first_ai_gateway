@@ -15,6 +15,11 @@ from homeassistant.helpers.selector import (
 from .api import GatewayApi, GatewayError, normalize_url
 from .const import (DOMAIN, CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INTERVAL,
                     CONF_STATUS_INTERVAL, DEFAULT_QUEUE_INTERVAL, DEFAULT_SETTINGS_INTERVAL, DEFAULT_STATUS_INTERVAL, PROFILE_NAMES,
+                    CONF_ARBITRATION_DRY_RUN, CONF_ARBITRATION_MODE, CONF_ARBITRATION_WINDOW_MS,
+                    CONF_ARBITRATION_PREFERRED_SATELLITES, CONF_ARBITRATION_PRESENCE_MODE,
+                    CONF_ARBITRATION_PRESENCE_ENTITY, CONF_ARBITRATION_PRESENCE_MAX_AGE,
+                    DEFAULT_ARBITRATION_MODE, DEFAULT_ARBITRATION_WINDOW_MS,
+                    DEFAULT_ARBITRATION_PRESENCE_MODE, DEFAULT_ARBITRATION_PRESENCE_MAX_AGE,
                     CONF_DYNAMIC_ENTITY_API_ENABLED, CONF_DYNAMIC_CONTEXT_MODE, CONF_DYNAMIC_PINNED_ENTITIES,
                     CONF_DYNAMIC_SEARCH_LIMIT, CONF_DYNAMIC_INITIAL_CONTEXT_BYTES, CONF_DYNAMIC_RESULT_BYTES,
                     CONF_DYNAMIC_ACTION_TARGET_LIMIT, CONF_DYNAMIC_AREA_HINTS, CONF_DYNAMIC_HISTORY_ENABLED,
@@ -199,15 +204,68 @@ class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
         if user_input is not None:
             ids = _parse_entity_selection(user_input.get("voice_satellites"))
             fallback = _parse_entity_selection(user_input.get("voice_estimate_only"))
-            if len(set(ids)) <= 64 and all(re.fullmatch(r"assist_satellite\.[a-z0-9_]+", s) for s in ids) and set(fallback) <= set(ids):
-                return self.async_create_entry(title="", data={**self.config_entry.options, "voice_satellites": ids, "voice_estimate_only": fallback, "voice_extended_events": bool(user_input.get("voice_extended_events", False))})
+            preferred = _parse_entity_selection(user_input.get(CONF_ARBITRATION_PREFERRED_SATELLITES))
+            arb_mode = str(user_input.get(CONF_ARBITRATION_MODE, DEFAULT_ARBITRATION_MODE))
+            arb_window = int(user_input.get(CONF_ARBITRATION_WINDOW_MS, DEFAULT_ARBITRATION_WINDOW_MS))
+            pres_mode = str(user_input.get(CONF_ARBITRATION_PRESENCE_MODE, DEFAULT_ARBITRATION_PRESENCE_MODE))
+            pres_ent = str(user_input.get(CONF_ARBITRATION_PRESENCE_ENTITY) or "").strip()
+            pres_age = int(user_input.get(CONF_ARBITRATION_PRESENCE_MAX_AGE, DEFAULT_ARBITRATION_PRESENCE_MAX_AGE))
+            valid_pres = (not pres_ent) or bool(ENTITY_ID_RE.match(pres_ent))
+            if (
+                len(set(ids)) <= 64
+                and all(re.fullmatch(r"assist_satellite\.[a-z0-9_]+", s) for s in ids)
+                and set(fallback) <= set(ids)
+                and set(preferred) <= set(ids)
+                and arb_mode in ("off", "dry_run", "active")
+                and 0 <= arb_window <= 500
+                and pres_mode in ("off", "occupancy_then_presence", "presence_only")
+                and valid_pres
+                and 5 <= pres_age <= 600
+            ):
+                return self.async_create_entry(
+                    title="",
+                    data={
+                        **self.config_entry.options,
+                        "voice_satellites": ids,
+                        "voice_estimate_only": fallback,
+                        "voice_extended_events": bool(user_input.get("voice_extended_events", False)),
+                        CONF_ARBITRATION_MODE: arb_mode,
+                        CONF_ARBITRATION_DRY_RUN: arb_mode == "dry_run",
+                        CONF_ARBITRATION_WINDOW_MS: arb_window,
+                        CONF_ARBITRATION_PREFERRED_SATELLITES: preferred,
+                        CONF_ARBITRATION_PRESENCE_MODE: pres_mode,
+                        CONF_ARBITRATION_PRESENCE_ENTITY: pres_ent,
+                        CONF_ARBITRATION_PRESENCE_MAX_AGE: pres_age,
+                    },
+                )
             errors["base"] = "invalid_value"
         sat_default = _parse_entity_selection(self.config_entry.options.get("voice_satellites"))
         est_default = _parse_entity_selection(self.config_entry.options.get("voice_estimate_only"))
-        return self.async_show_form(step_id="voice_satellites", data_schema=vol.Schema({
-            vol.Optional("voice_satellites", default=sat_default): SATELLITE_MULTI,
-            vol.Optional("voice_estimate_only", default=est_default): SATELLITE_MULTI,
-            vol.Optional("voice_extended_events", default=bool(self.config_entry.options.get("voice_extended_events", False))): bool}), errors=errors)
+        pref_default = _parse_entity_selection(self.config_entry.options.get(CONF_ARBITRATION_PREFERRED_SATELLITES))
+        raw_mode = self.config_entry.options.get(CONF_ARBITRATION_MODE)
+        if raw_mode not in ("off", "dry_run", "active"):
+            raw_mode = "dry_run" if self.config_entry.options.get(CONF_ARBITRATION_DRY_RUN) else DEFAULT_ARBITRATION_MODE
+        pres_ent_cur = str(self.config_entry.options.get(CONF_ARBITRATION_PRESENCE_ENTITY) or "").strip()
+        pres_key = (
+            vol.Optional(CONF_ARBITRATION_PRESENCE_ENTITY, description={"suggested_value": pres_ent_cur})
+            if pres_ent_cur
+            else vol.Optional(CONF_ARBITRATION_PRESENCE_ENTITY)
+        )
+        return self.async_show_form(
+            step_id="voice_satellites",
+            data_schema=vol.Schema({
+                vol.Optional("voice_satellites", default=sat_default): SATELLITE_MULTI,
+                vol.Optional("voice_estimate_only", default=est_default): SATELLITE_MULTI,
+                vol.Optional("voice_extended_events", default=bool(self.config_entry.options.get("voice_extended_events", False))): bool,
+                vol.Required(CONF_ARBITRATION_MODE, default=raw_mode): vol.In(["off", "dry_run", "active"]),
+                vol.Required(CONF_ARBITRATION_WINDOW_MS, default=int(self.config_entry.options.get(CONF_ARBITRATION_WINDOW_MS, DEFAULT_ARBITRATION_WINDOW_MS))): vol.All(vol.Coerce(int), vol.Range(min=0, max=500)),
+                vol.Optional(CONF_ARBITRATION_PREFERRED_SATELLITES, default=pref_default): SATELLITE_MULTI,
+                vol.Required(CONF_ARBITRATION_PRESENCE_MODE, default=str(self.config_entry.options.get(CONF_ARBITRATION_PRESENCE_MODE, DEFAULT_ARBITRATION_PRESENCE_MODE))): vol.In(["off", "occupancy_then_presence", "presence_only"]),
+                pres_key: ENTITY_SINGLE,
+                vol.Required(CONF_ARBITRATION_PRESENCE_MAX_AGE, default=int(self.config_entry.options.get(CONF_ARBITRATION_PRESENCE_MAX_AGE, DEFAULT_ARBITRATION_PRESENCE_MAX_AGE))): vol.All(vol.Coerce(int), vol.Range(min=5, max=600)),
+            }),
+            errors=errors,
+        )
 
     async def async_step_polling(self, user_input=None):
         if user_input is not None:

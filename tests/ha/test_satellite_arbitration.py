@@ -900,7 +900,7 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(cfg.enabled)
         self.assertTrue(cfg.dry_run)
-        self.assertEqual(cfg.collection_window_ms, 200)
+        self.assertEqual(cfg.collection_window_ms, const.DEFAULT_ARBITRATION_WINDOW_MS)
 
         # With early_finalize_when_all_members_seen=True on a 2-member group, second arrival avoids waiting full 200ms
         active_cfg = arb.ArbitrationConfig(
@@ -957,6 +957,207 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("satellite_arbitration", result)
         self.assertFalse(result["satellite_arbitration"]["active_enforcement_enabled"])
         self.assertEqual(result["satellite_arbitration"]["counters"]["dry_run_observations"], 1)
+
+    async def test_voice_pe_beta_verification_lag_and_pre_intent_preemption(self) -> None:
+        """Replay Voice PE (beta continuous speech) + VACA traces: 291ms (Turn 1) and 1236ms (Turn 2) lag."""
+        # Case A: Voice PE is preferred (priority=1) -> preempts VACA while VACA is still in listening
+        clock = VirtualClock(2000.0)
+        adapter = adapters.SimulatedNativeGateAdapter()
+        cfg = adapters.build_arbitration_config(
+            "entry-vpe",
+            ["assist_satellite.vaca", "assist_satellite.voice_pe"],
+            mode="active",
+            collection_window_ms=250,
+            listening_overlap_window_seconds=2.0,
+            preferred_satellites=["assist_satellite.voice_pe"],
+        )
+        coord = arb.SatelliteArbitrationCoordinator(cfg, adapter, clock=clock, sleep_fn=clock.sleep)
+
+        # Turn 1: VACA enters listening first; Voice PE enters listening 291ms later while VACA still listening
+        d_vaca = await coord.submit_and_wait(
+            arb.ArbitrationCandidate("r-vaca-1", "assist_satellite.vaca", clock(), 1, entity_id="assist_satellite.vaca")
+        )
+        self.assertTrue(d_vaca.admitted)
+        clock.advance(0.041)  # total 291ms since VACA listening onset (250ms window + 41ms)
+        d_vpe = await coord.submit_and_wait(
+            arb.ArbitrationCandidate("r-vpe-1", "assist_satellite.voice_pe", clock(), 1, entity_id="assist_satellite.voice_pe")
+        )
+        self.assertTrue(d_vpe.admitted)
+        self.assertIn("preempted_listening_winner", d_vpe.reason)
+        self.assertIn(("r-vaca-1", "r-vpe-1"), adapter.cancelled_runs)
+        await coord.release_run("r-vaca-1", reason="cancelled_idle")
+        await coord.release_run("r-vpe-1", reason="finished")
+
+        # Turn 2: Voice PE enters listening 1,236ms after VACA while VACA is STILL listening
+        clock.advance(10.0)
+        d_vaca2 = await coord.submit_and_wait(
+            arb.ArbitrationCandidate("r-vaca-2", "assist_satellite.vaca", clock(), 2, entity_id="assist_satellite.vaca")
+        )
+        self.assertTrue(d_vaca2.admitted)
+        clock.advance(0.986)  # total 1,236ms since VACA listening onset
+        d_vpe2 = await coord.submit_and_wait(
+            arb.ArbitrationCandidate("r-vpe-2", "assist_satellite.voice_pe", clock(), 2, entity_id="assist_satellite.voice_pe")
+        )
+        self.assertTrue(d_vpe2.admitted)
+        self.assertIn("preempted_listening_winner", d_vpe2.reason)
+        self.assertIn(("r-vaca-2", "r-vpe-2"), adapter.cancelled_runs)
+
+        # Case B: Once VACA enters processing (intent-start), preemption is strictly forbidden!
+        await coord.release_run("r-vpe-2", reason="finished")
+        clock.advance(10.0)
+        d_vaca3 = await coord.submit_and_wait(
+            arb.ArbitrationCandidate("r-vaca-3", "assist_satellite.vaca", clock(), 3, entity_id="assist_satellite.vaca")
+        )
+        self.assertTrue(d_vaca3.admitted)
+        self.assertTrue(await coord.mark_processing("r-vaca-3"))
+        clock.advance(0.6)
+        d_vpe3 = await coord.submit_and_wait(
+            arb.ArbitrationCandidate("r-vpe-3", "assist_satellite.voice_pe", clock(), 3, entity_id="assist_satellite.voice_pe")
+        )
+        self.assertFalse(d_vpe3.admitted)
+        self.assertEqual(d_vpe3.outcome, arb.ArbitrationOutcome.SUPPRESSED_DUPLICATE)
+        self.assertIn("winner_already_processing", d_vpe3.reason)
+        self.assertIn(("r-vpe-3", "r-vaca-3"), adapter.cancelled_runs)
+
+        # Case C: After VACA returns to idle, a subsequent Voice PE wake 1.2s later is NOT suppressed
+        await coord.release_run("r-vaca-3", reason="finished")
+        clock.advance(1.2)
+        d_vpe4 = await coord.submit_and_wait(
+            arb.ArbitrationCandidate("r-vpe-4", "assist_satellite.voice_pe", clock(), 4, entity_id="assist_satellite.voice_pe")
+        )
+        self.assertTrue(d_vpe4.admitted)
+
+    async def test_three_satellite_overlap_with_echo_spot_and_chained_preemption(self) -> None:
+        """3+ satellites (VACA + Echo Spot techo5 + Voice PE): exactly 1 winner, 2 cancelled."""
+        clock = VirtualClock(2500.0)
+        adapter = adapters.SimulatedNativeGateAdapter()
+        cfg = adapters.build_arbitration_config(
+            "entry-multi",
+            ["assist_satellite.vaca", "assist_satellite.techo5", "assist_satellite.voice_pe"],
+            mode="active",
+            collection_window_ms=250,
+            listening_overlap_window_seconds=2.0,
+            preferred_satellites=["assist_satellite.voice_pe"],
+        )
+        coord = arb.SatelliteArbitrationCoordinator(cfg, adapter, clock=clock, sleep_fn=clock.sleep)
+
+        await coord.register_candidate(arb.ArbitrationCandidate("r-vaca", "assist_satellite.vaca", clock(), 1, entity_id="assist_satellite.vaca"))
+        clock.advance(0.05)
+        await coord.register_candidate(arb.ArbitrationCandidate("r-echo", "assist_satellite.techo5", clock(), 1, entity_id="assist_satellite.techo5"))
+        clock.advance(0.25)
+        d_vaca = await coord.try_admit("r-vaca")
+        d_echo = await coord.try_admit("r-echo")
+        self.assertTrue(d_vaca.admitted)
+        self.assertFalse(d_echo.admitted)
+
+        # Voice PE finishes verification at +1.1s while VACA is still listening -> preempts VACA
+        clock.advance(0.85)
+        d_vpe = await coord.submit_and_wait(
+            arb.ArbitrationCandidate("r-vpe", "assist_satellite.voice_pe", clock(), 1, entity_id="assist_satellite.voice_pe")
+        )
+        self.assertTrue(d_vpe.admitted)
+        cancelled_ids = {rid for rid, _ in adapter.cancelled_runs}
+        self.assertEqual(cancelled_ids, {"r-echo", "r-vaca"})
+
+    async def test_instant_occupancy_overrides_lagging_bermuda_presence(self) -> None:
+        """Walking from Room A into Room B: fresh Room B occupancy overrides lagging Room A Bermuda."""
+        clock = VirtualClock(3000.0)
+        adapter = adapters.SimulatedNativeGateAdapter()
+        cfg = adapters.build_arbitration_config(
+            "entry-pres",
+            ["assist_satellite.hallway", "assist_satellite.living"],
+            mode="active",
+            collection_window_ms=200,
+            satellite_areas={
+                "assist_satellite.hallway": ("hallway", "ground"),
+                "assist_satellite.living": ("living_room", "ground"),
+            },
+        )
+        coord = arb.SatelliteArbitrationCoordinator(cfg, adapter, clock=clock, sleep_fn=clock.sleep)
+
+        bermuda_lag = arb.PresenceSignal(area_id="hallway", floor_id="ground", observed_monotonic=clock() - 5.0, source="ha_presence", is_instant_occupancy=False)
+        instant_entry = arb.PresenceSignal(area_id="living_room", floor_id="ground", observed_monotonic=clock() - 1.0, source="ha_area_occupancy", is_instant_occupancy=True)
+
+        await coord.register_candidate(
+            arb.ArbitrationCandidate("r-hall", "assist_satellite.hallway", clock(), 1, presence_signal=bermuda_lag)
+        )
+        clock.advance(0.05)
+        await coord.register_candidate(
+            arb.ArbitrationCandidate("r-liv", "assist_satellite.living", clock(), 1, presence_signal=instant_entry)
+        )
+        clock.advance(0.20)
+        d_hall = await coord.try_admit("r-hall")
+        d_liv = await coord.try_admit("r-liv")
+        self.assertTrue(d_liv.admitted)
+        self.assertFalse(d_hall.admitted)
+        self.assertEqual(d_liv.winner_reason, "instant_occupancy_area")
+
+    async def test_ha_active_satellite_adapter_cancellation_and_repair_degradation(self) -> None:
+        """HaActiveSatelliteAdapter cancels losing _pipeline_task and signals repair warning if degraded."""
+        degraded_events: list[tuple[bool, str]] = []
+
+        class FakeTask:
+            def __init__(self) -> None:
+                self.cancelled = False
+
+            def done(self) -> bool:
+                return self.cancelled
+
+            def cancel(self) -> bool:
+                self.cancelled = True
+                return True
+
+        class FakeSatelliteEntity:
+            def __init__(self) -> None:
+                self._pipeline_task = FakeTask()
+                self.events: list[Any] = []
+
+            def on_pipeline_event(self, event: Any) -> None:
+                self.events.append(event)
+
+        sat_entity = FakeSatelliteEntity()
+
+        class FakeComponent:
+            def get_entity(self, entity_id: str) -> Any:
+                return sat_entity if entity_id == "assist_satellite.loser" else None
+
+        hass_ok = types.SimpleNamespace(data={"entity_components": {"assist_satellite": FakeComponent()}})
+        active_adapter = adapters.HaActiveSatelliteAdapter(
+            hass_ok, on_degraded=lambda deg, reason: degraded_events.append((deg, reason))
+        )
+        self.assertTrue(active_adapter.capabilities.supported_active_arbitration)
+        self.assertEqual(degraded_events[-1], (False, ""))
+
+        cand = arb.ArbitrationCandidate("r-lose", "assist_satellite.loser", 10.0, 1, entity_id="assist_satellite.loser")
+        await active_adapter.cancel_run(cand, "default", winner_run_id="r-win")
+        self.assertTrue(sat_entity._pipeline_task.cancelled)
+        self.assertEqual(active_adapter.actions[-1]["action"], "cancel_active_pipeline")
+
+        # Missing assist_satellite component -> raises degraded repair callback and disables active capability
+        degraded_missing: list[tuple[bool, str]] = []
+        hass_missing = types.SimpleNamespace(data={})
+        degraded_adapter = adapters.HaActiveSatelliteAdapter(
+            hass_missing, on_degraded=lambda deg, reason: degraded_missing.append((deg, reason))
+        )
+        self.assertFalse(degraded_adapter.capabilities.supported_active_arbitration)
+        self.assertEqual(degraded_missing[-1], (True, "assist_satellite_component_unavailable"))
+
+        # Entity without _pipeline_task or _cancel_running_pipeline -> triggers degraded callback and fails closed
+        degraded_hook: list[tuple[bool, str]] = []
+        broken_entity = types.SimpleNamespace()
+
+        class BrokenComponent:
+            def get_entity(self, _entity_id: str) -> Any:
+                return broken_entity
+
+        hass_broken = types.SimpleNamespace(data={"entity_components": {"assist_satellite": BrokenComponent()}})
+        broken_adapter = adapters.HaActiveSatelliteAdapter(
+            hass_broken, on_degraded=lambda deg, reason: degraded_hook.append((deg, reason))
+        )
+        with self.assertRaises(RuntimeError):
+            await broken_adapter.cancel_run(cand, "default", winner_run_id="r-win")
+        self.assertTrue(degraded_hook[-1][0])
+        self.assertIn("pipeline_cancel_hook_missing", degraded_hook[-1][1])
 
 
 if __name__ == "__main__":
