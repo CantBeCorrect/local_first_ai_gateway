@@ -19,7 +19,8 @@ public sealed record ResolvedDeliveryPolicy(
     bool ClientStreams,
     int FirstContentBudgetMilliseconds,
     bool AdaptiveFirstContentEnabled,
-    int AdaptiveFirstContentMaxMilliseconds)
+    int AdaptiveFirstContentMaxMilliseconds,
+    bool StripToolCallPreamble = false)
 {
     public string WireMode => Mode == VoiceDeliveryMode.EarlyTextWithTools ? "early_text_with_tools" : "legacy_complete";
 
@@ -40,6 +41,7 @@ public sealed record ResolvedDeliveryPolicy(
             ? VoiceDeliveryMode.EarlyTextWithTools
             : VoiceDeliveryMode.LegacyComplete;
         bool allowEarlyWithTools = isVoice && path == "/api/chat" && clientStreams && !structured && mode == VoiceDeliveryMode.EarlyTextWithTools;
+        bool stripToolCallPreamble = NativeChatCandidate.ShouldStripToolCallPreamble(path, profileName);
         int floorMs = isVoice
             ? (cfg.Profiles.TryGetValue(profileName!, out var p) && p.LocalFallbackMilliseconds >= 0
                 ? p.LocalFallbackMilliseconds
@@ -54,6 +56,7 @@ public sealed record ResolvedDeliveryPolicy(
             ClientStreams: clientStreams,
             FirstContentBudgetMilliseconds: floorMs,
             AdaptiveFirstContentEnabled: isVoice ? cfg.VoiceAdaptiveFirstContentEnabled : cfg.AdaptiveFirstContentEnabled,
-            AdaptiveFirstContentMaxMilliseconds: isVoice ? cfg.VoiceAdaptiveFirstContentMaxMilliseconds : cfg.AdaptiveFirstContentMaxMilliseconds);
+            AdaptiveFirstContentMaxMilliseconds: isVoice ? cfg.VoiceAdaptiveFirstContentMaxMilliseconds : cfg.AdaptiveFirstContentMaxMilliseconds,
+            StripToolCallPreamble: stripToolCallPreamble);
     }
 }

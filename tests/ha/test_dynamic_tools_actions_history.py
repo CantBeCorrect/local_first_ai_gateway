@@ -956,6 +956,109 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def test_relaxed_entity_id_slug_resolution_and_privacy_isolation(self):
+        """Underscore/separator typos on explicit entity_id resolve uniquely within domain without leaking private entities."""
+        records = [
+            idx_mod.EntityRecord(entity_id="light.livingroom_floor", domain="light", name="Livingroom Floor", area_id="living", area_name="Livingroom"),
+            idx_mod.EntityRecord(entity_id="light.secret_room", domain="light", name="Secret Room", area_id="office", area_name="Office"),
+            idx_mod.EntityRecord(entity_id="light.bed_lamp", domain="light", name="Bed Lamp", area_id="bed", area_name="Bedroom"),
+            idx_mod.EntityRecord(entity_id="light.bedlamp", domain="light", name="Bedlamp", area_id="bed", area_name="Bedroom"),
+        ]
+        states = {
+            "light.livingroom_floor": tools_mod.LiveEntityState("light.livingroom_floor", "on", attributes={"brightness": 122}),
+            "light.secret_room": tools_mod.LiveEntityState("light.secret_room", "on", attributes={"brightness": 200}),
+            "light.bed_lamp": tools_mod.LiveEntityState("light.bed_lamp", "off", attributes={}),
+            "light.bedlamp": tools_mod.LiveEntityState("light.bedlamp", "off", attributes={}),
+        }
+        priv_cfg = scope_mod.DynamicEntitiesConfig(
+            enabled=True,
+            private_entities=(scope_mod.PrivateEntityRef(entity_id="light.secret_room"),),
+        )
+        index = idx_mod.EntityMetadataIndex(lambda: records)
+        await index.async_rebuild_now()
+        reader = FakeStateReader(states)
+        executor = FakeExecutor()
+
+        class RouteCheckerStub:
+            def __init__(self, route):
+                self.route = route
+
+            async def check_tool_route(self, _fp):
+                return self.route
+
+        cloud_suite = tools_mod.DynamicToolSuite(
+            scope=scope_mod.ScopeKind.PUBLIC,
+            policy=scope_mod.ScopePolicy(priv_cfg),
+            index=index,
+            state_reader=reader,
+            action_controller=act_mod.ActionController(executor),
+            history_service=None,
+            metrics=metrics_mod.MetricsRecorder(),
+            route_checker=RouteCheckerStub("cloud"),
+        )
+        local_suite = tools_mod.DynamicToolSuite(
+            scope=scope_mod.ScopeKind.PUBLIC,
+            policy=scope_mod.ScopePolicy(priv_cfg),
+            index=index,
+            state_reader=reader,
+            action_controller=act_mod.ActionController(executor),
+            history_service=None,
+            metrics=metrics_mod.MetricsRecorder(),
+            route_checker=RouteCheckerStub("local"),
+        )
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", agent_id="conversation.ollama_public", user_id="u1", conversation_id="c-slug")
+
+        # 1. Public typo light.living_room_floor -> light.livingroom_floor works on both control_entities & get_entity_states.
+        ctrl = await cloud_suite.call_tool("control_entities", {"entity_id": "light.living_room_floor", "action": "turn_off"}, caller)
+        self.assertTrue(ctrl["ok"], ctrl)
+        self.assertEqual(ctrl["results"][0]["entity_id"], "light.livingroom_floor")
+        self.assertEqual(executor.calls[-1][:3], ("light.livingroom_floor", "light", "turn_off"))
+
+        st = await cloud_suite.call_tool("get_entity_states", {"entity_id": "light.living_room_floor"}, caller)
+        self.assertTrue(st["ok"], st)
+        self.assertEqual(st["entities"][0]["entity_id"], "light.livingroom_floor")
+
+        # 2. Cross-domain typo (switch.living_room_floor) does NOT match light.livingroom_floor.
+        wrong_dom = await cloud_suite.call_tool("control_entities", {"entity_id": "switch.living_room_floor", "action": "turn_off"}, caller)
+        self.assertFalse(wrong_dom["ok"])
+        self.assertEqual(wrong_dom["error"], "not_found_or_unauthorized")
+
+        # 3. Ambiguous normalized slug (light.bed_lamp vs light.bedlamp) refuses to guess on light.bed__lamp.
+        ambig = await cloud_suite.call_tool("control_entities", {"entity_id": "light.bed__lamp", "action": "turn_on"}, caller)
+        self.assertFalse(ambig["ok"])
+        self.assertEqual(ambig["error"], "not_found_or_unauthorized")
+
+        # 4. Private entity typo NEVER leaks on cloud route, but authorizes & taints on local route.
+        cloud_priv_ctrl = await cloud_suite.call_tool("control_entities", {"entity_id": "light.secretroom", "action": "turn_off"}, caller)
+        self.assertFalse(cloud_priv_ctrl["ok"])
+        self.assertEqual(cloud_priv_ctrl["error"], "not_found_or_unauthorized")
+
+        cloud_priv_st = await cloud_suite.call_tool("get_entity_states", {"entity_id": "light.secretroom"}, caller)
+        self.assertFalse(cloud_priv_st["ok"])
+        self.assertEqual(cloud_priv_st["error"], "not_found_or_unauthorized")
+
+        local_priv_ctrl = await local_suite.call_tool("control_entities", {"entity_id": "light.secretroom", "action": "turn_off"}, caller)
+        self.assertTrue(local_priv_ctrl["ok"], local_priv_ctrl)
+        self.assertEqual(local_priv_ctrl["results"][0]["entity_id"], "light.secret_room")
+        self.assertEqual(local_priv_ctrl.get(scope_mod.TAINT_KEY), scope_mod.TAINT_VALUE)
+
+        local_priv_st = await local_suite.call_tool("get_entity_states", {"entity_id": "light.secretroom"}, caller)
+        self.assertTrue(local_priv_st["ok"], local_priv_st)
+        self.assertEqual(local_priv_st["entities"][0]["entity_id"], "light.secret_room")
+        self.assertEqual(local_priv_st.get(scope_mod.TAINT_KEY), scope_mod.TAINT_VALUE)
+
+        # 5. Context prompt clarifies relative brightening and forbids pre-tool narration in DE and EN.
+        de_prompt, _ = ctx_mod.build_initial_context(
+            index.snapshot, priv_cfg, scope_mod.ScopeKind.PUBLIC, is_visible=lambda r: r.entity_id != "light.secret_room", language="de-DE"
+        )
+        en_prompt, _ = ctx_mod.build_initial_context(
+            index.snapshot, priv_cfg, scope_mod.ScopeKind.PUBLIC, is_visible=lambda r: r.entity_id != "light.secret_room", language="en-US"
+        )
+        self.assertIn("relative_brightness_pct=50", de_prompt)
+        self.assertIn("keinen Vorabtext", de_prompt)
+        self.assertIn("relative_brightness_pct", en_prompt)
+        self.assertIn("without spoken narration or preamble", en_prompt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

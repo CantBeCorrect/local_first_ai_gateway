@@ -81,6 +81,38 @@ public sealed record NativeChatCandidate(ReadOnlyMemory<byte> Body, JsonObject A
         "integer" => value is JsonValue v && v.GetValueKind()==JsonValueKind.Number && (v.TryGetValue<long>(out _) || (decimal.TryParse(v.ToJsonString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) && decimal.Truncate(d)==d)),
         _ => true
     };
+    public static bool ShouldStripToolCallPreamble(string path, string? profileName) =>
+        path == "/api/chat" && profileName is "instant" or "voice" or "voice-private";
+
+    // Strip spoken pre-tool narration from buffered tool-call turns so voice clients
+    // (e.g. Home Assistant Assist streaming TTS) do not start TTS on internal narration
+    // before the tools execute and the final assistant reply arrives.
+    public NativeChatCandidate WithoutToolCallPreamble() {
+        if(Assistant["tool_calls"] is not JsonArray {Count:>0}) return this;
+        if(Assistant["content"] is not JsonValue cv || !cv.TryGetValue<string>(out var text) || string.IsNullOrEmpty(text)) return this;
+        var cleanedAssistant=(JsonObject)Assistant.DeepClone();
+        cleanedAssistant["content"]="";
+        if(!Streaming) {
+            var obj=JsonNode.Parse(StrictUtf8.GetString(Body.Span))!.AsObject();
+            if(obj["message"] is JsonObject msg) msg["content"]="";
+            return new(Encoding.UTF8.GetBytes(obj.ToJsonString()),cleanedAssistant,false);
+        }
+        var kept=new StringBuilder();
+        using var reader=new StringReader(StrictUtf8.GetString(Body.Span));
+        while(reader.ReadLine() is string line) {
+            if(string.IsNullOrWhiteSpace(line)) continue;
+            var frame=JsonNode.Parse(line)!.AsObject();
+            bool isDone=frame["done"]?.GetValue<bool>()==true;
+            var msg=frame["message"] as JsonObject;
+            bool hasCalls=msg?["tool_calls"] is JsonArray {Count:>0};
+            bool hasThinking=(msg?["thinking"] is JsonValue tv && tv.TryGetValue<string>(out var t) && !string.IsNullOrEmpty(t))
+                || (msg?["reasoning_content"] is JsonValue rv && rv.TryGetValue<string>(out var r) && !string.IsNullOrEmpty(r));
+            if(!isDone && !hasCalls && !hasThinking) continue;
+            if(msg is not null && msg.ContainsKey("content")) msg["content"]="";
+            kept.Append(frame.ToJsonString()).Append('\n');
+        }
+        return new(Encoding.UTF8.GetBytes(kept.ToString()),cleanedAssistant,true);
+    }
     // Preserve native response format and terminal usage/timing fields for callers
     // that asked for JSON but whose local upstream was internally streamed.
     public NativeChatCandidate AsNonStreamingNative() {

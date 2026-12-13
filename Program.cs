@@ -1148,7 +1148,7 @@ app.MapFallback("{**path}", async ctx => {
         var residentPool=settings.Profiles[profile.Name].LocalPool;
         if(residentPool.Length>0 && (path!="/api/chat" || !CanSpeculateChat(path,input!))) { await Error(ctx,400,"Experimental resident model pools support native Ollama chat only."); return; }
         if(residentPool.Length>0 && !desktopProtected && !powerTransition) {
-            await SpeculateChat(ctx,input!,localBody,alias!,profile,priority,id,observation,ct,residentPool,target:target); return;
+            await SpeculateChat(ctx,input!,localBody,alias!,profile,priority,id,observation,ct,residentPool,target:target,deliveryPolicy:deliveryPolicy); return;
         }
         // A pool is an explicit allowlist. Never silently use the legacy default.
         if(residentPool.Length>0 && powerTransition) { desktopProtected=true; reason="power_transition"; }

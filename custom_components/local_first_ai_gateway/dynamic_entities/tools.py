@@ -15,7 +15,7 @@ from .history import BoundedHistoryService
 from .index import EntityMetadataIndex, EntityRecord
 from .metrics import MetricsRecorder
 from .presence import PresenceReading, resolve_presence_hint
-from .ranking import resolve_action_targets, search_entities
+from .ranking import resolve_action_targets, resolve_entity_id_relaxed, search_entities
 from .scope import (
     TAINT_KEY,
     TAINT_VALUE,
@@ -678,7 +678,12 @@ class DynamicToolSuite:
             effective_visible = is_visible_public if self.scope is ScopeKind.PUBLIC else allow_all_visible
 
             if explicit_ids:
-                touched = any(_is_priv_id(eid) for eid in target_ids)
+                touched = False
+                for eid in target_ids:
+                    rec = snap.records_by_id.get(eid) or resolve_entity_id_relaxed(snap, eid, is_visible=allow_all_visible)
+                    if _is_priv_id(eid) or (rec is not None and _touches_priv(rec)):
+                        touched = True
+                        break
                 if touched:
                     if await _authorize_private():
                         effective_visible = allow_all_visible
@@ -725,11 +730,15 @@ class DynamicToolSuite:
                 exceeded = False
 
             states_out: list[dict[str, Any]] = []
+            seen_state_ids: set[str] = set()
             for eid in target_ids:
-                rec = snap.records_by_id.get(eid)
-                if rec is None or not effective_visible(rec):
+                rec = resolve_entity_id_relaxed(snap, eid, is_visible=effective_visible)
+                if rec is None:
                     return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
-                live = self.state_reader.get_state(eid)
+                if rec.entity_id in seen_state_ids:
+                    continue
+                seen_state_ids.add(rec.entity_id)
+                live = self.state_reader.get_state(rec.entity_id)
                 if live is None:
                     return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
                 # Re-check visibility after reading live state in case exposure/scope changed.
@@ -741,7 +750,7 @@ class DynamicToolSuite:
                     if k in STATE_ATTRIBUTE_ALLOWLIST
                 }
                 states_out.append({
-                    "entity_id": eid,
+                    "entity_id": rec.entity_id,
                     "name": rec.name,
                     "state": live.state,
                     "available": live.state not in ("unavailable", "unknown"),
@@ -776,7 +785,7 @@ class DynamicToolSuite:
             touched = False
             if target_ids:
                 for eid in target_ids:
-                    rec = snap.records_by_id.get(eid)
+                    rec = snap.records_by_id.get(eid) or resolve_entity_id_relaxed(snap, eid, is_visible=allow_all_visible)
                     if _is_priv_id(eid) or (rec is not None and _touches_priv(rec)):
                         touched = True
                         break

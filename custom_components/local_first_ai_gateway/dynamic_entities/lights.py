@@ -164,7 +164,12 @@ class LightPrograms:
 
         async def _write(service: str, data: dict[str, Any]) -> bool:
             async with lock:
-                if program.cancelled.is_set() or not await authorize() or program.cancelled.is_set():
+                if program.cancelled.is_set():
+                    return False
+                if not await authorize():
+                    _LOGGER.warning("Timed light.%s for %s skipped because live authorization failed", service, entity_id)
+                    return False
+                if program.cancelled.is_set():
                     return False
                 if service == "turn_off":
                     self._cancel(entity_id, except_program=program, channels=_ALL_CHANNELS)
@@ -178,7 +183,10 @@ class LightPrograms:
                     if not await program.wait(due_at - loop.time()):
                         return
                     async with lock:
-                        if program.cancelled.is_set() or not await authorize():
+                        if program.cancelled.is_set():
+                            return
+                        if not await authorize():
+                            _LOGGER.warning("Delayed light.%s for %s skipped because live authorization failed", action, entity_id)
                             return
                         ready = _begin()
                 if isinstance(ready, ActionInvocationOutcome):

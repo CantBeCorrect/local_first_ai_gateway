@@ -17,6 +17,7 @@ public sealed class IsolatedChatAttempt : IDisposable
     private readonly JsonObject input;
     private readonly bool earlyText;
     private readonly bool allowEarlyTools;
+    private readonly bool stripToolCallPreamble;
     private readonly bool openAi;
     private CandidateBuffer buffer;
     private int discarded;
@@ -110,6 +111,7 @@ public sealed class IsolatedChatAttempt : IDisposable
         openAi = parent.Request.Path == "/v1/chat/completions";
         clientStreams = input["stream"]?.GetValue<bool>() ?? !openAi;
         allowEarlyTools = deliveryPolicy?.AllowEarlyVisibleTextWithTools == true && !openAi && clientStreams;
+        stripToolCallPreamble = deliveryPolicy?.StripToolCallPreamble == true && !openAi;
         earlyText = allowEarlyText && input["format"] is null &&
             input["response_format"] is null && (allowEarlyTools || input["tools"] is not JsonArray { Count: > 0 });
         Context.RequestServices = services;
@@ -159,6 +161,8 @@ public sealed class IsolatedChatAttempt : IDisposable
                 if (Early) PostCommitFailureReason ??= "tool_or_schema_validation_failed";
                 Answer = null;
             }
+            if (Answer is not null && !Early && stripToolCallPreamble)
+                Answer = Answer.WithoutToolCallPreamble();
             if (Answer is not null)
             {
                 if (Answer.Assistant["content"] is JsonValue cv && cv.TryGetValue<string>(out var content) && !string.IsNullOrEmpty(content))

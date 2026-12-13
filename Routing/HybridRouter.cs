@@ -667,6 +667,8 @@ public sealed class HybridRouter
                     var result = NativeResponse(path, alias, json!);
                     var assistant=path=="/api/generate"?new JsonObject{["role"]="assistant",["content"]=result["response"]?.DeepClone()}:result["message"]?.AsObject();
                     if((upstreamStream || deliveryPolicy is not null) && (assistant is null || !new NativeChatCandidate(ReadOnlyMemory<byte>.Empty,assistant,false).ValidFor(input))) throw new IOException("Cloud stream failed output validation.");
+                    if(!relayNative && deliveryPolicy?.StripToolCallPreamble == true && path=="/api/chat" && assistant?["tool_calls"] is JsonArray {Count:>0} && assistant["content"] is JsonValue preContent && preContent.TryGetValue<string>(out var preText) && !string.IsNullOrEmpty(preText))
+                        assistant["content"]="";
                     if(!relayNative) ctx.Response.ContentType = stream ? "application/x-ndjson" : "application/json";
                     observation?.FirstByte();
                     if(assistant is not null) observation?.ObserveAnswer(assistant);

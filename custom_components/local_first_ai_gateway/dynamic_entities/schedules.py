@@ -163,7 +163,10 @@ class ScheduledActions:
         try:
             if not await job.wait(delay):
                 return
-            if self._closed or not await authorize():
+            if self._closed:
+                return
+            if not await authorize():
+                _LOGGER.warning("Scheduled %s.%s for %s skipped because live authorization failed", domain, action, entity_id)
                 return
             self._cancel(entity_id, except_job=job)
             outcome = await self._executor.execute(entity_id, domain, action, service_params, user_id=user_id)
@@ -171,7 +174,10 @@ class ScheduledActions:
                 return
             if not await job.wait(hold):
                 return
-            if self._closed or not await authorize():
+            if self._closed:
+                return
+            if not await authorize():
+                _LOGGER.warning("Scheduled auto-off %s.%s for %s skipped because live authorization failed", domain, follow_up, entity_id)
                 return
             await self._executor.execute(entity_id, domain, follow_up, {}, user_id=user_id)
         except asyncio.CancelledError:
@@ -194,7 +200,10 @@ class ScheduledActions:
         try:
             if not follow_up or not await job.wait(hold):
                 return
-            if self._closed or not await authorize():
+            if self._closed:
+                return
+            if not await authorize():
+                _LOGGER.warning("Scheduled auto-off %s.%s for %s skipped because live authorization failed", domain, follow_up, entity_id)
                 return
             await self._executor.execute(entity_id, domain, follow_up, {}, user_id=user_id)
         except asyncio.CancelledError:

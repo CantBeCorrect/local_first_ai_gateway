@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json.Nodes;
 using LocalFirstAiGateway.Routing;
 using LocalFirstAiGateway.Statistics;
@@ -367,6 +368,38 @@ Check(!dedup.TryCheckAndRecord(toolTurn, "conv-tool", 4000, out _), "tool follow
 // Window expiration allows fresh utterance after 4000ms
 dedupClock.Advance(TimeSpan.FromMilliseconds(4500));
 Check(!dedup.TryCheckAndRecord(Chat(("user", "Schalte das Licht im Wohnzimmer ein")), "conv-c", 4000, out _), "utterance after window expiration admitted");
+
+// Pre-tool narration stripping for instant/voice /api/chat tool batches
+var streamWithPreamble = string.Join("\n", new[] {
+    """{"model":"qwen3.5:9b","message":{"role":"assistant","content":"Ich werde das Licht einschalten."},"done":false}""",
+    """{"model":"qwen3.5:9b","message":{"role":"assistant","content":" Die Aktion wird ausgelöst:","tool_calls":[{"id":"c1","function":{"name":"control_entities","arguments":{"action":"turn_on"}}}]},"done":false}""",
+    """{"model":"qwen3.5:9b","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":3200,"eval_count":42}""",
+}) + "\n";
+var parsedStream = NativeChatCandidate.Parse(Encoding.UTF8.GetBytes(streamWithPreamble), streaming: true)!;
+Check(parsedStream is not null && parsedStream.Assistant["content"]?.GetValue<string>() == "Ich werde das Licht einschalten. Die Aktion wird ausgelöst:", "parsed streaming candidate preserves preamble before stripping");
+var strippedStream = parsedStream!.WithoutToolCallPreamble();
+var reparsedStream = NativeChatCandidate.Parse(strippedStream.Body, streaming: true)!;
+Check(reparsedStream is not null, "stripped streaming tool batch reparses cleanly");
+Check(reparsedStream!.Assistant["content"]?.GetValue<string>() == "", "stripped streaming tool batch clears assistant content");
+Check(reparsedStream.Assistant["tool_calls"] is JsonArray { Count: 1 }, "stripped streaming tool batch keeps tool_calls intact");
+var strippedLines = Encoding.UTF8.GetString(strippedStream.Body.Span).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+Check(strippedLines.Length == 2, "pure narration-only NDJSON frame dropped while tool_calls and done frames remain");
+Check(JsonNode.Parse(strippedLines[1])!["prompt_eval_count"]?.GetValue<int>() == 3200, "terminal Ollama metrics preserved after preamble stripping");
+
+var nonStreamWithPreamble = """{"model":"qwen3.5:9b","message":{"role":"assistant","content":"Calling tool now","tool_calls":[{"id":"c2","function":{"name":"control_entities","arguments":{"action":"turn_off"}}}]},"done":true}""";
+var strippedNonStream = NativeChatCandidate.Parse(Encoding.UTF8.GetBytes(nonStreamWithPreamble), streaming: false)!.WithoutToolCallPreamble();
+var reparsedNonStream = NativeChatCandidate.Parse(strippedNonStream.Body, streaming: false)!;
+Check(reparsedNonStream.Assistant["content"]?.GetValue<string>() == "" && reparsedNonStream.Assistant["tool_calls"] is JsonArray { Count: 1 }, "non-streaming tool batch strips preamble and keeps tool_calls");
+
+var plainTextStream = """{"model":"qwen3.5:9b","message":{"role":"assistant","content":"Das Licht ist an."},"done":false}""" + "\n" + """{"model":"qwen3.5:9b","message":{"role":"assistant","content":""},"done":true}""" + "\n";
+var plainParsed = NativeChatCandidate.Parse(Encoding.UTF8.GetBytes(plainTextStream), streaming: true)!;
+Check(ReferenceEquals(plainParsed, plainParsed.WithoutToolCallPreamble()), "plain assistant answer without tool_calls is untouched");
+
+Check(NativeChatCandidate.ShouldStripToolCallPreamble("/api/chat", "instant"), "instant /api/chat enables StripToolCallPreamble");
+Check(NativeChatCandidate.ShouldStripToolCallPreamble("/api/chat", "voice"), "voice /api/chat enables StripToolCallPreamble");
+Check(NativeChatCandidate.ShouldStripToolCallPreamble("/api/chat", "voice-private"), "voice-private /api/chat enables StripToolCallPreamble");
+Check(!NativeChatCandidate.ShouldStripToolCallPreamble("/api/chat", "interactive"), "interactive /api/chat keeps tool-call narration");
+Check(!NativeChatCandidate.ShouldStripToolCallPreamble("/v1/chat/completions", "instant"), "OpenAI endpoint does not strip tool-call preamble");
 
 sealed class StreamTestClock : TimeProvider {
     private long ticks;

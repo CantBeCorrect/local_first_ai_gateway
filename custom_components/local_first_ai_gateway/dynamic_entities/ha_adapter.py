@@ -852,7 +852,7 @@ if HA_AVAILABLE:
                         "domain": (str, False, "Target domain"),
                         "group_intent": (bool, False, "Set true only for explicit multi-device/all commands"),
                         "brightness_pct": (float, False, "Light turn_on or rainbow target brightness, 0-100. With a fade, hold this level at the end. Use turn_off to fade to darkness."),
-                        "relative_brightness_pct": (float, False, "For light turn_on, signed change as a percentage of the brightness at execution. Use -10 for 10% less, including when delayed. Can combine with transition. Omit brightness_pct."),
+                        "relative_brightness_pct": (float, False, "For light turn_on, signed change as a percentage of brightness at execution. Use +50 for 50% brighter or -10 for 10% dimmer/less, including when delayed. Can combine with transition. Omit brightness_pct."),
                         "color_name": (str, False, "Light turn_on target color. Use a CSS color name or a common German name, e.g. blue or blau."),
                         "transition": (float, False, "Light turn_on or turn_off fade duration in seconds. Use for 'over' or 'fade'."),
                         "delay_seconds": (float, False, "Seconds from now before this action starts (works on lights and non-light devices, e.g. switch, fan, cover, climate, media_player, vacuum, script)."),

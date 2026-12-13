@@ -431,6 +431,49 @@ def search_entities(
     )
 
 
+_SLUG_STRIP_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _entity_id_slug(entity_id: str) -> tuple[str, str] | None:
+    """Return ``(domain, alphanumeric_slug)`` for a well-formed entity_id."""
+    parts = normalize_text(entity_id).split(".", 1)
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        return None
+    slug = _SLUG_STRIP_RE.sub("", parts[1])
+    return (parts[0], slug) if slug else None
+
+
+def resolve_entity_id_relaxed(
+    snapshot: IndexSnapshot,
+    eid: str,
+    *,
+    is_visible: Callable[[EntityRecord], bool],
+) -> EntityRecord | None:
+    """Resolve an explicit entity_id strictly first, then by unique visible same-domain slug.
+
+    Recovers underscore/separator typos (e.g. ``light.living_room_floor`` ->
+    ``light.livingroom_floor``) without crossing domains, leaking private/hidden
+    entities, or guessing when multiple visible entities share a normalized slug.
+    """
+    exact = snapshot.records_by_id.get(eid)
+    if exact is not None:
+        return exact if is_visible(exact) else None
+    parsed = _entity_id_slug(eid)
+    if parsed is None:
+        return None
+    domain, slug = parsed
+    matched: EntityRecord | None = None
+    for rec in snapshot.sorted_records:
+        if rec.domain != domain or not is_visible(rec):
+            continue
+        rec_parsed = _entity_id_slug(rec.entity_id)
+        if rec_parsed is not None and rec_parsed[1] == slug:
+            if matched is not None:
+                return None
+            matched = rec
+    return matched
+
+
 def resolve_action_targets(
     snapshot: IndexSnapshot,
     *,
@@ -452,12 +495,12 @@ def resolve_action_targets(
         seen: set[str] = set()
         for raw_id in target_ids:
             eid = str(raw_id).strip()
-            if eid in seen:
-                continue
-            seen.add(eid)
-            rec = snapshot.records_by_id.get(eid)
-            if rec is None or not is_visible(rec):
+            rec = resolve_entity_id_relaxed(snapshot, eid, is_visible=is_visible)
+            if rec is None:
                 return TargetResolution((), False, (), "not_found_or_unauthorized")
+            if rec.entity_id in seen:
+                continue
+            seen.add(rec.entity_id)
             if rec.is_group and any(is_private_or_unauthorized_id(mid) for mid in rec.group_member_ids):
                 return TargetResolution((), False, (), "not_found_or_unauthorized")
             resolved.append(rec)
