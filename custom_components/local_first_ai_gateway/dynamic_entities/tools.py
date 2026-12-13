@@ -10,7 +10,7 @@ from typing import Any, Protocol
 
 _LOGGER = logging.getLogger(__name__)
 
-from .actions import ActionController
+from .actions import LIGHT_TIMING, ActionController
 from .history import BoundedHistoryService
 from .index import EntityMetadataIndex, EntityRecord
 from .metrics import MetricsRecorder
@@ -52,6 +52,7 @@ STATE_ATTRIBUTE_ALLOWLIST = frozenset({
 })
 
 MAX_STATE_LOOKUP_ENTITIES = 20
+_LIGHT_CONTROL_FIELDS = LIGHT_TIMING | {"brightness_pct", "relative_brightness_pct", "color_name"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +254,35 @@ class DynamicToolSuite:
             return self.state_reader.can_control(caller.user_id, rec.entity_id)
 
         return _can_control
+
+    async def authorize_light(
+        self, caller: CallerInfo, target: EntityRecord, *, allow_private: bool
+    ) -> bool:
+        """Check live access and group membership before dispatching a timed service call."""
+        visible = self._visibility_checker_all(caller) if allow_private else self._visibility_checker(caller)
+        snapshot = self.index.snapshot
+        if snapshot is None:
+            return False
+        pending = [target.entity_id]
+        checked: set[str] = set()
+        while pending:
+            entity_id = pending.pop()
+            if entity_id in checked:
+                continue
+            rec = snapshot.records_by_id.get(entity_id)
+            if rec is None or not visible(rec) or not self.state_reader.can_control(caller.user_id, entity_id):
+                return False
+            state = self.state_reader.get_state(entity_id)
+            if state is None or state.state in ("unknown", "unavailable"):
+                return False
+            members = set((state.attributes or {}).get("entity_id") or ())
+            if members != set(rec.group_member_ids):
+                return False
+            pending.extend(members)
+            checked.add(entity_id)
+        if hasattr(self.state_reader, "async_check_light_permissions"):
+            return await self.state_reader.async_check_light_permissions(caller.user_id, checked)
+        return True
 
     def _hidden_member_checker(self, caller: CallerInfo) -> Callable[[str], bool]:
         def _is_hidden_or_unauthorized(entity_id: str) -> bool:
@@ -659,6 +689,18 @@ class DynamicToolSuite:
             if not action_name:
                 return self._finalize({"ok": False, "error": "missing_action"})
 
+            raw_params = clean_args.get("params")
+            params = _parse_params_arg(raw_params)
+            if raw_params is not None and params is None:
+                return self._finalize({"ok": False, "error": "invalid_action_parameters"})
+            light_fields = {
+                field: clean_args[field] for field in _LIGHT_CONTROL_FIELDS
+                if clean_args.get(field) is not None
+            }
+            if light_fields.keys() & (params or {}).keys():
+                return self._finalize({"ok": False, "error": "duplicate_action_parameters"})
+            params = {**(params or {}), **light_fields}
+
             sat_area_id, pres_area_id = self._contextual_areas(caller)
             touched = False
             if target_ids:
@@ -691,6 +733,9 @@ class DynamicToolSuite:
                     use_private = True
                     tainted = True
 
+            async def _authorize_light(rec: EntityRecord) -> bool:
+                return await self.authorize_light(caller, rec, allow_private=use_private)
+
             res = await self.action_controller.execute_control(
                 snap,
                 self.policy.config,
@@ -698,7 +743,7 @@ class DynamicToolSuite:
                 conversation_id=caller.conversation_id,
                 invocation_id=invocation_id,
                 action=action_name,
-                params=_parse_params_arg(clean_args.get("params")),
+                params=params,
                 target_ids=target_ids,
                 query=clean_args.get("query"),
                 area=clean_args.get("area"),
@@ -715,11 +760,12 @@ class DynamicToolSuite:
                     else self._hidden_member_checker(caller)
                 ),
                 user_id=caller.user_id,
+                authorize_light=_authorize_light,
             )
             if res.get("replay_blocked"):
                 self.metrics.replay_blocks += 1
             self.metrics.record_action((time.perf_counter() - t0) * 1000.0)
-            if tainted and (res.get("ok") or res.get("candidates") or "entity_id" in res):
+            if tainted and (res.get("ok") or res.get("candidates") or res.get("results") or "entity_id" in res):
                 res = _stamp_taint(res)
             return self._finalize(res)
 

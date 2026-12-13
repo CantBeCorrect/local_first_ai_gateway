@@ -3,18 +3,21 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 import math
 import time
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from .index import EntityRecord, IndexSnapshot
-from .ranking import resolve_action_targets
+from .ranking import normalize_text, resolve_action_targets
 from .scope import DynamicEntitiesConfig
 
+if TYPE_CHECKING:
+    from .lights import LightPrograms
+
 ALLOWED_ACTIONS: dict[str, frozenset[str]] = {
-    "light": frozenset({"turn_on", "turn_off", "toggle"}),
+    "light": frozenset({"turn_on", "turn_off", "toggle", "rainbow", "stop_light_effect"}),
     "switch": frozenset({"turn_on", "turn_off", "toggle"}),
     "input_boolean": frozenset({"turn_on", "turn_off", "toggle"}),
     "fan": frozenset({"turn_on", "turn_off", "toggle", "set_percentage"}),
@@ -44,17 +47,37 @@ SENSITIVE_DOMAINS = frozenset({
 SIDE_EFFECT_DOMAINS = frozenset({"scene", "script"})
 NON_IDEMPOTENT_ACTIONS = frozenset({"toggle"})
 
+LIGHT_COLORS = frozenset({"color_name", "color_temp_kelvin", "hs_color", "rgb_color", "xy_color"})
+LIGHT_BRIGHTNESS = frozenset({"brightness", "brightness_pct", "relative_brightness_pct"})
+LIGHT_TIMING = frozenset({"delay_seconds", "transition", "off_after_seconds", "cycle_seconds"})
+_GERMAN_LIGHT_COLORS = {
+    "rot": "red",
+    "dunkelrot": "darkred",
+    "gelb": "yellow",
+    "gruen": "green",
+    "hellgruen": "lightgreen",
+    "dunkelgruen": "darkgreen",
+    "blau": "blue",
+    "hellblau": "lightblue",
+    "dunkelblau": "darkblue",
+    "himmelblau": "skyblue",
+    "tuerkis": "turquoise",
+    "violett": "violet",
+    "lila": "purple",
+    "rosa": "pink",
+    "weiss": "white",
+    "schwarz": "black",
+    "grau": "gray",
+    "braun": "brown",
+    "goldfarben": "gold",
+}
+
 ALLOWED_PARAMS: dict[tuple[str, str], frozenset[str]] = {
-    ("light", "turn_on"): frozenset({
-        "brightness",
-        "brightness_pct",
-        "color_name",
-        "color_temp_kelvin",
-        "hs_color",
-        "rgb_color",
-        "transition",
-        "xy_color",
-    }),
+    ("light", "turn_on"): LIGHT_COLORS | LIGHT_BRIGHTNESS | {"transition", "delay_seconds", "off_after_seconds"},
+    ("light", "turn_off"): frozenset({"transition", "delay_seconds"}),
+    ("light", "toggle"): frozenset({"delay_seconds"}),
+    ("light", "rainbow"): frozenset({"cycle_seconds", "delay_seconds", "brightness_pct"}),
+    ("light", "stop_light_effect"): frozenset({"delay_seconds"}),
     ("fan", "turn_on"): frozenset({"percentage"}),
     ("fan", "set_percentage"): frozenset({"percentage"}),
     ("cover", "set_cover_position"): frozenset({"position"}),
@@ -77,6 +100,7 @@ class ActionInvocationOutcome:
     state_verified: bool
     resulting_state: str | None = None
     error: str | None = None
+    status: str | None = None
 
 
 class ActionExecutor(Protocol):
@@ -192,6 +216,11 @@ def validate_action_params(
             if val is None or not 0.0 <= val <= 255.0:
                 return {}, "invalid_range:brightness"
             clean[k] = round(val)
+        elif k == "relative_brightness_pct":
+            val = _finite_float(v)
+            if val is None or not -100 <= val <= 100:
+                return {}, f"invalid_range:{k}"
+            clean[k] = val
         elif k == "color_temp_kelvin":
             val = _finite_float(v)
             if val is None or not 1000.0 <= val <= 12000.0:
@@ -202,7 +231,7 @@ def validate_action_params(
                 return {}, "invalid_range:rgb_color"
             rgb = []
             for ch in v:
-                if isinstance(ch, bool) or not isinstance(ch, (int, float)) or not math.isfinite(ch) or not 0 <= int(ch) <= 255:
+                if isinstance(ch, bool) or not isinstance(ch, (int, float)) or not 0 <= ch <= 255:
                     return {}, "invalid_range:rgb_color"
                 rgb.append(int(ch))
             clean[k] = rgb
@@ -222,10 +251,10 @@ def validate_action_params(
             if x_val is None or y_val is None or not (0.0 <= x_val <= 1.0 and 0.0 <= y_val <= 1.0):
                 return {}, "invalid_range:xy_color"
             clean[k] = [x_val, y_val]
-        elif k == "transition":
+        elif k in LIGHT_TIMING:
             val = _finite_float(v)
-            if val is None or not 0.0 <= val <= 300.0:
-                return {}, "invalid_range:transition"
+            if val is None or val < 0 or (k in {"cycle_seconds", "off_after_seconds"} and val == 0):
+                return {}, f"invalid_range:{k}"
             clean[k] = val
         elif k == "temperature":
             val = _finite_float(v)
@@ -249,7 +278,8 @@ def validate_action_params(
         elif k in ("color_name", "hvac_mode", "option"):
             if not isinstance(v, str) or not v.strip() or len(v) > 64:
                 return {}, f"invalid_value:{k}"
-            clean[k] = v.strip()
+            name = v.strip()
+            clean[k] = _GERMAN_LIGHT_COLORS.get(normalize_text(name), name) if k == "color_name" else name
 
     # Enforce required fields for parameterized setter actions
     if action == "set_percentage" and "percentage" not in clean:
@@ -269,6 +299,18 @@ def validate_action_params(
     if action == "select_option" and "option" not in clean:
         return {}, "missing_parameter:option"
 
+    if domain == "light":
+        if action == "rainbow" and "cycle_seconds" not in clean:
+            return {}, "missing_parameter:cycle_seconds"
+        if len(clean.keys() & LIGHT_COLORS) > 1:
+            return {}, "conflicting_color_parameters"
+        if len(clean.keys() & LIGHT_BRIGHTNESS) > 1:
+            return {}, "conflicting_brightness_parameters"
+        if clean.get("brightness", clean.get("brightness_pct")) == 0 and (
+            clean.keys() & {"cycle_seconds", "off_after_seconds"}
+        ):
+            return {}, "invalid_brightness_for_light_program"
+
     return clean, None
 
 
@@ -277,7 +319,7 @@ def _finite_float(value: Any) -> float | None:
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) else None
 
@@ -285,9 +327,15 @@ def _finite_float(value: Any) -> float | None:
 class ActionController:
     """Safely resolves, preflights, re-authorizes, and delegates smart-home actions."""
 
-    def __init__(self, executor: ActionExecutor, replay_guard: ActionReplayGuard | None = None) -> None:
+    def __init__(
+        self,
+        executor: ActionExecutor,
+        replay_guard: ActionReplayGuard | None = None,
+        light_programs: LightPrograms | None = None,
+    ) -> None:
         self._executor = executor
         self._guard = replay_guard or ActionReplayGuard()
+        self._light_programs = light_programs
 
     async def execute_control(
         self,
@@ -311,6 +359,7 @@ class ActionController:
         can_control: Callable[[EntityRecord], bool],
         is_private_or_unauthorized_id: Callable[[str], bool],
         user_id: str | None = None,
+        authorize_light: Callable[[EntityRecord], Awaitable[bool]] | None = None,
     ) -> dict[str, Any]:
         if group_intent and not config.group_actions_enabled:
             return {"ok": False, "error": "group_actions_disabled"}
@@ -363,7 +412,8 @@ class ActionController:
             preflighted.append((rec, clean_params))
 
         non_idempotent = (action in NON_IDEMPOTENT_ACTIONS) or any(
-            rec.domain in SIDE_EFFECT_DOMAINS for rec, _ in preflighted
+            rec.domain in SIDE_EFFECT_DOMAINS or any(clean.get(key) for key in LIGHT_TIMING)
+            for rec, clean in preflighted
         )
         acquired, block_reason, cached = self._guard.acquire(
             scope_label, conversation_id, invocation_id, non_idempotent=non_idempotent
@@ -400,14 +450,20 @@ class ActionController:
 
                 dispatched_any = True
                 try:
-                    outcome = await self._executor.execute(
-                        rec.entity_id,
-                        rec.domain,
-                        action,
-                        clean_params,
-                        user_id=user_id,
-                    )
-                    status = (
+                    if rec.domain == "light" and self._light_programs is not None:
+                        async def _authorize(target: EntityRecord = rec) -> bool:
+                            if authorize_light is not None:
+                                return await authorize_light(target)
+                            return is_visible(target) and can_control(target)
+
+                        outcome = await self._light_programs.execute(
+                            rec.entity_id, action, clean_params, user_id=user_id, authorize=_authorize
+                        )
+                    else:
+                        outcome = await self._executor.execute(
+                            rec.entity_id, rec.domain, action, clean_params, user_id=user_id
+                        )
+                    status = outcome.status or (
                         "completed"
                         if (outcome.service_accepted and outcome.state_verified)
                         else ("accepted_unverified" if outcome.service_accepted else "failed")

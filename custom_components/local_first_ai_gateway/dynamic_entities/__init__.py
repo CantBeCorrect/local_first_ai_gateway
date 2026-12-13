@@ -14,10 +14,12 @@ from .ha_adapter import (
     HaStateReader,
     HaToolRouteChecker,
     detect_ha_capabilities,
+    light_color_to_rgb,
     load_entity_records_from_hass,
 )
 from .history import BoundedHistoryService
 from .index import EntityMetadataIndex
+from .lights import LightPrograms
 from .metrics import MetricsRecorder
 from .scope import (
     PUBLIC_API_ID,
@@ -53,6 +55,7 @@ class DynamicEntityRuntime:
         self._unregisters: list[Callable[[], None]] = []
         self._listeners: list[Callable[[], None]] = []
         self._public_suite: DynamicToolSuite | None = None
+        self._light_programs: LightPrograms | None = None
         self.public_state: CapabilityState = CapabilityState.DISABLED
         self.private_state: CapabilityState = CapabilityState.DISABLED
         self.private_blocker_reason: str | None = None
@@ -97,6 +100,7 @@ class DynamicEntityRuntime:
         """Register or unregister the unified HA LLM API with dynamic tainting."""
         self._unregister_apis()
         self._detach_listeners()
+        self._close_light_programs()
 
         if not self.config.enabled:
             self.public_state = CapabilityState.DISABLED
@@ -117,14 +121,18 @@ class DynamicEntityRuntime:
             self.private_blocker_reason = "home_assistant_runtime_unavailable"
             return
 
-        from homeassistant.helpers import llm
+        from homeassistant.helpers import intent, llm
+        from .light_intent import GatewayLightIntent
 
         snap = await self.index.async_rebuild_now()
         self.metrics.record_index_build(snap.build_ms, len(snap.sorted_records))
 
         state_reader = HaStateReader(self.hass)
         executor = HaActionExecutor(self.hass)
-        action_ctrl = ActionController(executor, self.replay_guard)
+        self._light_programs = LightPrograms(
+            executor, self.hass.states.get, light_color_to_rgb, self.hass.async_create_background_task
+        )
+        action_ctrl = ActionController(executor, self.replay_guard, self._light_programs)
         history_svc = BoundedHistoryService(HaHistoryProvider(self.hass), self.config)
         hist_enabled = self.config.history_enabled_public or self.config.history_enabled_private
 
@@ -139,6 +147,8 @@ class DynamicEntityRuntime:
             route_checker=self._route_checker,
             taint_tracker=self.taint_tracker,
         )
+        intent.async_register(self.hass, GatewayLightIntent(self._public_suite))
+        self._unregisters.append(lambda: intent.async_remove(self.hass, GatewayLightIntent.intent_type))
         pub_api = DynamicHomeControlAPI(
             self.hass,
             api_id=PUBLIC_API_ID,
@@ -200,9 +210,15 @@ class DynamicEntityRuntime:
     def shutdown(self) -> None:
         self._detach_listeners()
         self._unregister_apis()
+        self._close_light_programs()
         self.index.invalidate()
         self.policy.reset_isolation()
         self.idle_reset.cancel_all()
+
+    def _close_light_programs(self) -> None:
+        if self._light_programs is not None:
+            self._light_programs.close()
+            self._light_programs = None
         self.taint_tracker.clear()
         self.public_state = CapabilityState.DISABLED
         self.private_state = CapabilityState.DISABLED

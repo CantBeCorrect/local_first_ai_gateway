@@ -1,0 +1,119 @@
+language: en
+
+expansion_rules:
+  gateway_light_target: "([the] {name}|[all] [the] {area} lights|[all] [the] lights in [the] {area}|[all] [the] lights here)"
+  gateway_light_on: "(turn on <gateway_light_target>|turn <gateway_light_target> on|switch on <gateway_light_target>|switch <gateway_light_target> on)"
+  gateway_light_off: "(turn off <gateway_light_target>|turn <gateway_light_target> off|switch off <gateway_light_target>|switch <gateway_light_target> off)"
+  gateway_light_color: "((set|change) <gateway_light_target> to {color:color_name}|turn <gateway_light_target> {color:color_name})"
+  gateway_light_duration: "({gateway_light_amount:days} day[s]|{gateway_light_amount:hours} hour[s] [[and] {timer_minutes:minutes} minute[s]] [[and] {timer_seconds:seconds} second[s]]|{gateway_light_amount:minutes} minute[s] [[and] {timer_seconds:seconds} second[s]]|{gateway_light_amount:seconds} second[s]|{timer_half:minutes} (an|a) hour|{timer_half:seconds} a minute|{gateway_light_one:hours} hour|{gateway_light_one:minutes} minute|{gateway_light_one:seconds} second)"
+  gateway_light_brightness: "{gateway_light_percent:brightness_pct} ([ ]%|percent)"
+  gateway_light_relative: "{gateway_light_percent:relative_brightness_pct} ([ ]%|percent) {gateway_light_direction:brightness_direction} [than (it [currently] is|it is now|now|its current brightness)]"
+  gateway_light_delay: "(in|after) ({gateway_light_amount:delay_amount}|{gateway_light_one:delay_amount}|{gateway_light_half:delay_amount} [a|an]) {gateway_light_unit:delay_unit} [from now]"
+  gateway_light_rainbow_delay: "(in|after) [already] ({gateway_light_amount:rainbow_delay_amount}|{gateway_light_one:rainbow_delay_amount}|{gateway_light_half:rainbow_delay_amount} [a|an]) {gateway_light_unit:rainbow_delay_unit} [from now]"
+  gateway_light_rainbow_period: "({gateway_light_amount:rainbow_amount}|{gateway_light_one:rainbow_amount}|{gateway_light_half:rainbow_amount} [a|an]) {gateway_light_unit:rainbow_unit}"
+  gateway_light_fade_relative: "([start] (dim|dimming|fade|fading|brighten|brightening) <gateway_light_target> (to <gateway_light_relative> over <gateway_light_duration>|over <gateway_light_duration> to <gateway_light_relative>))"
+  gateway_light_rainbow_same: "(start <gateway_light_rainbow_delay> (in|on) [the] same (light|lamp) [a] (rainbow|rainbow like|rainbow-like) cycle [through all (colors|colours)] [each cycle taking] <gateway_light_rainbow_period>|<gateway_light_rainbow_delay> start [a] rainbow cycle on [the] same (light|lamp) [lasting] <gateway_light_rainbow_period> [per cycle])"
+
+lists:
+  gateway_light_amount:
+    range:
+      from: 1
+      to: 1000
+  gateway_light_one:
+    values:
+      - in: an
+        out: 1
+      - in: a
+        out: 1
+  gateway_light_half:
+    values:
+      - in: half
+        out: 0.5
+  gateway_light_unit:
+    values:
+      - in: second[s]
+        out: 1
+      - in: minute[s]
+        out: 60
+      - in: hour[s]
+        out: 3600
+      - in: day[s]
+        out: 86400
+  gateway_light_direction:
+    values:
+      - in: (less|lower|dimmer)
+        out: -1
+      - in: (more|higher|brighter)
+        out: 1
+  gateway_light_percent:
+    range:
+      from: 0
+      to: 100
+
+intents:
+  LocalFirstGatewayLight:
+    data:
+      - sentences:
+          - "[please] <gateway_light_on> (in|after) <gateway_light_duration>"
+          - "[please] (in|after) <gateway_light_duration> [from now] <gateway_light_on>"
+        slots:
+          action: turn_on
+          timing: delay_seconds
+      - sentences:
+          - "[please] <gateway_light_off> (in|after) <gateway_light_duration>"
+          - "[please] (in|after) <gateway_light_duration> [from now] <gateway_light_off>"
+        slots:
+          action: turn_off
+          timing: delay_seconds
+      - sentences:
+          - "[please] [<gateway_light_delay>] <gateway_light_on> for <gateway_light_duration>"
+        slots:
+          action: turn_on
+          timing: off_after_seconds
+      - sentences:
+          - "[please] [<gateway_light_delay>] (<gateway_light_on>|fade <gateway_light_target> on) over <gateway_light_duration>"
+          - "[please] [<gateway_light_delay>] [start] (dim|dimming|fade|fading|brighten|brightening|set) <gateway_light_target> (to <gateway_light_brightness> over <gateway_light_duration>|over <gateway_light_duration> to <gateway_light_brightness>)"
+          - "[please] [<gateway_light_delay>] <gateway_light_color> over <gateway_light_duration>"
+          - "[please] [<gateway_light_delay>] <gateway_light_fade_relative>"
+          - "[please] <gateway_light_fade_relative> [starting] <gateway_light_delay>"
+        slots:
+          action: turn_on
+          timing: transition
+      - sentences:
+          - "[please] <gateway_light_delay> <gateway_light_fade_relative> (and|meanwhile|and meanwhile) <gateway_light_rainbow_same>"
+        slots:
+          action: turn_on
+          timing: transition
+          also_rainbow: true
+      - sentences:
+          - "[please] [<gateway_light_delay>] (<gateway_light_off>|(dim|fade) <gateway_light_target> [completely] (off|out|to off)) over <gateway_light_duration>"
+        slots:
+          action: turn_off
+          timing: transition
+      - sentences:
+          - "[please] <gateway_light_color> (in|after) <gateway_light_duration>"
+          - "[please] (dim|brighten|set) <gateway_light_target> to <gateway_light_brightness> (in|after) <gateway_light_duration>"
+          - "[please] (in|after) <gateway_light_duration> [from now] (<gateway_light_color>|(dim|brighten|set) <gateway_light_target> to <gateway_light_brightness>)"
+        slots:
+          action: turn_on
+          timing: delay_seconds
+      - sentences:
+          - "[please] [<gateway_light_delay>] cycle <gateway_light_target> through [all] [the] rainbow (color[s]|colour[s]) (over|every) <gateway_light_duration> [and [then] (repeat|start from the beginning)]"
+          - "[please] [<gateway_light_delay>] set <gateway_light_target> to rainbow [color[s]] [and cycle] (over|every) <gateway_light_duration>"
+          - "[please] [<gateway_light_delay>] turn <gateway_light_target> [on] [with] rainbow color[s] and cycle through [all of] them over <gateway_light_duration> [and [then] (repeat|start from the beginning)]"
+          - "[please] [<gateway_light_delay>] start [a] rainbow cycle on <gateway_light_target> [lasting] <gateway_light_duration> [per cycle]"
+          - "[please] cycle <gateway_light_target> through [all] [the] rainbow (color[s]|colour[s]) (over|every) <gateway_light_duration> [starting] <gateway_light_delay>"
+        slots:
+          action: rainbow
+          timing: cycle_seconds
+      - sentences:
+          - "[please] [<gateway_light_delay>] (stop|cancel) the (light timer|fade|rainbow|color cycle) (on|for) <gateway_light_target>"
+          - "[please] [<gateway_light_delay>] stop changing <gateway_light_target>"
+          - "[please] (stop|cancel) the (light timer|fade|rainbow|color cycle) (on|for) <gateway_light_target> <gateway_light_delay>"
+        slots:
+          action: stop_light_effect
+      - sentences:
+          - "[please] <gateway_light_delay> toggle <gateway_light_target>"
+          - "[please] toggle <gateway_light_target> <gateway_light_delay>"
+        slots:
+          action: toggle

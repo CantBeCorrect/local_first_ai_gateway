@@ -1,5 +1,28 @@
 # Home Assistant management integration — cumulative guide through v1.1.1
 
+## Voice control for lights
+
+Enable the gateway's Dynamic Entity API and select **Local First AI Gateway — Dynamic Home Control** as the control API for the Ollama conversation agent. Lights must be exposed to Assist.
+
+The gateway API gives the Ollama agent German tool guidance when the Assist pipeline uses German. For example, “Dimme die Schreibtischlampe in zehn Minuten über dreißig Minuten um zehn Prozent. Starte auf derselben Lampe schon in fünf Minuten einen Regenbogen mit 27 Minuten pro Durchlauf.” Common German color names such as Grün and Türkis are accepted directly.
+
+The English sentence file supplies voice commands for the separate built-in Home Assistant conversation agent. For that agent, copy `custom_components/local_first_ai_gateway/assist_sentences/en.yaml` from the installed integration to `/config/custom_sentences/en/local_first_ai_gateway_lights.yaml`. Restart Home Assistant to load the file. The Dynamic Entity API setting also enables the command handler.
+
+- “Dim the desk lamp to 20 percent over ten minutes.”
+- “Fade the desk lamp out over half an hour.”
+- “Turn off the desk lamp in five minutes.”
+- “Turn on the desk lamp for an hour.”
+- “Change the desk lamp to blue over two minutes.”
+- “Change the desk lamp to green after thirty seconds.”
+- “Cycle the desk lamp through the rainbow colors over half an hour and then start from the beginning.”
+- “In ten minutes, start fading the desk lamp over thirty minutes to ten percent less than it currently is.”
+- “In five minutes, start a rainbow cycle on the desk lamp lasting twenty-seven minutes per cycle.”
+- “Stop the rainbow on the desk lamp.”
+
+Relative fades use the brightness when the fade starts. A 10% reduction from 60% sets a target of about 54%. To schedule both effects in one request, say “In ten minutes, fade the desk lamp to ten percent less over thirty minutes, and in five minutes start a rainbow cycle on the same lamp lasting twenty-seven minutes per cycle.”
+
+Pending actions start independently. A new light change takes over any active effect that changes the same setting, so a brightness fade and a color cycle can run together. A power-off ends active fades and cycles on that light. The stop command cancels active and pending timed changes for the light. The integration clears them when Home Assistant restarts or when the integration is reconfigured or unloaded.
+
 v1.1.1 adds raw power diagnostics and independent administrator-confirmed manual sleep/shutdown. See [upgrade and acceptance](v1.1.1-upgrade.md) for dashboard/resource troubleshooting and safe rollout. Earlier sections document v1.1.0 behavior.
 
 The custom integration manages Local First AI Gateway; the official Ollama integration continues to handle actual AI Task and conversation requests. The gateway must already be running v0.4.0 or newer with its management token configured. Use matching broker and HACS releases for the latest controls. Earlier version-specific notes below describe their historical scope; the [v1.3.1 upgrade and acceptance guide](v1.3.1-upgrade.md) is the current procedure. The 172 native entities (70 editable) and 17 actions are integration-owned; no YAML package is needed. History and provider cards register through HACS. Earlier notes about absent capabilities are historical.

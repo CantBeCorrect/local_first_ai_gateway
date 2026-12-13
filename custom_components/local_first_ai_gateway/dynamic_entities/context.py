@@ -9,6 +9,11 @@ from .presence import PresenceHint
 from .scope import DynamicEntitiesConfig, ScopeKind
 
 
+def is_german_language(language: str | None) -> bool:
+    """Match German Assist locales, including regional variants."""
+    return (language or "").lower().replace("_", "-").split("-", 1)[0] == "de"
+
+
 def _trim_to_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool]:
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
@@ -52,6 +57,7 @@ def build_initial_context(
     scope: ScopeKind,
     *,
     is_visible: Callable[[EntityRecord], bool],
+    language: str | None = None,
     satellite_area_name: str | None = None,
     presence_hint: PresenceHint | None = None,
 ) -> tuple[str, bool]:
@@ -71,9 +77,28 @@ def build_initial_context(
     ]
     if history_enabled:
         static_parts.append("Use get_entity_history only when the user asks about past states or trends.")
+    german = is_german_language(language)
+    if german:
+        static_parts.append("Antworte auf Deutsch auf deutschsprachige Anfragen.")
     if not visible_has_entities(snapshot, is_visible):
         static_prompt = "\n".join(static_parts) + "\nNo entities are currently available in this scope."
         return _trim_to_utf8_bytes(static_prompt, config.initial_context_bytes)
+    if any(rec.domain == "light" and is_visible(rec) for rec in snapshot.sorted_records):
+        if german:
+            static_parts.append(
+                "Nutze control_entities für Lichtaktionen. Rechne Zeiten in Sekunden um. "
+                "„In/nach“ setzt delay_seconds, „über/innerhalb“ transition, „pro Durchlauf“ cycle_seconds. "
+                "Sende für jede Aktion einen eigenen Aufruf, auch bei derselben Lampe. "
+                "„Um 10 % dimmen“ setzt relative_brightness_pct=-10, „auf 10 % dimmen“ brightness_pct=10. "
+                "Bestätige geplante Aktionen als geplant."
+            )
+        else:
+            static_parts.append(
+                "Use control_entities for light timers, fades, and rainbow cycles. Convert durations to seconds. "
+                "'Over' sets transition, 'in' or 'after' sets delay_seconds. Use separate calls for independent actions "
+                "on the same light. For '10% less than it is at the start', use relative_brightness_pct=-10. "
+                "Report scheduled or running actions as such."
+            )
 
     sections = ["\n".join(static_parts)]
 

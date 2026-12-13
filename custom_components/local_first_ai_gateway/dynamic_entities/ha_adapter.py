@@ -10,7 +10,7 @@ from typing import Any
 _LOGGER = logging.getLogger(__name__)
 
 from .actions import ALLOWED_ACTIONS, ActionExecutor, ActionInvocationOutcome
-from .context import build_initial_context
+from .context import build_initial_context, is_german_language
 from .history import HistoryProvider, HistorySample, RecorderUnavailableError
 from .index import EntityRecord
 from .presence import PresenceReading, resolve_presence_hint
@@ -21,6 +21,24 @@ DOMAIN = "local_first_ai_gateway"
 CONF_URL = "url"
 CONF_MODEL = "model"
 CONF_LLM_HASS_API = "llm_hass_api"
+
+_CONTROL_DESCRIPTION = (
+    "Control exposed devices. For lights, use turn_on for brightness or color, turn_off, "
+    "rainbow for a repeating color cycle, or stop_light_effect to cancel a timer, fade, or cycle. "
+    "Use a separate call for each requested action, even on the same light. "
+    "Scheduled actions wait independently, and brightness can change while a color cycle runs."
+)
+_GERMAN_CONTROL_DESCRIPTION = (
+    "Steuere freigegebene Geräte. Für Licht nutze turn_on zum Einschalten, Dimmen oder für eine Farbe, "
+    "turn_off zum Ausschalten oder Ausdimmen, toggle zum Umschalten, rainbow für einen wiederholten "
+    "Farbwechsel und stop_light_effect zum Stoppen. "
+    "Sende je Aktion einen Aufruf und verwende bei derselben Lampe dasselbe Ziel. "
+    "„In zehn Minuten über dreißig Minuten um zehn Prozent dimmen“: action=turn_on, delay_seconds=600, "
+    "transition=1800, relative_brightness_pct=-10. "
+    "„In fünf Minuten Regenbogen, 27 Minuten pro Durchlauf“: action=rainbow, delay_seconds=300, cycle_seconds=1620. "
+    "Die relative Änderung bezieht sich auf die Helligkeit beim Start der Aktion. "
+    "Beide Aktionen können gleichzeitig laufen. Für „zehn Minuten anlassen“ setze off_after_seconds=600."
+)
 
 try:
     from homeassistant.components.homeassistant.exposed_entities import async_should_expose
@@ -86,13 +104,13 @@ def _build_schema(spec: dict[str, tuple[type, bool, str]]):
         fields: dict[Any, Any] = {}
         for name, (typ, req, desc) in spec.items():
             key = prob.Required(name, description=desc) if req else prob.Optional(name, description=desc)
-            fields[key] = typ
+            fields[key] = prob.Any(int, float) if typ is float else typ
         return prob.Schema(fields)
     import voluptuous as vol  # type: ignore[import-not-found]
     fields = {}
     for name, (typ, req, desc) in spec.items():
         key = vol.Required(name, description=desc) if req else vol.Optional(name, description=desc)
-        fields[key] = typ
+        fields[key] = vol.Any(int, float) if typ is float else typ
     return vol.Schema(fields)
 
 
@@ -244,6 +262,16 @@ class HaStateReader:
     def can_control(self, user_id: str | None, entity_id: str) -> bool:
         return self._check_perm(user_id, entity_id, "control")
 
+    async def async_check_light_permissions(self, user_id: str | None, entity_ids: set[str]) -> bool:
+        if user_id is None:
+            return True
+        user = await self._hass.auth.async_get_user(user_id)
+        return bool(user and user.is_active and all(
+            user.permissions.check_entity(entity_id, "read")
+            and user.permissions.check_entity(entity_id, "control")
+            for entity_id in entity_ids
+        ))
+
     def _check_perm(self, user_id: str | None, entity_id: str, policy: str) -> bool:
         if not user_id:
             # Matches native Assist voice satellite behavior where context.user_id is absent.
@@ -365,6 +393,23 @@ class HaActionExecutor(ActionExecutor):
             state_verified=new_state is not None and new_state.state not in ("unavailable", "unknown"),
             resulting_state=new_state.state if new_state is not None else None,
         )
+
+
+def light_color_to_rgb(field: str, value: Any) -> tuple[int, int, int]:
+    from homeassistant.util import color
+
+    match field:
+        case "color_name":
+            return color.color_name_to_rgb(value)
+        case "hs_color":
+            return color.color_hs_to_RGB(*value)
+        case "xy_color":
+            return color.color_xy_to_RGB(*value)
+        case "color_temp_kelvin":
+            return color.color_temperature_to_rgb(value)
+        case "rgb_color":
+            return tuple(value)
+    raise ValueError(f"Unknown light color field: {field}")
 
 
 class HaHistoryProvider(HistoryProvider):
@@ -670,11 +715,13 @@ if HA_AVAILABLE:
                     labels=rec.labels,
                 )
 
+            language = caller.language or self.hass.config.language
             prompt, _ = build_initial_context(
                 snap,
                 cfg,
                 prompt_scope,
                 is_visible=_visible,
+                language=language,
                 satellite_area_name=sat_area_name or sat_area_id,
                 presence_hint=presence_hint,
             )
@@ -725,7 +772,7 @@ if HA_AVAILABLE:
                 _DynamicTool(
                     self._suite,
                     "control_entities",
-                    "Execute allowlisted smart-home actions on explicit IDs or unambiguous target/group.",
+                    _GERMAN_CONTROL_DESCRIPTION if is_german_language(language) else _CONTROL_DESCRIPTION,
                     _build_schema({
                         "action": (str, True, "Allowed action (turn_on, turn_off, toggle, set_temperature, open_cover, close_cover, etc.)"),
                         "entity_ids": (list, False, "Exact target entity IDs"),
@@ -735,12 +782,18 @@ if HA_AVAILABLE:
                         "floor": (str, False, "Target floor"),
                         "domain": (str, False, "Target domain"),
                         "group_intent": (bool, False, "Set true only for explicit multi-device/all commands"),
+                        "brightness_pct": (float, False, "Light turn_on or rainbow target brightness, 0-100. With a fade, hold this level at the end. Use turn_off to fade to darkness."),
+                        "relative_brightness_pct": (float, False, "For light turn_on, signed change as a percentage of the brightness at execution. Use -10 for 10% less, including when delayed. Can combine with transition. Omit brightness_pct."),
+                        "color_name": (str, False, "Light turn_on target color. Use a CSS color name or a common German name, e.g. blue or blau."),
+                        "transition": (float, False, "Light turn_on or turn_off fade duration in seconds. Use for 'over' or 'fade'."),
+                        "delay_seconds": (float, False, "Seconds from now before this light action starts. Works with every light action, including a fade, rainbow, toggle, or stop."),
+                        "off_after_seconds": (float, False, "For turn_on, seconds to wait after turning on or finishing a fade before switching off."),
+                        "cycle_seconds": (float, False, "Required for rainbow. Seconds for one full color cycle, e.g. 1800 for half an hour. Repeats until stopped."),
                         "params": (
                             dict,
                             False,
-                            "Optional typed parameters for the action. For light turn_on: brightness_pct (0-100), "
-                            "rgb_color ([R,G,B] 0-255), color_name (CSS3 name e.g. 'red', 'blue'), "
-                            "color_temp_kelvin (1000-12000), hs_color ([H,S]), xy_color ([X,Y]), brightness (0-255), transition. "
+                            "Optional extra action parameters. For light turn_on: rgb_color ([R,G,B] 0-255), "
+                            "color_temp_kelvin (1000-12000), hs_color ([H,S]), xy_color ([X,Y]), brightness (0-255). "
                             "For other domains: temperature, hvac_mode, position, percentage, volume_level, is_volume_muted, value, option.",
                         ),
                     }),

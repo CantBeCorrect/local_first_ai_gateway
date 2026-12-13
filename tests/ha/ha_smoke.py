@@ -79,4 +79,55 @@ async def validate_frontend_registration():
         assert (ROOT / "custom_components/local_first_ai_gateway/frontend/dynamic-entities-card.js").is_file()
 
 asyncio.run(validate_frontend_registration())
-print("Home Assistant class imports, script schema and dashboard coverage passed.")
+
+# Check native Assist slot values as well as the schema seen by the Ollama agent.
+from hassil import Intents, TextSlotList, recognize_best
+from hassil.util import merge_dict
+from home_assistant_intents import get_intents
+
+adapter = importlib.import_module(PREFIX + ".dynamic_entities.ha_adapter")
+light_schema = adapter._build_schema({"transition": (float, False, "Duration in seconds")})
+assert light_schema({"transition": 1800}) == {"transition": 1800}
+assert light_schema({"transition": 0.5}) == {"transition": 0.5}
+
+sentences = yaml.safe_load(
+    (ROOT / "custom_components/local_first_ai_gateway/assist_sentences/en.yaml").read_text()
+)
+english = get_intents("en")
+english["intents"] = {}
+merge_dict(english, sentences)
+light_intents = Intents.from_dict(english)
+light_slots = {"name": TextSlotList.from_strings(["desk lamp"]), "area": TextSlotList.from_strings([])}
+for phrase, action, timing, slot, value in (
+    ("dim the desk lamp to 20% over five seconds", "turn_on", "transition", "brightness_pct", 20),
+    ("fade the desk lamp out over half an hour", "turn_off", "transition", "minutes", 30),
+    ("change the desk lamp to blue after ten minutes", "turn_on", "delay_seconds", "color_name", "blue"),
+    ("turn on the desk lamp for an hour", "turn_on", "off_after_seconds", "hours", 1),
+    (
+        "cycle the desk lamp through the rainbow colors over half an hour and then start from the beginning",
+        "rainbow", "cycle_seconds", "minutes", 30,
+    ),
+):
+    recognized = recognize_best(
+        phrase, light_intents, language="en", slot_lists=light_slots,
+    )
+    assert recognized and recognized.intent.name == "LocalFirstGatewayLight", phrase
+    fields = {key: item.value for key, item in recognized.entities.items()}
+    assert (fields["action"], fields["timing"], fields[slot]) == (action, timing, value), phrase
+
+compound = (
+    "In 10 minutes, start fading the desk lamp over 30 minutes to 10% less than it currently is. "
+    "Meanwhile, start in already five minutes in the same lamp a rainbow like cycle "
+    "through all colours, each cycle taking 27 minutes"
+)
+recognized = recognize_best(compound, light_intents, language="en", slot_lists=light_slots)
+assert recognized and recognized.intent.name == "LocalFirstGatewayLight", compound
+fields = {key: item.value for key, item in recognized.entities.items()}
+assert fields["also_rainbow"]
+assert fields["relative_brightness_pct"] * fields["brightness_direction"] == -10
+assert fields["delay_amount"] * fields["delay_unit"] == 600
+assert fields["minutes"] == 30
+assert fields["rainbow_delay_amount"] * fields["rainbow_delay_unit"] == 300
+assert fields["rainbow_amount"] * fields["rainbow_unit"] == 1620
+
+print("Home Assistant class imports, script schema, dashboard coverage and light sentences passed.")

@@ -36,6 +36,7 @@ act_mod = sys.modules["local_first_ai_gateway.dynamic_entities.actions"]
 hist_mod = sys.modules["local_first_ai_gateway.dynamic_entities.history"]
 tools_mod = sys.modules["local_first_ai_gateway.dynamic_entities.tools"]
 ctx_mod = sys.modules["local_first_ai_gateway.dynamic_entities.context"]
+from local_first_ai_gateway.dynamic_entities.lights import LightPrograms
 
 
 class FakeStateReader:
@@ -161,7 +162,189 @@ def make_fixture(options=None, history_provider=None, executor=None, now=None):
     return suite, reader, exec_obj, hist, metrics
 
 
+class TimedLightTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.suite, self.reader, self.executor, _, _ = make_fixture()
+        self.tasks = []
+        self.entity_id = "light.desk_lamp"
+        self.reader.states[self.entity_id] = tools_mod.LiveEntityState(
+            self.entity_id, "on",
+            attributes={"brightness": 200, "rgb_color": [255, 0, 0], "supported_color_modes": ["rgb"]},
+        )
+        self.caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", user_id="ha-test")
+
+        def create_task(coro, name):
+            task = asyncio.create_task(coro, name=name)
+            self.tasks.append(task)
+            return task
+
+        self.programs = LightPrograms(
+            self.executor, self.reader.get_state, lambda key, value: tuple(value), create_task
+        )
+        self.suite.action_controller = act_mod.ActionController(self.executor, light_programs=self.programs)
+
+    async def asyncTearDown(self):
+        self.programs.close()
+        await asyncio.gather(*self.tasks)
+
+    async def control(self, action, **args):
+        return await self.suite.call_tool(
+            "control_entities", {"action": action, "entity_id": self.entity_id, **args}, self.caller
+        )
+
+    async def test_fades_end_at_level_color_and_off(self):
+        result = await self.control("turn_on", brightness_pct=20, transition=0.65)
+        self.assertEqual(result["results"][0]["status"], "running")
+        await asyncio.wait_for(self.tasks[-1], 2)
+        calls = self.executor.calls
+        self.assertTrue(any(51 < call[3].get("brightness", 0) < 200 for call in calls[:-1]))
+        self.assertEqual(calls[-1][3], {"brightness_pct": 20, "transition": 0})
+
+        self.executor.calls.clear()
+        await self.control("turn_on", params={"rgb_color": [0, 0, 255], "transition": 0.65})
+        await asyncio.wait_for(self.tasks[-1], 2)
+        self.assertTrue(any(0 < call[3]["rgb_color"][2] < 255 for call in calls[:-1]))
+        self.assertEqual(calls[-1][3], {"rgb_color": [0, 0, 255], "transition": 0})
+
+        self.executor.calls.clear()
+        await self.control("turn_off", transition=0.65)
+        await asyncio.wait_for(self.tasks[-1], 2)
+        self.assertTrue(any(call[2] == "turn_on" and 0 < call[3]["brightness"] < 200 for call in calls[:-1]))
+        self.assertEqual(calls[-1], (self.entity_id, "light", "turn_off", {"transition": 0}, "ha-test"))
+
+    async def test_delays_and_hold_send_instant_services(self):
+        result = await self.control("turn_on", delay_seconds=0.03, off_after_seconds=0.03)
+        self.assertEqual(result["results"][0]["status"], "scheduled")
+        self.assertEqual(self.executor.calls, [])
+        await asyncio.wait_for(self.tasks[-1], 2)
+        self.assertEqual([(call[2], call[3]) for call in self.executor.calls], [
+            ("turn_on", {"transition": 0}), ("turn_off", {"transition": 0}),
+        ])
+
+        self.executor.calls.clear()
+        await self.control("turn_on", params='{"rgb_color":[0,0,255],"delay_seconds":0.03}')
+        self.assertEqual(self.executor.calls, [])
+        await asyncio.wait_for(self.tasks[-1], 2)
+        self.assertEqual([call[3] for call in self.executor.calls], [{"rgb_color": [0, 0, 255], "transition": 0}])
+
+    async def test_delayed_german_color_name_uses_home_assistant_color(self):
+        result = await self.suite.call_tool("control_entities", {
+            "action": "turn_on", "query": "Schreibtischlampe", "domain": "light",
+            "color_name": "Türkis", "delay_seconds": 0.03,
+        }, self.caller)
+        self.assertEqual(result["results"][0]["status"], "scheduled")
+        await asyncio.wait_for(self.tasks[-1], 2)
+        self.assertEqual(self.executor.calls[-1][3], {"color_name": "turquoise", "transition": 0})
+
+    async def test_delayed_fade_on_starts_low_and_reaches_the_requested_level(self):
+        self.reader.states[self.entity_id] = tools_mod.LiveEntityState(
+            self.entity_id, "off", attributes={"supported_color_modes": ["rgb"]},
+        )
+        result = await self.control("turn_on", brightness_pct=20, transition=0.36, delay_seconds=0.03)
+        self.assertEqual(result["results"][0]["status"], "scheduled")
+        self.assertEqual(self.executor.calls, [])
+        await asyncio.wait_for(self.tasks[-1], 2)
+        self.assertEqual(self.executor.calls[0][3], {"brightness": 1, "transition": 0})
+        self.assertEqual(self.executor.calls[-1][3], {"brightness": 51, "transition": 0})
+
+    async def test_pending_action_survives_immediate_action_and_stop_cancels_pending(self):
+        result = await self.control("turn_off", delay_seconds=3600)
+        self.assertEqual(result["results"][0]["status"], "scheduled")
+        scheduled = self.tasks[-1]
+        immediate = await self.control("turn_on")
+        self.assertTrue(immediate["ok"])
+        self.assertFalse(scheduled.done())
+        stopped = await self.control("stop_light_effect")
+        self.assertEqual(stopped["results"][0]["status"], "cancelled")
+        await asyncio.wait_for(scheduled, 2)
+        self.assertEqual([call[2] for call in self.executor.calls], ["turn_on"])
+
+    async def test_delayed_action_rechecks_live_permissions(self):
+        await self.control("turn_off", delay_seconds=0.03)
+        self.reader.controllable = set()
+        await asyncio.wait_for(self.tasks[-1], 2)
+        self.assertEqual(self.executor.calls, [])
+
+    async def test_delayed_relative_fade_and_earlier_rainbow_share_a_light(self):
+        fade = await self.control("turn_on", delay_seconds=0.35, transition=0.55, relative_brightness_pct=-10)
+        rainbow = await self.control("rainbow", delay_seconds=0.03, cycle_seconds=1.1)
+        self.assertEqual(fade["results"][0]["status"], "scheduled")
+        self.assertEqual(rainbow["results"][0]["status"], "scheduled")
+        self.assertEqual(self.executor.calls, [])
+
+        await asyncio.sleep(.2)
+        self.assertEqual(self.executor.calls[0][3]["hs_color"], [0, 100])
+        self.reader.states[self.entity_id] = tools_mod.LiveEntityState(
+            self.entity_id, "on",
+            attributes={"brightness": 100, "rgb_color": [255, 0, 0], "supported_color_modes": ["rgb"]},
+        )
+        await asyncio.wait_for(self.tasks[0], 2)
+        brightness_frames = [call[3] for call in self.executor.calls if "brightness" in call[3]]
+        self.assertEqual(brightness_frames[-1], {"brightness": 90, "transition": 0})
+        self.assertTrue(all("hs_color" not in frame for frame in brightness_frames))
+
+        hue_writes = sum("hs_color" in call[3] for call in self.executor.calls)
+        await asyncio.sleep(.25)
+        self.assertGreater(sum("hs_color" in call[3] for call in self.executor.calls), hue_writes)
+        self.assertFalse(self.tasks[1].done())
+
+    async def test_delayed_actions_on_the_same_channel_wait_until_their_start(self):
+        await self.control("turn_on", delay_seconds=0.12, brightness_pct=20)
+        await self.control("turn_on", delay_seconds=0.03, brightness_pct=50)
+        await asyncio.wait_for(asyncio.gather(*self.tasks), 2)
+        self.assertEqual([call[3]["brightness_pct"] for call in self.executor.calls], [50, 20])
+
+    async def test_delayed_toggle_and_scheduled_stop(self):
+        await self.control("toggle", delay_seconds=0.03)
+        await self.control("stop_light_effect", delay_seconds=0.13)
+        await self.control("rainbow", delay_seconds=1, cycle_seconds=27 * 60)
+        await asyncio.wait_for(asyncio.gather(*self.tasks), 2)
+        self.assertEqual([call[2] for call in self.executor.calls], ["toggle"])
+
+    async def test_rainbow_repeats_and_can_be_stopped(self):
+        started = await self.control("rainbow", cycle_seconds=1.1)
+        self.assertEqual(started["results"][0]["status"], "running")
+        await asyncio.sleep(1.35)
+        hues = [call[3]["hs_color"][0] for call in self.executor.calls]
+        self.assertEqual(hues[0], 0)
+        self.assertTrue(any(hue > 270 for hue in hues))
+        self.assertTrue(any(next_hue < hue for hue, next_hue in zip(hues, hues[1:])))
+        result = await self.control("stop_light_effect")
+        self.assertEqual(result["results"][0]["status"], "cancelled")
+        await asyncio.wait_for(self.tasks[-1], 2)
+        self.assertEqual(len(self.executor.calls), len(hues))
+
+    async def test_invalid_timing_cannot_fall_back_to_immediate_power(self):
+        for action, args in (
+            ("turn_off", {"delay_seconds": -1}),
+            ("turn_off", {"transition": float("inf")}),
+            ("turn_off", {"params": "{bad json}"}),
+            ("turn_off", {"transition": 10, "params": {"transition": 5}}),
+            ("rainbow", {}),
+            ("turn_on", {"relative_brightness_pct": -101}),
+            ("turn_on", {"brightness_pct": 20, "relative_brightness_pct": -10}),
+        ):
+            with self.subTest(action=action, args=args):
+                result = await self.control(action, **args)
+                self.assertFalse(result["ok"])
+        self.assertEqual(self.executor.calls, [])
+
+
 class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_german_assist_context_explains_relative_and_absolute_light_actions(self):
+        suite, _, _, _, _ = make_fixture()
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation")
+        for language in ("de", "de-DE", "de_AT"):
+            with self.subTest(language=language):
+                prompt, _ = ctx_mod.build_initial_context(
+                    suite.index.snapshot, suite.policy.config, suite.scope,
+                    is_visible=suite._visibility_checker(caller), language=language,
+                )
+                self.assertIn("„In/nach“ setzt delay_seconds", prompt)
+                self.assertIn("„Um 10 % dimmen“ setzt relative_brightness_pct=-10", prompt)
+                self.assertIn("„auf 10 % dimmen“ brightness_pct=10", prompt)
+                self.assertLessEqual(len(prompt.encode("utf-8")), suite.policy.config.initial_context_bytes)
+
     async def test_state_attribute_allowlist_and_search_tools(self):
         suite, _, _, _, _ = make_fixture()
         caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", agent_id="conversation.pub", device_id="dev-office")
