@@ -45,7 +45,16 @@ SIDE_EFFECT_DOMAINS = frozenset({"scene", "script"})
 NON_IDEMPOTENT_ACTIONS = frozenset({"toggle"})
 
 ALLOWED_PARAMS: dict[tuple[str, str], frozenset[str]] = {
-    ("light", "turn_on"): frozenset({"brightness_pct", "color_temp_kelvin", "rgb_color"}),
+    ("light", "turn_on"): frozenset({
+        "brightness",
+        "brightness_pct",
+        "color_name",
+        "color_temp_kelvin",
+        "hs_color",
+        "rgb_color",
+        "transition",
+        "xy_color",
+    }),
     ("fan", "turn_on"): frozenset({"percentage"}),
     ("fan", "set_percentage"): frozenset({"percentage"}),
     ("cover", "set_cover_position"): frozenset({"position"}),
@@ -178,6 +187,11 @@ def validate_action_params(
             if val is None or not 0.0 <= val <= 100.0:
                 return {}, f"invalid_range:{k}"
             clean[k] = round(val)
+        elif k == "brightness":
+            val = _finite_float(v)
+            if val is None or not 0.0 <= val <= 255.0:
+                return {}, "invalid_range:brightness"
+            clean[k] = round(val)
         elif k == "color_temp_kelvin":
             val = _finite_float(v)
             if val is None or not 1000.0 <= val <= 12000.0:
@@ -192,6 +206,27 @@ def validate_action_params(
                     return {}, "invalid_range:rgb_color"
                 rgb.append(int(ch))
             clean[k] = rgb
+        elif k == "hs_color":
+            if not isinstance(v, (list, tuple)) or len(v) != 2:
+                return {}, "invalid_range:hs_color"
+            hue = _finite_float(v[0])
+            sat = _finite_float(v[1])
+            if hue is None or sat is None or not (0.0 <= hue <= 360.0 and 0.0 <= sat <= 100.0):
+                return {}, "invalid_range:hs_color"
+            clean[k] = [hue, sat]
+        elif k == "xy_color":
+            if not isinstance(v, (list, tuple)) or len(v) != 2:
+                return {}, "invalid_range:xy_color"
+            x_val = _finite_float(v[0])
+            y_val = _finite_float(v[1])
+            if x_val is None or y_val is None or not (0.0 <= x_val <= 1.0 and 0.0 <= y_val <= 1.0):
+                return {}, "invalid_range:xy_color"
+            clean[k] = [x_val, y_val]
+        elif k == "transition":
+            val = _finite_float(v)
+            if val is None or not 0.0 <= val <= 300.0:
+                return {}, "invalid_range:transition"
+            clean[k] = val
         elif k == "temperature":
             val = _finite_float(v)
             if val is None or not -20.0 <= val <= 100.0:
@@ -211,7 +246,7 @@ def validate_action_params(
             if val is None:
                 return {}, "invalid_range:value"
             clean[k] = val
-        elif k in ("hvac_mode", "option"):
+        elif k in ("color_name", "hvac_mode", "option"):
             if not isinstance(v, str) or not v.strip() or len(v) > 64:
                 return {}, f"invalid_value:{k}"
             clean[k] = v.strip()
@@ -321,7 +356,10 @@ class ActionController:
                 return {"ok": False, "error": "not_found_or_unauthorized"}
             clean_params, err = validate_action_params(rec.domain, action, params)
             if err:
-                return {"ok": False, "error": err, "domain": rec.domain}
+                err_resp: dict[str, Any] = {"ok": False, "error": err, "domain": rec.domain}
+                if err == "unsupported_action_parameters":
+                    err_resp["allowed_params"] = sorted(ALLOWED_PARAMS.get((rec.domain, action), ()))
+                return err_resp
             preflighted.append((rec, clean_params))
 
         non_idempotent = (action in NON_IDEMPOTENT_ACTIONS) or any(

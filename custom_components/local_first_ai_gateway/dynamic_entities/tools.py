@@ -30,8 +30,14 @@ STATE_ATTRIBUTE_ALLOWLIST = frozenset({
     "unit_of_measurement",
     "device_class",
     "brightness",
+    "color_mode",
+    "supported_color_modes",
     "color_temp_kelvin",
+    "min_color_temp_kelvin",
+    "max_color_temp_kelvin",
     "rgb_color",
+    "hs_color",
+    "xy_color",
     "current_temperature",
     "temperature",
     "hvac_mode",
@@ -85,6 +91,20 @@ class ToolRouteChecker(Protocol):
 
     async def check_tool_route(self, fingerprint: str) -> str:
         ...
+
+
+def _parse_params_arg(raw_params: Any) -> Mapping[str, Any] | None:
+    """Accept mapping or JSON-encoded object string for tool params."""
+    if isinstance(raw_params, Mapping):
+        return raw_params
+    if isinstance(raw_params, str) and raw_params.strip():
+        try:
+            parsed = json.loads(raw_params.strip())
+            if isinstance(parsed, Mapping):
+                return parsed
+        except (ValueError, TypeError):
+            return None
+    return None
 
 
 def _parse_entity_id_args(raw_ids: Any, raw_single: Any) -> tuple[str, ...]:
@@ -678,7 +698,7 @@ class DynamicToolSuite:
                 conversation_id=caller.conversation_id,
                 invocation_id=invocation_id,
                 action=action_name,
-                params=clean_args.get("params") if isinstance(clean_args.get("params"), Mapping) else None,
+                params=_parse_params_arg(clean_args.get("params")),
                 target_ids=target_ids,
                 query=clean_args.get("query"),
                 area=clean_args.get("area"),

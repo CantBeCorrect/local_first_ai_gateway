@@ -365,6 +365,98 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(comma_res["ok"])
         self.assertEqual({e["entity_id"] for e in comma_res["entities"]}, {"light.desk_lamp", "sensor.office_temp"})
 
+    async def test_light_color_params_state_attributes_and_json_params(self):
+        executor = FakeExecutor()
+        suite, reader, _, _, _ = make_fixture(executor=executor)
+        reader.states["light.desk_lamp"] = tools_mod.LiveEntityState(
+            "light.desk_lamp",
+            "off",
+            "2026-12-10T00:00:00Z",
+            {
+                "supported_color_modes": ["color_temp", "xy"],
+                "color_mode": None,
+                "min_color_temp_kelvin": 2000,
+                "max_color_temp_kelvin": 6500,
+                "hs_color": [240.0, 100.0],
+                "xy_color": [0.15, 0.06],
+                "access_token": "SECRET_MUST_NOT_LEAK",
+            },
+        )
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", agent_id="conversation.pub")
+
+        # State lookup exposes colour capability attributes even when off, without leaking secrets.
+        st = await suite.call_tool("get_entity_states", {"entity_id": "light.desk_lamp"}, caller)
+        self.assertTrue(st["ok"])
+        attrs = st["entities"][0]["attributes"]
+        self.assertEqual(attrs["supported_color_modes"], ["color_temp", "xy"])
+        self.assertEqual(attrs["min_color_temp_kelvin"], 2000)
+        self.assertEqual(attrs["max_color_temp_kelvin"], 6500)
+        self.assertEqual(attrs["hs_color"], [240.0, 100.0])
+        self.assertEqual(attrs["xy_color"], [0.15, 0.06])
+        self.assertNotIn("access_token", attrs)
+
+        # color_name, hs_color, xy_color, brightness, transition accepted.
+        res_name = await suite.call_tool(
+            "control_entities",
+            {"action": "turn_on", "entity_id": "light.desk_lamp", "params": {"color_name": "blue", "brightness": 200, "transition": 1.5}},
+            caller,
+        )
+        self.assertTrue(res_name["ok"], res_name)
+        self.assertEqual(executor.calls[-1][3], {"color_name": "blue", "brightness": 200, "transition": 1.5})
+
+        res_hs = await suite.call_tool(
+            "control_entities",
+            {"action": "turn_on", "entity_id": "light.desk_lamp", "params": {"hs_color": [120, 80]}},
+            caller,
+        )
+        self.assertTrue(res_hs["ok"], res_hs)
+        self.assertEqual(executor.calls[-1][3], {"hs_color": [120.0, 80.0]})
+
+        res_xy = await suite.call_tool(
+            "control_entities",
+            {"action": "turn_on", "entity_id": "light.desk_lamp", "params": {"xy_color": [0.3, 0.4]}},
+            caller,
+        )
+        self.assertTrue(res_xy["ok"], res_xy)
+        self.assertEqual(executor.calls[-1][3], {"xy_color": [0.3, 0.4]})
+
+        # JSON-encoded params string is parsed instead of silently dropped.
+        res_json = await suite.call_tool(
+            "control_entities",
+            {"action": "turn_on", "entity_id": "light.desk_lamp", "params": '{"rgb_color": [255, 0, 128]}'},
+            caller,
+        )
+        self.assertTrue(res_json["ok"], res_json)
+        self.assertEqual(executor.calls[-1][3], {"rgb_color": [255, 0, 128]})
+
+        # Out-of-range colour params are rejected.
+        bad_hs = await suite.call_tool(
+            "control_entities",
+            {"action": "turn_on", "entity_id": "light.desk_lamp", "params": {"hs_color": [400, 50]}},
+            caller,
+        )
+        self.assertFalse(bad_hs["ok"])
+        self.assertEqual(bad_hs["error"], "invalid_range:hs_color")
+
+        bad_xy = await suite.call_tool(
+            "control_entities",
+            {"action": "turn_on", "entity_id": "light.desk_lamp", "params": {"xy_color": [1.5, 0.2]}},
+            caller,
+        )
+        self.assertFalse(bad_xy["ok"])
+        self.assertEqual(bad_xy["error"], "invalid_range:xy_color")
+
+        # Unsupported param returns allowed_params hint so the model can self-correct.
+        bad_key = await suite.call_tool(
+            "control_entities",
+            {"action": "turn_on", "entity_id": "light.desk_lamp", "params": {"color": "red"}},
+            caller,
+        )
+        self.assertFalse(bad_key["ok"])
+        self.assertEqual(bad_key["error"], "unsupported_action_parameters")
+        self.assertIn("rgb_color", bad_key["allowed_params"])
+        self.assertIn("color_name", bad_key["allowed_params"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

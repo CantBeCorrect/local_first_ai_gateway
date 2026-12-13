@@ -735,7 +735,14 @@ if HA_AVAILABLE:
                         "floor": (str, False, "Target floor"),
                         "domain": (str, False, "Target domain"),
                         "group_intent": (bool, False, "Set true only for explicit multi-device/all commands"),
-                        "params": (dict, False, "Optional typed parameters (brightness_pct, temperature, position, etc.)"),
+                        "params": (
+                            dict,
+                            False,
+                            "Optional typed parameters for the action. For light turn_on: brightness_pct (0-100), "
+                            "rgb_color ([R,G,B] 0-255), color_name (CSS3 name e.g. 'red', 'blue'), "
+                            "color_temp_kelvin (1000-12000), hs_color ([H,S]), xy_color ([X,Y]), brightness (0-255), transition. "
+                            "For other domains: temperature, hvac_mode, position, percentage, volume_level, is_volume_muted, value, option.",
+                        ),
                     }),
                     read_only=False,
                 ),
