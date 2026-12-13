@@ -86,19 +86,23 @@ def build_initial_context(
     if any(rec.domain == "light" and is_visible(rec) for rec in snapshot.sorted_records):
         if german:
             static_parts.append(
-                "Nutze control_entities für Lichtaktionen. Rechne Zeiten in Sekunden um. "
-                "„In/nach“ setzt delay_seconds, „über/innerhalb“ transition, „pro Durchlauf“ cycle_seconds. "
+                "Nutze control_entities für Lichtaktionen und zeitgesteuerte Geräteaktionen. Rechne Zeiten in Sekunden um. "
+                "„In/nach“ setzt delay_seconds, „über/innerhalb“ transition, „für X anlassen“ off_after_seconds, „pro Durchlauf“ cycle_seconds. "
                 "Sende für jede Aktion einen eigenen Aufruf, auch bei derselben Lampe. "
                 "„Um 10 % dimmen“ setzt relative_brightness_pct=-10, „auf 10 % dimmen“ brightness_pct=10. "
                 "Bestätige geplante Aktionen als geplant."
             )
         else:
             static_parts.append(
-                "Use control_entities for light timers, fades, and rainbow cycles. Convert durations to seconds. "
-                "'Over' sets transition, 'in' or 'after' sets delay_seconds. Use separate calls for independent actions "
+                "Use control_entities for light timers, fades, rainbow cycles, and delayed/auto-off device actions. Convert durations to seconds. "
+                "'Over' sets transition, 'in' or 'after' sets delay_seconds, 'for X' sets off_after_seconds. Use separate calls for independent actions "
                 "on the same light. For '10% less than it is at the start', use relative_brightness_pct=-10. "
                 "Report scheduled or running actions as such."
             )
+    if any(rec.domain == "todo" and is_visible(rec) for rec in snapshot.sorted_records):
+        static_parts.append("Use get_todo_items to read to-do/shopping lists and control_entities (add_item/remove_item/update_item) to modify them.")
+    if any(rec.domain == "calendar" and is_visible(rec) for rec in snapshot.sorted_records):
+        static_parts.append("Use get_calendar_events to read upcoming calendar events.")
 
     sections = ["\n".join(static_parts)]
 

@@ -15,22 +15,94 @@ from .scope import DynamicEntitiesConfig
 
 if TYPE_CHECKING:
     from .lights import LightPrograms
+    from .schedules import ScheduledActions
 
 ALLOWED_ACTIONS: dict[str, frozenset[str]] = {
     "light": frozenset({"turn_on", "turn_off", "toggle", "rainbow", "stop_light_effect"}),
-    "switch": frozenset({"turn_on", "turn_off", "toggle"}),
-    "input_boolean": frozenset({"turn_on", "turn_off", "toggle"}),
-    "fan": frozenset({"turn_on", "turn_off", "toggle", "set_percentage"}),
-    "cover": frozenset({"open_cover", "close_cover", "stop_cover", "set_cover_position"}),
-    "climate": frozenset({"set_temperature", "set_hvac_mode", "turn_on", "turn_off"}),
-    "media_player": frozenset({"turn_on", "turn_off", "media_play", "media_pause", "media_stop", "volume_set", "volume_mute"}),
-    "vacuum": frozenset({"start", "pause", "return_to_base"}),
-    "scene": frozenset({"turn_on"}),
-    "script": frozenset({"turn_on"}),
-    "input_number": frozenset({"set_value"}),
-    "number": frozenset({"set_value"}),
-    "input_select": frozenset({"select_option"}),
-    "select": frozenset({"select_option"}),
+    "switch": frozenset({"turn_on", "turn_off", "toggle", "cancel_scheduled"}),
+    "input_boolean": frozenset({"turn_on", "turn_off", "toggle", "cancel_scheduled"}),
+    "fan": frozenset({
+        "turn_on",
+        "turn_off",
+        "toggle",
+        "set_percentage",
+        "oscillate",
+        "set_direction",
+        "set_preset_mode",
+        "increase_speed",
+        "decrease_speed",
+        "cancel_scheduled",
+    }),
+    "cover": frozenset({
+        "open_cover",
+        "close_cover",
+        "stop_cover",
+        "toggle",
+        "set_cover_position",
+        "open_cover_tilt",
+        "close_cover_tilt",
+        "stop_cover_tilt",
+        "set_cover_tilt_position",
+        "cancel_scheduled",
+    }),
+    "climate": frozenset({
+        "set_temperature",
+        "set_hvac_mode",
+        "set_preset_mode",
+        "set_fan_mode",
+        "set_swing_mode",
+        "set_humidity",
+        "turn_on",
+        "turn_off",
+        "cancel_scheduled",
+    }),
+    "media_player": frozenset({
+        "turn_on",
+        "turn_off",
+        "media_play",
+        "media_pause",
+        "media_stop",
+        "media_play_pause",
+        "media_next_track",
+        "media_previous_track",
+        "volume_set",
+        "volume_up",
+        "volume_down",
+        "volume_mute",
+        "select_source",
+        "select_sound_mode",
+        "shuffle_set",
+        "repeat_set",
+        "cancel_scheduled",
+    }),
+    "vacuum": frozenset({
+        "start",
+        "pause",
+        "stop",
+        "return_to_base",
+        "locate",
+        "set_fan_speed",
+        "clean_spot",
+        "cancel_scheduled",
+    }),
+    "scene": frozenset({"turn_on", "cancel_scheduled"}),
+    "script": frozenset({"turn_on", "turn_off", "cancel_scheduled"}),
+    "input_number": frozenset({"set_value", "cancel_scheduled"}),
+    "number": frozenset({"set_value", "cancel_scheduled"}),
+    "input_select": frozenset({"select_option", "cancel_scheduled"}),
+    "select": frozenset({"select_option", "cancel_scheduled"}),
+    "button": frozenset({"press", "cancel_scheduled"}),
+    "input_button": frozenset({"press", "cancel_scheduled"}),
+    "timer": frozenset({"start", "pause", "cancel", "finish", "cancel_scheduled"}),
+    "counter": frozenset({"increment", "decrement", "reset", "set_value", "cancel_scheduled"}),
+    "text": frozenset({"set_value", "cancel_scheduled"}),
+    "input_text": frozenset({"set_value", "cancel_scheduled"}),
+    "input_datetime": frozenset({"set_datetime", "cancel_scheduled"}),
+    "datetime": frozenset({"set_value", "cancel_scheduled"}),
+    "date": frozenset({"set_value", "cancel_scheduled"}),
+    "time": frozenset({"set_value", "cancel_scheduled"}),
+    "remote": frozenset({"turn_on", "turn_off", "toggle", "cancel_scheduled"}),
+    "todo": frozenset({"add_item", "remove_item", "update_item", "remove_completed_items", "cancel_scheduled"}),
 }
 
 SENSITIVE_DOMAINS = frozenset({
@@ -45,11 +117,42 @@ SENSITIVE_DOMAINS = frozenset({
 })
 
 SIDE_EFFECT_DOMAINS = frozenset({"scene", "script"})
-NON_IDEMPOTENT_ACTIONS = frozenset({"toggle"})
+NON_IDEMPOTENT_ACTIONS = frozenset({
+    "toggle",
+    "press",
+    "increment",
+    "decrement",
+    "volume_up",
+    "volume_down",
+    "increase_speed",
+    "decrease_speed",
+    "media_play_pause",
+    "media_next_track",
+    "media_previous_track",
+    "add_item",
+    "remove_item",
+    "remove_completed_items",
+})
 
 LIGHT_COLORS = frozenset({"color_name", "color_temp_kelvin", "hs_color", "rgb_color", "xy_color"})
 LIGHT_BRIGHTNESS = frozenset({"brightness", "brightness_pct", "relative_brightness_pct"})
 LIGHT_TIMING = frozenset({"delay_seconds", "transition", "off_after_seconds", "cycle_seconds"})
+SCHEDULE_TIMING = frozenset({"delay_seconds", "off_after_seconds"})
+MAX_SCHEDULE_SECONDS = 86400.0
+_OFF_AFTER_NON_LIGHT_ACTIONS = frozenset({
+    ("switch", "turn_on"),
+    ("input_boolean", "turn_on"),
+    ("fan", "turn_on"),
+    ("fan", "set_percentage"),
+    ("climate", "turn_on"),
+    ("climate", "set_hvac_mode"),
+    ("climate", "set_temperature"),
+    ("media_player", "turn_on"),
+    ("media_player", "media_play"),
+    ("remote", "turn_on"),
+    ("vacuum", "start"),
+    ("cover", "open_cover"),
+})
 _GERMAN_LIGHT_COLORS = {
     "rot": "red",
     "dunkelrot": "darkred",
@@ -73,22 +176,49 @@ _GERMAN_LIGHT_COLORS = {
 }
 
 ALLOWED_PARAMS: dict[tuple[str, str], frozenset[str]] = {
-    ("light", "turn_on"): LIGHT_COLORS | LIGHT_BRIGHTNESS | {"transition", "delay_seconds", "off_after_seconds"},
+    ("light", "turn_on"): LIGHT_COLORS | LIGHT_BRIGHTNESS | {"effect", "flash", "transition", "delay_seconds", "off_after_seconds"},
     ("light", "turn_off"): frozenset({"transition", "delay_seconds"}),
     ("light", "toggle"): frozenset({"delay_seconds"}),
     ("light", "rainbow"): frozenset({"cycle_seconds", "delay_seconds", "brightness_pct"}),
     ("light", "stop_light_effect"): frozenset({"delay_seconds"}),
-    ("fan", "turn_on"): frozenset({"percentage"}),
+    ("fan", "turn_on"): frozenset({"percentage", "preset_mode"}),
     ("fan", "set_percentage"): frozenset({"percentage"}),
+    ("fan", "oscillate"): frozenset({"oscillating"}),
+    ("fan", "set_direction"): frozenset({"direction"}),
+    ("fan", "set_preset_mode"): frozenset({"preset_mode"}),
+    ("fan", "increase_speed"): frozenset({"percentage_step"}),
+    ("fan", "decrease_speed"): frozenset({"percentage_step"}),
     ("cover", "set_cover_position"): frozenset({"position"}),
-    ("climate", "set_temperature"): frozenset({"temperature"}),
+    ("cover", "set_cover_tilt_position"): frozenset({"tilt_position"}),
+    ("climate", "set_temperature"): frozenset({"temperature", "target_temp_high", "target_temp_low", "hvac_mode"}),
     ("climate", "set_hvac_mode"): frozenset({"hvac_mode"}),
+    ("climate", "set_preset_mode"): frozenset({"preset_mode"}),
+    ("climate", "set_fan_mode"): frozenset({"fan_mode"}),
+    ("climate", "set_swing_mode"): frozenset({"swing_mode"}),
+    ("climate", "set_humidity"): frozenset({"humidity"}),
     ("media_player", "volume_set"): frozenset({"volume_level"}),
     ("media_player", "volume_mute"): frozenset({"is_volume_muted"}),
+    ("media_player", "select_source"): frozenset({"source"}),
+    ("media_player", "select_sound_mode"): frozenset({"sound_mode"}),
+    ("media_player", "shuffle_set"): frozenset({"shuffle"}),
+    ("media_player", "repeat_set"): frozenset({"repeat"}),
+    ("vacuum", "set_fan_speed"): frozenset({"fan_speed"}),
     ("input_number", "set_value"): frozenset({"value"}),
     ("number", "set_value"): frozenset({"value"}),
+    ("counter", "set_value"): frozenset({"value"}),
+    ("text", "set_value"): frozenset({"value"}),
+    ("input_text", "set_value"): frozenset({"value"}),
     ("input_select", "select_option"): frozenset({"option"}),
     ("select", "select_option"): frozenset({"option"}),
+    ("timer", "start"): frozenset({"duration"}),
+    ("input_datetime", "set_datetime"): frozenset({"date", "time", "datetime"}),
+    ("datetime", "set_value"): frozenset({"datetime"}),
+    ("date", "set_value"): frozenset({"date"}),
+    ("time", "set_value"): frozenset({"time"}),
+    ("remote", "turn_on"): frozenset({"activity"}),
+    ("todo", "add_item"): frozenset({"item", "due_date", "due_datetime", "description"}),
+    ("todo", "remove_item"): frozenset({"item"}),
+    ("todo", "update_item"): frozenset({"item", "rename", "status", "due_date", "due_datetime", "description"}),
 }
 
 
@@ -186,6 +316,16 @@ class ActionReplayGuard:
         self._entries.move_to_end(key)
 
 
+def _allowed_params_for(domain: str, action: str) -> frozenset[str]:
+    base = ALLOWED_PARAMS.get((domain, action), frozenset())
+    if domain == "light" or action == "cancel_scheduled":
+        return base
+    extras = {"delay_seconds"}
+    if (domain, action) in _OFF_AFTER_NON_LIGHT_ACTIONS:
+        extras.add("off_after_seconds")
+    return base | extras
+
+
 def validate_action_params(
     domain: str,
     action: str,
@@ -199,17 +339,22 @@ def validate_action_params(
         return {}, "unsupported_action"
 
     params = dict(raw_params or {})
-    allowed_keys = ALLOWED_PARAMS.get((domain, action), frozenset())
+    allowed_keys = _allowed_params_for(domain, action)
     unknown = set(params) - allowed_keys
     if unknown:
         return {}, "unsupported_action_parameters"
 
     clean: dict[str, Any] = {}
     for k, v in params.items():
-        if k in ("brightness_pct", "percentage", "position"):
+        if k in ("brightness_pct", "percentage", "position", "tilt_position", "humidity"):
             val = _finite_float(v)
             if val is None or not 0.0 <= val <= 100.0:
                 return {}, f"invalid_range:{k}"
+            clean[k] = round(val)
+        elif k == "percentage_step":
+            val = _finite_float(v)
+            if val is None or not 1.0 <= val <= 100.0:
+                return {}, "invalid_range:percentage_step"
             clean[k] = round(val)
         elif k == "brightness":
             val = _finite_float(v)
@@ -255,26 +400,80 @@ def validate_action_params(
             val = _finite_float(v)
             if val is None or val < 0 or (k in {"cycle_seconds", "off_after_seconds"} and val == 0):
                 return {}, f"invalid_range:{k}"
+            if domain != "light" and val > MAX_SCHEDULE_SECONDS:
+                return {}, f"invalid_range:{k}"
             clean[k] = val
-        elif k == "temperature":
+        elif k in ("temperature", "target_temp_high", "target_temp_low"):
             val = _finite_float(v)
             if val is None or not -20.0 <= val <= 100.0:
-                return {}, "invalid_range:temperature"
+                return {}, f"invalid_range:{k}"
             clean[k] = val
         elif k == "volume_level":
             val = _finite_float(v)
             if val is None or not 0.0 <= val <= 1.0:
                 return {}, "invalid_range:volume_level"
             clean[k] = val
-        elif k == "is_volume_muted":
+        elif k in ("is_volume_muted", "oscillating", "shuffle"):
             if not isinstance(v, bool):
-                return {}, "invalid_type:is_volume_muted"
+                return {}, f"invalid_type:{k}"
             clean[k] = v
+        elif k == "direction":
+            if not isinstance(v, str) or v.strip().lower() not in ("forward", "reverse"):
+                return {}, "invalid_value:direction"
+            clean[k] = v.strip().lower()
+        elif k == "repeat":
+            if not isinstance(v, str) or v.strip().lower() not in ("off", "all", "one"):
+                return {}, "invalid_value:repeat"
+            clean[k] = v.strip().lower()
+        elif k == "flash":
+            if not isinstance(v, str) or v.strip().lower() not in ("short", "long"):
+                return {}, "invalid_value:flash"
+            clean[k] = v.strip().lower()
+        elif k == "status":
+            if not isinstance(v, str) or v.strip().lower() not in ("needs_action", "completed"):
+                return {}, "invalid_value:status"
+            clean[k] = v.strip().lower()
+        elif k == "duration":
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                val = _finite_float(v)
+                if val is None or not 0 < val <= MAX_SCHEDULE_SECONDS:
+                    return {}, "invalid_range:duration"
+                clean[k] = round(val)
+            elif isinstance(v, str) and v.strip() and len(v.strip()) <= 32:
+                clean[k] = v.strip()
+            else:
+                return {}, "invalid_value:duration"
         elif k == "value":
-            val = _finite_float(v)
-            if val is None:
-                return {}, "invalid_range:value"
-            clean[k] = val
+            if domain in ("text", "input_text"):
+                if not isinstance(v, str) or len(v) > 255:
+                    return {}, "invalid_value:value"
+                clean[k] = v
+            elif domain == "counter":
+                val = _finite_float(v)
+                if val is None or not float(val).is_integer():
+                    return {}, "invalid_range:value"
+                clean[k] = int(val)
+            else:
+                val = _finite_float(v)
+                if val is None:
+                    return {}, "invalid_range:value"
+                clean[k] = val
+        elif k in ("date", "time", "datetime", "due_date", "due_datetime"):
+            if not isinstance(v, str) or not v.strip() or len(v.strip()) > 64:
+                return {}, f"invalid_value:{k}"
+            clean[k] = v.strip()
+        elif k == "description":
+            if not isinstance(v, str) or len(v) > 512:
+                return {}, "invalid_value:description"
+            clean[k] = v.strip()
+        elif k in ("item", "rename"):
+            if not isinstance(v, str) or not v.strip() or len(v.strip()) > 255:
+                return {}, f"invalid_value:{k}"
+            clean[k] = v.strip()
+        elif k in ("effect", "source", "sound_mode", "fan_speed", "preset_mode", "fan_mode", "swing_mode", "activity"):
+            if not isinstance(v, str) or not v.strip() or len(v.strip()) > 128:
+                return {}, f"invalid_value:{k}"
+            clean[k] = v.strip()
         elif k in ("color_name", "hvac_mode", "option"):
             if not isinstance(v, str) or not v.strip() or len(v) > 64:
                 return {}, f"invalid_value:{k}"
@@ -286,18 +485,68 @@ def validate_action_params(
         return {}, "missing_parameter:percentage"
     if action == "set_cover_position" and "position" not in clean:
         return {}, "missing_parameter:position"
-    if action == "set_temperature" and "temperature" not in clean:
-        return {}, "missing_parameter:temperature"
+    if action == "set_cover_tilt_position" and "tilt_position" not in clean:
+        return {}, "missing_parameter:tilt_position"
+    if action == "set_temperature":
+        has_single = "temperature" in clean
+        has_range = "target_temp_high" in clean or "target_temp_low" in clean
+        if not has_single and not has_range:
+            return {}, "missing_parameter:temperature"
+        if has_single and has_range:
+            return {}, "conflicting_temperature_parameters"
+        if "target_temp_high" in clean and "target_temp_low" in clean and clean["target_temp_low"] > clean["target_temp_high"]:
+            return {}, "invalid_range:temperature_range"
     if action == "set_hvac_mode" and "hvac_mode" not in clean:
         return {}, "missing_parameter:hvac_mode"
+    if action == "set_preset_mode" and "preset_mode" not in clean:
+        return {}, "missing_parameter:preset_mode"
+    if action == "set_fan_mode" and "fan_mode" not in clean:
+        return {}, "missing_parameter:fan_mode"
+    if action == "set_swing_mode" and "swing_mode" not in clean:
+        return {}, "missing_parameter:swing_mode"
+    if action == "set_humidity" and "humidity" not in clean:
+        return {}, "missing_parameter:humidity"
     if action == "volume_set" and "volume_level" not in clean:
         return {}, "missing_parameter:volume_level"
     if action == "volume_mute" and "is_volume_muted" not in clean:
         return {}, "missing_parameter:is_volume_muted"
-    if action == "set_value" and "value" not in clean:
-        return {}, "missing_parameter:value"
+    if action == "select_source" and "source" not in clean:
+        return {}, "missing_parameter:source"
+    if action == "select_sound_mode" and "sound_mode" not in clean:
+        return {}, "missing_parameter:sound_mode"
+    if action == "shuffle_set" and "shuffle" not in clean:
+        return {}, "missing_parameter:shuffle"
+    if action == "repeat_set" and "repeat" not in clean:
+        return {}, "missing_parameter:repeat"
+    if action == "oscillate" and "oscillating" not in clean:
+        return {}, "missing_parameter:oscillating"
+    if action == "set_direction" and "direction" not in clean:
+        return {}, "missing_parameter:direction"
+    if action == "set_fan_speed" and "fan_speed" not in clean:
+        return {}, "missing_parameter:fan_speed"
     if action == "select_option" and "option" not in clean:
         return {}, "missing_parameter:option"
+    if action == "set_value":
+        if domain == "datetime" and "datetime" not in clean:
+            return {}, "missing_parameter:datetime"
+        if domain == "date" and "date" not in clean:
+            return {}, "missing_parameter:date"
+        if domain == "time" and "time" not in clean:
+            return {}, "missing_parameter:time"
+        if domain in ("number", "input_number", "counter", "text", "input_text") and "value" not in clean:
+            return {}, "missing_parameter:value"
+    if action == "set_datetime":
+        if not (clean.keys() & {"date", "time", "datetime"}):
+            return {}, "missing_parameter:datetime"
+        if "datetime" in clean and (clean.keys() & {"date", "time"}):
+            return {}, "conflicting_datetime_parameters"
+    if domain == "todo":
+        if action in ("add_item", "remove_item", "update_item") and "item" not in clean:
+            return {}, "missing_parameter:item"
+        if action == "update_item" and not (clean.keys() & {"rename", "status", "due_date", "due_datetime", "description"}):
+            return {}, "missing_parameter:update_fields"
+        if "due_date" in clean and "due_datetime" in clean:
+            return {}, "conflicting_due_parameters"
 
     if domain == "light":
         if action == "rainbow" and "cycle_seconds" not in clean:
@@ -332,10 +581,12 @@ class ActionController:
         executor: ActionExecutor,
         replay_guard: ActionReplayGuard | None = None,
         light_programs: LightPrograms | None = None,
+        scheduled_actions: ScheduledActions | None = None,
     ) -> None:
         self._executor = executor
         self._guard = replay_guard or ActionReplayGuard()
         self._light_programs = light_programs
+        self._scheduled_actions = scheduled_actions
 
     async def execute_control(
         self,
@@ -360,6 +611,7 @@ class ActionController:
         is_private_or_unauthorized_id: Callable[[str], bool],
         user_id: str | None = None,
         authorize_light: Callable[[EntityRecord], Awaitable[bool]] | None = None,
+        authorize_entity: Callable[[EntityRecord], Awaitable[bool]] | None = None,
     ) -> dict[str, Any]:
         if group_intent and not config.group_actions_enabled:
             return {"ok": False, "error": "group_actions_disabled"}
@@ -407,7 +659,7 @@ class ActionController:
             if err:
                 err_resp: dict[str, Any] = {"ok": False, "error": err, "domain": rec.domain}
                 if err == "unsupported_action_parameters":
-                    err_resp["allowed_params"] = sorted(ALLOWED_PARAMS.get((rec.domain, action), ()))
+                    err_resp["allowed_params"] = sorted(_allowed_params_for(rec.domain, action))
                 return err_resp
             preflighted.append((rec, clean_params))
 
@@ -459,9 +711,27 @@ class ActionController:
                         outcome = await self._light_programs.execute(
                             rec.entity_id, action, clean_params, user_id=user_id, authorize=_authorize
                         )
+                    elif rec.domain != "light" and self._scheduled_actions is not None and (
+                        action == "cancel_scheduled" or any(clean_params.get(k) for k in SCHEDULE_TIMING)
+                    ):
+                        async def _authorize_scheduled(target: EntityRecord = rec) -> bool:
+                            if authorize_entity is not None:
+                                return await authorize_entity(target)
+                            return is_visible(target) and can_control(target)
+
+                        outcome = await self._scheduled_actions.execute(
+                            rec.entity_id, rec.domain, action, clean_params, user_id=user_id, authorize=_authorize_scheduled
+                        )
                     else:
+                        if rec.domain != "light" and self._scheduled_actions is not None:
+                            self._scheduled_actions._cancel(rec.entity_id)
+                        exec_params = (
+                            {k: v for k, v in clean_params.items() if k not in SCHEDULE_TIMING}
+                            if rec.domain != "light"
+                            else clean_params
+                        )
                         outcome = await self._executor.execute(
-                            rec.entity_id, rec.domain, action, clean_params, user_id=user_id
+                            rec.entity_id, rec.domain, action, exec_params, user_id=user_id
                         )
                     status = outcome.status or (
                         "completed"

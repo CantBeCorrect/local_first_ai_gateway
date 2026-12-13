@@ -18,7 +18,7 @@ def _load_dynamic_entities():
     top.__path__ = [str(PKG_DIR)]
     sub = sys.modules.setdefault("local_first_ai_gateway.dynamic_entities", types.ModuleType("local_first_ai_gateway.dynamic_entities"))
     sub.__path__ = [str(PKG_DIR / "dynamic_entities")]
-    for mod_name in ("scope", "presence", "index", "metrics", "ranking", "context", "actions", "history", "tools"):
+    for mod_name in ("scope", "presence", "index", "metrics", "ranking", "context", "actions", "schedules", "history", "tools"):
         full = f"local_first_ai_gateway.dynamic_entities.{mod_name}"
         if full not in sys.modules:
             spec = importlib.util.spec_from_file_location(full, PKG_DIR / "dynamic_entities" / f"{mod_name}.py")
@@ -37,6 +37,7 @@ hist_mod = sys.modules["local_first_ai_gateway.dynamic_entities.history"]
 tools_mod = sys.modules["local_first_ai_gateway.dynamic_entities.tools"]
 ctx_mod = sys.modules["local_first_ai_gateway.dynamic_entities.context"]
 from local_first_ai_gateway.dynamic_entities.lights import LightPrograms
+from local_first_ai_gateway.dynamic_entities.schedules import ScheduledActions
 
 
 class FakeStateReader:
@@ -639,6 +640,321 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bad_key["error"], "unsupported_action_parameters")
         self.assertIn("rgb_color", bad_key["allowed_params"])
         self.assertIn("color_name", bad_key["allowed_params"])
+
+    async def test_expanded_domain_actions_attributes_and_validation(self):
+        """Verify all new actions, parameters, and state attributes across existing and new domains."""
+        records = [
+            idx_mod.EntityRecord(entity_id="media_player.living_tv", domain="media_player", name="Living TV", area_id="living", area_name="Wohnzimmer"),
+            idx_mod.EntityRecord(entity_id="climate.living_trv", domain="climate", name="Heizung", area_id="living", area_name="Wohnzimmer"),
+            idx_mod.EntityRecord(entity_id="cover.living_blinds", domain="cover", name="Raffstore", area_id="living", area_name="Wohnzimmer"),
+            idx_mod.EntityRecord(entity_id="fan.bedroom_fan", domain="fan", name="Ventilator", area_id="bedroom", area_name="Schlafzimmer"),
+            idx_mod.EntityRecord(entity_id="vacuum.roborock", domain="vacuum", name="Staubsauger", area_id="living", area_name="Wohnzimmer"),
+            idx_mod.EntityRecord(entity_id="light.wled_strip", domain="light", name="LED Strip", area_id="living", area_name="Wohnzimmer"),
+            idx_mod.EntityRecord(entity_id="script.goodnight", domain="script", name="Gute Nacht", area_id="living", area_name="Wohnzimmer"),
+            idx_mod.EntityRecord(entity_id="select.scene_mode", domain="select", name="Modus", area_id="living", area_name="Wohnzimmer"),
+            idx_mod.EntityRecord(entity_id="input_number.brightness_target", domain="input_number", name="Zielwert", area_id="living", area_name="Wohnzimmer"),
+            idx_mod.EntityRecord(entity_id="button.espresso", domain="button", name="Kaffeemaschine", area_id="kitchen", area_name="Küche"),
+            idx_mod.EntityRecord(entity_id="input_button.doorbell_test", domain="input_button", name="Klingeltest", area_id="hall", area_name="Flur"),
+            idx_mod.EntityRecord(entity_id="timer.pasta", domain="timer", name="Nudeltimer", area_id="kitchen", area_name="Küche"),
+            idx_mod.EntityRecord(entity_id="counter.coffee", domain="counter", name="Kaffeezähler", area_id="kitchen", area_name="Küche"),
+            idx_mod.EntityRecord(entity_id="input_text.note", domain="input_text", name="Notiz", area_id="office", area_name="Büro"),
+            idx_mod.EntityRecord(entity_id="text.display_msg", domain="text", name="Display", area_id="office", area_name="Büro"),
+            idx_mod.EntityRecord(entity_id="input_datetime.alarm", domain="input_datetime", name="Wecker", area_id="bedroom", area_name="Schlafzimmer"),
+            idx_mod.EntityRecord(entity_id="datetime.next_check", domain="datetime", name="Check", area_id="office", area_name="Büro"),
+            idx_mod.EntityRecord(entity_id="date.vacation_start", domain="date", name="Urlaub", area_id="office", area_name="Büro"),
+            idx_mod.EntityRecord(entity_id="time.quiet_hours", domain="time", name="Ruhezeit", area_id="office", area_name="Büro"),
+            idx_mod.EntityRecord(entity_id="remote.apple_tv", domain="remote", name="Apple TV", area_id="living", area_name="Wohnzimmer"),
+            idx_mod.EntityRecord(entity_id="todo.shopping_list", domain="todo", name="Einkaufsliste", area_id="kitchen", area_name="Küche"),
+            idx_mod.EntityRecord(entity_id="calendar.family", domain="calendar", name="Familie", area_id="living", area_name="Wohnzimmer"),
+        ]
+        states = {
+            "media_player.living_tv": tools_mod.LiveEntityState("media_player.living_tv", "playing", attributes={
+                "source": "Spotify", "source_list": ["HDMI 1", "Spotify"], "sound_mode": "Movie", "sound_mode_list": ["Movie", "Music"],
+                "shuffle": False, "repeat": "off", "volume_level": 0.4, "secret_token": "strip-me",
+            }),
+            "climate.living_trv": tools_mod.LiveEntityState("climate.living_trv", "heat", attributes={
+                "hvac_modes": ["off", "heat", "auto"], "preset_mode": "comfort", "preset_modes": ["eco", "comfort", "boost"],
+                "fan_mode": "auto", "fan_modes": ["auto", "low", "high"], "swing_mode": "off", "swing_modes": ["off", "vertical"],
+                "min_temp": 5.0, "max_temp": 30.0, "target_temp_high": 23.0, "target_temp_low": 19.0,
+            }),
+            "cover.living_blinds": tools_mod.LiveEntityState("cover.living_blinds", "open", attributes={"current_position": 80, "current_tilt_position": 45}),
+            "fan.bedroom_fan": tools_mod.LiveEntityState("fan.bedroom_fan", "on", attributes={"percentage": 50, "oscillating": True, "direction": "forward", "preset_mode": "sleep", "preset_modes": ["sleep", "turbo"]}),
+            "vacuum.roborock": tools_mod.LiveEntityState("vacuum.roborock", "docked", attributes={"battery_level": 92, "fan_speed": "Balanced", "fan_speed_list": ["Quiet", "Balanced", "Turbo"]}),
+            "light.wled_strip": tools_mod.LiveEntityState("light.wled_strip", "on", attributes={"effect": "Solid", "effect_list": ["Solid", "Fireplace", "Candle"]}),
+            "select.scene_mode": tools_mod.LiveEntityState("select.scene_mode", "Day", attributes={"options": ["Day", "Night", "Cinema"]}),
+            "input_number.brightness_target": tools_mod.LiveEntityState("input_number.brightness_target", "50", attributes={"min": 0, "max": 100, "step": 5}),
+            "calendar.family": tools_mod.LiveEntityState("calendar.family", "off", attributes={"message": "Dentist", "start_time": "2026-12-14 10:00:00", "end_time": "2026-12-14 11:00:00", "all_day": False, "location": "Berlin"}),
+        }
+        for r in records:
+            states.setdefault(r.entity_id, tools_mod.LiveEntityState(r.entity_id, "on", attributes={}))
+
+        class ExtendedStateReader(FakeStateReader):
+            async def async_get_todo_items(self, entity_ids, *, status="needs_action", user_id=None):
+                return {eid: [{"summary": "Milch", "status": "needs_action"}, {"summary": "Brot", "status": "needs_action"}] for eid in entity_ids}
+
+            async def async_get_calendar_events(self, entity_ids, *, start_date_time=None, end_date_time=None, hours=24.0, user_id=None):
+                return {eid: [{"summary": "Arzttermin", "start": "2026-12-14T10:00:00+01:00", "end": "2026-12-14T11:00:00+01:00", "location": "Praxis"}] for eid in entity_ids}
+
+        cfg = scope_mod.DynamicEntitiesConfig(enabled=True, result_bytes=16384)
+        policy = scope_mod.ScopePolicy(cfg)
+        index = idx_mod.EntityMetadataIndex(lambda: records)
+        await index.async_rebuild_now()
+        reader = ExtendedStateReader(states)
+        executor = FakeExecutor()
+        suite = tools_mod.DynamicToolSuite(
+            scope=scope_mod.ScopeKind.PUBLIC,
+            policy=policy,
+            index=index,
+            state_reader=reader,
+            action_controller=act_mod.ActionController(executor),
+            history_service=None,
+            metrics=metrics_mod.MetricsRecorder(),
+        )
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", agent_id="conversation.ollama_public", user_id="u1", conversation_id="c-ext")
+
+        # 1. Verify all new state attributes are surfaced and non-allowlisted ones are stripped.
+        st_res = await suite.call_tool(
+            "get_entity_states",
+            {"entity_ids": [
+                "media_player.living_tv", "climate.living_trv", "cover.living_blinds", "fan.bedroom_fan",
+                "vacuum.roborock", "light.wled_strip", "select.scene_mode", "input_number.brightness_target",
+            ]},
+            caller,
+        )
+        self.assertTrue(st_res["ok"], st_res)
+        by_id = {e["entity_id"]: e["attributes"] for e in st_res["entities"]}
+        self.assertEqual(by_id["select.scene_mode"]["options"], ["Day", "Night", "Cinema"])
+        self.assertEqual(by_id["climate.living_trv"]["preset_modes"], ["eco", "comfort", "boost"])
+        self.assertEqual(by_id["climate.living_trv"]["hvac_modes"], ["off", "heat", "auto"])
+        self.assertEqual(by_id["climate.living_trv"]["target_temp_high"], 23.0)
+        self.assertEqual(by_id["media_player.living_tv"]["source_list"], ["HDMI 1", "Spotify"])
+        self.assertEqual(by_id["media_player.living_tv"]["sound_mode"], "Movie")
+        self.assertNotIn("secret_token", by_id["media_player.living_tv"])
+        self.assertEqual(by_id["light.wled_strip"]["effect_list"], ["Solid", "Fireplace", "Candle"])
+        self.assertEqual(by_id["cover.living_blinds"]["current_tilt_position"], 45)
+        self.assertEqual(by_id["input_number.brightness_target"]["step"], 5)
+        self.assertEqual(by_id["fan.bedroom_fan"]["oscillating"], True)
+        self.assertEqual(by_id["fan.bedroom_fan"]["direction"], "forward")
+        self.assertEqual(by_id["vacuum.roborock"]["battery_level"], 92)
+        self.assertEqual(by_id["vacuum.roborock"]["fan_speed_list"], ["Quiet", "Balanced", "Turbo"])
+
+        # 2. Verify all newly added actions across every domain succeed and forward clean params.
+        action_cases = [
+            ("media_player.living_tv", "media_next_track", {}),
+            ("media_player.living_tv", "media_previous_track", {}),
+            ("media_player.living_tv", "media_play_pause", {}),
+            ("media_player.living_tv", "volume_up", {}),
+            ("media_player.living_tv", "volume_down", {}),
+            ("media_player.living_tv", "select_source", {"source": "HDMI 1"}),
+            ("media_player.living_tv", "select_sound_mode", {"sound_mode": "Music"}),
+            ("media_player.living_tv", "shuffle_set", {"shuffle": True}),
+            ("media_player.living_tv", "repeat_set", {"repeat": "all"}),
+            ("climate.living_trv", "set_preset_mode", {"preset_mode": "boost"}),
+            ("climate.living_trv", "set_fan_mode", {"fan_mode": "high"}),
+            ("climate.living_trv", "set_swing_mode", {"swing_mode": "vertical"}),
+            ("climate.living_trv", "set_humidity", {"humidity": 55}),
+            ("climate.living_trv", "set_temperature", {"target_temp_low": 19.5, "target_temp_high": 23.5}),
+            ("cover.living_blinds", "toggle", {}),
+            ("cover.living_blinds", "open_cover_tilt", {}),
+            ("cover.living_blinds", "close_cover_tilt", {}),
+            ("cover.living_blinds", "stop_cover_tilt", {}),
+            ("cover.living_blinds", "set_cover_tilt_position", {"tilt_position": 60}),
+            ("fan.bedroom_fan", "oscillate", {"oscillating": True}),
+            ("fan.bedroom_fan", "set_direction", {"direction": "reverse"}),
+            ("fan.bedroom_fan", "set_preset_mode", {"preset_mode": "turbo"}),
+            ("fan.bedroom_fan", "increase_speed", {"percentage_step": 20}),
+            ("fan.bedroom_fan", "decrease_speed", {}),
+            ("vacuum.roborock", "stop", {}),
+            ("vacuum.roborock", "locate", {}),
+            ("vacuum.roborock", "clean_spot", {}),
+            ("vacuum.roborock", "set_fan_speed", {"fan_speed": "Turbo"}),
+            ("light.wled_strip", "turn_on", {"effect": "Fireplace", "flash": "short"}),
+            ("script.goodnight", "turn_off", {}),
+            ("button.espresso", "press", {}),
+            ("input_button.doorbell_test", "press", {}),
+            ("timer.pasta", "start", {"duration": 600}),
+            ("timer.pasta", "pause", {}),
+            ("timer.pasta", "cancel", {}),
+            ("timer.pasta", "finish", {}),
+            ("counter.coffee", "increment", {}),
+            ("counter.coffee", "decrement", {}),
+            ("counter.coffee", "reset", {}),
+            ("counter.coffee", "set_value", {"value": 3}),
+            ("input_text.note", "set_value", {"value": "Buy milk"}),
+            ("text.display_msg", "set_value", {"value": "Hello"}),
+            ("input_datetime.alarm", "set_datetime", {"time": "07:30:00"}),
+            ("datetime.next_check", "set_value", {"datetime": "2026-12-14T09:00:00+01:00"}),
+            ("date.vacation_start", "set_value", {"date": "2026-12-20"}),
+            ("time.quiet_hours", "set_value", {"time": "22:00:00"}),
+            ("remote.apple_tv", "turn_on", {"activity": "Netflix"}),
+            ("remote.apple_tv", "turn_off", {}),
+            ("remote.apple_tv", "toggle", {}),
+            ("todo.shopping_list", "add_item", {"item": "Milch", "due_date": "2026-12-14"}),
+            ("todo.shopping_list", "update_item", {"item": "Milch", "status": "completed"}),
+            ("todo.shopping_list", "remove_item", {"item": "Milch"}),
+            ("todo.shopping_list", "remove_completed_items", {}),
+        ]
+        for eid, action, params in action_cases:
+            res = await suite.call_tool("control_entities", {"entity_id": eid, "action": action, "params": params}, caller)
+            self.assertTrue(res["ok"], f"{eid}.{action}({params}) failed: {res}")
+
+        # 3. Verify validation rejections for invalid params.
+        bad_temp = await suite.call_tool("control_entities", {"entity_id": "climate.living_trv", "action": "set_temperature", "params": {"target_temp_low": 25, "target_temp_high": 20}}, caller)
+        self.assertFalse(bad_temp["ok"])
+        self.assertEqual(bad_temp["error"], "invalid_range:temperature_range")
+
+        bad_repeat = await suite.call_tool("control_entities", {"entity_id": "media_player.living_tv", "action": "repeat_set", "params": {"repeat": "forever"}}, caller)
+        self.assertFalse(bad_repeat["ok"])
+
+        bad_todo_upd = await suite.call_tool("control_entities", {"entity_id": "todo.shopping_list", "action": "update_item", "params": {"item": "Milch"}}, caller)
+        self.assertFalse(bad_todo_upd["ok"])
+        self.assertEqual(bad_todo_upd["error"], "missing_parameter:update_fields")
+
+        # 4. Verify get_todo_items and get_calendar_events read tools.
+        todo_res = await suite.call_tool("get_todo_items", {"entity_id": "todo.shopping_list"}, caller)
+        self.assertTrue(todo_res["ok"], todo_res)
+        self.assertEqual([i["summary"] for i in todo_res["items"]], ["Milch", "Brot"])
+
+        cal_res = await suite.call_tool("get_calendar_events", {"entity_id": "calendar.family", "hours": 48}, caller)
+        self.assertTrue(cal_res["ok"], cal_res)
+        self.assertEqual(cal_res["events"][0]["summary"], "Arzttermin")
+
+        # 5. Verify private todo/calendar dynamic tainting & cloud fail-closed enforcement.
+        priv_cfg = scope_mod.DynamicEntitiesConfig(
+            enabled=True,
+            private_entities=(
+                scope_mod.PrivateEntityRef(entity_id="todo.shopping_list"),
+                scope_mod.PrivateEntityRef(entity_id="calendar.family"),
+            ),
+        )
+
+        class RouteCheckerStub:
+            def __init__(self, route):
+                self.route = route
+
+            async def check_tool_route(self, _fp):
+                return self.route
+
+        cloud_suite = tools_mod.DynamicToolSuite(
+            scope=scope_mod.ScopeKind.PUBLIC,
+            policy=scope_mod.ScopePolicy(priv_cfg),
+            index=index,
+            state_reader=reader,
+            action_controller=act_mod.ActionController(executor),
+            history_service=None,
+            metrics=metrics_mod.MetricsRecorder(),
+            route_checker=RouteCheckerStub("cloud"),
+        )
+        local_suite = tools_mod.DynamicToolSuite(
+            scope=scope_mod.ScopeKind.PUBLIC,
+            policy=scope_mod.ScopePolicy(priv_cfg),
+            index=index,
+            state_reader=reader,
+            action_controller=act_mod.ActionController(executor),
+            history_service=None,
+            metrics=metrics_mod.MetricsRecorder(),
+            route_checker=RouteCheckerStub("local"),
+        )
+        self.assertFalse((await cloud_suite.call_tool("get_todo_items", {"entity_id": "todo.shopping_list"}, caller))["ok"])
+        self.assertFalse((await cloud_suite.call_tool("get_calendar_events", {"entity_id": "calendar.family"}, caller))["ok"])
+        loc_todo = await local_suite.call_tool("get_todo_items", {"entity_id": "todo.shopping_list"}, caller)
+        loc_cal = await local_suite.call_tool("get_calendar_events", {"entity_id": "calendar.family"}, caller)
+        self.assertTrue(loc_todo["ok"] and loc_todo.get(scope_mod.TAINT_KEY) == scope_mod.TAINT_VALUE)
+        self.assertTrue(loc_cal["ok"] and loc_cal.get(scope_mod.TAINT_KEY) == scope_mod.TAINT_VALUE)
+
+    async def test_non_light_scheduled_delay_auto_off_and_cancel(self):
+        """Verify delay_seconds, off_after_seconds, cancel_scheduled, and live re-auth on non-light domains."""
+        records = [
+            idx_mod.EntityRecord(entity_id="fan.bedroom_fan", domain="fan", name="Ventilator", area_id="bedroom", area_name="Schlafzimmer"),
+            idx_mod.EntityRecord(entity_id="switch.coffee", domain="switch", name="Kaffeemaschine", area_id="kitchen", area_name="Küche"),
+        ]
+        states = {
+            "fan.bedroom_fan": tools_mod.LiveEntityState("fan.bedroom_fan", "off", attributes={"percentage": 0}),
+            "switch.coffee": tools_mod.LiveEntityState("switch.coffee", "off", attributes={}),
+        }
+        cfg = scope_mod.DynamicEntitiesConfig(enabled=True)
+        policy = scope_mod.ScopePolicy(cfg)
+        index = idx_mod.EntityMetadataIndex(lambda: records)
+        await index.async_rebuild_now()
+        reader = FakeStateReader(states)
+        executor = FakeExecutor()
+        tasks: list[asyncio.Task] = []
+
+        def _spawn(coro, name):
+            t = asyncio.create_task(coro, name=name)
+            tasks.append(t)
+            return t
+
+        scheduler = ScheduledActions(executor, _spawn)
+        suite = tools_mod.DynamicToolSuite(
+            scope=scope_mod.ScopeKind.PUBLIC,
+            policy=policy,
+            index=index,
+            state_reader=reader,
+            action_controller=act_mod.ActionController(executor, scheduled_actions=scheduler),
+            history_service=None,
+            metrics=metrics_mod.MetricsRecorder(),
+        )
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", agent_id="conversation.ollama_public", user_id="u1", conversation_id="c-sched")
+
+        try:
+            # 1. Immediate turn_on with off_after_seconds on fan -> turns on immediately, then turns off!
+            r1 = await suite.call_tool(
+                "control_entities",
+                {"entity_id": "fan.bedroom_fan", "action": "turn_on", "off_after_seconds": 0.03, "params": {"percentage": 75}},
+                caller,
+            )
+            self.assertTrue(r1["ok"], r1)
+            self.assertEqual(r1["results"][0]["status"], "scheduled_off")
+            self.assertEqual(executor.calls[-1][:4], ("fan.bedroom_fan", "fan", "turn_on", {"percentage": 75}))
+            await asyncio.sleep(0.08)
+            self.assertEqual(executor.calls[-1][:4], ("fan.bedroom_fan", "fan", "turn_off", {}))
+
+            # 2. Delayed turn_on on switch -> waits, executes after delay!
+            calls_before = len(executor.calls)
+            r2 = await suite.call_tool(
+                "control_entities",
+                {"entity_id": "switch.coffee", "action": "turn_on", "delay_seconds": 0.03},
+                caller,
+            )
+            self.assertTrue(r2["ok"], r2)
+            self.assertEqual(r2["results"][0]["status"], "scheduled")
+            self.assertEqual(len(executor.calls), calls_before)
+            await asyncio.sleep(0.08)
+            self.assertEqual(executor.calls[-1][:4], ("switch.coffee", "switch", "turn_on", {}))
+
+            # 3. Cancel pending scheduled action before it fires
+            calls_before = len(executor.calls)
+            r3 = await suite.call_tool(
+                "control_entities",
+                {"entity_id": "switch.coffee", "action": "turn_off", "delay_seconds": 0.2},
+                caller,
+            )
+            self.assertTrue(r3["ok"], r3)
+            r_cancel = await suite.call_tool(
+                "control_entities",
+                {"entity_id": "switch.coffee", "action": "cancel_scheduled"},
+                caller,
+            )
+            self.assertTrue(r_cancel["ok"], r_cancel)
+            self.assertEqual(r_cancel["results"][0]["status"], "cancelled")
+            await asyncio.sleep(0.25)
+            self.assertEqual(len(executor.calls), calls_before)
+
+            # 4. Live re-authorization: if entity becomes unexposed before delay elapses, it does NOT fire!
+            r4 = await suite.call_tool(
+                "control_entities",
+                {"entity_id": "switch.coffee", "action": "turn_off", "delay_seconds": 0.04},
+                caller,
+            )
+            self.assertTrue(r4["ok"], r4)
+            reader.exposed.discard("switch.coffee")
+            await asyncio.sleep(0.08)
+            self.assertEqual(len(executor.calls), calls_before)
+        finally:
+            scheduler.close()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
 
 if __name__ == "__main__":

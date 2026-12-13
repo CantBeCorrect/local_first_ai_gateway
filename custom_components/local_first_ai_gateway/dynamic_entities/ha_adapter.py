@@ -327,6 +327,75 @@ class HaStateReader:
             available=st.state not in ("unavailable", "unknown"),
         )
 
+    async def async_get_todo_items(
+        self,
+        entity_ids: tuple[str, ...],
+        *,
+        status: str = "needs_action",
+        user_id: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        service_data: dict[str, Any] = {"entity_id": list(entity_ids)}
+        if status in ("needs_action", "completed"):
+            service_data["status"] = status
+        ctx = Context(user_id=user_id)
+        raw = await self._hass.services.async_call(
+            "todo",
+            "get_items",
+            service_data,
+            blocking=True,
+            return_response=True,
+            context=ctx,
+        )
+        out: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(raw, dict):
+            for eid in entity_ids:
+                entry = raw.get(eid)
+                if isinstance(entry, dict) and isinstance(entry.get("items"), list):
+                    out[eid] = [item for item in entry["items"] if isinstance(item, dict)]
+        return out
+
+    async def async_get_calendar_events(
+        self,
+        entity_ids: tuple[str, ...],
+        *,
+        start_date_time: str | None = None,
+        end_date_time: str | None = None,
+        hours: float = 24.0,
+        user_id: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        try:
+            from homeassistant.util import dt as dt_util
+            now_dt = dt_util.now()
+        except Exception:  # noqa: BLE001
+            now_dt = datetime.now(timezone.utc)
+        start_dt = _parse_dt(start_date_time) if start_date_time else now_dt
+        if start_dt is None:
+            start_dt = now_dt
+        end_dt = _parse_dt(end_date_time) if end_date_time else (start_dt + timedelta(hours=hours))
+        if end_dt is None or end_dt <= start_dt:
+            end_dt = start_dt + timedelta(hours=hours)
+        service_data: dict[str, Any] = {
+            "entity_id": list(entity_ids),
+            "start_date_time": start_dt.isoformat(),
+            "end_date_time": end_dt.isoformat(),
+        }
+        ctx = Context(user_id=user_id)
+        raw = await self._hass.services.async_call(
+            "calendar",
+            "get_events",
+            service_data,
+            blocking=True,
+            return_response=True,
+            context=ctx,
+        )
+        out: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(raw, dict):
+            for eid in entity_ids:
+                entry = raw.get(eid)
+                if isinstance(entry, dict) and isinstance(entry.get("events"), list):
+                    out[eid] = [ev for ev in entry["events"] if isinstance(ev, dict)]
+        return out
+
 
 def _parse_dt(raw: Any) -> datetime | None:
     if isinstance(raw, datetime):
@@ -774,7 +843,7 @@ if HA_AVAILABLE:
                     "control_entities",
                     _GERMAN_CONTROL_DESCRIPTION if is_german_language(language) else _CONTROL_DESCRIPTION,
                     _build_schema({
-                        "action": (str, True, "Allowed action (turn_on, turn_off, toggle, set_temperature, open_cover, close_cover, etc.)"),
+                        "action": (str, True, "Allowed action (turn_on, turn_off, toggle, press, set_temperature, set_preset_mode, open_cover, close_cover, set_cover_tilt_position, media_next_track, volume_up, select_source, start, pause, stop, add_item, remove_item, update_item, cancel_scheduled, etc.)"),
                         "entity_ids": (list, False, "Exact target entity IDs"),
                         "entity_id": (str, False, "Single exact target entity ID"),
                         "query": (str, False, "Target name or alias"),
@@ -786,20 +855,61 @@ if HA_AVAILABLE:
                         "relative_brightness_pct": (float, False, "For light turn_on, signed change as a percentage of the brightness at execution. Use -10 for 10% less, including when delayed. Can combine with transition. Omit brightness_pct."),
                         "color_name": (str, False, "Light turn_on target color. Use a CSS color name or a common German name, e.g. blue or blau."),
                         "transition": (float, False, "Light turn_on or turn_off fade duration in seconds. Use for 'over' or 'fade'."),
-                        "delay_seconds": (float, False, "Seconds from now before this light action starts. Works with every light action, including a fade, rainbow, toggle, or stop."),
-                        "off_after_seconds": (float, False, "For turn_on, seconds to wait after turning on or finishing a fade before switching off."),
+                        "delay_seconds": (float, False, "Seconds from now before this action starts (works on lights and non-light devices, e.g. switch, fan, cover, climate, media_player, vacuum, script)."),
+                        "off_after_seconds": (float, False, "Seconds to wait after turning on/starting before switching off/stopping (lights and supported non-light devices like switch, fan, climate, media_player, remote, vacuum, cover)."),
                         "cycle_seconds": (float, False, "Required for rainbow. Seconds for one full color cycle, e.g. 1800 for half an hour. Repeats until stopped."),
                         "params": (
                             dict,
                             False,
-                            "Optional extra action parameters. For light turn_on: rgb_color ([R,G,B] 0-255), "
-                            "color_temp_kelvin (1000-12000), hs_color ([H,S]), xy_color ([X,Y]), brightness (0-255). "
-                            "For other domains: temperature, hvac_mode, position, percentage, volume_level, is_volume_muted, value, option.",
+                            "Optional extra action parameters. Light: rgb_color, color_temp_kelvin, hs_color, xy_color, brightness, effect, flash (short/long). "
+                            "Climate: temperature, target_temp_high, target_temp_low, hvac_mode, preset_mode, fan_mode, swing_mode, humidity. "
+                            "Cover: position, tilt_position. Fan: percentage, oscillating, direction (forward/reverse), preset_mode, percentage_step. "
+                            "Media: volume_level, is_volume_muted, source, sound_mode, shuffle, repeat (off/all/one). Vacuum: fan_speed. "
+                            "Timer: duration. Todo: item, rename, status (needs_action/completed), due_date, due_datetime, description. "
+                            "Datetime/Date/Time: date, time, datetime. Remote: activity. Number/Counter/Text: value. Select: option.",
                         ),
                     }),
                     read_only=False,
                 ),
             ]
+            if any(
+                rec.domain == "todo" and self._suite.state_reader.is_exposed(caller.assistant, rec.entity_id)
+                for rec in snap.sorted_records
+            ):
+                tools.append(
+                    _DynamicTool(
+                        self._suite,
+                        "get_todo_items",
+                        "Read items from exposed Home Assistant to-do / shopping lists.",
+                        _build_schema({
+                            "entity_ids": (list, False, "Exact todo entity IDs"),
+                            "entity_id": (str, False, "Single todo entity ID"),
+                            "query": (str, False, "Optional list name keywords"),
+                            "status": (str, False, "Filter: needs_action (default), completed, or all"),
+                        }),
+                        read_only=True,
+                    )
+                )
+            if any(
+                rec.domain == "calendar" and self._suite.state_reader.is_exposed(caller.assistant, rec.entity_id)
+                for rec in snap.sorted_records
+            ):
+                tools.append(
+                    _DynamicTool(
+                        self._suite,
+                        "get_calendar_events",
+                        "Read upcoming events from exposed Home Assistant calendars.",
+                        _build_schema({
+                            "entity_ids": (list, False, "Exact calendar entity IDs"),
+                            "entity_id": (str, False, "Single calendar entity ID"),
+                            "query": (str, False, "Optional calendar name keywords"),
+                            "hours": (float, False, "Lookahead hours from start (default 24, max 720)"),
+                            "start_date_time": (str, False, "Optional ISO start timestamp"),
+                            "end_date_time": (str, False, "Optional ISO end timestamp"),
+                        }),
+                        read_only=True,
+                    )
+                )
             if "get_entity_history" in self._suite.available_tool_names():
                 tools.append(
                     _DynamicTool(

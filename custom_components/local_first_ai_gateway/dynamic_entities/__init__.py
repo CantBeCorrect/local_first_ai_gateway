@@ -21,6 +21,7 @@ from .history import BoundedHistoryService
 from .index import EntityMetadataIndex
 from .lights import LightPrograms
 from .metrics import MetricsRecorder
+from .schedules import ScheduledActions
 from .scope import (
     PUBLIC_API_ID,
     PUBLIC_API_NAME,
@@ -56,6 +57,7 @@ class DynamicEntityRuntime:
         self._listeners: list[Callable[[], None]] = []
         self._public_suite: DynamicToolSuite | None = None
         self._light_programs: LightPrograms | None = None
+        self._scheduled_actions: ScheduledActions | None = None
         self.public_state: CapabilityState = CapabilityState.DISABLED
         self.private_state: CapabilityState = CapabilityState.DISABLED
         self.private_blocker_reason: str | None = None
@@ -132,7 +134,8 @@ class DynamicEntityRuntime:
         self._light_programs = LightPrograms(
             executor, self.hass.states.get, light_color_to_rgb, self.hass.async_create_background_task
         )
-        action_ctrl = ActionController(executor, self.replay_guard, self._light_programs)
+        self._scheduled_actions = ScheduledActions(executor, self.hass.async_create_background_task)
+        action_ctrl = ActionController(executor, self.replay_guard, self._light_programs, self._scheduled_actions)
         history_svc = BoundedHistoryService(HaHistoryProvider(self.hass), self.config)
         hist_enabled = self.config.history_enabled_public or self.config.history_enabled_private
 
@@ -219,6 +222,9 @@ class DynamicEntityRuntime:
         if self._light_programs is not None:
             self._light_programs.close()
             self._light_programs = None
+        if self._scheduled_actions is not None:
+            self._scheduled_actions.close()
+            self._scheduled_actions = None
         self.taint_tracker.clear()
         self.public_state = CapabilityState.DISABLED
         self.private_state = CapabilityState.DISABLED

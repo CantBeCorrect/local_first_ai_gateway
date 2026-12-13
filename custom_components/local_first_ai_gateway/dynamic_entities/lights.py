@@ -73,7 +73,7 @@ class LightPrograms:
         channels = set()
         if params.keys() & LIGHT_BRIGHTNESS:
             channels.add("brightness")
-        if action == "rainbow" or params.keys() & LIGHT_COLORS:
+        if action == "rainbow" or params.keys() & LIGHT_COLORS or "effect" in params:
             channels.add("color")
         return frozenset(channels) if channels else _ALL_CHANNELS
 

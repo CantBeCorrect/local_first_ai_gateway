@@ -29,6 +29,8 @@ from .scope import (
 STATE_ATTRIBUTE_ALLOWLIST = frozenset({
     "unit_of_measurement",
     "device_class",
+    "state_class",
+    # light
     "brightness",
     "color_mode",
     "supported_color_modes",
@@ -38,20 +40,71 @@ STATE_ATTRIBUTE_ALLOWLIST = frozenset({
     "rgb_color",
     "hs_color",
     "xy_color",
+    "effect",
+    "effect_list",
+    # climate
     "current_temperature",
     "temperature",
+    "target_temp_high",
+    "target_temp_low",
+    "min_temp",
+    "max_temp",
     "hvac_mode",
+    "hvac_modes",
+    "preset_mode",
+    "preset_modes",
+    "fan_mode",
+    "fan_modes",
+    "swing_mode",
+    "swing_modes",
     "humidity",
+    # cover
     "current_position",
+    "current_tilt_position",
+    # fan
     "percentage",
+    "oscillating",
+    "direction",
+    # media_player
     "volume_level",
     "is_volume_muted",
     "media_title",
     "media_artist",
-    "state_class",
+    "source",
+    "source_list",
+    "sound_mode",
+    "sound_mode_list",
+    "shuffle",
+    "repeat",
+    # select / input_select
+    "options",
+    # number / input_number
+    "min",
+    "max",
+    "step",
+    # vacuum
+    "battery_level",
+    "fan_speed",
+    "fan_speed_list",
+    # timer
+    "duration",
+    "remaining",
+    "finishes_at",
+    # calendar
+    "message",
+    "start_time",
+    "end_time",
+    "all_day",
+    "location",
+    # input_datetime
+    "has_date",
+    "has_time",
 })
 
 MAX_STATE_LOOKUP_ENTITIES = 20
+MAX_TODO_ITEMS = 100
+MAX_CALENDAR_EVENTS = 50
+MAX_CALENDAR_HOURS = 720.0
 _LIGHT_CONTROL_FIELDS = LIGHT_TIMING | {"brightness_pct", "relative_brightness_pct", "color_name"}
 
 
@@ -165,7 +218,7 @@ def enforce_result_byte_budget(payload: dict[str, Any], max_bytes: int) -> tuple
             items.pop()
         hint["sample_entities"] = []
         trimmed["public_browse_hint"] = hint
-    for list_key in ("matches", "entities", "results", "candidates"):
+    for list_key in ("matches", "entities", "results", "candidates", "items", "events"):
         if isinstance(trimmed.get(list_key), list):
             items = list(trimmed[list_key])
             while items:
@@ -210,7 +263,7 @@ class DynamicToolSuite:
             self._now = now_provider
 
     def available_tool_names(self) -> tuple[str, ...]:
-        names = ["search_entities", "get_area_entities", "get_entity_states", "control_entities"]
+        names = ["search_entities", "get_area_entities", "get_entity_states", "control_entities", "get_todo_items", "get_calendar_events"]
         history_on = (
             self.policy.config.history_enabled_private
             if self.scope is ScopeKind.PRIVATE
@@ -282,6 +335,24 @@ class DynamicToolSuite:
             checked.add(entity_id)
         if hasattr(self.state_reader, "async_check_light_permissions"):
             return await self.state_reader.async_check_light_permissions(caller.user_id, checked)
+        return True
+
+    async def authorize_entity(
+        self, caller: CallerInfo, target: EntityRecord, *, allow_private: bool
+    ) -> bool:
+        """Check live access and availability before dispatching a delayed/auto-off non-light service call."""
+        visible = self._visibility_checker_all(caller) if allow_private else self._visibility_checker(caller)
+        snapshot = self.index.snapshot
+        if snapshot is None:
+            return False
+        rec = snapshot.records_by_id.get(target.entity_id)
+        if rec is None or not visible(rec) or not self.state_reader.can_control(caller.user_id, target.entity_id):
+            return False
+        state = self.state_reader.get_state(target.entity_id)
+        if state is None or state.state in ("unknown", "unavailable"):
+            return False
+        if hasattr(self.state_reader, "async_check_light_permissions"):
+            return await self.state_reader.async_check_light_permissions(caller.user_id, {target.entity_id})
         return True
 
     def _hidden_member_checker(self, caller: CallerInfo) -> Callable[[str], bool]:
@@ -736,6 +807,9 @@ class DynamicToolSuite:
             async def _authorize_light(rec: EntityRecord) -> bool:
                 return await self.authorize_light(caller, rec, allow_private=use_private)
 
+            async def _authorize_entity(rec: EntityRecord) -> bool:
+                return await self.authorize_entity(caller, rec, allow_private=use_private)
+
             res = await self.action_controller.execute_control(
                 snap,
                 self.policy.config,
@@ -761,6 +835,7 @@ class DynamicToolSuite:
                 ),
                 user_id=caller.user_id,
                 authorize_light=_authorize_light,
+                authorize_entity=_authorize_entity,
             )
             if res.get("replay_blocked"):
                 self.metrics.replay_blocks += 1
@@ -768,6 +843,181 @@ class DynamicToolSuite:
             if tainted and (res.get("ok") or res.get("candidates") or res.get("results") or "entity_id" in res):
                 res = _stamp_taint(res)
             return self._finalize(res)
+
+        if tool_name == "get_todo_items":
+            if not hasattr(self.state_reader, "async_get_todo_items"):
+                return self._finalize({"ok": False, "error": "todo_read_unavailable"})
+            target_ids = _parse_entity_id_args(clean_args.get("entity_ids"), clean_args.get("entity_id"))
+            status_filter = _opt_str(clean_args.get("status")) or "needs_action"
+            if status_filter not in ("needs_action", "completed", "all"):
+                return self._finalize({"ok": False, "error": "invalid_value:status"})
+            tainted = False
+            effective_visible = is_visible_public if self.scope is ScopeKind.PUBLIC else allow_all_visible
+            if target_ids:
+                if any(_is_priv_id(eid) for eid in target_ids):
+                    if await _authorize_private():
+                        effective_visible = allow_all_visible
+                        tainted = True
+                    else:
+                        return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+            else:
+                sat_area_id, pres_area_id = self._contextual_areas(caller)
+                probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
+                found = search_entities(
+                    snap,
+                    is_visible=probe_visible,
+                    query=_opt_str(clean_args.get("query")) or "",
+                    domain="todo",
+                    limit=self.policy.config.search_limit,
+                    satellite_area_id=sat_area_id,
+                    presence_area_id=pres_area_id,
+                )
+                if any(_touches_priv(m.record) for m in found.matches):
+                    if await _authorize_private():
+                        effective_visible = allow_all_visible
+                        tainted = True
+                    else:
+                        found = search_entities(
+                            snap,
+                            is_visible=is_visible_public,
+                            query=_opt_str(clean_args.get("query")) or "",
+                            domain="todo",
+                            limit=self.policy.config.search_limit,
+                            satellite_area_id=sat_area_id,
+                            presence_area_id=pres_area_id,
+                        )
+                target_ids = tuple(m.record.entity_id for m in found.matches)
+            if not target_ids:
+                return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+            valid_ids: list[str] = []
+            for eid in target_ids[:MAX_STATE_LOOKUP_ENTITIES]:
+                rec = snap.records_by_id.get(eid)
+                if rec is None or rec.domain != "todo" or not effective_visible(rec):
+                    return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+                valid_ids.append(eid)
+            try:
+                raw_items = await self.state_reader.async_get_todo_items(
+                    tuple(valid_ids), status=status_filter, user_id=caller.user_id
+                )
+            except Exception as err:  # noqa: BLE001
+                return self._finalize({"ok": False, "error": f"todo_read_failed:{type(err).__name__}"})
+            items_out: list[dict[str, Any]] = []
+            truncated = False
+            for eid in valid_ids:
+                rec = snap.records_by_id[eid]
+                for entry in raw_items.get(eid, ()):
+                    if len(items_out) >= MAX_TODO_ITEMS:
+                        truncated = True
+                        break
+                    row: dict[str, Any] = {
+                        "entity_id": eid,
+                        "list_name": rec.name,
+                        "summary": str(entry.get("summary", "")),
+                        "status": str(entry.get("status", "needs_action")),
+                    }
+                    if entry.get("due"):
+                        row["due"] = str(entry["due"])
+                    if entry.get("description"):
+                        row["description"] = str(entry["description"])[:256]
+                    items_out.append(row)
+                if truncated:
+                    break
+            payload = {"ok": True, "items": items_out, "truncated": truncated}
+            return self._finalize(_stamp_taint(payload) if tainted else payload)
+
+        if tool_name == "get_calendar_events":
+            if not hasattr(self.state_reader, "async_get_calendar_events"):
+                return self._finalize({"ok": False, "error": "calendar_read_unavailable"})
+            target_ids = _parse_entity_id_args(clean_args.get("entity_ids"), clean_args.get("entity_id"))
+            raw_hours = clean_args.get("hours")
+            hours_val = 24.0
+            if raw_hours is not None:
+                try:
+                    hours_val = float(raw_hours)
+                except (TypeError, ValueError):
+                    return self._finalize({"ok": False, "error": "invalid_range:hours"})
+                if not (0.0 < hours_val <= MAX_CALENDAR_HOURS):
+                    return self._finalize({"ok": False, "error": "invalid_range:hours"})
+            start_str = _opt_str(clean_args.get("start_date_time"))
+            end_str = _opt_str(clean_args.get("end_date_time"))
+            tainted = False
+            effective_visible = is_visible_public if self.scope is ScopeKind.PUBLIC else allow_all_visible
+            if target_ids:
+                if any(_is_priv_id(eid) for eid in target_ids):
+                    if await _authorize_private():
+                        effective_visible = allow_all_visible
+                        tainted = True
+                    else:
+                        return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+            else:
+                sat_area_id, pres_area_id = self._contextual_areas(caller)
+                probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
+                found = search_entities(
+                    snap,
+                    is_visible=probe_visible,
+                    query=_opt_str(clean_args.get("query")) or "",
+                    domain="calendar",
+                    limit=self.policy.config.search_limit,
+                    satellite_area_id=sat_area_id,
+                    presence_area_id=pres_area_id,
+                )
+                if any(_touches_priv(m.record) for m in found.matches):
+                    if await _authorize_private():
+                        effective_visible = allow_all_visible
+                        tainted = True
+                    else:
+                        found = search_entities(
+                            snap,
+                            is_visible=is_visible_public,
+                            query=_opt_str(clean_args.get("query")) or "",
+                            domain="calendar",
+                            limit=self.policy.config.search_limit,
+                            satellite_area_id=sat_area_id,
+                            presence_area_id=pres_area_id,
+                        )
+                target_ids = tuple(m.record.entity_id for m in found.matches)
+            if not target_ids:
+                return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+            valid_ids = []
+            for eid in target_ids[:MAX_STATE_LOOKUP_ENTITIES]:
+                rec = snap.records_by_id.get(eid)
+                if rec is None or rec.domain != "calendar" or not effective_visible(rec):
+                    return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+                valid_ids.append(eid)
+            try:
+                raw_events = await self.state_reader.async_get_calendar_events(
+                    tuple(valid_ids),
+                    start_date_time=start_str,
+                    end_date_time=end_str,
+                    hours=hours_val,
+                    user_id=caller.user_id,
+                )
+            except Exception as err:  # noqa: BLE001
+                return self._finalize({"ok": False, "error": f"calendar_read_failed:{type(err).__name__}"})
+            events_out: list[dict[str, Any]] = []
+            truncated = False
+            for eid in valid_ids:
+                rec = snap.records_by_id[eid]
+                for ev in raw_events.get(eid, ()):
+                    if len(events_out) >= MAX_CALENDAR_EVENTS:
+                        truncated = True
+                        break
+                    row = {
+                        "entity_id": eid,
+                        "calendar_name": rec.name,
+                        "summary": str(ev.get("summary", "")),
+                        "start": str(ev.get("start", "")),
+                        "end": str(ev.get("end", "")),
+                    }
+                    if ev.get("location"):
+                        row["location"] = str(ev["location"])[:128]
+                    if ev.get("description"):
+                        row["description"] = str(ev["description"])[:256]
+                    events_out.append(row)
+                if truncated:
+                    break
+            payload = {"ok": True, "events": events_out, "truncated": truncated}
+            return self._finalize(_stamp_taint(payload) if tainted else payload)
 
         if tool_name == "get_entity_history":
             if self.history_service is None:
