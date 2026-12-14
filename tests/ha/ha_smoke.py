@@ -5,7 +5,6 @@ import re
 from pathlib import Path
 import sys
 from unittest.mock import AsyncMock, Mock, patch
-import voluptuous as vol
 import yaml
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -37,7 +36,7 @@ for operation in operations:
 for invalid in ({"operation": "manual_sleep"}, {"operation": "unknown", "confirm": True}):
     try:
         power_schema(invalid)
-    except vol.Invalid:
+    except services.vol.Invalid:
         continue
     raise AssertionError(f"Unexpectedly accepted {invalid}")
 settings = importlib.import_module(PREFIX + ".entities").SETTINGS
