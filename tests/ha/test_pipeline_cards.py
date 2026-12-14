@@ -188,6 +188,19 @@ def main():
         page.get_by_role("button", name="qwen3:8b (6.00 GiB) · Unload").click()
         assert page.evaluate("serviceCalls.some(c => c.domain==='local_first_ai_gateway' && c.service==='unload_model' && c.data.model==='qwen3:8b')")
 
+        # Exercise the actual power buttons against the mock HA service.
+        page.once("dialog", lambda d: d.dismiss())
+        page.get_by_role("button", name="Sleep desktop", exact=True).click()
+        assert not page.evaluate("serviceCalls.some(c => c.service==='desktop_power')")
+        for label, operation in (("Sleep desktop", "manual_sleep"), ("Shut down desktop", "manual_shutdown"),
+                                 ("Restore sleep now", "sleep"), ("Wake desktop", "wake")):
+            page.once("dialog", lambda d: d.accept())
+            page.get_by_role("button", name=label, exact=True).click()
+            assert page.evaluate("serviceCalls.at(-1)") == {
+                "domain": "local_first_ai_gateway", "service": "desktop_power",
+                "data": {"operation": operation, "confirm": True},
+            }
+
         # Expand collapsible diagnostics drawer and switch to Windows Power Agent tab
         page.get_by_text("System, agent & signing diagnostics").click()
         page.get_by_role("button", name="Windows Power Agent").click()

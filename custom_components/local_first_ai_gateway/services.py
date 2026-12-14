@@ -5,7 +5,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
-from .api import GatewayError
+from .api import DESKTOP_POWER_OPERATIONS, GatewayError
 from .const import (
     DOMAIN,
     CONF_DYNAMIC_PINNED_ENTITIES,
@@ -280,7 +280,7 @@ def register_services(hass):
             vol.Optional("confirm", default=True): cv.boolean,
         }),
         "get_history_content": vol.Schema(base | {vol.Required("request_id"): cv.string, vol.Required("confirm"): cv.boolean}),
-        "desktop_power": vol.Schema(base | {vol.Required("operation"): vol.In(["wake", "sleep", "shutdown"]), vol.Required("confirm"): cv.boolean}),
+        "desktop_power": vol.Schema(base | {vol.Required("operation"): vol.In(DESKTOP_POWER_OPERATIONS), vol.Required("confirm"): cv.boolean}),
         "list_provider_configuration": vol.Schema(base),
         "set_cloud_target_enabled": vol.Schema(base | {vol.Required("provider_id"): cv.string, vol.Optional("model_id"): cv.string, vol.Required("enabled"): cv.boolean, vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
         "set_profile_model_order": vol.Schema(base | {vol.Required("profile"): vol.In(["instant", "interactive", "balanced", "voice", "background", "eventually"]), vol.Required("model_order"): [cv.string], vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),

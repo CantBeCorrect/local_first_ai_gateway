@@ -93,6 +93,9 @@ def main():
                 status,doc=call('/gateway/status'); assert doc['power']['agentProtocolVersion']==2 and doc['power']['agentSafetyReason']=='service_started' and doc['power']['agentRawSafeToRestore'] is False
                 assert call(manual+'?confirm=true',token=ADMIN,method='POST')[0]==200
                 assert call(heartbeat,report2,AGENT)[1]['restoreAction']=='manual_sleep'
+                status,doc=call('/gateway/manage/power/manual/shutdown?confirm=true',token=ADMIN,method='POST')
+                assert status==409 and doc['reason']=='transition_pending'
+                assert call(heartbeat,report2,AGENT)[1]['restoreAction']=='manual_sleep'
                 # A session change cancels the queued manual action; a fresh confirmation is required.
                 report2=report2|{'activityRevision':1}
                 assert call(restore,report2,AGENT)==(200,{'action':'none'})

@@ -5,6 +5,8 @@ import asyncio
 import uuid
 import aiohttp
 
+DESKTOP_POWER_OPERATIONS = ("wake", "sleep", "shutdown", "manual_sleep", "manual_shutdown")
+
 
 class GatewayError(Exception):
     """Safe error code, not an upstream body or credential."""
@@ -184,7 +186,7 @@ class GatewayApi:
         return content
 
     async def power_action(self, action, confirm=False):
-        if not confirm or action not in ("wake", "sleep", "shutdown", "manual_sleep", "manual_shutdown"):
+        if not confirm or action not in DESKTOP_POWER_OPERATIONS:
             raise GatewayError("invalid_value")
         path = "wake" if action == "wake" else "manual/" + action.removeprefix("manual_") if action.startswith("manual_") else "restore/" + action
         return await self.request("/gateway/manage/power/" + path + "?confirm=true", method="POST")

@@ -78,12 +78,26 @@ p11.Heartbeat(disabled,old,false); Check(!p11.RequestRestore(disabled,"sleep",fa
 Check(!p11.RequestManual(disabled,"sleep",true),"Manual action blocked while busy");
 Check(p11.RequestManual(disabled,"sleep",false),"Manual sleep independent of ownership/policy");
 Check(p11.Heartbeat(disabled,old,false).RestoreAction=="manual_sleep","Manual directive distinguished");
+Check(!p11.RequestManual(disabled,"shutdown",false),"A second request cannot replace an offered sleep");
+Check(p11.ManualBlockReason(disabled,false)=="transition_pending","Pending request blocks further commands");
 Check(p11.Authorize(disabled,old with {ActivityRevision=1},false)=="none","Session change cancels manual action");
 Check(p11.RequestManual(disabled,"shutdown",false),"Independent shutdown can be requested again");
 Check(p11.Authorize(disabled,old with {ActivityRevision=1},true)=="none","New inference cancels manual action");
 Check(p11.RequestManual(disabled,"sleep",false),"Manual sleep accepted when idle again");
 Check(p11.Authorize(disabled,old with {ActivityRevision=1},false)=="manual_sleep","Manual action receives one authorization");
 Check(p11.Authorize(disabled,old with {ActivityRevision=1},false)=="none","No duplicate manual action");
+var pendingClock=new FakeClock(); var pendingPower=new PowerCoordinator(true,pendingClock);
+pendingPower.NoteWake(cfg); pendingClock.Advance(3);
+var locked=old with {PreviousState="sleep",TransitionAgeSeconds=1,SafeToRestore=true,SafetyState="safe",SafetyReason="locked_or_no_session"};
+pendingPower.Heartbeat(cfg,locked,false);
+Check(pendingPower.RequestManual(cfg,"shutdown",false),"Manual shutdown accepted on claimed wake");
+Check(!pendingPower.RequestRestore(cfg,"sleep",false),"Expedited restore cannot replace manual shutdown");
+Check(pendingPower.Authorize(cfg,locked,false)=="manual_shutdown","Original shutdown remains authorized");
+var expiry=new PowerCoordinator(true,pendingClock);
+expiry.Heartbeat(disabled,old,false);
+Check(expiry.RequestManual(disabled,"shutdown",false),"Request before expiry");
+pendingClock.Advance(16);
+Check(expiry.Heartbeat(disabled,old,false).RestoreAction=="none" && expiry.RequestManual(disabled,"sleep",false),"Expired request releases controls");
 var c12=new FakeClock(); var p12=new PowerCoordinator(true,c12); p12.Heartbeat(cfg,boot,false);
 Check(!p12.RequestManual(cfg,"sleep",false),"Legacy agent cannot accept manual action");
 // v1.1.2: observed ResumeAutomatic -> ResumeSuspend after 217 ms on a locked desktop.
@@ -107,6 +121,10 @@ Check(advisoryPower.Authorize(cfg,advisoryReport,false)=="none","No restoration 
 advisoryClock.Advance(6);
 var advisorySafe=advisoryReport with {TransitionAgeSeconds=7,SafeToRestore=true,SafetyState="safe",SafetyReason="locked_or_no_session"};
 advisoryPower.Heartbeat(cfg,advisorySafe,false); advisoryClock.Advance(11);
+advisoryPower.Heartbeat(cfg,advisorySafe with {TransitionAgeSeconds=18},false,true);
+var delayed=System.Text.Json.JsonSerializer.SerializeToElement(advisoryPower.Status(cfg,false,true));
+Check(delayed.GetProperty("restoreBlockReason").GetString()=="waiting_for_windows_update" &&
+      delayed.GetProperty("restoreCountdownSeconds").ValueKind==System.Text.Json.JsonValueKind.Null,"No zero countdown during update delay");
 Check(advisoryPower.Authorize(cfg,advisorySafe with {TransitionAgeSeconds=18},false,true)=="none","Pending update delays automatic restoration");
 Check(advisoryPower.Authorize(cfg,advisorySafe with {TransitionAgeSeconds=18},false)=="sleep","Locked WOL wake restores after grace and idle");
 // Actual user session unlock during grace must still permanently revoke a claimed wake.

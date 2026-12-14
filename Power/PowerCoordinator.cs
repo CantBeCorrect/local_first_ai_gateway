@@ -53,6 +53,7 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
     }
     public void Disable() => Revoke("power_management_disabled");
     public void WakeSendFailed() { if(wakeAt is not null || owner is not null) Revoke("wake_send_failed"); }
+    private bool RequestPending => requestedAt is long requested && Age(requested)<=15;
     public void CancelManualRestore() { requestedRestore=null; requestedAt=null; manualTransition=null; }
     public void NoteManualWake() { Revoke("manual_wake"); manualWakeAt=time.GetTimestamp(); }
     public void ObserveWork(bool busy) { if(busy) { idleAt=null; CancelManualRestore(); } else idleAt ??=time.GetTimestamp(); }
@@ -90,20 +91,23 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
     }
     private string Candidate(RuntimeSettings s,bool busy,bool delayAutomatic=false) {
         if(requestedRestore is string manual && manual.StartsWith("manual_",StringComparison.Ordinal) &&
-            requestedAt is long mt && Age(mt)<=15 && ManualBlockReason(s,busy)=="eligible" &&
-            report?.TransitionId==manualTransition && report.ActivityRevision==manualRevision) return manual;
+            RequestPending && ManualSafetyReason(s,busy)=="eligible" &&
+            report is not null && report.TransitionId==manualTransition && report.ActivityRevision==manualRevision) return manual;
         var eligible=EligibleAction(s,busy);
         if(eligible=="none") return "none";
-        if(requestedRestore==eligible && requestedAt is long requested && Age(requested)<=15) return eligible;
+        if(requestedRestore==eligible && RequestPending) return eligible;
         if(delayAutomatic) return "none";
         if(idleAt is not long idle || ownerAt is not long acquired || Age(idle)<s.PowerIdleSeconds || Age(acquired)<s.PowerMinimumAwakeSeconds) return "none";
         return eligible;
     }
     public bool RequestRestore(RuntimeSettings s,string action,bool busy) {
-        if(EligibleAction(s,busy)!=action || action=="none") return false;
+        if(RequestPending || EligibleAction(s,busy)!=action || action=="none") return false;
         requestedRestore=action; requestedAt=time.GetTimestamp(); return true;
     }
-    public string ManualBlockReason(RuntimeSettings s,bool busy) {
+    // Reject overlapping commands without blocking the agent from completing the first.
+    public string ManualBlockReason(RuntimeSettings s,bool busy) =>
+        RequestPending ? "transition_pending" : ManualSafetyReason(s,busy);
+    private string ManualSafetyReason(RuntimeSettings s,bool busy) {
         if(!configured) return "agent_not_configured";
         if(Pending) return "transition_pending";
         if(busy) return "gateway_busy_or_maintenance";
@@ -131,6 +135,7 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
     }
     public string RestoreBlockReason(RuntimeSettings s,bool busy,bool delayAutomatic=false) {
         if(!configured) return "agent_not_configured";
+        if(RequestPending) return "transition_pending";
         if(!s.PowerManagementEnabled) return "power_management_disabled";
         if(Pending) return "transition_pending";
         if(Incompatible(s)) return "agent_upgrade_required";
@@ -143,9 +148,9 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
         return delayAutomatic && Candidate(s,busy)!="none" && Candidate(s,busy,true)=="none" ? "waiting_for_windows_update" : Candidate(s,busy,delayAutomatic)=="none" ? "waiting_for_idle_or_minimum_awake" : "eligible";
     }
     public object Status(RuntimeSettings s,bool busy=false,bool delayAutomatic=false)=>new {
-        restoreBlockReason=RestoreBlockReason(s,busy,delayAutomatic), restoreEligibleAction=EligibleAction(s,busy),
-        restoreCountdownSeconds=EligibleAction(s,busy)!="none" && idleAt is long idle && ownerAt is long acquired ? (double?)Math.Round(Math.Max(0,Math.Max(s.PowerIdleSeconds-Age(idle),s.PowerMinimumAwakeSeconds-Age(acquired))),1):null,
-        manualRestoreRequested=requestedAt is long requested && Age(requested)<=15,
+        restoreBlockReason=RestoreBlockReason(s,busy,delayAutomatic), restoreEligibleAction=RequestPending ? "none" : EligibleAction(s,busy),
+        restoreCountdownSeconds=!delayAutomatic && !RequestPending && EligibleAction(s,busy)!="none" && idleAt is long idle && ownerAt is long acquired ? (double?)Math.Round(Math.Max(0,Math.Max(s.PowerIdleSeconds-Age(idle),s.PowerMinimumAwakeSeconds-Age(acquired))),1):null,
+        manualRestoreRequested=RequestPending,
         manualPowerBlockReason=ManualBlockReason(s,busy), ownershipState, ownershipReason, wakeId, transitionId=Fresh(s)?report?.TransitionId:null,
         agentSafetyState=Fresh(s)?report?.SafetyState:null, agentSafetyReason=Fresh(s)?report?.SafetyReason:null,
         agentRawSafeToRestore=Fresh(s)?report?.SafeToRestore:null, agentProtocolVersion=Incompatible(s)?incompatibleProtocol:Fresh(s)?report?.ProtocolVersion:null,

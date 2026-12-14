@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 import sys
+from unittest.mock import AsyncMock, Mock, patch
+import voluptuous as vol
 import yaml
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -21,7 +23,23 @@ assert comparison["profiles"] == {"voice-private": {"override": "small", "pool":
                                   "interactive": {"override": "", "pool": "small,large"}}
 assert comparison["revision"] == 8 and "never-expose" not in str(comparison)
 assert callable(services.register_services)
-assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())) == {"pipeline_snapshots", "run_health_check", "apply_pipeline_changes", "submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model", "get_dynamic_entity_lists", "set_dynamic_entity_lists"}
+service_defs = yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())
+assert set(service_defs) == {"pipeline_snapshots", "run_health_check", "apply_pipeline_changes", "submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model", "get_dynamic_entity_lists", "set_dynamic_entity_lists"}
+hass = Mock()
+services.register_services(hass)
+power_schema = next(call.kwargs["schema"] for call in hass.services.async_register.call_args_list
+                    if call.args[1] == "desktop_power")
+operations = service_defs["desktop_power"]["fields"]["operation"]["selector"]["select"]["options"]
+assert set(operations) == {"wake", "sleep", "shutdown", "manual_sleep", "manual_shutdown"}
+for operation in operations:
+    data = {"operation": operation, "confirm": True}
+    assert power_schema(data) == data
+for invalid in ({"operation": "manual_sleep"}, {"operation": "unknown", "confirm": True}):
+    try:
+        power_schema(invalid)
+    except vol.Invalid:
+        continue
+    raise AssertionError(f"Unexpectedly accepted {invalid}")
 settings = importlib.import_module(PREFIX + ".entities").SETTINGS
 from homeassistant.config_entries import OptionsFlow
 assert issubclass(flow.GatewayOptionsFlow, OptionsFlow)
@@ -53,7 +71,6 @@ package = yaml.safe_load((ROOT / "home_assistant/packages/local_first_ai_gateway
 import asyncio
 from tempfile import TemporaryDirectory
 from homeassistant.core import HomeAssistant
-from unittest.mock import AsyncMock, Mock, patch
 
 async def validate_dashboard_services():
     from types import SimpleNamespace
