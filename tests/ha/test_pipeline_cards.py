@@ -156,22 +156,22 @@ def main():
         # Verify Pipeline Configurator tabs, profile switching, progressive disclosure, and live search
         page.get_by_role("button", name="Profiles (8)").click()
         page.get_by_role("button", name="Voice Private").click()
-        page.get_by_text("Strict Local-Only").wait_for()
+        page.get_by_text("Strict Local-Only", exact=True).wait_for()
 
         page.get_by_role("button", name="Voice & Assist").click()
         page.get_by_label("Preparation mode").select_option("awake_only")
         assert page.evaluate("serviceCalls.some(c => c.domain==='select' && c.data.option==='awake_only')")
 
         page.get_by_label("Search pipeline settings").fill("threshold")
-        page.get_by_text("External GPU threshold").wait_for()
+        page.get_by_text("External GPU threshold", exact=True).wait_for()
 
         # Verify Dynamic Entities card loaded
-        page.get_by_text("Private-only entities").wait_for()
-        page.get_by_text("sensor.secret").wait_for()
+        page.get_by_text("Private-only entities", exact=True).wait_for()
+        page.get_by_text("sensor.secret", exact=True).wait_for()
 
         # Non-admin read-only check on pipeline card
         page.evaluate("pipelineCard.hass = { ...hassMock, user: { id: 'viewer', is_admin: false } }")
-        page.get_by_text("Read-only view: administrator access is required to modify gateway settings.").wait_for()
+        page.get_by_text("Read-only view: administrator access is required to modify gateway settings.", exact=True).wait_for()
 
         assert not errors, errors
         browser.close()
