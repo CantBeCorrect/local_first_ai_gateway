@@ -21,7 +21,8 @@ def main():
         page.add_script_tag(path=str(FRONTEND / "pipeline-card.js"), type="module")
         page.add_script_tag(path=str(FRONTEND / "dynamic-entities-card.js"), type="module")
         page.wait_for_function(
-            "() => !!(customElements.get('local-first-ai-gateway-overview') && "
+            "() => !!(customElements.get('local-first-ai-gateway-nav') && "
+            "customElements.get('local-first-ai-gateway-overview') && "
             "customElements.get('local-first-ai-gateway-queue') && "
             "customElements.get('local-first-ai-gateway-pipeline') && "
             "customElements.get('local-first-ai-gateway-dynamic-entities'))"
@@ -65,7 +66,7 @@ def main():
             ['sensor.' + P + 'pool_vram_free_mib']: mk('18432', { unit_of_measurement: 'MiB' }),
             ['sensor.' + P + 'local_today_successes']: mk('18'),
             ['sensor.' + P + 'cloud_today_successes']: mk('2'),
-            ['sensor.' + P + 'cloud_today_known_cost_eur']: mk('0.04', { unit_of_measurement: 'EUR' }),
+            ['sensor.' + P + 'cloud_today_known_cost_eur']: mk('0.0145660813308688', { unit_of_measurement: 'EUR' }),
             ['sensor.' + P + 'cloud_today_unknown_cost']: mk('0'),
             ['sensor.' + P + 'cloud_models']: mk('3'),
             ['sensor.' + P + 'voice_session_count']: mk('1'),
@@ -115,6 +116,11 @@ def main():
             },
           };
           const main = document.querySelector('main');
+          window.navCard = document.createElement('local-first-ai-gateway-nav');
+          navCard.setConfig({ title: 'AI Gateway', active_path: 'ai-gateway' });
+          navCard.hass = hassMock;
+          main.append(navCard);
+
           window.overviewCard = document.createElement('local-first-ai-gateway-overview');
           overviewCard.setConfig({ title: 'Live AI Pipeline' });
           overviewCard.hass = hassMock;
@@ -136,7 +142,10 @@ def main():
           main.append(dynCard);
         }""")
 
-        # Verify Overview Hero, dynamic update banner, VRAM bar, and one-tap model unload
+        # Verify Nav bar active tab, grid options, rounded cost formatting, and one-tap model unload
+        assert page.evaluate("navCard.getGridOptions().columns === 'full' && overviewCard.getGridOptions().columns === 'full' && queueCard.getGridOptions().columns === 'full' && pipelineCard.getGridOptions().columns === 'full' && dynCard.getGridOptions().columns === 'full'")
+        page.get_by_role("button", name="Overview").wait_for()
+        page.get_by_text("Today cost: €0.01", exact=True).wait_for()
         page.get_by_text("Gateway update available: v1.7.11 → v1.7.12.").wait_for()
         page.get_by_text("90% local today (18 / 20)").wait_for()
         page.get_by_role("button", name="qwen3:8b (6.00 GiB) · Unload").click()

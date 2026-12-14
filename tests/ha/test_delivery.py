@@ -81,8 +81,11 @@ other_top_level: keep
         self.assertEqual(len(actions), 21)
         self.assertTrue(set(re.findall(r'local_first_ai_gateway\.([a-z_]+)', VIEW)) <= actions)
         for view in views:
-            nav = view['sections'][0]['cards'][1]['cards']
-            self.assertEqual({card['tap_action']['navigation_path'] for card in nav}, GATEWAY_PATHS - {view['path']})
+            nav = view['sections'][0]['cards'][0]
+            self.assertEqual(nav['type'], 'custom:local-first-ai-gateway-nav')
+            self.assertEqual(nav['active_path'], view['path'])
+            self.assertEqual(nav.get('grid_options', {}).get('columns'), 'full')
+            self.assertEqual(view.get('max_columns'), 3)
 
     def test_legacy_package_no_duplicate_native_entities_or_automatic_execution(self):
         # Kept only for backwards compatibility. Nothing in v1.1 requires its installation.

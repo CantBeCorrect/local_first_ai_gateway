@@ -50,6 +50,10 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
     return 6;
   }
 
+  getGridOptions() {
+    return { columns: 'full', rows: 'auto' };
+  }
+
   static getStubConfig() {
     return {
       title: 'AI Gateway entity lists',
@@ -95,12 +99,13 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
     this.initialized = true;
     const style = el(
       'style',
-      `ha-card{padding:16px}
-      h2{font-size:1.15rem;margin:0 0 10px}
-      h3{margin:0 0 6px;font-size:.98rem}
+      `:host{display:block;width:100%}
+      ha-card{padding:18px 20px;border-radius:var(--ha-card-border-radius,14px)}
+      h2{font-size:1.1rem;font-weight:600;margin:0 0 10px}
+      h3{margin:0 0 6px;font-size:.94rem;font-weight:600}
       .top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
       .muted{color:var(--secondary-text-color);font-size:.82rem;margin:2px 0 8px}
-      section{border:1px solid var(--divider-color);border-radius:10px;padding:12px;margin:10px 0}
+      section{border:1px solid var(--divider-color);border-radius:12px;padding:12px 14px;margin:10px 0;background:color-mix(in srgb,var(--secondary-background-color) 28%,var(--ha-card-background,var(--card-background-color,#fff)))}
       .chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
       .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:16px;font-size:.84rem;background:var(--secondary-background-color);border:1px solid var(--divider-color);max-width:100%}
       .chip.labeled{border-style:dashed;opacity:.9}

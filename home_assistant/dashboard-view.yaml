@@ -7,70 +7,15 @@ views:
   type: sections
   max_columns: 3
   dense_section_placement: true
-  badges:
-  - type: entity
-    entity: sensor.local_first_ai_gateway_system_health
-    name: Health
-  - type: entity
-    entity: binary_sensor.local_first_ai_gateway_connected
-    name: Gateway
-  - type: entity
-    entity: binary_sensor.local_first_ai_gateway_ollama_reachable
-    name: Ollama
-  - type: entity
-    entity: binary_sensor.local_first_ai_gateway_local_model_ready
-    name: Model ready
-  - type: entity
-    entity: sensor.local_first_ai_gateway_desktop_protection_state
-    name: GPU protection
   sections:
   - type: grid
     column_span: 3
     cards:
-    - type: heading
-      heading: AI Gateway
-      heading_style: title
-    - type: grid
-      columns: 5
-      square: false
-      cards:
-      - type: button
-        name: Queue
-        icon: mdi:format-list-bulleted
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-queue
-      - type: button
-        name: History
-        icon: mdi:history
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-history
-      - type: button
-        name: Statistics
-        icon: mdi:chart-line
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-statistics
-      - type: button
-        name: Configuration
-        icon: mdi:tune-variant
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-configuration
-      - type: button
-        name: Models
-        icon: mdi:brain
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-models
+    - type: custom:local-first-ai-gateway-nav
+      title: AI Gateway
+      active_path: ai-gateway
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
   - type: grid
     column_span: 3
@@ -160,7 +105,7 @@ views:
         - button.local_first_ai_gateway_maintenance_start
         - button.local_first_ai_gateway_maintenance_stop
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
   - type: grid
     column_span: 1
@@ -252,7 +197,7 @@ views:
       title: Recent requests
       page_size: 5
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
 
 - title: AI Gateway · Queue
@@ -262,67 +207,15 @@ views:
   max_columns: 3
   dense_section_placement: true
   subview: true
-  badges:
-  - type: entity
-    entity: sensor.local_first_ai_gateway_queue
-    name: Queue
-  - type: entity
-    entity: sensor.local_first_ai_gateway_cloud_active
-    name: Cloud active
-  - type: entity
-    entity: sensor.local_first_ai_gateway_deferred_waiting
-    name: Deferred waiting
-  - type: entity
-    entity: binary_sensor.local_first_ai_gateway_deferred_store_healthy
-    name: Deferred store
   sections:
   - type: grid
     column_span: 3
     cards:
-    - type: heading
-      heading: Queue & Deferred Jobs
-      heading_style: title
-    - type: grid
-      columns: 5
-      square: false
-      cards:
-      - type: button
-        name: Overview
-        icon: mdi:server-network
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway
-      - type: button
-        name: History
-        icon: mdi:history
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-history
-      - type: button
-        name: Statistics
-        icon: mdi:chart-line
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-statistics
-      - type: button
-        name: Configuration
-        icon: mdi:tune-variant
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-configuration
-      - type: button
-        name: Models
-        icon: mdi:brain
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-models
+    - type: custom:local-first-ai-gateway-nav
+      title: Queue & Deferred Jobs
+      active_path: ai-gateway-queue
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
   - type: grid
     column_span: 2
@@ -330,7 +223,7 @@ views:
     - type: custom:local-first-ai-gateway-queue
       title: Live Inference Queue
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
   - type: grid
     column_span: 1
@@ -374,12 +267,17 @@ views:
       title: Active deferred jobs
       content: |
         {% for j in state_attr('sensor.local_first_ai_gateway_deferred_waiting', 'jobs') or [] %}
-        - `{{ j.id | e }}` · **{{ j.state | e }}** · {{ j.model | e }} · {{ j.privacy | default('local-only') | e }} · deadline {{ j.deadline | e }}{% if j.cloudEligibleAt and j.privacy == 'cloud-allowed' %} · cloud eligible {{ j.cloudEligibleAt | e }}{% endif %} · expires {{ j.expiresAt | e }}{% if j.localActive %} · local running{% endif %}{% if j.cloudActive %} · cloud running{% endif %}{% if j.winner %} · winner {{ j.winner | e }}{% endif %}{% if j.error %} · {{ j.error | e }}{% endif %}
+        - **{{ j.state | e }}** · `{{ j.id | e }}` · {{ j.model | e }} ({{ j.privacy | default('local-only') | e }})
+          - Deadline: {{ j.deadline | e }}{% if j.cloudEligibleAt and j.privacy == 'cloud-allowed' %} · Cloud eligible: {{ j.cloudEligibleAt | e }}{% endif %} · Expires: {{ j.expiresAt | e }}{% if j.winner %} · Winner: {{ j.winner | e }}{% endif %}{% if j.error %} · Error: {{ j.error | e }}{% endif %}
         {% else %}
-        No deferred jobs queued.
+        No deferred jobs currently queued.
         {% endfor %}
 
-        Manage via `submit_deferred`, `list_deferred`, `get_deferred_result`, `cancel_deferred`, `delete_deferred` in Developer Tools → Actions. Listen for `local_first_ai_gateway_deferred_finished` in automations.
+        **Actions** (Developer Tools → Actions):
+        - `submit_deferred` · `list_deferred` · `get_deferred_result`
+        - `cancel_deferred` · `delete_deferred`
+
+        Listen for `local_first_ai_gateway_deferred_finished` in automations.
       grid_options:
         columns: 12
         rows: auto
@@ -391,73 +289,27 @@ views:
   max_columns: 3
   dense_section_placement: true
   subview: true
-  badges:
-  - type: entity
-    entity: switch.local_first_ai_gateway_history_enabled
-    name: History
-  - type: entity
-    entity: switch.local_first_ai_gateway_history_content_enabled
-    name: Retain text
   sections:
   - type: grid
     column_span: 3
     cards:
-    - type: heading
-      heading: Request History & Conversation Log
-      heading_style: title
-    - type: grid
-      columns: 5
-      square: false
-      cards:
-      - type: button
-        name: Overview
-        icon: mdi:server-network
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway
-      - type: button
-        name: Queue
-        icon: mdi:format-list-bulleted
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-queue
-      - type: button
-        name: Statistics
-        icon: mdi:chart-line
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-statistics
-      - type: button
-        name: Configuration
-        icon: mdi:tune-variant
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-configuration
-      - type: button
-        name: Models
-        icon: mdi:brain
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-models
+    - type: custom:local-first-ai-gateway-nav
+      title: Request History
+      active_path: ai-gateway-history
       grid_options:
-        columns: 12
-        rows: auto
-  - type: grid
-    column_span: 3
-    cards:
-    - type: custom:local-first-ai-gateway-history
-      title: Request history
-      page_size: 30
-      grid_options:
-        columns: 12
+        columns: full
         rows: auto
   - type: grid
     column_span: 2
+    cards:
+    - type: custom:local-first-ai-gateway-history
+      title: Request history & conversation log
+      page_size: 30
+      grid_options:
+        columns: full
+        rows: auto
+  - type: grid
+    column_span: 1
     cards:
     - type: heading
       heading: Retention & privacy
@@ -468,7 +320,7 @@ views:
       features:
       - type: toggle
       grid_options:
-        columns: 4
+        columns: 12
         rows: 1
     - type: tile
       entity: switch.local_first_ai_gateway_history_content_enabled
@@ -476,7 +328,7 @@ views:
       features:
       - type: toggle
       grid_options:
-        columns: 4
+        columns: 12
         rows: 1
     - type: tile
       entity: switch.local_first_ai_gateway_history_infer_conversations
@@ -484,18 +336,20 @@ views:
       features:
       - type: toggle
       grid_options:
-        columns: 4
+        columns: 12
         rows: 1
     - type: entities
       show_header_toggle: false
       entities:
-      - number.local_first_ai_gateway_history_retention_days
-      - number.local_first_ai_gateway_history_max_rows
+      - entity: number.local_first_ai_gateway_history_retention_days
+        name: Retention period
+      - entity: number.local_first_ai_gateway_history_max_rows
+        name: Maximum stored rows
       grid_options:
         columns: 12
         rows: auto
     - type: markdown
-      content: Conversation log shows retained user/assistant messages; technical history also shows tool calls and results. Content is stored locally without encryption on the gateway host.
+      content: Conversation log displays retained user and assistant messages; technical history also includes routing timings and tool calls. Retained content is stored locally on the gateway host without encryption.
       grid_options:
         columns: 12
         rows: auto
@@ -507,67 +361,15 @@ views:
   max_columns: 3
   dense_section_placement: true
   subview: true
-  badges:
-  - type: entity
-    entity: binary_sensor.local_first_ai_gateway_usage_ledger_healthy
-    name: Ledger
-  - type: entity
-    entity: binary_sensor.local_first_ai_gateway_cloud_daily_budget_reached
-    name: Daily cap
-  - type: entity
-    entity: binary_sensor.local_first_ai_gateway_cloud_monthly_budget_reached
-    name: Monthly cap
-  - type: entity
-    entity: select.local_first_ai_gateway_currency
-    name: Currency
   sections:
   - type: grid
     column_span: 3
     cards:
-    - type: heading
-      heading: Usage, Latency & Pricing
-      heading_style: title
-    - type: grid
-      columns: 5
-      square: false
-      cards:
-      - type: button
-        name: Overview
-        icon: mdi:server-network
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway
-      - type: button
-        name: Queue
-        icon: mdi:format-list-bulleted
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-queue
-      - type: button
-        name: History
-        icon: mdi:history
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-history
-      - type: button
-        name: Configuration
-        icon: mdi:tune-variant
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-configuration
-      - type: button
-        name: Models
-        icon: mdi:brain
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-models
+    - type: custom:local-first-ai-gateway-nav
+      title: Statistics & Pricing
+      active_path: ai-gateway-statistics
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
   - type: grid
     column_span: 1
@@ -578,6 +380,7 @@ views:
     - type: tile
       entity: sensor.local_first_ai_gateway_local_today_successes
       name: Local ok
+      icon: mdi:chip
       color: green
       grid_options:
         columns: 6
@@ -585,6 +388,7 @@ views:
     - type: tile
       entity: sensor.local_first_ai_gateway_cloud_today_successes
       name: Cloud ok
+      icon: mdi:cloud-check-outline
       color: blue
       grid_options:
         columns: 6
@@ -592,47 +396,60 @@ views:
     - type: tile
       entity: sensor.local_first_ai_gateway_local_today_average_latency_seconds
       name: Local avg
+      icon: mdi:timer-outline
       grid_options:
         columns: 6
         rows: 1
     - type: tile
       entity: sensor.local_first_ai_gateway_cloud_today_average_latency_seconds
       name: Cloud avg
+      icon: mdi:timer-outline
       grid_options:
         columns: 6
         rows: 1
     - type: entities
-      title: Detailed counters (today)
+      title: Today breakdown
       show_header_toggle: false
       entities:
-      - sensor.local_first_ai_gateway_local_today_attempts
-      - sensor.local_first_ai_gateway_local_today_failures
-      - sensor.local_first_ai_gateway_cloud_today_attempts
-      - sensor.local_first_ai_gateway_cloud_today_failures
+      - entity: sensor.local_first_ai_gateway_local_today_attempts
+        name: Local attempts
+      - entity: sensor.local_first_ai_gateway_local_today_failures
+        name: Local failures
+      - entity: sensor.local_first_ai_gateway_cloud_today_attempts
+        name: Cloud attempts
+      - entity: sensor.local_first_ai_gateway_cloud_today_failures
+        name: Cloud failures
       - type: conditional
         conditions:
         - entity: select.local_first_ai_gateway_currency
           state: USD
         row:
           entity: sensor.local_first_ai_gateway_cloud_today_known_cost_usd
+          name: Cloud cost (USD)
       - type: conditional
         conditions:
         - entity: select.local_first_ai_gateway_currency
           state: EUR
         row:
           entity: sensor.local_first_ai_gateway_cloud_today_known_cost_eur
-      - sensor.local_first_ai_gateway_cloud_today_unknown_cost
-      - sensor.local_first_ai_gateway_cloud_today_input_tokens
-      - sensor.local_first_ai_gateway_cloud_today_output_tokens
+          name: Cloud cost (EUR)
+      - entity: sensor.local_first_ai_gateway_cloud_today_unknown_cost
+        name: Unknown-cost calls
+      - entity: sensor.local_first_ai_gateway_cloud_today_input_tokens
+        name: Cloud input tokens
+      - entity: sensor.local_first_ai_gateway_cloud_today_output_tokens
+        name: Cloud output tokens
       grid_options:
         columns: 12
         rows: auto
     - type: history-graph
-      title: Requests today
+      title: Average latency (24h)
       hours_to_show: 24
       entities:
-      - sensor.local_first_ai_gateway_local_today_attempts
-      - sensor.local_first_ai_gateway_cloud_today_attempts
+      - entity: sensor.local_first_ai_gateway_local_today_average_latency_seconds
+        name: Local
+      - entity: sensor.local_first_ai_gateway_cloud_today_average_latency_seconds
+        name: Cloud
       grid_options:
         columns: 12
         rows: auto
@@ -645,6 +462,7 @@ views:
     - type: tile
       entity: sensor.local_first_ai_gateway_local_month_successes
       name: Local ok
+      icon: mdi:chip
       color: green
       grid_options:
         columns: 6
@@ -652,6 +470,7 @@ views:
     - type: tile
       entity: sensor.local_first_ai_gateway_cloud_month_successes
       name: Cloud ok
+      icon: mdi:cloud-check-outline
       color: blue
       grid_options:
         columns: 6
@@ -659,47 +478,67 @@ views:
     - type: tile
       entity: sensor.local_first_ai_gateway_cloud_month_known_cost_usd
       name: Month cost (USD)
+      icon: mdi:currency-usd
       color: amber
       visibility:
       - condition: state
         entity: select.local_first_ai_gateway_currency
         state: USD
       grid_options:
-        columns: 12
+        columns: 6
         rows: 1
     - type: tile
       entity: sensor.local_first_ai_gateway_cloud_month_known_cost_eur
       name: Month cost (EUR)
+      icon: mdi:currency-eur
       color: amber
       visibility:
       - condition: state
         entity: select.local_first_ai_gateway_currency
         state: EUR
       grid_options:
-        columns: 12
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: binary_sensor.local_first_ai_gateway_usage_ledger_healthy
+      name: Usage ledger
+      icon: mdi:database-check-outline
+      grid_options:
+        columns: 6
         rows: 1
     - type: entities
-      title: Detailed counters (month)
+      title: Month breakdown
       show_header_toggle: false
       entities:
-      - sensor.local_first_ai_gateway_local_month_attempts
-      - sensor.local_first_ai_gateway_local_month_failures
-      - sensor.local_first_ai_gateway_local_month_average_latency_seconds
-      - sensor.local_first_ai_gateway_cloud_month_attempts
-      - sensor.local_first_ai_gateway_cloud_month_failures
-      - sensor.local_first_ai_gateway_cloud_month_average_latency_seconds
-      - sensor.local_first_ai_gateway_cloud_month_unknown_cost
-      - sensor.local_first_ai_gateway_cloud_month_input_tokens
-      - sensor.local_first_ai_gateway_cloud_month_output_tokens
+      - entity: sensor.local_first_ai_gateway_local_month_attempts
+        name: Local attempts
+      - entity: sensor.local_first_ai_gateway_local_month_failures
+        name: Local failures
+      - entity: sensor.local_first_ai_gateway_local_month_average_latency_seconds
+        name: Local avg latency
+      - entity: sensor.local_first_ai_gateway_cloud_month_attempts
+        name: Cloud attempts
+      - entity: sensor.local_first_ai_gateway_cloud_month_failures
+        name: Cloud failures
+      - entity: sensor.local_first_ai_gateway_cloud_month_average_latency_seconds
+        name: Cloud avg latency
+      - entity: sensor.local_first_ai_gateway_cloud_month_unknown_cost
+        name: Unknown-cost calls
+      - entity: sensor.local_first_ai_gateway_cloud_month_input_tokens
+        name: Cloud input tokens
+      - entity: sensor.local_first_ai_gateway_cloud_month_output_tokens
+        name: Cloud output tokens
       grid_options:
         columns: 12
         rows: auto
     - type: history-graph
-      title: Estimated cloud API cost (USD)
+      title: Estimated cloud cost (USD · 24h)
       hours_to_show: 24
       entities:
-      - sensor.local_first_ai_gateway_cloud_today_known_cost_usd
-      - sensor.local_first_ai_gateway_cloud_month_known_cost_usd
+      - entity: sensor.local_first_ai_gateway_cloud_today_known_cost_usd
+        name: Today
+      - entity: sensor.local_first_ai_gateway_cloud_month_known_cost_usd
+        name: Month
       visibility:
       - condition: state
         entity: select.local_first_ai_gateway_currency
@@ -708,24 +547,17 @@ views:
         columns: 12
         rows: auto
     - type: history-graph
-      title: Estimated cloud API cost (EUR)
+      title: Estimated cloud cost (EUR · 24h)
       hours_to_show: 24
       entities:
-      - sensor.local_first_ai_gateway_cloud_today_known_cost_eur
-      - sensor.local_first_ai_gateway_cloud_month_known_cost_eur
+      - entity: sensor.local_first_ai_gateway_cloud_today_known_cost_eur
+        name: Today
+      - entity: sensor.local_first_ai_gateway_cloud_month_known_cost_eur
+        name: Month
       visibility:
       - condition: state
         entity: select.local_first_ai_gateway_currency
         state: EUR
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: history-graph
-      title: Average inference latency (s)
-      hours_to_show: 24
-      entities:
-      - sensor.local_first_ai_gateway_local_today_average_latency_seconds
-      - sensor.local_first_ai_gateway_cloud_today_average_latency_seconds
       grid_options:
         columns: 12
         rows: auto
@@ -733,23 +565,40 @@ views:
     column_span: 1
     cards:
     - type: heading
-      heading: Effective prices
+      heading: Budgets & effective prices
       heading_style: subtitle
+    - type: tile
+      entity: binary_sensor.local_first_ai_gateway_cloud_daily_budget_reached
+      name: Daily cap
+      icon: mdi:cash-lock
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: binary_sensor.local_first_ai_gateway_cloud_monthly_budget_reached
+      name: Monthly cap
+      icon: mdi:cash-lock
+      grid_options:
+        columns: 6
+        rows: 1
     - type: tile
       entity: sensor.local_first_ai_gateway_pricing_unknown_models
       name: Unknown prices
+      icon: mdi:tag-off-outline
       grid_options:
         columns: 6
         rows: 1
     - type: tile
       entity: sensor.local_first_ai_gateway_pricing_stale_models
       name: Stale prices
+      icon: mdi:tag-alert-outline
       grid_options:
         columns: 6
         rows: 1
     - type: tile
       entity: sensor.local_first_ai_gateway_usd_to_eur_rate
       name: USD → EUR rate
+      icon: mdi:swap-horizontal
       grid_options:
         columns: 6
         rows: 1
@@ -771,15 +620,16 @@ views:
         {% set entity = 'sensor.local_first_ai_gateway_pricing_unknown_models' %}
         {% for m in state_attr(entity, 'models') or [] %}
         {% set q = m.displayQuote or {} %}
-        - {{ m.provider | e }}/{{ m.model | e }}: {% if q.input is defined and q.input is not none and q.output is not none %}{{ q.input | round(6) }} / {{ q.output | round(6) }} {{ q.currency | e }}{% else %}Unknown{% endif %} · {{ m.quote.source | e }}{% if m.quote.stale %} · stale{% endif %}
+        - **{{ m.provider | e }}/{{ m.model | e }}**: {% if q.input is defined and q.input is not none and q.output is not none %}{{ '%.4f' | format(q.input) }} / {{ '%.4f' | format(q.output) }} {{ q.currency | e }}{% else %}Unknown{% endif %} ({{ m.quote.source | e }}{% if m.quote.stale %}, stale{% endif %})
         {% else %}
         No pricing data available.
         {% endfor %}
+
         {% for src in state_attr(entity, 'sources') or [] %}
-        - {{ src.source | e }}: last refresh {{ src.lastSuccess or 'never' }}{% if src.error %} · failed{% endif %}
+        - {{ src.source | e }}: {% if src.lastSuccess %}{{ src.lastSuccess[:16] | replace('T', ' ') }} UTC{% else %}never refreshed{% endif %}{% if src.error %} · failed{% endif %}
         {% endfor %}
 
-        *Cost is an API estimate (not an invoice); local electricity is not included.*
+        *Estimated API cost only; local electricity is not included.*
       grid_options:
         columns: 12
         rows: auto
@@ -791,67 +641,15 @@ views:
   max_columns: 3
   dense_section_placement: true
   subview: true
-  badges:
-  - type: entity
-    entity: switch.local_first_ai_gateway_inference_enabled
-    name: Inference
-  - type: entity
-    entity: switch.local_first_ai_gateway_cloud_enabled
-    name: Cloud
-  - type: entity
-    entity: switch.local_first_ai_gateway_desktop_protection_enabled
-    name: GPU guard
-  - type: entity
-    entity: switch.local_first_ai_gateway_power_management_enabled
-    name: Power mgmt
   sections:
   - type: grid
     column_span: 3
     cards:
-    - type: heading
-      heading: Pipeline Configuration
-      heading_style: title
-    - type: grid
-      columns: 5
-      square: false
-      cards:
-      - type: button
-        name: Overview
-        icon: mdi:server-network
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway
-      - type: button
-        name: Queue
-        icon: mdi:format-list-bulleted
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-queue
-      - type: button
-        name: History
-        icon: mdi:history
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-history
-      - type: button
-        name: Statistics
-        icon: mdi:chart-line
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-statistics
-      - type: button
-        name: Models
-        icon: mdi:brain
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-models
+    - type: custom:local-first-ai-gateway-nav
+      title: Pipeline Configuration
+      active_path: ai-gateway-configuration
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
   - type: grid
     column_span: 3
@@ -1034,7 +832,7 @@ views:
         - number.local_first_ai_gateway_deferred_retention_hours
         - number.local_first_ai_gateway_deferred_max_output_tokens
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
   - type: grid
     column_span: 1
@@ -1045,7 +843,7 @@ views:
     - type: custom:local-first-ai-gateway-dynamic-entities
       title: Private, Pinned & Voice Lists
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
   - type: grid
     column_span: 2
@@ -1056,16 +854,16 @@ views:
     - type: custom:local-first-ai-gateway-providers
       title: Cloud providers and models
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
     - type: markdown
       title: Diagnostics & advanced setup
       content: |
-        - **Provider/model keys & polling intervals**: Settings → Devices & services → Local First AI Gateway → Configure.
+        - **Provider keys & polling intervals**: Settings → Devices & services → Local First AI Gateway → Configure.
         - **Native inference tests**: Run `local_first_ai_gateway.test_ai_task` or `local_first_ai_gateway.test_conversation` in Developer Tools → Actions (use a diagnostic conversation agent with device tools disabled).
         - Inference authentication is a protected gateway setting; never store tokens in dashboard YAML.
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
 
 - title: AI Gateway · Models
@@ -1073,71 +871,23 @@ views:
   icon: mdi:brain
   subview: true
   type: sections
-  max_columns: 2
-  badges:
-  - type: entity
-    entity: sensor.local_first_ai_gateway_loaded_local_models
-    name: Loaded models
-  - type: entity
-    entity: sensor.local_first_ai_gateway_pool_vram_free_mib
-    name: Free VRAM
-  - type: entity
-    entity: sensor.local_first_ai_gateway_cloud_models
-    name: Cloud models
+  max_columns: 3
+  dense_section_placement: true
   sections:
   - type: grid
-    column_span: 2
+    column_span: 3
     cards:
-    - type: heading
-      heading: Model Library & Benchmarks
-      heading_style: title
-    - type: grid
-      columns: 5
-      square: false
-      cards:
-      - type: button
-        name: Overview
-        icon: mdi:server-network
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway
-      - type: button
-        name: Queue
-        icon: mdi:format-list-bulleted
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-queue
-      - type: button
-        name: History
-        icon: mdi:history
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-history
-      - type: button
-        name: Statistics
-        icon: mdi:chart-line
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-statistics
-      - type: button
-        name: Configuration
-        icon: mdi:tune-variant
-        icon_height: 22px
-        tap_action:
-          action: navigate
-          navigation_path: ai-gateway-configuration
+    - type: custom:local-first-ai-gateway-nav
+      title: Model Library & Benchmarks
+      active_path: ai-gateway-models
       grid_options:
-        columns: 12
+        columns: full
         rows: auto
   - type: grid
-    column_span: 2
+    column_span: 3
     cards:
     - type: custom:local-first-ai-gateway-models
       title: Models and benchmarks
       grid_options:
-        columns: 12
+        columns: full
         rows: auto

@@ -8,9 +8,13 @@ class GatewaySensor(GatewayEntity, SensorEntity):
     # Queue changes can be frequent; never write request lists to recorder history.
     _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons", "sources", "jobs", "update_events", "loaded_models", "unloaded_models"})
 
-    def __init__(self, entry, source, key, name, getter, attributes=None, unit=None):
+    def __init__(self, entry, source, key, name, getter, attributes=None, unit=None, precision=None, icon=None):
         super().__init__(getattr(entry.runtime_data, source), entry, key, name)
         self._attr_native_unit_of_measurement = unit
+        if precision is not None:
+            self._attr_suggested_display_precision = precision
+        if icon is not None:
+            self._attr_icon = icon
         self.getter = getter
         self.attribute_getter = attributes
 
@@ -55,29 +59,46 @@ async def async_setup_entry(hass, entry, async_add_entities):
     stats = []
     for period in ("today", "month"):
         for route in ("local", "cloud"):
-            for key, suffix, unit in (("attempts", "attempts", None), ("successes", "successes", None), ("failures", "failures", None), ("averageLatencySeconds", "average_latency_seconds", "s")):
-                stats.append(GatewaySensor(entry, "status", f"{route}_{period}_{suffix}", f"{route.capitalize()} {period} {suffix.replace('_', ' ')}", usage_value(period, route, key), unit=unit))
-        for key, suffix, unit in (("knownCostUsd", "known_cost_usd", "USD"), ("knownCostEur", "known_cost_eur", "EUR"), ("unknownCost", "unknown_cost", None), ("inputTokens", "input_tokens", None), ("outputTokens", "output_tokens", None)):
-            stats.append(GatewaySensor(entry, "status", f"cloud_{period}_{suffix}", f"Cloud {period} {suffix.replace('_', ' ')}", usage_value(period, "cloud", key), usage_attributes if period == "today" and key in ("knownCostUsd", "knownCostEur") else None, unit))
-    for key, name in (("waiting", "Waiting"), ("running", "Running"), ("completed", "Completed"), ("terminal", "Terminal")):
+            for key, suffix, unit, prec, ico in (
+                ("attempts", "attempts", None, 0, "mdi:counter"),
+                ("successes", "successes", None, 0, "mdi:check-circle-outline"),
+                ("failures", "failures", None, 0, "mdi:alert-circle-outline"),
+                ("averageLatencySeconds", "average_latency_seconds", "s", 2, "mdi:timer-outline"),
+            ):
+                stats.append(GatewaySensor(entry, "status", f"{route}_{period}_{suffix}", f"{route.capitalize()} {period} {suffix.replace('_', ' ')}", usage_value(period, route, key), unit=unit, precision=prec, icon=ico))
+        for key, suffix, unit, prec, ico in (
+            ("knownCostUsd", "known_cost_usd", "USD", 4, "mdi:currency-usd"),
+            ("knownCostEur", "known_cost_eur", "EUR", 4, "mdi:currency-eur"),
+            ("unknownCost", "unknown_cost", None, 0, "mdi:help-circle-outline"),
+            ("inputTokens", "input_tokens", None, 0, "mdi:text-box-outline"),
+            ("outputTokens", "output_tokens", None, 0, "mdi:text-box-check-outline"),
+        ):
+            stats.append(GatewaySensor(entry, "status", f"cloud_{period}_{suffix}", f"Cloud {period} {suffix.replace('_', ' ')}", usage_value(period, "cloud", key), usage_attributes if period == "today" and key in ("knownCostUsd", "knownCostEur") else None, unit, precision=prec, icon=ico))
+    for key, name, ico in (
+        ("waiting", "Waiting", "mdi:clock-outline"),
+        ("running", "Running", "mdi:play-circle-outline"),
+        ("completed", "Completed", "mdi:check-circle-outline"),
+        ("terminal", "Terminal", "mdi:flag-checkered"),
+    ):
         stats.append(GatewaySensor(entry, "status", f"deferred_{key}", f"Deferred {name.lower()}",
             lambda d, key=key: d.get("deferred", {}).get(key),
-            (lambda d: {"jobs": d.get("deferred", {}).get("jobs", [])}) if key == "waiting" else None))
+            (lambda d: {"jobs": d.get("deferred", {}).get("jobs", [])}) if key == "waiting" else None,
+            precision=0, icon=ico))
     async_add_entities(stats + [
-        GatewaySensor(entry, "status", "gaming_eviction_state", "Gaming eviction state", lambda d: d.get("gamingEviction", {}).get("state"), lambda d: d.get("gamingEviction", {})),
-        GatewaySensor(entry, "status", "desktop_protection_state", "Desktop protection state", lambda d: d.get("desktopProtection", {}).get("state"), lambda d: d.get("desktopProtection", {})),
-        GatewaySensor(entry, "status", "external_gpu_utilization_percent", "External GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("externalPercent"), unit="%"),
-        GatewaySensor(entry, "status", "managed_ollama_gpu_utilization_percent", "Managed Ollama GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("managedOllamaPercent"), unit="%"),
-        GatewaySensor(entry, "status", "unidentified_gpu_utilization_percent", "Unidentified GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("unidentifiedPercent"), unit="%"),
-        GatewaySensor(entry, "status", "protected_gpu_utilization_percent", "Protected GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("protectedPercent"), unit="%"),
-        GatewaySensor(entry, "status", "gpu_attribution_age_seconds", "GPU attribution age seconds", lambda d: d.get("desktopProtection", {}).get("ageSeconds"), unit="s"),
-        GatewaySensor(entry, "status", "pool_vram_free_mib", "Pool VRAM free MiB", lambda d: (d["desktopProtection"]["vramTotalBytes"]-d["desktopProtection"]["vramUsedBytes"])/1048576 if d.get("desktopProtection", {}).get("vramTotalBytes") is not None and d.get("desktopProtection", {}).get("vramUsedBytes") is not None else None, unit="MiB"),
-        GatewaySensor(entry, "status", "usd_to_eur_rate", "USD to EUR rate", lambda d: d.get("exchangeRate", {}).get("usdToEur"), lambda d: d.get("exchangeRate", {})),
-        GatewaySensor(entry, "status", "pricing_unknown_models", "Pricing unknown models", lambda d: sum(m.get("quote", {}).get("input") is None or m.get("quote", {}).get("output") is None for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, lambda d: {"models": d.get("pricing", {}).get("models", []), "sources": d.get("pricing", {}).get("sources", [])}),
-        GatewaySensor(entry, "status", "pricing_stale_models", "Pricing stale models", lambda d: sum(m.get("quote", {}).get("stale") is True for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None),
-        GatewaySensor(entry, "status", "system_health", "System health", lambda d: assess(d)[0]),
-        GatewaySensor(entry, "status", "ha_integration_version", "HA integration version", lambda d: frontend.get_version()),
-        GatewaySensor(entry, "status", "agent_protocol_compatibility", "Agent protocol compatibility", lambda d: d.get("power", {}).get("agentProtocolCompatibility")),
+        GatewaySensor(entry, "status", "gaming_eviction_state", "Gaming eviction state", lambda d: d.get("gamingEviction", {}).get("state"), lambda d: d.get("gamingEviction", {}), icon="mdi:gamepad-variant-outline"),
+        GatewaySensor(entry, "status", "desktop_protection_state", "Desktop protection state", lambda d: d.get("desktopProtection", {}).get("state"), lambda d: d.get("desktopProtection", {}), icon="mdi:shield-check-outline"),
+        GatewaySensor(entry, "status", "external_gpu_utilization_percent", "External GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("externalPercent"), unit="%", precision=0, icon="mdi:expansion-card-variant"),
+        GatewaySensor(entry, "status", "managed_ollama_gpu_utilization_percent", "Managed Ollama GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("managedOllamaPercent"), unit="%", precision=0, icon="mdi:chip"),
+        GatewaySensor(entry, "status", "unidentified_gpu_utilization_percent", "Unidentified GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("unidentifiedPercent"), unit="%", precision=0, icon="mdi:help-network-outline"),
+        GatewaySensor(entry, "status", "protected_gpu_utilization_percent", "Protected GPU utilization percent", lambda d: d.get("desktopProtection", {}).get("protectedPercent"), unit="%", precision=0, icon="mdi:shield-outline"),
+        GatewaySensor(entry, "status", "gpu_attribution_age_seconds", "GPU attribution age seconds", lambda d: d.get("desktopProtection", {}).get("ageSeconds"), unit="s", precision=0, icon="mdi:clock-outline"),
+        GatewaySensor(entry, "status", "pool_vram_free_mib", "Pool VRAM free MiB", lambda d: (d["desktopProtection"]["vramTotalBytes"]-d["desktopProtection"]["vramUsedBytes"])/1048576 if d.get("desktopProtection", {}).get("vramTotalBytes") is not None and d.get("desktopProtection", {}).get("vramUsedBytes") is not None else None, unit="MiB", precision=0, icon="mdi:memory"),
+        GatewaySensor(entry, "status", "usd_to_eur_rate", "USD to EUR rate", lambda d: d.get("exchangeRate", {}).get("usdToEur"), lambda d: d.get("exchangeRate", {}), precision=4, icon="mdi:swap-horizontal"),
+        GatewaySensor(entry, "status", "pricing_unknown_models", "Pricing unknown models", lambda d: sum(m.get("quote", {}).get("input") is None or m.get("quote", {}).get("output") is None for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, lambda d: {"models": d.get("pricing", {}).get("models", []), "sources": d.get("pricing", {}).get("sources", [])}, precision=0, icon="mdi:tag-off-outline"),
+        GatewaySensor(entry, "status", "pricing_stale_models", "Pricing stale models", lambda d: sum(m.get("quote", {}).get("stale") is True for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, precision=0, icon="mdi:tag-alert-outline"),
+        GatewaySensor(entry, "status", "system_health", "System health", lambda d: assess(d)[0], icon="mdi:heart-pulse"),
+        GatewaySensor(entry, "status", "ha_integration_version", "HA integration version", lambda d: frontend.get_version(), icon="mdi:tag-outline"),
+        GatewaySensor(entry, "status", "agent_protocol_compatibility", "Agent protocol compatibility", lambda d: d.get("power", {}).get("agentProtocolCompatibility"), icon="mdi:handshake-outline"),
         GatewaySensor(entry, "status", "linux_last_verified_version", "Linux last verified version", lambda d: d.get("deployment", {}).get("linuxLastVerifiedVersion")),
         GatewaySensor(entry, "status", "windows_last_verified_version", "Windows last verified version", lambda d: d.get("deployment", {}).get("windowsLastVerifiedVersion")),
         GatewaySensor(entry, "status", "linux_certificate_fingerprint", "Linux certificate fingerprint", lambda d: d.get("deployment", {}).get("linuxCertificateFingerprint")),
@@ -86,7 +107,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "status", "windows_certificate_expiry", "Windows certificate expiry", lambda d: d.get("deployment", {}).get("windowsCertificateExpiry")),
         GatewaySensor(entry, "status", "windows_updater_runtime_version", "Windows updater runtime version", lambda d: d.get("deployment", {}).get("windowsUpdaterRuntimeVersion")),
         GatewaySensor(entry, "status", "windows_failure_stage", "Windows failure stage", lambda d: d.get("deployment", {}).get("windowsFailureStage")),
-        GatewaySensor(entry, "status", "update_security_events", "Update security events", lambda d: len(d.get("deployment", {}).get("updateEvents", [])), lambda d: {"update_events": d.get("deployment", {}).get("updateEvents", [])}),
+        GatewaySensor(entry, "status", "update_security_events", "Update security events", lambda d: len(d.get("deployment", {}).get("updateEvents", [])), lambda d: {"update_events": d.get("deployment", {}).get("updateEvents", [])}, precision=0),
         GatewaySensor(entry, "status", "windows_installed_version", "Windows installed version", lambda d: d.get("deployment", {}).get("windowsInstalledVersion")),
         GatewaySensor(entry, "status", "windows_target_version", "Windows target version", lambda d: d.get("deployment", {}).get("windowsTargetVersion")),
         GatewaySensor(entry, "status", "windows_update_state", "Windows update state", lambda d: d.get("deployment", {}).get("windowsUpdateState")),
@@ -96,26 +117,26 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "status", "failed_version", "Failed version", lambda d: d.get("deployment", {}).get("failedVersion")),
         GatewaySensor(entry, "status", "update_state", "Update state", lambda d: d.get("deployment", {}).get("updateState")),
         GatewaySensor(entry, "status", "last_update_check", "Last update check", lambda d: d.get("deployment", {}).get("lastCheckUtc")),
-        GatewaySensor(entry, "status", "maintenance_remaining_seconds", "Maintenance remaining seconds", lambda d: d.get("deployment", {}).get("maintenanceRemainingSeconds"), unit="s"),
-        GatewaySensor(entry, "queue", "queue", "Queue", lambda d: d["queue"], queue_attributes),
-        GatewaySensor(entry, "queue", "voice_hold_remaining_seconds", "Voice hold remaining seconds", lambda d: d.get("voiceHoldRemainingSeconds")),
-        GatewaySensor(entry, "queue", "voice_session_count", "Voice session count", lambda d: d.get("voiceSessionCount")),
-        GatewaySensor(entry, "status", "voice_preparation_state", "Voice preparation state", lambda d: d.get("voicePreparation", {}).get("lastOutcome"), lambda d: d.get("voicePreparation", {})),
-        GatewaySensor(entry, "status", "voice_runs_total", "Voice runs total", lambda d: d.get("voiceTelemetry", {}).get("totalRuns"), lambda d: d.get("voiceTelemetry", {})),
-        GatewaySensor(entry, "status", "voice_p50_gateway_ms", "Voice p50 gateway ms", lambda d: d.get("voiceTelemetry", {}).get("percentiles", {}).get("gatewayTotalMs", {}).get("p50"), unit="ms"),
-        GatewaySensor(entry, "status", "voice_p95_gateway_ms", "Voice p95 gateway ms", lambda d: d.get("voiceTelemetry", {}).get("percentiles", {}).get("gatewayTotalMs", {}).get("p95"), unit="ms"),
+        GatewaySensor(entry, "status", "maintenance_remaining_seconds", "Maintenance remaining seconds", lambda d: d.get("deployment", {}).get("maintenanceRemainingSeconds"), unit="s", precision=0, icon="mdi:wrench-clock"),
+        GatewaySensor(entry, "queue", "queue", "Queue", lambda d: d["queue"], queue_attributes, precision=0, icon="mdi:format-list-numbered"),
+        GatewaySensor(entry, "queue", "voice_hold_remaining_seconds", "Voice hold remaining seconds", lambda d: d.get("voiceHoldRemainingSeconds"), precision=0, icon="mdi:microphone-outline"),
+        GatewaySensor(entry, "queue", "voice_session_count", "Voice session count", lambda d: d.get("voiceSessionCount"), precision=0, icon="mdi:account-voice"),
+        GatewaySensor(entry, "status", "voice_preparation_state", "Voice preparation state", lambda d: d.get("voicePreparation", {}).get("lastOutcome"), lambda d: d.get("voicePreparation", {}), icon="mdi:microphone-settings"),
+        GatewaySensor(entry, "status", "voice_runs_total", "Voice runs total", lambda d: d.get("voiceTelemetry", {}).get("totalRuns"), lambda d: d.get("voiceTelemetry", {}), precision=0, icon="mdi:microphone-message"),
+        GatewaySensor(entry, "status", "voice_p50_gateway_ms", "Voice p50 gateway ms", lambda d: d.get("voiceTelemetry", {}).get("percentiles", {}).get("gatewayTotalMs", {}).get("p50"), unit="ms", precision=0, icon="mdi:speedometer-medium"),
+        GatewaySensor(entry, "status", "voice_p95_gateway_ms", "Voice p95 gateway ms", lambda d: d.get("voiceTelemetry", {}).get("percentiles", {}).get("gatewayTotalMs", {}).get("p95"), unit="ms", precision=0, icon="mdi:speedometer"),
         GatewaySensor(entry, "status", "runner_cancellation_evidence", "Runner cancellation evidence", lambda d: d.get("cancellationEvidence", {}).get("state"), lambda d: d.get("cancellationEvidence", {})),
-        GatewaySensor(entry, "queue", "queue_capacity", "Queue capacity", lambda d: d["queueLimit"]),
-        GatewaySensor(entry, "queue", "cloud_active", "Cloud active", lambda d: d["cloudActive"]),
-        GatewaySensor(entry, "queue", "warmup_stage", "Warmup stage", lambda d: d["warmupStage"]),
-        GatewaySensor(entry, "status", "runner_loaded_context", "Runner loaded context", lambda d: d.get("runnerContext", {}).get("loadedContext"), lambda d: d.get("runnerContext", {})),
-        GatewaySensor(entry, "status", "loaded_local_models", "Loaded local models", lambda d: sum(1 for m in d.get("localModels", []) if m.get("running")), lambda d: {"loaded_models": [m for m in d.get("localModels", []) if m.get("running")], "unloaded_models": [m["id"] for m in d.get("localModels", []) if not m.get("running")]}),
-        GatewaySensor(entry, "status", "runner_requested_context", "Runner requested context", lambda d: d.get("runnerContext", {}).get("requestedContext")),
-        GatewaySensor(entry, "status", "runner_preparation_loads", "Runner preparation loads", lambda d: d.get("runnerContext", {}).get("preparationLoads")),
-        GatewaySensor(entry, "queue", "execution_route", "Execution route", lambda d: "local and cloud" if d["activeRequest"] and d["cloudActive"] else "local" if d["activeRequest"] else "cloud" if d["cloudActive"] else "warming" if d["active"] else "idle"),
-        GatewaySensor(entry, "settings", "configuration_revision", "Configuration revision", lambda d: d["revision"]),
-        GatewaySensor(entry, "settings", "providers", "Providers", lambda d: len(d["settings"]["providers"]), provider_attributes),
-        GatewaySensor(entry, "settings", "cloud_models", "Cloud models", lambda d: sum(len(p["models"]) for p in d["settings"]["providers"])),
+        GatewaySensor(entry, "queue", "queue_capacity", "Queue capacity", lambda d: d["queueLimit"], precision=0),
+        GatewaySensor(entry, "queue", "cloud_active", "Cloud active", lambda d: d["cloudActive"], precision=0, icon="mdi:cloud-sync-outline"),
+        GatewaySensor(entry, "queue", "warmup_stage", "Warmup stage", lambda d: d["warmupStage"], icon="mdi:fire"),
+        GatewaySensor(entry, "status", "runner_loaded_context", "Runner loaded context", lambda d: d.get("runnerContext", {}).get("loadedContext"), lambda d: d.get("runnerContext", {}), precision=0),
+        GatewaySensor(entry, "status", "loaded_local_models", "Loaded local models", lambda d: sum(1 for m in d.get("localModels", []) if m.get("running")), lambda d: {"loaded_models": [m for m in d.get("localModels", []) if m.get("running")], "unloaded_models": [m["id"] for m in d.get("localModels", []) if not m.get("running")]}, precision=0, icon="mdi:brain"),
+        GatewaySensor(entry, "status", "runner_requested_context", "Runner requested context", lambda d: d.get("runnerContext", {}).get("requestedContext"), precision=0),
+        GatewaySensor(entry, "status", "runner_preparation_loads", "Runner preparation loads", lambda d: d.get("runnerContext", {}).get("preparationLoads"), precision=0),
+        GatewaySensor(entry, "queue", "execution_route", "Execution route", lambda d: "local and cloud" if d["activeRequest"] and d["cloudActive"] else "local" if d["activeRequest"] else "cloud" if d["cloudActive"] else "warming" if d["active"] else "idle", icon="mdi:directions-fork"),
+        GatewaySensor(entry, "settings", "configuration_revision", "Configuration revision", lambda d: d["revision"], precision=0),
+        GatewaySensor(entry, "settings", "providers", "Providers", lambda d: len(d["settings"]["providers"]), provider_attributes, precision=0, icon="mdi:cloud-outline"),
+        GatewaySensor(entry, "settings", "cloud_models", "Cloud models", lambda d: sum(len(p["models"]) for p in d["settings"]["providers"]), precision=0, icon="mdi:cloud-tags"),
         GatewaySensor(entry, "status", "power_ownership_state", "Power ownership state", lambda d: d.get("power", {}).get("ownershipState")),
         GatewaySensor(entry, "status", "power_ownership_reason", "Power ownership reason", lambda d: d.get("power", {}).get("ownershipReason")),
         GatewaySensor(entry, "status", "power_wake_id", "Power wake id", lambda d: d.get("power", {}).get("wakeId")),
@@ -127,8 +148,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "status", "power_previous_state", "Power previous state", lambda d: d.get("power", {}).get("previousState")),
         GatewaySensor(entry, "status", "power_restore_block_reason", "Power restore block reason", lambda d: d.get("power", {}).get("restoreBlockReason")),
         GatewaySensor(entry, "status", "power_restore_eligible_action", "Power restore eligible action", lambda d: d.get("power", {}).get("restoreEligibleAction")),
-        GatewaySensor(entry, "status", "power_restore_countdown_seconds", "Power restore countdown seconds", lambda d: d.get("power", {}).get("restoreCountdownSeconds"), unit="s"),
+        GatewaySensor(entry, "status", "power_restore_countdown_seconds", "Power restore countdown seconds", lambda d: d.get("power", {}).get("restoreCountdownSeconds"), unit="s", precision=0),
         GatewaySensor(entry, "status", "power_last_action", "Power last action", lambda d: d.get("power", {}).get("lastAction")),
-        GatewaySensor(entry, "status", "agent_last_seen_seconds", "Agent last seen seconds", lambda d: d.get("power", {}).get("agentLastSeenSeconds")),
-        GatewaySensor(entry, "status", "power_observed_idle_seconds", "Power observed idle seconds", lambda d: d.get("power", {}).get("idleSeconds")),
+        GatewaySensor(entry, "status", "agent_last_seen_seconds", "Agent last seen seconds", lambda d: d.get("power", {}).get("agentLastSeenSeconds"), precision=0),
+        GatewaySensor(entry, "status", "power_observed_idle_seconds", "Power observed idle seconds", lambda d: d.get("power", {}).get("idleSeconds"), precision=0),
     ])

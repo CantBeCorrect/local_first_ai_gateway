@@ -275,106 +275,133 @@ const ALL_SEARCHABLE_GROUPS = [
   },
 ];
 
+const fmtKpi = (obj) => {
+  if (!obj || obj.state === 'unknown' || obj.state === 'unavailable') return '—';
+  const u = obj.attributes?.unit_of_measurement || '';
+  const n = Number(obj.state);
+  if (Number.isFinite(n) && obj.state.trim() !== '') {
+    if (u === 'MiB') return `${(n / 1024).toFixed(2)} GiB`;
+    if (u === '%' || u === 'ms') return `${Math.round(n)} ${u}`;
+    if (u === 's') return `${Number.isInteger(n) ? n : n.toFixed(1)} s`;
+    return u ? `${n} ${u}` : String(n);
+  }
+  return u ? `${obj.state} ${u}` : String(obj.state);
+};
+
 const PIPELINE_STYLE = `
-  :host { display: block; }
+  :host { display: block; width: 100%; }
   ha-card {
-    padding: 18px;
+    padding: 18px 20px;
     border-radius: var(--ha-card-border-radius, 14px);
     background: var(--ha-card-background, var(--card-background-color, #fff));
     color: var(--primary-text-color);
   }
-  .top-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
-  .top-bar h2 { margin: 0; font-size: 1.18rem; font-weight: 600; }
-  .search-wrap { flex: 1 1 220px; max-width: 340px; }
+  .top-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px; margin-bottom: 14px; }
+  .top-bar h2 { margin: 0; font-size: 1.12rem; font-weight: 600; letter-spacing: -0.01em; }
+  .search-wrap { flex: 1 1 260px; max-width: 380px; }
   input[type="search"], input[type="text"], input[type="number"], select {
-    font: inherit; font-size: 0.86rem; color: var(--primary-text-color);
+    font: inherit; font-size: 0.85rem; color: var(--primary-text-color);
     background: var(--card-background-color, var(--ha-card-background));
     border: 1px solid var(--divider-color); border-radius: 8px; padding: 6px 10px;
     box-sizing: border-box; max-width: 100%;
   }
   input[type="search"] { width: 100%; }
   .tabs {
-    display: flex; flex-wrap: wrap; gap: 6px; padding: 4px;
-    background: var(--secondary-background-color); border-radius: 11px; margin-bottom: 14px;
+    display: flex; flex-wrap: nowrap; gap: 4px; padding: 4px;
+    background: var(--secondary-background-color); border-radius: 11px; margin-bottom: 16px;
+    border: 1px solid color-mix(in srgb, var(--divider-color) 70%, transparent);
+    overflow-x: auto;
   }
+  @media (max-width: 680px) { .tabs { flex-wrap: wrap; } }
   .tab {
     flex: 1 1 auto; border: none; background: transparent; color: var(--secondary-text-color);
-    font: inherit; font-size: 0.84rem; font-weight: 500; padding: 8px 12px; border-radius: 8px;
-    cursor: pointer; transition: background 0.15s, color 0.15s; text-align: center;
+    font: inherit; font-size: 0.84rem; font-weight: 500; padding: 8px 14px; border-radius: 8px;
+    cursor: pointer; transition: background 0.15s, color 0.15s; text-align: center; white-space: nowrap;
   }
   .tab:hover { color: var(--primary-text-color); }
   .tab.active {
     background: var(--ha-card-background, var(--card-background-color, #fff));
     color: var(--primary-color); font-weight: 600;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.12);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.16);
   }
-  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
   @media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+  .fields-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 24px; }
+  @media (max-width: 860px) { .fields-grid { grid-template-columns: 1fr; } }
   .panel {
-    border: 1px solid var(--divider-color); border-radius: 12px; padding: 14px;
-    background: color-mix(in srgb, var(--secondary-background-color) 35%, var(--ha-card-background, var(--card-background-color, #fff)));
-    display: flex; flex-direction: column; gap: 10px; min-width: 0;
+    border: 1px solid var(--divider-color); border-radius: 12px; padding: 16px;
+    background: color-mix(in srgb, var(--secondary-background-color) 32%, var(--ha-card-background, var(--card-background-color, #fff)));
+    display: flex; flex-direction: column; gap: 8px; min-width: 0;
   }
-  .panel.dim { opacity: 0.6; }
-  .panel-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-  .panel-title { font-size: 0.92rem; font-weight: 600; }
-  .muted { color: var(--secondary-text-color); font-size: 0.8rem; margin: 0; }
+  .panel.dim { opacity: 0.65; }
+  .panel-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+  .panel-title { font-size: 0.94rem; font-weight: 600; }
+  .muted { color: var(--secondary-text-color); font-size: 0.82rem; margin: 0; }
   .pill {
-    display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 999px;
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 10px; border-radius: 999px;
     font-size: 0.74rem; font-weight: 600; border: 1px solid var(--divider-color);
-    background: var(--secondary-background-color);
+    background: var(--secondary-background-color); white-space: nowrap;
   }
-  .pill.priv { border-color: color-mix(in srgb, var(--success-color, #43a047) 45%, transparent); color: var(--success-color, #2e7d32); background: color-mix(in srgb, var(--success-color, #43a047) 12%, transparent); }
-  .pill.cloud { border-color: color-mix(in srgb, var(--primary-color, #03a9f4) 45%, transparent); color: var(--primary-color, #0277bd); background: color-mix(in srgb, var(--primary-color, #03a9f4) 12%, transparent); }
-  .pill.warn { border-color: color-mix(in srgb, var(--warning-color, #fb8c00) 45%, transparent); color: var(--warning-color, #e65100); background: color-mix(in srgb, var(--warning-color, #fb8c00) 12%, transparent); }
+  .pill.priv { border-color: color-mix(in srgb, var(--success-color, #43a047) 45%, transparent); color: var(--success-color, #4caf50); background: color-mix(in srgb, var(--success-color, #43a047) 12%, transparent); }
+  .pill.cloud { border-color: color-mix(in srgb, var(--primary-color, #03a9f4) 45%, transparent); color: var(--primary-color, #29b6f6); background: color-mix(in srgb, var(--primary-color, #03a9f4) 12%, transparent); }
+  .pill.warn { border-color: color-mix(in srgb, var(--warning-color, #fb8c00) 45%, transparent); color: var(--warning-color, #ffa726); background: color-mix(in srgb, var(--warning-color, #fb8c00) 12%, transparent); }
+  .pdot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .pdot.priv { background: var(--success-color, #43a047); }
+  .pdot.cloud { background: var(--primary-color, #03a9f4); }
   .field {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 6px 0; border-bottom: 1px solid color-mix(in srgb, var(--divider-color) 55%, transparent);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 7px 0; border-bottom: 1px solid color-mix(in srgb, var(--divider-color) 55%, transparent);
+    min-width: 0;
   }
+  @media (max-width: 520px) { .field { flex-wrap: wrap; } }
   .field:last-child { border-bottom: none; padding-bottom: 0; }
-  .field-lbl { font-size: 0.84rem; cursor: pointer; flex: 1 1 160px; }
+  .field-lbl { font-size: 0.85rem; cursor: pointer; flex: 1 1 auto; min-width: 120px; }
   .field-lbl:hover { color: var(--primary-color); }
-  .field-ctrl { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
-  .unit { font-size: 0.78rem; color: var(--secondary-text-color); }
+  .field-ctrl { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; justify-content: flex-end; max-width: 100%; }
+  .unit { font-size: 0.78rem; color: var(--secondary-text-color); min-width: 18px; }
   .toggle {
-    position: relative; width: 40px; height: 22px; border-radius: 999px; border: none; padding: 0;
-    background: var(--divider-color); cursor: pointer; transition: background 0.15s;
+    position: relative; width: 42px; height: 24px; border-radius: 999px; border: none; padding: 0;
+    background: var(--divider-color); cursor: pointer; transition: background 0.15s; flex: 0 0 auto;
   }
   .toggle[aria-checked="true"] { background: var(--primary-color); }
   .toggle:disabled { opacity: 0.45; cursor: default; }
   .toggle::after {
-    content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
+    content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px;
     border-radius: 50%; background: #fff; transition: transform 0.15s;
   }
   .toggle[aria-checked="true"]::after { transform: translateX(18px); }
   .btn {
-    font: inherit; font-size: 0.8rem; font-weight: 500; padding: 5px 10px; border-radius: 8px;
+    font: inherit; font-size: 0.8rem; font-weight: 500; padding: 6px 11px; border-radius: 8px;
     border: 1px solid var(--divider-color); background: var(--secondary-background-color);
-    color: var(--primary-text-color); cursor: pointer;
+    color: var(--primary-text-color); cursor: pointer; white-space: nowrap;
   }
   .btn:hover:not(:disabled) { border-color: var(--primary-color); }
   .btn:disabled { opacity: 0.45; cursor: default; }
   .btn.primary { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); }
-  .prof-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .prof-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
   .prof-pill {
-    display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px;
+    display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; border-radius: 999px;
     border: 1px solid var(--divider-color); background: var(--secondary-background-color);
-    color: var(--primary-text-color); font: inherit; font-size: 0.82rem; cursor: pointer;
+    color: var(--primary-text-color); font: inherit; font-size: 0.84rem; cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
   }
+  .prof-pill:hover { border-color: var(--primary-color); }
   .prof-pill.active { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); font-weight: 600; }
-  .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 12px; }
+  .prof-pill.active .pdot { background: #fff; }
+  .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-bottom: 14px; }
   .kpi {
-    border: 1px solid var(--divider-color); border-radius: 10px; padding: 8px 10px;
-    background: var(--ha-card-background, var(--card-background-color, #fff));
+    border: 1px solid var(--divider-color); border-radius: 10px; padding: 10px 12px;
+    background: color-mix(in srgb, var(--secondary-background-color) 35%, var(--ha-card-background, var(--card-background-color, #fff)));
   }
-  .kpi-k { font-size: 0.72rem; color: var(--secondary-text-color); text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi-v { font-size: 0.96rem; font-weight: 600; margin-top: 2px; }
+  .kpi-k { font-size: 0.72rem; color: var(--secondary-text-color); text-transform: uppercase; letter-spacing: 0.05em; }
+  .kpi-v { font-size: 1rem; font-weight: 600; margin-top: 3px; font-variant-numeric: tabular-nums; }
   details.drawer {
-    border: 1px solid var(--divider-color); border-radius: 10px; padding: 9px 12px; margin-top: 10px;
-    background: color-mix(in srgb, var(--secondary-background-color) 35%, transparent);
+    border: 1px solid var(--divider-color); border-radius: 12px; padding: 11px 16px; margin-top: 12px;
+    background: color-mix(in srgb, var(--secondary-background-color) 28%, transparent);
   }
-  details.drawer summary { cursor: pointer; font-size: 0.84rem; font-weight: 600; user-select: none; }
-  .status-bar { font-size: 0.8rem; color: var(--secondary-text-color); margin-top: 10px; min-height: 1.1em; }
+  details.drawer summary { cursor: pointer; font-size: 0.86rem; font-weight: 600; user-select: none; }
+  details.drawer .drawer-body { margin-top: 10px; }
+  .status-bar { font-size: 0.8rem; color: var(--secondary-text-color); margin-top: 12px; min-height: 1.1em; }
 `;
 
 class GatewayPipelineCard extends HTMLElement {
@@ -419,6 +446,10 @@ class GatewayPipelineCard extends HTMLElement {
 
   getCardSize() {
     return 10;
+  }
+
+  getGridOptions() {
+    return { columns: 'full', rows: 'auto' };
   }
 
   static getStubConfig() {
@@ -585,7 +616,7 @@ class GatewayPipelineCard extends HTMLElement {
     return row;
   }
 
-  _renderDrawer(id, title, items) {
+  _renderDrawer(id, title, items, twoCol = false) {
     const d = el('details', null, 'drawer');
     d.open = this.openDrawers.has(id);
     d.addEventListener('toggle', () => {
@@ -593,7 +624,9 @@ class GatewayPipelineCard extends HTMLElement {
       else this.openDrawers.delete(id);
     });
     d.append(el('summary', title));
-    for (const item of items) d.append(this._renderField(item[0], item[1], item[2]));
+    const body = el('div', null, twoCol ? 'drawer-body fields-grid' : 'drawer-body');
+    for (const item of items) body.append(this._renderField(item[0], item[1], item[2]));
+    d.append(body);
     return d;
   }
 
@@ -650,15 +683,19 @@ class GatewayPipelineCard extends HTMLElement {
     wrap.append(grid);
 
     const prePanel = el('div', null, 'panel');
-    prePanel.style.marginTop = '12px';
-    prePanel.append(
-      el('div', 'Queue Preemption for Instant / Voice', 'panel-title'),
+    prePanel.style.marginTop = '14px';
+    const preFields = el('div', null, 'fields-grid');
+    preFields.append(
       this._renderField(`switch.${PFX}preempt_deferred_for_instant`, 'Preempt deferred jobs for instant'),
       this._renderField(`switch.${PFX}preempt_buffered_for_instant`, 'Preempt buffered requests for instant'),
     );
+    prePanel.append(
+      el('div', 'Queue Preemption for Instant / Voice', 'panel-title'),
+      preFields,
+    );
     wrap.append(prePanel);
 
-    wrap.append(this._renderDrawer('expert-routing', 'Expert scheduler, wake, warmup & handover timings', ALL_SEARCHABLE_GROUPS[1].items));
+    wrap.append(this._renderDrawer('expert-routing', 'Expert scheduler, wake, warmup & handover timings', ALL_SEARCHABLE_GROUPS[1].items, true));
     return wrap;
   }
 
@@ -666,8 +703,10 @@ class GatewayPipelineCard extends HTMLElement {
     const wrap = el('div');
     const strip = el('div', null, 'prof-strip');
     for (const p of PROFILES) {
-      const btn = el('button', p.label, `prof-pill${this.activeProfile === p.id ? ' active' : ''}`);
+      const btn = el('button', null, `prof-pill${this.activeProfile === p.id ? ' active' : ''}`);
       btn.type = 'button';
+      const cloudOk = !p.privateOnly && isOn(hass, `switch.${PFX}${p.id}_allow_cloud`);
+      btn.append(el('span', null, `pdot ${cloudOk ? 'cloud' : 'priv'}`), el('span', p.label));
       btn.addEventListener('click', () => {
         this.activeProfile = p.id;
         this.render(true);
@@ -685,9 +724,11 @@ class GatewayPipelineCard extends HTMLElement {
     ph.append(el('span', `${prof.label} profile`, 'panel-title'), badge);
     panel.append(ph, el('p', prof.desc, 'muted'));
 
-    for (const f of prof.fields) panel.append(this._renderField(f[0], f[1], f[2]));
+    const fg = el('div', null, 'fields-grid');
+    for (const f of prof.fields) fg.append(this._renderField(f[0], f[1], f[2]));
+    panel.append(fg);
     if (prof.advanced.length) {
-      panel.append(this._renderDrawer(`prof-adv-${prof.id}`, 'Per-profile handover overrides (-1 inherits global)', prof.advanced));
+      panel.append(this._renderDrawer(`prof-adv-${prof.id}`, 'Per-profile handover overrides (-1 inherits global)', prof.advanced, true));
     }
     wrap.append(panel);
     return wrap;
@@ -704,9 +745,7 @@ class GatewayPipelineCard extends HTMLElement {
       ['p95 gateway', `sensor.${PFX}voice_p95_gateway_ms`],
     ]) {
       const box = el('div', null, 'kpi');
-      const obj = stObj(hass, eid);
-      const u = obj?.attributes?.unit_of_measurement || '';
-      box.append(el('div', k, 'kpi-k'), el('div', obj ? `${obj.state}${u ? ' ' + u : ''}` : '—', 'kpi-v'));
+      box.append(el('div', k, 'kpi-k'), el('div', fmtKpi(stObj(hass, eid)), 'kpi-v'));
       kpis.append(box);
     }
     wrap.append(kpis);
@@ -765,9 +804,7 @@ class GatewayPipelineCard extends HTMLElement {
       ['Free VRAM', `sensor.${PFX}pool_vram_free_mib`],
     ]) {
       const box = el('div', null, 'kpi');
-      const obj = stObj(hass, eid);
-      const u = obj?.attributes?.unit_of_measurement || '';
-      box.append(el('div', k, 'kpi-k'), el('div', obj ? `${obj.state}${u ? ' ' + u : ''}` : '—', 'kpi-v'));
+      box.append(el('div', k, 'kpi-k'), el('div', fmtKpi(stObj(hass, eid)), 'kpi-v'));
       kpis.append(box);
     }
     wrap.append(kpis);

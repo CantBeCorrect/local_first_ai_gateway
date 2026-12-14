@@ -1,7 +1,16 @@
-/* Live pipeline hero, VRAM manager, power/update controls, diagnostics drawer, and interactive queue card.
- * Pure DOM rendering (no innerHTML). Uses native Home Assistant theme tokens. */
+/* Unified navigation header, live pipeline overview, VRAM switcher, power/update controls,
+ * diagnostics drawer, and interactive queue monitor. Pure DOM rendering (no innerHTML). */
 const DOMAIN = 'local_first_ai_gateway';
 const PFX = 'local_first_ai_gateway_';
+
+const NAV_TABS = [
+  { path: 'ai-gateway', label: 'Overview' },
+  { path: 'ai-gateway-queue', label: 'Queue' },
+  { path: 'ai-gateway-history', label: 'History' },
+  { path: 'ai-gateway-statistics', label: 'Statistics' },
+  { path: 'ai-gateway-configuration', label: 'Configuration' },
+  { path: 'ai-gateway-models', label: 'Models' },
+];
 
 const el = (tag, text, cls) => {
   const n = document.createElement(tag);
@@ -18,48 +27,129 @@ const numVal = (hass, eid) => {
   return Number.isFinite(v) ? v : null;
 };
 const isOn = (hass, eid) => stVal(hass, eid) === 'on';
+
+const fmtGib = (bytes) => (typeof bytes === 'number' && Number.isFinite(bytes) ? `${(bytes / 1073741824).toFixed(2)} GiB` : null);
+
+const fmtCost = (hass, eid, currency) => {
+  const v = numVal(hass, eid);
+  if (v === null) return '—';
+  const sym = currency === 'EUR' ? '€' : '$';
+  if (v === 0) return `${sym}0.00`;
+  if (Math.abs(v) < 0.01) return `${sym}${v.toFixed(4)}`;
+  return `${sym}${v.toFixed(2)}`;
+};
+
 const fmtVal = (hass, eid) => {
   const o = stObj(hass, eid);
   if (!o) return '—';
-  if (o.state === 'unknown' || o.state === 'unavailable') return o.state;
+  if (o.state === 'unknown' || o.state === 'unavailable') return '—';
   const u = o.attributes?.unit_of_measurement;
+  const n = Number(o.state);
+  if (Number.isFinite(n) && o.state.trim() !== '') {
+    if (u === 'EUR' || u === 'USD') {
+      const sym = u === 'EUR' ? '€' : '$';
+      return Math.abs(n) > 0 && Math.abs(n) < 0.01 ? `${sym}${n.toFixed(4)}` : `${sym}${n.toFixed(2)}`;
+    }
+    if (u === 'MiB') return `${(n / 1024).toFixed(2)} GiB`;
+    if (u === '%' || u === 'ms') return `${Math.round(n)} ${u}`;
+    if (u === 's') return `${Number.isInteger(n) ? n : n.toFixed(1)} s`;
+    if (!Number.isInteger(n)) return u ? `${n.toFixed(2)} ${u}` : n.toFixed(4);
+    return u ? `${n} ${u}` : String(n);
+  }
   return u ? `${o.state} ${u}` : String(o.state);
 };
-const fmtGib = (bytes) => (typeof bytes === 'number' && Number.isFinite(bytes) ? `${(bytes / 1073741824).toFixed(2)} GiB` : null);
 
 const fireMoreInfo = (node, entityId) => {
   if (!entityId) return;
   node.dispatchEvent(new CustomEvent('hass-more-info', { bubbles: true, composed: true, detail: { entityId } }));
 };
 
-const SHARED_STYLE = `
-  :host { display: block; }
+const navigateView = (targetPath) => {
+  const cur = window.location.pathname || '/lovelace/ai-gateway';
+  const parts = cur.split('/').filter(Boolean);
+  const base = parts.length >= 2 ? '/' + parts.slice(0, -1).join('/') : parts.length === 1 ? '/' + parts[0] : '/lovelace';
+  const next = `${base}/${targetPath}`;
+  if (next !== cur) {
+    window.history.pushState(null, '', next);
+    window.dispatchEvent(new Event('location-changed', { bubbles: true, composed: true }));
+  }
+};
+
+const NAV_STYLE = `
+  :host { display: block; width: 100%; }
   ha-card {
-    padding: 18px;
+    padding: 12px 16px;
+    border-radius: var(--ha-card-border-radius, 14px);
+    background: var(--ha-card-background, var(--card-background-color, #fff));
+    color: var(--primary-text-color);
+  }
+  .nav-wrap {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px 16px;
+  }
+  .nav-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
+  .nav-title { margin: 0; font-size: 1.12rem; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+  .nav-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+    border-radius: 999px; font-size: 0.76rem; font-weight: 600;
+    background: var(--secondary-background-color); border: 1px solid var(--divider-color);
+    color: var(--primary-text-color); white-space: nowrap; cursor: pointer;
+  }
+  .nav-pill.ok { border-color: color-mix(in srgb, var(--success-color, #43a047) 45%, transparent); background: color-mix(in srgb, var(--success-color, #43a047) 14%, transparent); color: var(--success-color, #4caf50); }
+  .nav-pill.warn { border-color: color-mix(in srgb, var(--warning-color, #fb8c00) 45%, transparent); background: color-mix(in srgb, var(--warning-color, #fb8c00) 14%, transparent); color: var(--warning-color, #ffa726); }
+  .nav-pill.err { border-color: color-mix(in srgb, var(--error-color, #e53935) 45%, transparent); background: color-mix(in srgb, var(--error-color, #e53935) 14%, transparent); color: var(--error-color, #ef5350); }
+  .nav-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .nav-ver { font-size: 0.74rem; color: var(--secondary-text-color); white-space: nowrap; }
+  .nav-tabs {
+    display: flex; flex-wrap: wrap; gap: 4px; padding: 3px;
+    background: var(--secondary-background-color); border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--divider-color) 70%, transparent);
+  }
+  .nav-tab {
+    display: inline-flex; align-items: center; gap: 6px; border: none; background: transparent;
+    color: var(--secondary-text-color); font: inherit; font-size: 0.82rem; font-weight: 500;
+    padding: 6px 13px; border-radius: 7px; cursor: pointer; white-space: nowrap;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .nav-tab:hover { color: var(--primary-text-color); }
+  .nav-tab.active {
+    background: var(--primary-color); color: var(--text-primary-color, #fff); font-weight: 600;
+  }
+  .nav-count {
+    font-size: 0.7rem; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+    background: color-mix(in srgb, var(--primary-color) 20%, transparent); color: var(--primary-color);
+  }
+  .nav-tab.active .nav-count { background: rgba(255,255,255,0.22); color: inherit; }
+`;
+
+const SHARED_STYLE = `
+  :host { display: block; width: 100%; }
+  ha-card {
+    padding: 18px 20px;
     border-radius: var(--ha-card-border-radius, 14px);
     background: var(--ha-card-background, var(--card-background-color, #fff));
     color: var(--primary-text-color);
   }
   .hdr {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 10px; margin-bottom: 14px;
+    gap: 10px; margin-bottom: 16px;
   }
-  .hdr-title { display: flex; align-items: center; gap: 10px; }
-  .hdr-title h2 { margin: 0; font-size: 1.18rem; font-weight: 600; letter-spacing: -0.01em; }
+  .hdr-title { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .hdr-title h2 { margin: 0; font-size: 1.1rem; font-weight: 600; letter-spacing: -0.01em; }
   .pill {
     display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
-    border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+    border-radius: 999px; font-size: 0.76rem; font-weight: 600;
     background: var(--secondary-background-color); border: 1px solid var(--divider-color);
     color: var(--primary-text-color); white-space: nowrap;
   }
-  .pill.ok { border-color: color-mix(in srgb, var(--success-color, #43a047) 45%, transparent); background: color-mix(in srgb, var(--success-color, #43a047) 14%, transparent); color: var(--success-color, #2e7d32); }
-  .pill.warn { border-color: color-mix(in srgb, var(--warning-color, #fb8c00) 45%, transparent); background: color-mix(in srgb, var(--warning-color, #fb8c00) 14%, transparent); color: var(--warning-color, #e65100); }
-  .pill.err { border-color: color-mix(in srgb, var(--error-color, #e53935) 45%, transparent); background: color-mix(in srgb, var(--error-color, #e53935) 14%, transparent); color: var(--error-color, #c62828); }
-  .pill.info { border-color: color-mix(in srgb, var(--primary-color, #03a9f4) 45%, transparent); background: color-mix(in srgb, var(--primary-color, #03a9f4) 14%, transparent); color: var(--primary-color, #0277bd); }
+  .pill.ok { border-color: color-mix(in srgb, var(--success-color, #43a047) 45%, transparent); background: color-mix(in srgb, var(--success-color, #43a047) 14%, transparent); color: var(--success-color, #4caf50); }
+  .pill.warn { border-color: color-mix(in srgb, var(--warning-color, #fb8c00) 45%, transparent); background: color-mix(in srgb, var(--warning-color, #fb8c00) 14%, transparent); color: var(--warning-color, #ffa726); }
+  .pill.err { border-color: color-mix(in srgb, var(--error-color, #e53935) 45%, transparent); background: color-mix(in srgb, var(--error-color, #e53935) 14%, transparent); color: var(--error-color, #ef5350); }
+  .pill.info { border-color: color-mix(in srgb, var(--primary-color, #03a9f4) 45%, transparent); background: color-mix(in srgb, var(--primary-color, #03a9f4) 14%, transparent); color: var(--primary-color, #29b6f6); }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
   .dot.pulse { animation: lfag-pulse 1.6s ease-in-out infinite; }
   @keyframes lfag-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.85); } }
-  .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+  .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
   .alert {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
     padding: 10px 14px; border-radius: 10px; font-size: 0.86rem;
@@ -69,74 +159,98 @@ const SHARED_STYLE = `
   .alert.err { border-color: color-mix(in srgb, var(--error-color, #e53935) 50%, transparent); background: color-mix(in srgb, var(--error-color, #e53935) 11%, transparent); }
   .alert.info { border-color: color-mix(in srgb, var(--primary-color, #03a9f4) 50%, transparent); background: color-mix(in srgb, var(--primary-color, #03a9f4) 11%, transparent); }
   .flow {
-    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px;
+    display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: stretch; gap: 12px; margin-bottom: 16px;
   }
-  @media (max-width: 820px) { .flow { grid-template-columns: 1fr; } }
+  .flow-arrow {
+    display: flex; align-items: center; justify-content: center;
+    color: var(--secondary-text-color); opacity: 0.45; font-size: 1.25rem; font-weight: 600;
+    user-select: none;
+  }
+  @media (max-width: 860px) {
+    .flow { grid-template-columns: 1fr; }
+    .flow-arrow { display: none; }
+  }
   .stage {
-    position: relative; border: 1px solid var(--divider-color); border-radius: 12px;
-    padding: 14px; background: color-mix(in srgb, var(--secondary-background-color) 55%, var(--ha-card-background, var(--card-background-color, #fff)));
-    display: flex; flex-direction: column; gap: 8px; min-width: 0;
+    border: 1px solid var(--divider-color); border-radius: 12px;
+    padding: 16px; background: color-mix(in srgb, var(--secondary-background-color) 45%, var(--ha-card-background, var(--card-background-color, #fff)));
+    display: flex; flex-direction: column; gap: 10px; min-width: 0;
   }
   .stage.active { border-color: var(--primary-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-color) 30%, transparent); }
   .stage.blocked { border-color: var(--warning-color, #fb8c00); }
-  .stage-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .stage-label { font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--secondary-text-color); font-weight: 600; }
-  .stage-main { font-size: 1.05rem; font-weight: 600; overflow-wrap: anywhere; }
-  .stage-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: 0.8rem; color: var(--secondary-text-color); }
-  .meter { margin-top: 2px; }
-  .meter-lbl { display: flex; justify-content: space-between; font-size: 0.76rem; color: var(--secondary-text-color); margin-bottom: 4px; }
-  .bar { height: 7px; border-radius: 999px; background: var(--divider-color); overflow: hidden; display: flex; }
+  .stage-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .stage-label { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--secondary-text-color); font-weight: 600; white-space: nowrap; }
+  .stage-main { font-size: 1.06rem; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+  .stage-meta {
+    display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 0.82rem;
+    color: var(--secondary-text-color); margin-top: auto;
+  }
+  .meter { display: flex; flex-direction: column; gap: 5px; }
+  .meter-lbl {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    font-size: 0.78rem; color: var(--secondary-text-color);
+  }
+  .meter-lbl span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--primary-text-color); font-weight: 500; }
+  .bar { height: 7px; border-radius: 999px; background: color-mix(in srgb, var(--divider-color) 85%, transparent); overflow: hidden; display: flex; }
   .bar-seg { height: 100%; transition: width 0.25s ease; }
-  .bar-seg.local { background: var(--primary-color, #03a9f4); }
+  .bar-seg.local { background: var(--success-color, #43a047); }
+  .bar-seg.cloud { background: var(--primary-color, #03a9f4); }
   .bar-seg.ext { background: var(--warning-color, #fb8c00); }
   .bar-seg.unid { background: var(--error-color, #e53935); }
   .bar-seg.vram { background: linear-gradient(90deg, var(--primary-color, #03a9f4), var(--accent-color, #ff9800)); }
-  .section-box {
-    border: 1px solid var(--divider-color); border-radius: 12px; padding: 12px 14px;
-    margin-bottom: 12px; background: var(--ha-card-background, var(--card-background-color, #fff));
+  .controls-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px;
   }
-  .section-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
-  .section-title { font-size: 0.86rem; font-weight: 600; color: var(--primary-text-color); }
+  @media (max-width: 820px) { .controls-grid { grid-template-columns: 1fr; } }
+  .section-box {
+    border: 1px solid var(--divider-color); border-radius: 12px; padding: 14px 16px;
+    background: color-mix(in srgb, var(--secondary-background-color) 28%, var(--ha-card-background, var(--card-background-color, #fff)));
+    display: flex; flex-direction: column; gap: 10px; min-width: 0;
+  }
+  .section-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .section-title { font-size: 0.88rem; font-weight: 600; color: var(--primary-text-color); }
   .muted { color: var(--secondary-text-color); font-size: 0.8rem; }
   .chip-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .btn {
     display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 0.82rem; font-weight: 500;
     color: var(--primary-text-color); background: var(--secondary-background-color);
-    border: 1px solid var(--divider-color); border-radius: 8px; padding: 6px 11px; cursor: pointer;
+    border: 1px solid var(--divider-color); border-radius: 8px; padding: 6px 12px; cursor: pointer;
     transition: background 0.15s ease, border-color 0.15s ease;
   }
   .btn:hover:not(:disabled) { border-color: var(--primary-color); }
   .btn:disabled { opacity: 0.45; cursor: default; }
   .btn.primary { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); }
-  .btn.danger { color: var(--error-color, #c62828); border-color: color-mix(in srgb, var(--error-color, #e53935) 40%, transparent); }
-  .btn.model-loaded { border-color: color-mix(in srgb, var(--success-color, #43a047) 50%, transparent); background: color-mix(in srgb, var(--success-color, #43a047) 10%, transparent); }
-  .btn.sm { padding: 4px 8px; font-size: 0.76rem; }
+  .btn.danger { color: var(--error-color, #ef5350); border-color: color-mix(in srgb, var(--error-color, #e53935) 40%, transparent); }
+  .btn.model-loaded { border-color: color-mix(in srgb, var(--success-color, #43a047) 55%, transparent); background: color-mix(in srgb, var(--success-color, #43a047) 12%, transparent); }
+  .btn.sm { padding: 4px 9px; font-size: 0.76rem; }
   .actions-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .status-line { font-size: 0.8rem; color: var(--secondary-text-color); min-height: 1.1em; margin-top: 6px; }
+  .status-line { font-size: 0.8rem; color: var(--secondary-text-color); min-height: 1.1em; }
   details.diag {
-    border: 1px solid var(--divider-color); border-radius: 12px; padding: 10px 14px;
-    background: color-mix(in srgb, var(--secondary-background-color) 40%, transparent);
+    border: 1px solid var(--divider-color); border-radius: 12px; padding: 12px 16px;
+    background: color-mix(in srgb, var(--secondary-background-color) 32%, transparent);
   }
   details.diag summary {
-    cursor: pointer; font-size: 0.86rem; font-weight: 600; list-style: none;
+    cursor: pointer; font-size: 0.88rem; font-weight: 600; list-style: none;
     display: flex; align-items: center; justify-content: space-between; gap: 8px; user-select: none;
   }
   details.diag summary::-webkit-details-marker { display: none; }
-  .diag-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 10px; }
+  .diag-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 12px; }
   .diag-tab {
-    font: inherit; font-size: 0.78rem; padding: 4px 10px; border-radius: 999px; cursor: pointer;
+    font: inherit; font-size: 0.78rem; padding: 5px 12px; border-radius: 999px; cursor: pointer;
     border: 1px solid var(--divider-color); background: transparent; color: var(--secondary-text-color);
   }
   .diag-tab.active { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); font-weight: 600; }
-  .kv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 6px 14px; }
+  .kv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 6px 18px; }
   .kv {
-    display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
-    padding: 5px 8px; border-radius: 6px; font-size: 0.8rem; cursor: pointer;
+    display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
+    padding: 6px 8px; border-radius: 6px; font-size: 0.82rem; cursor: pointer;
     border-bottom: 1px solid color-mix(in srgb, var(--divider-color) 55%, transparent);
   }
   .kv:hover { background: var(--secondary-background-color); }
-  .kv-k { color: var(--secondary-text-color); overflow: hidden; text-overflow: ellipsis; }
-  .kv-v { font-weight: 500; text-align: right; overflow-wrap: anywhere; max-width: 58%; font-family: var(--code-font-family, monospace); font-size: 0.76rem; }
+  .kv-k { color: var(--secondary-text-color); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kv-v { font-weight: 500; text-align: right; overflow-wrap: anywhere; max-width: 58%; font-family: var(--code-font-family, monospace); font-size: 0.78rem; }
+  .q-grid { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(300px, 1.35fr); gap: 14px; }
+  @media (max-width: 760px) { .q-grid { grid-template-columns: 1fr; } }
   .q-list { display: flex; flex-direction: column; gap: 8px; }
   .q-item {
     border: 1px solid var(--divider-color); border-radius: 10px; padding: 10px 12px;
@@ -225,6 +339,120 @@ const DEFAULT_DIAG_GROUPS = {
   ],
 };
 
+class GatewayNavCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: 'open' });
+    this.config = {};
+    this.lastFingerprint = '';
+  }
+
+  setConfig(config) {
+    this.config = { ...config };
+    this.lastFingerprint = '';
+    if (this.isConnected && this._hass) this.render(true);
+  }
+
+  set hass(value) {
+    this._hass = value;
+    if (this.isConnected) this.render(false);
+  }
+
+  connectedCallback() {
+    if (this._hass) this.render(true);
+  }
+
+  disconnectedCallback() {
+    this.lastFingerprint = '';
+    this.shadowRoot.replaceChildren();
+  }
+
+  getCardSize() {
+    return 1;
+  }
+
+  getGridOptions() {
+    return { columns: 'full', rows: 'auto' };
+  }
+
+  static getStubConfig() {
+    return { title: 'AI Gateway', active_path: 'ai-gateway' };
+  }
+
+  _fingerprint() {
+    const h = this._hass;
+    if (!h) return '';
+    return [
+      this.config.active_path || '',
+      this.config.title || '',
+      stVal(h, `binary_sensor.${PFX}connected`),
+      stVal(h, `sensor.${PFX}system_health`),
+      stVal(h, `sensor.${PFX}desktop_protection_state`),
+      stVal(h, `sensor.${PFX}installed_version`),
+      stVal(h, `sensor.${PFX}ha_integration_version`),
+      stVal(h, `sensor.${PFX}queue`),
+      stVal(h, `sensor.${PFX}cloud_active`),
+      stVal(h, `sensor.${PFX}deferred_waiting`),
+    ].join('|');
+  }
+
+  render(force = false) {
+    const hass = this._hass;
+    if (!hass) return;
+    const fp = this._fingerprint();
+    if (!force && fp === this.lastFingerprint) return;
+    this.lastFingerprint = fp;
+
+    const style = el('style', NAV_STYLE);
+    const card = el('ha-card');
+    const wrap = el('div', null, 'nav-wrap');
+
+    const left = el('div', null, 'nav-left');
+    left.append(el('h2', this.config.title || 'AI Gateway', 'nav-title'));
+
+    const connected = isOn(hass, `binary_sensor.${PFX}connected`);
+    const health = stVal(hass, `sensor.${PFX}system_health`) || 'unknown';
+    const prot = stVal(hass, `sensor.${PFX}desktop_protection_state`);
+    const protBusy = ['external_busy', 'unidentified_busy', 'recovering'].includes(prot);
+    const pillCls = !connected || health === 'error' || health === 'critical'
+      ? 'err'
+      : protBusy || health === 'degraded' || health === 'warning'
+        ? 'warn'
+        : 'ok';
+    const pillText = !connected ? 'Disconnected' : protBusy ? 'GPU Protected' : `Health: ${health}`;
+    const pill = el('span', null, `nav-pill ${pillCls}`);
+    pill.append(el('span', null, 'nav-dot'), el('span', pillText));
+    pill.addEventListener('click', () => fireMoreInfo(this, `sensor.${PFX}system_health`));
+    left.append(pill);
+
+    const ver = stVal(hass, `sensor.${PFX}installed_version`);
+    const haVer = stVal(hass, `sensor.${PFX}ha_integration_version`);
+    if (ver && ver !== 'unknown' && ver !== 'unavailable') {
+      left.append(el('span', `${ver}${haVer && haVer !== 'unknown' ? ` · HA ${haVer}` : ''}`, 'nav-ver'));
+    }
+    wrap.append(left);
+
+    const tabs = el('div', null, 'nav-tabs');
+    const activePath = this.config.active_path || 'ai-gateway';
+    const queueCount = (numVal(hass, `sensor.${PFX}queue`) ?? 0) + (numVal(hass, `sensor.${PFX}cloud_active`) ?? 0) + (numVal(hass, `sensor.${PFX}deferred_waiting`) ?? 0);
+    for (const t of NAV_TABS) {
+      const btn = el('button', null, `nav-tab${t.path === activePath ? ' active' : ''}`);
+      btn.type = 'button';
+      btn.setAttribute('aria-current', t.path === activePath ? 'page' : 'false');
+      btn.append(el('span', t.label));
+      if (t.path === 'ai-gateway-queue' && queueCount > 0) {
+        btn.append(el('span', String(queueCount), 'nav-count'));
+      }
+      btn.addEventListener('click', () => navigateView(t.path));
+      tabs.append(btn);
+    }
+    wrap.append(tabs);
+
+    card.append(wrap);
+    this.shadowRoot.replaceChildren(style, card);
+  }
+}
+
 class GatewayOverviewCard extends HTMLElement {
   constructor() {
     super();
@@ -258,11 +486,15 @@ class GatewayOverviewCard extends HTMLElement {
   }
 
   getCardSize() {
-    return 7;
+    return 6;
+  }
+
+  getGridOptions() {
+    return { columns: 'full', rows: 'auto' };
   }
 
   static getStubConfig() {
-    return { title: 'AI Gateway Pipeline' };
+    return { title: 'Live AI Pipeline' };
   }
 
   _watchedEntityIds() {
@@ -419,28 +651,7 @@ class GatewayOverviewCard extends HTMLElement {
     const style = el('style', SHARED_STYLE);
     const card = el('ha-card');
 
-    // Header + overall health pill
-    const hdr = el('div', null, 'hdr');
-    const titleWrap = el('div', null, 'hdr-title');
-    titleWrap.append(el('h2', this.config.title || 'AI Gateway Pipeline'));
-    const health = stVal(hass, `sensor.${PFX}system_health`) || 'unknown';
-    const connected = isOn(hass, `binary_sensor.${PFX}connected`);
-    const healthCls = !connected || health === 'error' || health === 'critical' ? 'err' : health === 'degraded' || health === 'warning' ? 'warn' : 'ok';
-    const healthPill = el('span', null, `pill ${healthCls}`);
-    healthPill.append(el('span', null, `dot${isOn(hass, `binary_sensor.${PFX}active`) ? ' pulse' : ''}`), el('span', connected ? `Health: ${health}` : 'Disconnected'));
-    healthPill.style.cursor = 'pointer';
-    healthPill.addEventListener('click', () => fireMoreInfo(this, `sensor.${PFX}system_health`));
-    titleWrap.append(healthPill);
-    hdr.append(titleWrap);
-
-    const versionStr = stVal(hass, `sensor.${PFX}installed_version`);
-    if (versionStr && versionStr !== 'unknown' && versionStr !== 'unavailable') {
-      const verPill = el('span', `${versionStr} · HA ${stVal(hass, `sensor.${PFX}ha_integration_version`) || '?'}`, 'pill');
-      hdr.append(verPill);
-    }
-    card.append(hdr);
-
-    // Dynamic alert banner stack
+    // Dynamic alert banner stack (only rendered when needed)
     const alerts = this._buildAlerts(hass, isAdmin);
     if (alerts.length) {
       const alertBox = el('div', null, 'alerts');
@@ -459,7 +670,7 @@ class GatewayOverviewCard extends HTMLElement {
       card.append(alertBox);
     }
 
-    // Visual 3-stage pipeline flow
+    // Visual 3-stage pipeline flow with connector arrows
     const flow = el('div', null, 'flow');
 
     // Stage 1: Ingress / Queue / Voice
@@ -469,8 +680,7 @@ class GatewayOverviewCard extends HTMLElement {
     const s1Top = el('div', null, 'stage-top');
     s1Top.append(el('span', '1 · Ingress & Voice', 'stage-label'));
     const infOn = stVal(hass, `switch.${PFX}inference_enabled`) !== 'off';
-    const s1Pill = el('span', !infOn ? 'Paused' : active ? 'Active' : 'Idle', `pill ${!infOn ? 'warn' : active ? 'info' : 'ok'}`);
-    s1Top.append(s1Pill);
+    s1Top.append(el('span', !infOn ? 'Paused' : active ? 'Active' : 'Idle', `pill ${!infOn ? 'warn' : active ? 'info' : 'ok'}`));
     s1.append(s1Top);
     const route = stVal(hass, `sensor.${PFX}execution_route`) || 'idle';
     s1.append(el('div', `Queue: ${queueCount} · Route: ${route}`, 'stage-main'));
@@ -480,11 +690,11 @@ class GatewayOverviewCard extends HTMLElement {
     const deferredWaiting = numVal(hass, `sensor.${PFX}deferred_waiting`) ?? 0;
     s1Meta.append(
       el('span', `Voice sessions: ${voiceSessions}`),
-      el('span', voiceP50 !== null ? `· p50 ${Math.round(voiceP50)} ms` : '· Voice p50 —'),
-      el('span', `· Deferred: ${deferredWaiting}`),
+      el('span', voiceP50 !== null ? `Voice p50: ${Math.round(voiceP50)} ms` : 'Voice p50: —'),
+      el('span', `Deferred: ${deferredWaiting}`),
     );
     s1.append(s1Meta);
-    flow.append(s1);
+    flow.append(s1, el('div', '›', 'flow-arrow'));
 
     // Stage 2: Local GPU & Ollama
     const ollamaUp = isOn(hass, `binary_sensor.${PFX}ollama_reachable`);
@@ -494,7 +704,7 @@ class GatewayOverviewCard extends HTMLElement {
     const s2 = el('div', null, `stage${protBlocked ? ' blocked' : modelReady && active ? ' active' : ''}`);
     const s2Top = el('div', null, 'stage-top');
     s2Top.append(el('span', '2 · Local GPU (Ollama)', 'stage-label'));
-    const s2Status = protBlocked ? 'Protected' : modelReady ? 'Model Ready' : ollamaUp ? (stVal(hass, `sensor.${PFX}warmup_stage`) || 'Awake') : 'Sleeping / Offline';
+    const s2Status = protBlocked ? 'Protected' : modelReady ? 'Model Ready' : ollamaUp ? (stVal(hass, `sensor.${PFX}warmup_stage`) || 'Awake') : 'Offline / Sleeping';
     const s2Cls = protBlocked ? 'warn' : modelReady ? 'ok' : ollamaUp ? 'info' : '';
     s2Top.append(el('span', s2Status, `pill ${s2Cls}`));
     s2.append(s2Top);
@@ -503,7 +713,7 @@ class GatewayOverviewCard extends HTMLElement {
     const loadedNames = loadedModels.map((m) => m.id).join(', ');
     s2.append(el('div', loadedNames || (ollamaUp ? 'No model loaded in VRAM' : 'Desktop idle / unreachable'), 'stage-main'));
 
-    // VRAM meter (from desktopProtection attributes or free MiB sensor)
+    // VRAM meter
     const dpAttrs = stObj(hass, `sensor.${PFX}desktop_protection_state`)?.attributes || {};
     const vramTotal = typeof dpAttrs.vramTotalBytes === 'number' ? dpAttrs.vramTotalBytes : null;
     const vramUsed = typeof dpAttrs.vramUsedBytes === 'number' ? dpAttrs.vramUsedBytes : null;
@@ -523,7 +733,7 @@ class GatewayOverviewCard extends HTMLElement {
       s2.append(el('div', `Free VRAM: ${(vramFreeMib / 1024).toFixed(2)} GiB`, 'stage-meta'));
     }
 
-    // GPU utilization split bar (Managed vs External vs Unidentified)
+    // GPU utilization split bar
     const managedGpu = numVal(hass, `sensor.${PFX}managed_ollama_gpu_utilization_percent`);
     const extGpu = numVal(hass, `sensor.${PFX}external_gpu_utilization_percent`);
     const unidGpu = numVal(hass, `sensor.${PFX}unidentified_gpu_utilization_percent`);
@@ -546,11 +756,11 @@ class GatewayOverviewCard extends HTMLElement {
     const loadedCtx = stVal(hass, `sensor.${PFX}runner_loaded_context`);
     const s2Meta = el('div', null, 'stage-meta');
     s2Meta.append(
-      el('span', `Ctx: ${loadedCtx && loadedCtx !== 'unknown' ? loadedCtx : '—'}`),
-      el('span', `· Agent: ${isOn(hass, `binary_sensor.${PFX}agent_online`) ? 'online' : 'offline'}`),
+      el('span', `Context: ${loadedCtx && loadedCtx !== 'unknown' && loadedCtx !== 'unavailable' ? loadedCtx : '—'}`),
+      el('span', `Agent: ${isOn(hass, `binary_sensor.${PFX}agent_online`) ? 'online' : 'offline'}`),
     );
     s2.append(s2Meta);
-    flow.append(s2);
+    flow.append(s2, el('div', '›', 'flow-arrow'));
 
     // Stage 3: Cloud Fallback & Today Split
     const cloudEnabled = isOn(hass, `switch.${PFX}cloud_enabled`);
@@ -567,58 +777,72 @@ class GatewayOverviewCard extends HTMLElement {
     const localShare = totalToday > 0 ? Math.round((localToday / totalToday) * 100) : null;
     s3.append(el('div', localShare !== null ? `${localShare}% local today (${localToday} / ${totalToday})` : 'No requests today yet', 'stage-main'));
 
+    if (totalToday > 0) {
+      const meter = el('div', null, 'meter');
+      const lbl = el('div', null, 'meter-lbl');
+      lbl.append(el('span', 'Local vs Cloud'), el('span', `${localToday} local · ${cloudToday} cloud`));
+      const bar = el('div', null, 'bar');
+      const sL = el('div', null, 'bar-seg local'); sL.style.width = `${(localToday / totalToday) * 100}%`;
+      const sC = el('div', null, 'bar-seg cloud'); sC.style.width = `${(cloudToday / totalToday) * 100}%`;
+      bar.append(sL, sC);
+      meter.append(lbl, bar);
+      s3.append(meter);
+    }
+
     const currency = stVal(hass, `select.${PFX}currency`) === 'EUR' ? 'EUR' : 'USD';
     const costEid = currency === 'EUR' ? `sensor.${PFX}cloud_today_known_cost_eur` : `sensor.${PFX}cloud_today_known_cost_usd`;
-    const costVal = fmtVal(hass, costEid);
+    const costVal = fmtCost(hass, costEid, currency);
     const unknownCost = numVal(hass, `sensor.${PFX}cloud_today_unknown_cost`) ?? 0;
     const s3Meta = el('div', null, 'stage-meta');
     s3Meta.append(
       el('span', `Today cost: ${costVal}`),
-      el('span', unknownCost > 0 ? `· ${unknownCost} unknown` : `· ${stVal(hass, `sensor.${PFX}cloud_models`) || 0} cloud models`),
+      el('span', unknownCost > 0 ? `${unknownCost} unknown-cost` : `${stVal(hass, `sensor.${PFX}cloud_models`) || 0} cloud models`),
     );
     s3.append(s3Meta);
     flow.append(s3);
 
     card.append(flow);
 
-    // VRAM Model Quick-Swap section (replaces custom:auto-entities)
+    // Side-by-side 2-column control strip (VRAM Models | Desktop Power & Maintenance)
+    const controlsGrid = el('div', null, 'controls-grid');
     const unloadedModels = stAttr(hass, `sensor.${PFX}loaded_local_models`, 'unloaded_models') || [];
-    if (loadedModels.length || unloadedModels.length) {
-      const vramBox = el('div', null, 'section-box');
-      const vh = el('div', null, 'section-hdr');
-      vh.append(el('span', `VRAM models (${loadedModels.length} loaded · ${unloadedModels.length} ready to load)`, 'section-title'));
-      if (isAdmin && loadedModels.length > 1) {
-        const unloadAll = el('button', 'Unload all', 'btn sm danger');
-        unloadAll.type = 'button';
-        unloadAll.disabled = this.busy;
-        unloadAll.addEventListener('click', () => this._runAction('Unload all models', () => this._callService(DOMAIN, 'unload_model', { confirm: true })));
-        vh.append(unloadAll);
-      }
-      vramBox.append(vh);
-      const chips = el('div', null, 'chip-row');
-      for (const m of loadedModels) {
-        const vramTxt = fmtGib(m.vramBytes);
-        const label = vramTxt ? `${m.id} (${vramTxt}) · Unload` : `${m.id} · Unload`;
-        const b = el('button', label, 'btn model-loaded');
-        b.type = 'button';
-        b.disabled = !isAdmin || this.busy;
-        b.title = isAdmin ? `Unload ${m.id} from VRAM` : 'Administrator access required';
-        b.addEventListener('click', () => this._runAction(`Unload ${m.id}`, () => this._callService(DOMAIN, 'unload_model', { model: m.id, confirm: true })));
-        chips.append(b);
-      }
-      for (const m of unloadedModels) {
-        const b = el('button', `Load ${m}`, 'btn');
-        b.type = 'button';
-        b.disabled = !isAdmin || this.busy;
-        b.title = isAdmin ? `Load ${m} into VRAM` : 'Administrator access required';
-        b.addEventListener('click', () => this._runAction(`Load ${m}`, () => this._callService(DOMAIN, 'load_model', { model: m, confirm: true })));
-        chips.append(b);
-      }
-      vramBox.append(chips);
-      card.append(vramBox);
-    }
 
-    // Power & Maintenance Control Bar (admin actions, dynamic eligibility)
+    const vramBox = el('div', null, 'section-box');
+    const vh = el('div', null, 'section-hdr');
+    vh.append(el('span', `VRAM models (${loadedModels.length} loaded · ${unloadedModels.length} available)`, 'section-title'));
+    if (isAdmin && loadedModels.length > 1) {
+      const unloadAll = el('button', 'Unload all', 'btn sm danger');
+      unloadAll.type = 'button';
+      unloadAll.disabled = this.busy;
+      unloadAll.addEventListener('click', () => this._runAction('Unload all models', () => this._callService(DOMAIN, 'unload_model', { confirm: true })));
+      vh.append(unloadAll);
+    }
+    vramBox.append(vh);
+    const chips = el('div', null, 'chip-row');
+    for (const m of loadedModels) {
+      const vramTxt = fmtGib(m.vramBytes);
+      const label = vramTxt ? `${m.id} (${vramTxt}) · Unload` : `${m.id} · Unload`;
+      const b = el('button', label, 'btn model-loaded');
+      b.type = 'button';
+      b.disabled = !isAdmin || this.busy;
+      b.title = isAdmin ? `Unload ${m.id} from VRAM` : 'Administrator access required';
+      b.addEventListener('click', () => this._runAction(`Unload ${m.id}`, () => this._callService(DOMAIN, 'unload_model', { model: m.id, confirm: true })));
+      chips.append(b);
+    }
+    for (const m of unloadedModels) {
+      const b = el('button', `Load ${m}`, 'btn');
+      b.type = 'button';
+      b.disabled = !isAdmin || this.busy;
+      b.title = isAdmin ? `Load ${m} into VRAM` : 'Administrator access required';
+      b.addEventListener('click', () => this._runAction(`Load ${m}`, () => this._callService(DOMAIN, 'load_model', { model: m, confirm: true })));
+      chips.append(b);
+    }
+    if (!loadedModels.length && !unloadedModels.length) {
+      chips.append(el('span', 'No local Ollama models reported.', 'muted'));
+    }
+    vramBox.append(chips);
+    controlsGrid.append(vramBox);
+
     const ctrlBox = el('div', null, 'section-box');
     const ch = el('div', null, 'section-hdr');
     const countdown = numVal(hass, `sensor.${PFX}power_restore_countdown_seconds`);
@@ -659,7 +883,8 @@ class GatewayOverviewCard extends HTMLElement {
       sl.setAttribute('role', 'status');
       ctrlBox.append(sl);
     }
-    card.append(ctrlBox);
+    controlsGrid.append(ctrlBox);
+    card.append(controlsGrid);
 
     // Collapsible System, Agent & Release Diagnostics Drawer
     const diag = el('details', null, 'diag');
@@ -750,6 +975,10 @@ class GatewayQueueCard extends HTMLElement {
     return 6;
   }
 
+  getGridOptions() {
+    return { columns: 'full', rows: 'auto' };
+  }
+
   static getStubConfig() {
     return { title: 'Live Inference Queue' };
   }
@@ -828,11 +1057,14 @@ class GatewayQueueCard extends HTMLElement {
     }
     card.append(hdr);
 
+    const qGrid = el('div', null, 'q-grid');
+
     // Active local & cloud summary
     const activeBox = el('div', null, 'section-box');
-    activeBox.append(el('div', 'Active execution', 'section-title'));
+    const ah = el('div', null, 'section-hdr');
+    ah.append(el('span', 'Active execution', 'section-title'), el('span', active ? 'Local busy' : cloud.length ? `${cloud.length} cloud` : 'Idle', 'muted'));
+    activeBox.append(ah);
     const activeList = el('div', null, 'q-list');
-    activeList.style.marginTop = '8px';
     if (active) {
       const item = el('div', null, 'q-item');
       const meta = el('div', null, 'q-meta');
@@ -859,9 +1091,9 @@ class GatewayQueueCard extends HTMLElement {
       activeList.append(el('span', 'No active local or cloud requests.', 'muted'));
     }
     activeBox.append(activeList);
-    card.append(activeBox);
+    qGrid.append(activeBox);
 
-    // Interactive waiting queue (replaces custom:auto-entities)
+    // Interactive waiting queue
     const waitBox = el('div', null, 'section-box');
     const wh = el('div', null, 'section-hdr');
     wh.append(
@@ -900,10 +1132,13 @@ class GatewayQueueCard extends HTMLElement {
     }
     if (!waiting.length) waitList.append(el('span', 'No waiting requests in queue.', 'muted'));
     waitBox.append(waitList);
-    card.append(waitBox);
+    qGrid.append(waitBox);
+
+    card.append(qGrid);
 
     if (this.statusMessage) {
       const sl = el('div', this.statusMessage, 'status-line');
+      sl.style.marginTop = '10px';
       sl.setAttribute('role', 'status');
       card.append(sl);
     }
@@ -912,6 +1147,9 @@ class GatewayQueueCard extends HTMLElement {
   }
 }
 
+if (!customElements.get('local-first-ai-gateway-nav')) {
+  customElements.define('local-first-ai-gateway-nav', GatewayNavCard);
+}
 if (!customElements.get('local-first-ai-gateway-overview')) {
   customElements.define('local-first-ai-gateway-overview', GatewayOverviewCard);
 }
@@ -920,6 +1158,7 @@ if (!customElements.get('local-first-ai-gateway-queue')) {
 }
 window.customCards = window.customCards || [];
 for (const meta of [
+  { type: 'local-first-ai-gateway-nav', name: 'AI Gateway Navigation Bar', description: 'Unified header bar with live health pill and fixed 6-view navigation' },
   { type: 'local-first-ai-gateway-overview', name: 'AI Gateway Pipeline Overview', description: 'Live pipeline hero, VRAM model switcher, power/update actions, and diagnostics drawer' },
   { type: 'local-first-ai-gateway-queue', name: 'AI Gateway Live Queue', description: 'Interactive live local/cloud queue monitor with priority and cancel controls' },
 ]) {
