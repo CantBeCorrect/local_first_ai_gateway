@@ -31,6 +31,13 @@ def main():
         # 1. Overview & Queue cards
         page.evaluate("""() => {
           window.serviceCalls = [];
+          window.batchCalls = [];
+          window.snapshotCalls = [];
+          const snapshotData = {
+            revision: 3, current: {values:{cloud_timeout_seconds:95}, orders:{}},
+            records: [{id:'old',name:null,created:'2026-01-02T03:04:05Z',revision:2,
+                       data:{values:{cloud_timeout_seconds:70},orders:{}}}],
+          };
           const P = 'local_first_ai_gateway_';
           const mk = (state, attributes = {}) => ({ state: String(state), attributes, last_updated: '2026-12-14T10:00:00Z' });
           window.mockStates = {
@@ -46,9 +53,10 @@ def main():
             ['sensor.' + P + 'available_version']: mk('v1.7.12'),
             ['sensor.' + P + 'ha_integration_version']: mk('1.7.11'),
             ['sensor.' + P + 'queue']: mk('1', {
-              active_request: { id: 'req-1', profile: 'voice', priority: 'instant', effectivePriority: 'instant', stage: 'local', allowCloud: true },
+              sampled_at:'2026-01-01T10:00:04Z',
+              active_request: { id: 'req-1', enqueuedAt:'2026-01-01T10:00:00Z',startedAt:'2026-01-01T10:00:01Z', profile: 'voice', priority: 'instant', effectivePriority: 'instant', stage: 'local', allowCloud: true },
               waiting: [{ id: 'req-2', profile: '<img src=x onerror=alert(1)>', priority: 'normal', effectivePriority: 'normal', allowCloud: false, waitSeconds: 4.2 }],
-              cloud_requests: [{ id: 'req-3', profile: 'instant', provider: 'openai', model: 'gpt-5', reason: 'local_busy' }],
+              cloud_requests: [{ id: 'req-1', startedAt:'2026-01-01T10:00:02Z', profile: 'instant', provider: 'openai', model: 'gpt-5', reason: 'local_busy' }],
               displaced_queue: 0,
               durable_queue: 0,
             }),
@@ -92,7 +100,13 @@ def main():
             ['select.' + P + 'voice_preparation_mode']: mk('off', { options: ['off', 'awake_only', 'wake_and_prepare'] }),
             ['text.' + P + 'local_model']: mk('qwen3:8b'),
             ['text.' + P + 'voice_local_model_override']: mk(''),
-            ['number.' + P + 'cloud_timeout_seconds']: mk('90', { min: 1, max: 600, step: 1, unit_of_measurement: 's' }),
+            ['sensor.' + P + 'configuration_revision']: mk('3'),
+            ['number.' + P + 'voice_private_local_fallback_milliseconds']: mk('-1', {min:-1,max:60000}),
+            ['number.' + P + 'voice_private_local_wait_seconds']: mk('60', {min:1,max:1800}),
+            ['number.' + P + 'voice_first_content_milliseconds']: mk('750', {unit_of_measurement:'ms'}),
+            ['number.' + P + 'pricing_max_age_hours']: mk('168', {min:1,max:720}),
+            ['number.' + P + 'pricing_refresh_hours']: mk('24', {min:1,max:168}),
+            ['number.' + P + 'cloud_timeout_seconds']: mk('95', { min: 1, max: 600, step: 1, unit_of_measurement: 's' }),
             ['number.' + P + 'external_gpu_threshold_percent']: mk('70', { min: 1, max: 100, step: 1, unit_of_measurement: '%' }),
           };
           window.hassMock = {
@@ -102,6 +116,8 @@ def main():
               serviceCalls.push({ domain, service, data });
               if (domain === 'switch') {
                 mockStates[data.entity_id] = { ...mockStates[data.entity_id], state: service === 'turn_on' ? 'on' : 'off', last_updated: new Date().toISOString() };
+              } else if (domain === 'number' || domain === 'text') {
+                mockStates[data.entity_id] = { ...mockStates[data.entity_id], state: String(data.value), last_updated: new Date().toISOString() };
               } else if (domain === 'select') {
                 mockStates[data.entity_id] = { ...mockStates[data.entity_id], state: data.option, last_updated: new Date().toISOString() };
               }
@@ -109,6 +125,27 @@ def main():
               pipelineCard.hass = { ...hassMock };
             },
             callWS: async (req) => {
+              if (req.service === 'pipeline_snapshots') {
+                const data = req.service_data;
+                snapshotCalls.push(data);
+                if (data.operation === 'save') snapshotData.records.unshift({
+                  id:'new', revision:3, created:'2026-01-03T03:04:05Z', name:data.name, data:snapshotData.current,
+                });
+                if (data.operation === 'restore') snapshotData.current = snapshotData.records.find(r=>r.id===data.snapshot_id).data;
+                if (data.operation === 'delete') snapshotData.records = snapshotData.records.filter(r=>r.id!==data.snapshot_id);
+                return {response:snapshotData};
+              }
+              if (req.service === 'run_health_check') {
+                return {response: {gateway:true, ollama:false, agent_online:true, ready:false, cloud:true, cloud_ready:false}};
+              }
+              if (req.service === 'apply_pipeline_changes') {
+                batchCalls.push(req.service_data);
+                if (batchCalls.length === 1) throw Error('Revision conflict');
+                mockStates['number.' + P + 'cloud_timeout_seconds'].state = '90';
+                mockStates['switch.' + P + 'cloud_native_streaming_enabled'].state = 'off';
+                pipelineCard.hass = {...hassMock};
+                return {response:{}};
+              }
               if (req.service === 'get_dynamic_entity_lists') {
                 return { response: { private_entities: ['sensor.secret'], pinned_entities: ['light.desk'], presence_entity: '', voice_satellites: [], private_label: 'ai_gateway_private', pinned_label: 'ai_gateway_pinned', labeled_private_entities: [], labeled_pinned_entities: [] } };
               }
@@ -156,23 +193,196 @@ def main():
         page.get_by_role("button", name="Windows Power Agent").click()
         page.get_by_text("wake-uuid-123").wait_for()
 
+        page.get_by_text("Active timeline",exact=True).wait_for()
+        assert page.locator(".live-track .cloud").evaluate("e => e.style.width") == "50%"
+        assert page.locator(".live-track .local").evaluate("e => e.style.width") == "75%"
         # Verify Queue XSS safety (no <img> tags injected) & interactive waiting button
         assert page.locator("img").count() == 0
         page.once("dialog", lambda d: d.accept())
         page.get_by_role("button", name="Cancel", exact=True).click()
         assert page.evaluate("serviceCalls.some(c => c.service==='manage_waiting_request' && c.data.request_id==='req-2' && c.data.operation==='cancel')")
 
+        # Compare today with the preceding days in the month.
+        page.evaluate("""() => {
+            const prefix = 'sensor.local_first_ai_gateway_';
+            const states = {...mockStates};
+            for (const [key, state] of Object.entries({
+                local_today_successes: '10', cloud_today_successes: '10',
+                local_month_successes: '100', cloud_month_successes: '20',
+                cloud_today_known_cost_eur: '9.25',
+            })) states[prefix + key] = {state};
+            states['number.local_first_ai_gateway_cloud_daily_budget_cents'] = {state:'1000'};
+            overviewCard.hass = {...hassMock, states};
+        }""")
+        page.get_by_text("Cloud handled 50% of successful requests today, up from 10% earlier this month.").wait_for()
+        page.get_by_text("Known cloud costs have used 92% of the daily budget.").wait_for()
+        page.get_by_role("button", name="Run health check").click()
+        page.get_by_text("Ollama · Desktop online. Check that the Ollama service is running.").wait_for()
+        page.get_by_text("Cloud · Check enabled models, provider keys and the local model.").wait_for()
+        page.get_by_role("button", name="Dismiss", exact=True).click()
+
+        # Review mode previews switches and resets, then sends one typed, revision-checked patch.
+        card = page.locator("local-first-ai-gateway-pipeline")
+        snapshots = card.get_by_role("button", name="Snapshots", exact=True)
+        snapshots.click()
+        card.get_by_label("Snapshot name").fill("Gaming <img>")
+        card.get_by_role("button", name="Save named snapshot").click()
+        card.get_by_text("Named snapshot saved.").wait_for()
+        card.get_by_label("To snapshot").select_option("old")
+        card.get_by_label("Compare from").select_option("new")
+        assert card.locator(".snapshots td").all_text_contents() == ["95 s", "70 s"]
+        assert not card.locator(".snapshots img").count()
+        restore = card.get_by_role("button", name="Restore snapshot")
+        assert not restore.count()
+        card.get_by_label("Compare from").select_option("")
+        page.once("dialog", lambda d: d.dismiss())
+        restore.click()
+        assert page.evaluate("snapshotCalls.length") == 2
+        page.once("dialog", lambda d: d.accept())
+        restore.click()
+        card.get_by_text("Settings restored.", exact=False).wait_for()
+        assert page.evaluate("snapshotCalls.at(-1)") == {
+            "operation":"restore", "snapshot_id":"old", "revision":3, "confirm":True,
+        }
+        page.once("dialog", lambda d: d.accept())
+        card.get_by_role("button", name="Delete snapshot").click()
+        card.get_by_text("Snapshot deleted.").wait_for()
+        snapshots.click()
+        assert not card.get_by_text("Expert scheduler", exact=False).is_visible()
+        card.get_by_role("button", name="Advanced", exact=True).click()
+        card.get_by_text("Expert scheduler", exact=False).wait_for()
+        search = card.get_by_label("Search pipeline settings")
+        search.fill("voice_private_local_fallback")
+        card.get_by_text("Inherits Voice first-content floor · 750 ms", exact=True).wait_for()
+        search.fill("")
+        card.get_by_role("button", name="Profiles (8)").click()
+        card.get_by_role("button", name="Voice Private", exact=True).click()
+        card.get_by_role("button", name="Reset Voice Private profile to defaults").click()
+        card.get_by_text("Review 1 pending change", exact=True).wait_for()
+        card.get_by_role("button", name="Discard all").click()
+        card.get_by_role("button", name="Routing & Handover").click()
+        card.get_by_role("button", name="Reset Cloud timeout to default").click()
+        cloud = card.get_by_role("switch", name="Cloud native streaming")
+        cloud.click()
+        card.get_by_text("Review 2 pending changes").wait_for()
+        assert cloud.get_attribute("aria-checked") == "false"
+        apply = card.get_by_role("button", name="Apply all")
+        apply.click()
+        card.get_by_text("Could not apply changes. Revision conflict").wait_for()
+        assert apply.is_enabled()
+        apply.click()
+        card.get_by_text("All changes saved.").wait_for()
+        assert page.evaluate("batchCalls.length") == 2
+        assert page.evaluate("batchCalls[1]") == {
+            "changes": {"cloud_timeout_seconds": 90, "cloud_native_streaming_enabled": False},
+            "revision": 3, "confirm": True,
+        }
+        search.fill("pricing_max_age_hours")
+        card.get_by_role("spinbutton").fill("5")
+        card.get_by_text("Maximum price age must cover at least one refresh interval.").wait_for()
+        card.get_by_text("Review 1 pending change", exact=True).click()
+        assert apply.is_disabled()
+        card.get_by_role("button", name="Discard all").click()
+        card.get_by_label("Review all edits before saving").uncheck()
+        search.fill("")
+        card.get_by_role("button", name="Basic", exact=True).click()
+
         # Verify Pipeline Configurator tabs, profile switching, progressive disclosure, and live search
         page.get_by_role("button", name="Profiles (8)").click()
-        page.get_by_role("button", name="Voice Private").click()
+        page.get_by_role("button", name="Voice Private", exact=True).click()
         page.get_by_text("Strict Local-Only", exact=True).wait_for()
 
         page.get_by_role("button", name="Voice & Assist").click()
-        page.get_by_label("Preparation mode").select_option("awake_only")
+        page.get_by_label("Preparation mode", exact=True).select_option("awake_only")
         assert page.evaluate("serviceCalls.some(c => c.domain==='select' && c.data.option==='awake_only')")
 
         page.get_by_label("Search pipeline settings").fill("threshold")
         page.get_by_text("External GPU threshold", exact=True).wait_for()
+
+        # Search descriptions too, and check guidance across the full settings inventory.
+        search = page.get_by_label("Search pipeline settings")
+        search.fill("sha-256")
+        page.get_by_text("Cold-load VRAM plans", exact=True).wait_for()
+        search.fill("local_first_ai_gateway_")
+        fields = page.locator("local-first-ai-gateway-pipeline .field")
+        assert fields.count() > 130
+        missing = fields.evaluate_all("""rows => rows.filter(row =>
+            !row.querySelector('.field-help').textContent.trim()).map(row => row.dataset.setting)""")
+        assert not missing, missing
+
+        # A draft must survive navigation and unrelated state updates.
+        search.fill("")
+        card = page.locator("local-first-ai-gateway-pipeline")
+        card.get_by_role("button", name="Routing & Handover").click()
+        model = card.get_by_label("Default local model", exact=True)
+        model.fill("new:7b")
+        timeout = card.get_by_role("spinbutton", name="Cloud timeout")
+        save = card.get_by_role("button", name="Save Cloud timeout")
+        assert save.is_disabled()
+        before = page.evaluate("serviceCalls.length")
+        for value in ("", "601", "1.5"):
+            timeout.fill(value)
+            timeout.press("Enter")
+            assert timeout.get_attribute("aria-invalid") == "true"
+            assert save.is_disabled()
+        assert page.evaluate("serviceCalls.length") == before
+        timeout.fill("100")
+        search.fill("cloud timeout")
+        page.evaluate("""() => {
+            pipelineCard.hass = {...hassMock, callService: (domain, service, data) =>
+                new Promise((resolve, reject) => {
+                    serviceCalls.push({domain, service, data});
+                    window.failSave = () => reject(Error('Gateway busy'));
+                })};
+        }""")
+        save.click()
+        assert timeout.is_disabled() and save.is_disabled()
+        card.get_by_text("Saving…", exact=True).first.wait_for()
+        search.fill("")
+        assert model.input_value() == "new:7b"
+        assert timeout.input_value() == "100" and timeout.is_disabled()
+        assert page.evaluate("serviceCalls.length") == before + 1
+        page.evaluate("failSave()")
+        card.get_by_text("Save failed. Gateway busy", exact=True).wait_for()
+        assert timeout.input_value() == "100" and save.is_enabled()
+
+        page.evaluate("pipelineCard.hass = hassMock")
+        timeout.press("Enter")
+        card.locator("[data-setting$=cloud_timeout_seconds]").get_by_text("Saved", exact=True).wait_for()
+        assert page.evaluate("serviceCalls.at(-1).data.value") == 100
+        assert save.is_disabled()
+        model.press("Enter")
+        assert page.evaluate("serviceCalls.at(-1).data.value") == "new:7b"
+        assert card.locator("[data-setting$=local_model]").get_by_text("Saved", exact=True).is_visible()
+
+        for width in (360, 1280):
+            page.set_viewport_size({"width": width, "height": 800})
+            overflow = fields.evaluate_all("""rows => rows.filter(row =>
+                row.scrollWidth > row.clientWidth + 1).map(row => row.dataset.setting)""")
+            assert not overflow, overflow
+
+        page.evaluate("""() => {
+            pipelineCard.hass = {...hassMock, callService: async () => { throw Error('Offline'); }};
+        }""")
+        cloud = card.get_by_role("switch", name="Cloud fallback enabled")
+        cloud.click()
+        card.get_by_text("Save failed. Offline", exact=True).wait_for()
+        assert cloud.get_attribute("aria-checked") == "true"
+        model.fill("discard me")
+        card.get_by_role("button", name="Discard changes to Default local model").click()
+        assert model.input_value() == "new:7b"
+        page.evaluate("""() => {
+            mockStates["number.local_first_ai_gateway_cloud_timeout_seconds"].state = "105";
+            pipelineCard.shadowRoot.activeElement?.blur();
+            pipelineCard.hass = hassMock;
+        }""")
+        assert timeout.input_value() == "105"
+        page.evaluate("""() => {
+            mockStates["number.local_first_ai_gateway_cloud_timeout_seconds"].state = "unavailable";
+            pipelineCard.hass = hassMock;
+        }""")
+        assert timeout.is_disabled() and save.is_disabled()
+        model.fill("unsaved")
 
         # Verify Dynamic Entities card loaded
         page.get_by_text("Private-only entities", exact=True).wait_for()
@@ -182,6 +392,8 @@ def main():
         page.evaluate("pipelineCard.hass = { ...hassMock, user: { id: 'viewer', is_admin: false } }")
         page.get_by_text("Read-only view: administrator access is required to modify gateway settings.", exact=True).wait_for()
 
+        assert not snapshots.count()
+        assert model.is_disabled() and model.input_value() == "new:7b"
         assert not errors, errors
         browser.close()
     print("Browser overview, queue, pipeline configurator, and dynamic entities card tests passed.")

@@ -11,6 +11,23 @@ pkg=types.ModuleType('gateway_health_test'); pkg.__path__=[str(ROOT/'custom_comp
 health=importlib.import_module(pkg.__name__+'.health')
 
 class HealthTests(unittest.TestCase):
+    def test_dashboard_checks(self):
+        doc = {"configuredKeys": ["private-id"], "settings": {
+            "cloudEnabled": True, "localModel": "local", "providers": [
+                {"id": "private-id", "enabled": True, "models": [{"enabled": True}]}
+            ]}}
+        status = {"ollamaReachable": False, "power": {"agentOnline": True},
+                  "modelHealth": {"activeModelMissing": True}}
+        result = health.dashboard_checks(status, {"waiting": ["private-id"]}, doc)
+        self.assertTrue(result["cloud_ready"] and result["agent_online"] and result["missing"])
+        self.assertNotIn("private-id", str(result))
+        doc["configuredKeys"] = []
+        self.assertFalse(health.dashboard_checks(None, None, doc)["cloud_ready"])
+        unknown = health.dashboard_checks(None, None, None)
+        self.assertFalse(unknown["gateway"])
+        self.assertIsNone(unknown["ready"])
+        self.assertIsNone(unknown["cloud"])
+
     def test_sleep_is_not_failure(self):
         data={'ollamaReachable':False,'power':{'agentOnline':False},'deployment':{'installedVersion':'v1.3.1','windowsInstalledVersion':'v1.3.0'}}
         self.assertEqual(health.assess(data),('local_standby',set()))

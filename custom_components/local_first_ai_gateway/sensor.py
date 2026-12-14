@@ -6,7 +6,7 @@ from . import frontend
 
 class GatewaySensor(GatewayEntity, SensorEntity):
     # Queue changes can be frequent; never write request lists to recorder history.
-    _unrecorded_attributes = frozenset({"active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons", "sources", "jobs", "update_events", "loaded_models", "unloaded_models"})
+    _unrecorded_attributes = frozenset({"sampled_at", "active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons", "sources", "jobs", "update_events", "loaded_models", "unloaded_models"})
 
     def __init__(self, entry, source, key, name, getter, attributes=None, unit=None, precision=None, icon=None):
         super().__init__(getattr(entry.runtime_data, source), entry, key, name)
@@ -28,7 +28,7 @@ class GatewaySensor(GatewayEntity, SensorEntity):
 
 
 def queue_attributes(doc):
-    return {"queue_limit": doc["queueLimit"], "active": doc["active"], "active_request": doc["activeRequest"],
+    return {"sampled_at": doc.get("sampledAt"), "queue_limit": doc["queueLimit"], "active": doc["active"], "active_request": doc["activeRequest"],
             "instant_queue_reserve": doc.get("instantQueueReserve"), "instant_displacements": doc.get("instantDisplacements"),
             "instant_rejections": doc.get("instantRejections"), "ready_queue": doc.get("readyQueue"),
             "displaced_queue": doc.get("displacedQueue"), "durable_queue": doc.get("durableQueue"), "voice_hold_remaining_seconds": doc.get("voiceHoldRemainingSeconds"), "voice_session_count": doc.get("voiceSessionCount"), "desktop_work_active": doc.get("desktopWorkActive"), "instant_restorations": doc.get("instantRestorations"), "waiting": doc["waiting"], "cloud_active": doc["cloudActive"], "cloud_requests": doc["cloudRequests"]}

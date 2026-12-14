@@ -318,7 +318,10 @@ def main():
                 assert any(e.get('Context')==16384 for e in ctx_doc.get('Entries',[])),ctx_doc
                 # A local rejection must remain visible even after cloud success,
                 # and raw upstream text must not be copied to metadata history.
-                error_row=row(success(chat([msg('user','context overflow')],options=requested),'cloud','Berlin'))
+                error_headers=success(chat([msg('user','context overflow')],options=requested),'cloud','Berlin')
+                # A cloud win can be persisted before the losing local transport drains.
+                until(lambda:row(error_headers)['handover']['localOutcome']!='background_warming')
+                error_row=row(error_headers)
                 assert error_row['handover']['localHttpStatus']==400,error_row
                 assert 'context overflow' in error_row['handover']['localFailureDetail'].lower(),error_row
                 assert 'private marker' not in json.dumps(error_row)
@@ -345,6 +348,11 @@ def main():
                 fallback=row(success(chat(messages),'cloud','cloud timeout fallback'))
                 assert time.monotonic()-start>=2.5 and fallback['handover']['localAffinityBefore'] and fallback['handover']['localAffinityAfter']
                 assert fallback['handover']['fallbackTrigger']=='first_content_timeout', fallback
+                trace = fallback["handover"]
+                local_trace, cloud_trace = trace["localTimeline"], trace["cloudTimeline"]
+                assert 0 <= local_trace["start"] <= local_trace["queueStart"] <= local_trace["queueEnd"] <= local_trace["dispatch"], trace
+                assert local_trace["dispatch"] < cloud_trace["start"] <= cloud_trace["dispatch"] <= cloud_trace["offer"], trace
+                assert cloud_trace["offer"] <= trace["selectedAtSeconds"] <= fallback["totalSeconds"], trace
                 # The cloud answer is canonical but affinity survives a slow local loser.
                 messages += [msg('assistant','cloud timeout fallback'),msg('user','fresh local turn')]
                 again=chat(messages)
@@ -466,6 +474,8 @@ def main():
                 assert len(cloud_calls)==count
                 until(lambda:row(preempt_headers)['handover']['localOutcome']!='background_warming')
                 preempted=row(preempt_headers)
+                timed = preempted['handover']['localTimeline']
+                assert timed['start'] <= timed['cancel'] <= timed['end'], preempted
                 assert preempted['handover']['localOutcome']=='cancelled' and preempted['handover']['localCancellationReason']=='new_inference',preempted
                 preempt_finish.set(); until(idle)
                 # OpenAI-compatible SSE and exact-prefix affinity use the same

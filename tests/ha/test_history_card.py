@@ -21,11 +21,15 @@ def main():
         page.evaluate('''() => {
           window.calls=[];
           window.records=[
-            {id:'1',hasContent:true,conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',localSeconds:1.05,cloudSeconds:1,cloudPenaltyPercent:10,localAffinityAfter:true,fallbackTrigger:"first_content_timeout",affinityDecision:"retained_after_cloud_win",localFirstProgressSeconds:0.21,localPreparedAfter:true,localFailureDetail:"context_overflow"},sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
+            {id:'1',hasContent:true,conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
+              localTimeline:{start:0.1,queueStart:0.1,queueEnd:0.2,dispatch:0.2,cancel:2.4,end:2.5},
+              cloudTimeline:{start:1,dispatch:1.1,offer:1.7,downstream:1.85,end:2},
+              localSeconds:1.05,cloudSeconds:1,cloudPenaltyPercent:10,localAffinityAfter:true,fallbackTrigger:"first_content_timeout",firstContentBudgetMilliseconds:750,affinityDecision:"retained_after_cloud_win",localFirstProgressSeconds:0.21,localPreparedAfter:true,localFailureDetail:"context_overflow"},sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
             {id:'2',conversationId:'conv1',conversationAttribution:'inferred',actualModel:'qwen4',route:'local',outcome:'completed',totalSeconds:0.5,estimatedApiCostUsd:0},
             {id:'3',route:'local',outcome:'failed'}, {id:'4',route:'local',outcome:'completed'}];
           window.hassMock={user:{id:'admin',is_admin:true},callWS:async req=>{
             window.calls.push(req); const data=req.service_data;
+            if(req.service==='list_history' && data.limit===100 && window.sample)return {response:{requests:sample}};
             if(req.service==='list_history')return {response:{requests:window.records.filter(r=>(!data.conversation || r.conversationId===data.conversation)&&(!data.route || r.route===data.route)),nextOffset:null,displayCurrency:"EUR",usdToDisplay:0.8,exchangeRateDate:"2026-12-08"}};
             if(req.service==='get_history_content')return {response:{id:data.request_id,hasContent:true,promptText:'<img src=x onerror=alert(1)>',responseText:'retained synthetic response',toolCalls:[{name:'read_test',arguments:'{"entity":"lamp"}'}],toolResults:[{name:'read_test',content:'<img src=x onerror=alert(2)> tool result'}]}};
             if(req.service==='delete_history'){window.records=data.request_id?window.records.filter(r=>r.id!==data.request_id):[];return {response:{deleted:1}};}
@@ -40,10 +44,42 @@ def main():
         assert page.locator('img').count() == 0, 'Untrusted model text inserted as HTML'
         assert page.evaluate('window.calls[0].return_response') is True
         assert page.evaluate('window.calls[0].domain') == 'local_first_ai_gateway'
+        insights = page.locator('.insights')
+        page.get_by_text('Performance insights').click()
+        insights.get_by_text('No repeated pattern', exact=False).wait_for()
+        page.evaluate('''() => {
+          window.sample=Array.from({length:20},(_,i)=>({id:String(i),outcome:'completed',
+            totalSeconds:2,route:i<10?'cloud':'local',profile:i<10?'voice':'background',
+            reportedLoadSeconds:i>=10 ? 1:0, queueWaitSeconds:i>=10 ? 0.6:0,
+            handover:{fallbackTrigger:'first_content_timeout', firstContentBudgetMilliseconds:750,
+              localSeconds:1.5, localOutcome:i<3?'discarded_valid':'cancelled'}}));
+        }''')
+        insights.get_by_text('Refresh insights').click()
+        insights.get_by_text('3 of 10 cloud completions', exact=False).wait_for()
+        insights.get_by_text('background · Reduce repeated model loads').wait_for()
+        insights.get_by_text('background · Reduce queue delays').wait_for()
+        insights.get_by_label('Insights profile').select_option('voice')
+        assert insights.get_by_text('Review setting', exact=True).count() == 1
+        assert 'voice_local_fallback_milliseconds' in insights.get_by_text('Review setting').get_attribute('href')
+        insights.get_by_text('Review evidence').click()
+        assert insights.get_by_text('Budget 750 ms', exact=False).count() == 3
+        assert page.evaluate('calls.every(c=>c.service==="list_history")')
+        page.get_by_text('Performance insights').click()
         page.get_by_text('Filter this conversation').click()
         page.get_by_text('2 requests on this page').wait_for()
         assert page.locator('.group').count() == 1
-        page.locator('summary').first.click()
+        page.locator('.request > summary').first.click()
+        timeline=page.locator('.timeline').first
+        timeline.get_by_text('Some work continued',exact=False).wait_for()
+        assert timeline.locator('.interval.cloud').evaluate('e=>[e.style.left,e.style.width]')==['40%','40%']
+        timeline.get_by_text('Event times from request start').click()
+        events=timeline.locator('.event').all_text_contents()
+        assert any('Local cancellation requested' in e and '2.4 s' in e for e in events)
+        assert any('Cloud selected' in e and '1.75 s' in e for e in events)
+        assert any('First text sent to client' in e and '1.85 s' in e for e in events)
+        page.get_by_text("The wait budget was 750 ms.", exact=False).wait_for()
+        assert "local_fallback_milliseconds" in page.get_by_text("Review related settings").first.get_attribute("href")
+        page.get_by_text("All timings and technical details", exact=True).first.click()
         page.get_by_text('Shared warm-up ID', exact=True).wait_for()
         page.get_by_text('Handover mode', exact=True).wait_for()
         page.get_by_text('Local prepared after', exact=True).wait_for()
@@ -79,10 +115,13 @@ def main():
         page.get_by_role('button', name='Hide conversations').click()
         assert page.locator('.message').count() == 0
         page.get_by_role('button', name='Technical history', exact=True).click()
-        page.locator('summary').first.click()
+        page.locator('.request > summary').first.click()
         page.once('dialog', lambda d: d.accept())
         page.get_by_role('button', name='Delete request', exact=True).first.click()
         page.get_by_text('1 requests on this page').wait_for()
+        page.locator('.request > summary').first.click()
+        page.get_by_text('Request timeline',exact=True).wait_for()
+        assert page.locator('.interval.cloud,.interval.local').count()==0
         assert page.evaluate('window.calls.find(c=>c.service==="delete_history").service_data.confirm') is True
         count = page.evaluate('window.calls.length')
         page.evaluate('card.hass={...hassMock,user:{id:"admin",is_admin:false}}')

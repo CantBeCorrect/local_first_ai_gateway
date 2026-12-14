@@ -149,6 +149,9 @@ const SHARED_STYLE = `
   .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
   .dot.pulse { animation: lfag-pulse 1.6s ease-in-out infinite; }
   @keyframes lfag-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.85); } }
+  .checks { display: grid; gap: 5px; }
+  .alert.ok { border-color: var(--success-color, #43a047); }
+  .checks .alert { flex-wrap: wrap; overflow-wrap: anywhere; }
   .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
   .alert {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
@@ -249,6 +252,13 @@ const SHARED_STYLE = `
   .kv:hover { background: var(--secondary-background-color); }
   .kv-k { color: var(--secondary-text-color); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .kv-v { font-weight: 500; text-align: right; overflow-wrap: anywhere; max-width: 58%; font-family: var(--code-font-family, monospace); font-size: 0.78rem; }
+  .live-timeline { margin:8px 0 14px; font-size:.85rem; overflow-wrap:anywhere; }
+  .lane-label { margin:8px 0 4px; display:flex; justify-content:space-between; gap:6px; }
+  .lane-label span:last-child { white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .live-track { height:9px; border-radius:4px; background:var(--secondary-background-color,#eee); }
+  .live-track div { height:100%; border-radius:4px; background:var(--success-color,#329464); }
+  .live-track .cloud { background:#9167de; }
+  .live-track .waiting { background:var(--warning-color,#ec9c2c); }
   .q-grid { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(300px, 1.35fr); gap: 14px; }
   @media (max-width: 760px) { .q-grid { grid-template-columns: 1fr; } }
   .q-list { display: flex; flex-direction: column; gap: 8px; }
@@ -472,6 +482,10 @@ class GatewayOverviewCard extends HTMLElement {
   }
 
   set hass(value) {
+    if (value.user?.id !== this._hass?.user?.id || !value.user?.is_admin) {
+      this.checking = null;
+      this.check = null;
+    }
     this._hass = value;
     if (this.isConnected) this.render(false);
   }
@@ -512,6 +526,10 @@ class GatewayOverviewCard extends HTMLElement {
       `switch.${PFX}cloud_enabled`,
       `switch.${PFX}inference_enabled`,
       `select.${PFX}currency`,
+      `number.${PFX}cloud_daily_budget_cents`,
+      `number.${PFX}cloud_monthly_budget_cents`,
+      `sensor.${PFX}cloud_month_known_cost_usd`,
+      `sensor.${PFX}cloud_month_known_cost_eur`,
       `sensor.${PFX}system_health`,
       `sensor.${PFX}queue`,
       `sensor.${PFX}queue_capacity`,
@@ -526,6 +544,8 @@ class GatewayOverviewCard extends HTMLElement {
       `sensor.${PFX}unidentified_gpu_utilization_percent`,
       `sensor.${PFX}pool_vram_free_mib`,
       `sensor.${PFX}gaming_eviction_state`,
+      `sensor.${PFX}local_month_successes`,
+      `sensor.${PFX}cloud_month_successes`,
       `sensor.${PFX}local_today_successes`,
       `sensor.${PFX}cloud_today_successes`,
       `sensor.${PFX}cloud_today_known_cost_usd`,
@@ -591,6 +611,99 @@ class GatewayOverviewCard extends HTMLElement {
     return this._hass.callService(domain, service, data);
   }
 
+  async _checkHealth() {
+    if (this.checking || !this._hass.user?.is_admin) return;
+    const token = {};
+    this.checking = token;
+    this.check = null;
+    this.render(true);
+    try {
+      const result = await this._hass.callWS({
+        type: 'call_service', domain: DOMAIN, service: 'run_health_check', return_response: true,
+        service_data: this.config.config_entry_id ? { config_entry_id: this.config.config_entry_id } : {},
+      });
+      if (this.checking !== token) return;
+      if (typeof result?.response?.gateway !== 'boolean') throw Error('Missing check results.');
+      this.check = { ...result.response, time: new Date().toLocaleTimeString() };
+    } catch (e) {
+      if (this.checking !== token) return;
+      this.check = { error: e?.message || 'Check the Home Assistant integration and try again.' };
+    }
+    this.checking = null;
+    this.render(true);
+  }
+
+  _healthPanel(hass, isAdmin) {
+    const wrap = el('div', null, 'alerts');
+    const bar = el('div', null, 'alert info');
+    const connected = stVal(hass, `binary_sensor.${PFX}connected`);
+    const health = stVal(hass, `sensor.${PFX}system_health`);
+    const labels = {
+      ready: 'Healthy · Gateway ready', local_standby: 'Standby · Desktop may be asleep',
+      degraded: 'Degraded · Review diagnostics', updating: 'Updating · Maintenance in progress',
+      version_skew: 'Attention · Agent and gateway versions differ',
+    };
+    bar.append(el('strong', connected === 'off' ? 'Error · Gateway offline'
+      : connected === 'on' ? labels[health] || 'Gateway connected · Health unknown' : 'Gateway status unknown'));
+    wrap.append(bar);
+    if (!isAdmin) return wrap;
+    const button = el('button', this.checking ? 'Checking…' : 'Run health check', 'btn sm');
+    button.disabled = !!this.checking;
+    button.addEventListener('click', () => this._checkHealth());
+    bar.append(button);
+    const check = this.check;
+    if (!check) return wrap;
+    const list = el('div', null, 'checks');
+    list.setAttribute('role', 'status');
+    wrap.append(list);
+    if (check.error) {
+      list.append(el('div', 'Check failed. ' + check.error, 'alert err'));
+      return wrap;
+    }
+    const header = el('div', null, 'alert info');
+    header.append(el('span', 'Checked at ' + check.time + ' · No wake or inference request sent.'));
+    const hide = el('button', 'Dismiss', 'btn sm');
+    hide.addEventListener('click', () => { this.check = null; this.render(true); });
+    header.append(hide);
+    list.append(header);
+    const line = (kind, title, text, action, fn) => {
+      const row = el('div', null, 'alert ' + kind);
+      row.append(el('span', title + ' · ' + text));
+      if (action) {
+        const b = el('button', action, 'btn sm');
+        b.disabled = this.busy;
+        b.addEventListener('click', fn);
+        row.append(b);
+      }
+      list.append(row);
+    };
+    const settings = key => () => navigateView('ai-gateway-configuration?setting=' + key);
+    if (!check.gateway) line('err', 'Gateway', 'Status request failed. Check the integration URL and network.');
+    else if (check.inference === false) line('warn', 'Gateway', 'Inference is paused.', 'Review inference', settings('inference_enabled'));
+    else line('ok', 'Gateway', 'Reachable');
+    if (check.ollama === true) line('ok', 'Ollama', 'Reachable');
+    else if (check.ollama == null) line('warn', 'Ollama', 'Unknown until gateway status is available.');
+    else if (check.agent_online) line('err', 'Ollama', 'Desktop online. Check that the Ollama service is running.');
+    else line('info', 'Ollama', 'Unreachable. The desktop may be sleeping.', 'Wake now', () =>
+      this._runAction('Wake desktop', () => this._callService(DOMAIN, 'desktop_power', { operation: 'wake', confirm: true }),
+        'Wake the desktop? Manual wake is not automatically restored.'));
+    if (check.missing) line('err', 'Model', 'Configured model missing.', 'Open models', () => navigateView('ai-gateway-models'));
+    else if (check.protected) line('info', 'Model', 'Desktop protection is pausing local work.', 'Review protection', settings('desktop_protection_enabled'));
+    else if (check.ready == null) line('warn', 'Model', 'Readiness unknown. Check queue connectivity.');
+    else if (check.ready) line('ok', 'Model', 'Ready');
+    else line('info', 'Model', 'Not ready. Check loading and local availability.', 'View queue', () => navigateView('ai-gateway-queue'));
+    if (check.cloud == null) line('warn', 'Cloud', 'Could not read settings. Check management access.');
+    else if (!check.cloud) line('info', 'Cloud', 'Disabled by configuration.');
+    else if (check.cloud_ready) line('ok', 'Cloud', 'Models and keys configured. Provider connectivity untested.');
+    else line('warn', 'Cloud', 'Check enabled models, provider keys and the local model.', 'Configuration', () => navigateView('ai-gateway-configuration'));
+    if (check.incompatible) line('err', 'Windows agent', 'Incompatible protocol. Update the agent.');
+    else if (check.agent_configured === false) line('info', 'Windows agent', 'Not configured.');
+    else if (check.agent_online == null) line('warn', 'Windows agent', 'Connection status unknown.');
+    else if (check.agent_online) line('ok', 'Windows agent', 'Online');
+    else line(check.ollama ? 'warn' : 'info', 'Windows agent', 'Offline. Check the agent if the desktop is awake.');
+    return wrap;
+  }
+
   _buildAlerts(hass, isAdmin) {
     const alerts = [];
     const connected = isOn(hass, `binary_sensor.${PFX}connected`);
@@ -628,7 +741,18 @@ class GatewayOverviewCard extends HTMLElement {
       alerts.push({ kind: 'err', text: `Windows updater attention needed: ${winState}.` });
     }
     if (isOn(hass, `binary_sensor.${PFX}cloud_daily_budget_reached`) || isOn(hass, `binary_sensor.${PFX}cloud_monthly_budget_reached`)) {
-      alerts.push({ kind: 'warn', text: 'Cloud spending budget reached — cloud fallback is capped.' });
+      alerts.push({ kind: 'warn', text: 'Cloud spending budget reached — cloud fallback is capped.',
+        action: { label: 'Review budgets', fn: () => navigateView('ai-gateway-configuration?setting=budget_cents') } });
+    } else {
+      const currency = stVal(hass, `select.${PFX}currency`)?.toLowerCase();
+      for (const [period, key] of [['today', 'daily'], ['month', 'monthly']]) {
+        const limit = numVal(hass, `number.${PFX}cloud_${key}_budget_cents`);
+        const cost = numVal(hass, `sensor.${PFX}cloud_${period}_known_cost_${currency}`);
+        if (limit > 0 && cost * 100 >= limit * 0.9) {
+          alerts.push({ kind: 'warn', text: `Known cloud costs have used ${Math.floor(cost * 10000 / limit)}% of the ${key} budget.`,
+            action: { label: 'Review budget', fn: () => navigateView('ai-gateway-configuration?setting=cloud_' + key + '_budget_cents') } });
+        }
+      }
     }
     const prot = stVal(hass, `sensor.${PFX}desktop_protection_state`);
     const gaming = stVal(hass, `sensor.${PFX}gaming_eviction_state`);
@@ -636,6 +760,23 @@ class GatewayOverviewCard extends HTMLElement {
       alerts.push({ kind: 'warn', text: `Desktop GPU protection active (${prot.replace(/_/g, ' ')}) — local inference paused for desktop workload.` });
     } else if (gaming && gaming !== 'disabled' && gaming !== 'idle' && gaming !== 'unknown' && gaming !== 'unavailable') {
       alerts.push({ kind: 'info', text: `Gaming eviction state: ${gaming}.` });
+    }
+    // Exclude today from the baseline. Avoid drawing conclusions from a few requests.
+    const counts = ['local_today', 'cloud_today', 'local_month', 'cloud_month']
+      .map(id => numVal(hass, `sensor.${PFX}${id}_successes`));
+    if (isAdmin && counts.every(n => Number.isInteger(n) && n >= 0)) {
+      const [local, cloud, monthLocal, monthCloud] = counts;
+      const total = local + cloud;
+      const earlier = monthLocal + monthCloud - total;
+      if (total >= 10 && earlier >= 20 && monthCloud >= cloud && monthLocal >= local) {
+        const todayShare = cloud / total;
+        const earlierShare = (monthCloud - cloud) / earlier;
+        if (todayShare >= earlierShare + 0.2) {
+          alerts.push({ kind: 'warn',
+            text: `Cloud handled ${Math.round(todayShare * 100)}% of successful requests today, up from ${Math.round(earlierShare * 100)}% earlier this month.`,
+            action: { label: 'Investigate cloud requests', fn: () => navigateView('ai-gateway-history?route=cloud') } });
+        }
+      }
     }
     return alerts;
   }
@@ -650,6 +791,8 @@ class GatewayOverviewCard extends HTMLElement {
     const isAdmin = Boolean(hass.user?.is_admin);
     const style = el('style', SHARED_STYLE);
     const card = el('ha-card');
+
+    card.append(this._healthPanel(hass, isAdmin));
 
     // Dynamic alert banner stack (only rendered when needed)
     const alerts = this._buildAlerts(hass, isAdmin);
@@ -941,6 +1084,39 @@ class GatewayOverviewCard extends HTMLElement {
   }
 }
 
+// Display only server-observed intervals, on a shared axis ending at the queue poll.
+function activeTimeline(active, cloud, sampledAt) {
+  const now = Date.parse(sampledAt);
+  const lanes = [];
+  const add = (name, start, end, kind) => {
+    if (Number.isFinite(start) && end > start && end <= now) lanes.push({ name, start, end, kind });
+  };
+  if (active) {
+    const start = Date.parse(active.startedAt);
+    add('Queued', Date.parse(active.enqueuedAt), start, 'waiting');
+    add('Local · ' + (active.stage || 'active'), start, now, 'local');
+  }
+  for (const c of cloud) {
+    const related = active?.id && active.id === c.id;
+    add('Cloud · ' + (c.model || c.profile || 'active') + (related ? ' · same request' : ''), Date.parse(c.startedAt), now, 'cloud');
+  }
+  if (!lanes.length) return null;
+  const origin = Math.min(...lanes.map(l => l.start));
+  const box = el('div', null, 'live-timeline');
+  box.append(el('strong', 'Active timeline'), el('span', ' · sampled ' + new Date(now).toLocaleTimeString(), 'muted'));
+  for (const lane of lanes) {
+    const label = el('div', null, 'lane-label');
+    label.append(el('span', lane.name), el('span', ((lane.end - lane.start) / 1000).toFixed(2) + ' s'));
+    const track = el('div', null, 'live-track');
+    const fill = el('div', null, lane.kind);
+    fill.style.marginLeft = (lane.start - origin) * 100 / (now - origin) + '%';
+    fill.style.width = (lane.end - lane.start) * 100 / (now - origin) + '%';
+    track.append(fill);
+    box.append(label, track);
+  }
+  return box;
+}
+
 class GatewayQueueCard extends HTMLElement {
   constructor() {
     super();
@@ -993,6 +1169,7 @@ class GatewayQueueCard extends HTMLElement {
       this.busy,
       this.statusMessage,
       q?.state,
+      q?.attributes?.sampled_at,
       q?.attributes?.active_request,
       q?.attributes?.waiting,
       q?.attributes?.cloud_requests,
@@ -1090,6 +1267,8 @@ class GatewayQueueCard extends HTMLElement {
     if (!active && !cloud.length) {
       activeList.append(el('span', 'No active local or cloud requests.', 'muted'));
     }
+    const timeline = activeTimeline(active, cloud, attrs.sampled_at);
+    if (timeline) activeBox.append(timeline);
     activeBox.append(activeList);
     qGrid.append(activeBox);
 

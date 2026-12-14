@@ -55,3 +55,27 @@ def diagnostics(status):
     result["health"], issues = assess(status)
     result["issues"] = sorted(issues)
     return result
+
+
+def dashboard_checks(status, queue, document):
+    """Return only diagnostic flags. No provider, queue or conversation payloads."""
+    power = (status or {}).get("power", {})
+    settings = (document or {}).get("settings", {})
+    keys = (document or {}).get("configuredKeys", [])
+    providers = [p for p in settings.get("providers", []) if p.get("enabled")]
+    cloud_ready = bool(settings.get("localModel")) and all(p["id"] in keys for p in providers) and any(
+        m.get("enabled") for p in providers for m in p.get("models", [])
+    )
+    return {
+        "gateway": status is not None,
+        "ollama": (status or {}).get("ollamaReachable"),
+        "ready": (queue or {}).get("localModelReady"),
+        "missing": (status or {}).get("modelHealth", {}).get("activeModelMissing"),
+        "protected": (status or {}).get("desktopProtection", {}).get("blockLocal"),
+        "agent_configured": power.get("agentConfigured"),
+        "agent_online": power.get("agentOnline"),
+        "incompatible": power.get("agentProtocolCompatibility") == "incompatible",
+        "cloud": settings.get("cloudEnabled"),
+        "cloud_ready": cloud_ready if document is not None else None,
+        "inference": settings.get("inferenceEnabled"),
+    }

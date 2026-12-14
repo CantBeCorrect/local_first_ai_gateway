@@ -861,7 +861,7 @@ app.MapGet("/gateway/queue", (HttpContext ctx) => {
         // lease before request-history persistence and detached cleanup finish.
         return Results.Json(new { snap.Queue, active = GatewayWorkBusy() || power.Pending || models.Jobs.FirstOrDefault()?.State=="running", desktopWorkActive=PowerBusy(),
             snap.QueueLimit, snap.InstantQueueReserve, snap.InstantDisplacements, snap.InstantRejections, snap.ReadyQueue, snap.DisplacedQueue, snap.InstantRestorations, snap.DurableQueue, snap.VoiceHoldRemainingSeconds, snap.VoiceSessionCount, voicePreparation=voicePrep.Status(settings,router.TargetModelForProfile(settings.VoicePreparationProfile)), cancellationEvidence=runnerCancellation.Snapshot(), snap.ActiveRequest, snap.Waiting, cloudActive = router.CloudActive,
-            cloudRequests = router.CloudRequests, localModelReady = router.LatestReady, warmupStage = router.WarmupStage });
+            cloudRequests = router.CloudRequests, sampledAt = DateTimeOffset.UtcNow, localModelReady = router.LatestReady, warmupStage = router.WarmupStage });
     }
 });
 app.MapGet("/gateway/statistics", () => Results.Json(usage.Snapshot(CurrentSettings())));
@@ -1196,8 +1196,8 @@ app.MapFallback("{**path}", async ctx => {
             InferenceScheduler.Lease? lease = null;
             bool forward = false;
             long? queueStart=null, readyStart=null;
-            void EndQueue() { if(queueStart is long t && observation is not null) observation.QueueWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds; queueStart=null; }
-            void EndReady() { if(readyStart is long t && observation is not null) observation.LocalReadyWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds; readyStart=null; }
+            void EndQueue() { if(queueStart is long t && observation is not null) { observation.QueueStartSeconds=observation.Offset(t); observation.QueueWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds; } queueStart=null; }
+            void EndReady() { if(readyStart is long t && observation is not null) { observation.ReadinessStartSeconds=observation.Offset(t); observation.LocalReadyWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds; } readyStart=null; }
             try {
                 if (desktopProtected) { /* no local allocation while desktop protected */ }
                 else if(coldInstant) { reason=powerTransition?"power_transition":router.ReadyForModel(effectiveLocalModel)?"runner_context_mismatch":"model_not_ready"; }
@@ -1972,6 +1972,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
         : affinity || prepared || residentContinuation || queueFirst || residentPool is not null;
     string handoverMode=affinity?"local_affinity":prepared?"prepared_local_first":residentContinuation?"resident_local_first":voiceWarmHeadStart?"voice_warm_head_start":"speculative";
     var commitment=new StreamCommitment();
+    double? selectedAtSeconds=null;
     var raceStartedAt=System.Diagnostics.Stopwatch.GetTimestamp();
     Task<HandoverCandidate<IsolatedChatAttempt>?>? cloudReady=null;
     HandoverCandidate<IsolatedChatAttempt>? winner=null;
@@ -1994,6 +1995,8 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
         InferenceScheduler.Lease? lease=null; bool held=false, recover=false;
         string? selectedModel=null,selectedDigest=null;
         var start=System.Diagnostics.Stopwatch.GetTimestamp();
+        localAttempt.QueueStart=start;
+        localAttempt.QueueEnd=0;
         using var queueBudget=CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
         try {
             if(preemptions==0 && policy.LocalQueueWaitMilliseconds==0 && !queueFirst && residentPool is null) {
@@ -2009,7 +2012,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
                 if(lease is null) return;
                 await localGate.WaitAsync(queueBudget.Token);
             }
-            held=true; localAttempt.Observation.QueueWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalSeconds;
+            held=true; localAttempt.QueueEnd=System.Diagnostics.Stopwatch.GetTimestamp(); localAttempt.Observation.QueueWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalSeconds;
             // Calibrated pools may acquire an offline desktop; the ordinary
             // resident-only pilot never wakes just to discover loaded models.
             if(residentPool is not null && cfg.ExclusiveOllamaModelManagement && cfg.DesktopProtectionEnabled && cfg.LocalPoolColdLoadPlans.Length>0) {
@@ -2100,6 +2103,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             return;
         }
         commitment.TryOffer();
+        selectedAtSeconds=observed?.Offset(System.Diagnostics.Stopwatch.GetTimestamp());
         string commitReason=winner.Route==HandoverRoute.Local
             ? (winner.Value.Early?"local_early_text":winner.Value.Answer?.Assistant["tool_calls"] is JsonArray {Count:>0}?"local_validated_tool_batch":"local_complete")
             : (winner.Value.Early?"cloud_early_text":winner.Value.Answer?.Assistant["tool_calls"] is JsonArray {Count:>0}?"cloud_validated_tool_batch":(fallbackTrigger??"cloud_complete"));
@@ -2204,7 +2208,8 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             localAttempt.Observation.QueueWaitSeconds,localAttempt.Observation.ReportedLoadSeconds,localAttempt.Observation.FirstByteSeconds,localAttempt.Observation.UpstreamStatus,
             cloudAttempt.Observation.FirstByteSeconds,cloudAttempt.Observation.OutputTokens,cloudAttempt.Observation.CloudFirstContentSeconds,cloudAttempt.Observation.CloudOutputWindowSeconds,cloudAttempt.Observation.CloudReasoningTokens,
             winner is null?null:winner.Value.Early?"first_usable_content":"complete_response",
-            localAttempt.Observation.FailureDetail,localAttempt.Outcome=="cancelled"?cancellationReason:null,prepared,preparedAfter,localAttempt.Observation.PromptEvalCachedCount,localAttempt.Observation.InputTokens,policy.LocalFallbackMilliseconds,adaptive.Item2);
+            localAttempt.Observation.FailureDetail,localAttempt.Outcome=="cancelled"?cancellationReason:null,prepared,preparedAfter,localAttempt.Observation.PromptEvalCachedCount,localAttempt.Observation.InputTokens,policy.LocalFallbackMilliseconds,adaptive.Item2,
+            localAttempt.Timeline(observed),cloudAttempt.Timeline(observed),selectedAtSeconds);
         observed?.AccountHandover(metrics,localAttempt.Observation,cloudAttempt.Observation);
         if(detached) {
             // No real response or accepted conversation state is accessed by this
@@ -2236,7 +2241,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
                     localCancellation.Cancel();
                     await Drain(localAttempt.Completion);
                     if(accepted && (localAttempt.Outcome=="valid" || prefixPrepared && cancellationReason=="prefix_prepared") && router.ResidencyEpochFor(targetModel)==epoch && router.ReadyFor(targetModel, requiredContext)) preparedAfter=observed?.MarkPrepared(epoch)==true;
-                    final=metrics with {LocalSeconds=Elapsed(localReady),LocalAttempted=localAttempt.Observation.Attempts>0,LocalOutcome=LocalOutcome(),LocalFirstProgressSeconds=localAttempt.FirstProgressSeconds,LocalPromptSeconds=localAttempt.Observation.ReportedPromptEvalSeconds,LocalGenerationSeconds=localAttempt.Observation.ReportedEvalSeconds,LocalOutputTokens=localAttempt.Observation.OutputTokens,LocalQueueSeconds=localAttempt.Observation.QueueWaitSeconds,LocalLoadSeconds=localAttempt.Observation.ReportedLoadSeconds,LocalFirstByteSeconds=localAttempt.Observation.FirstByteSeconds,LocalHttpStatus=localAttempt.Observation.UpstreamStatus,LocalFailureDetail=localAttempt.Observation.FailureDetail,LocalCancellationReason=localAttempt.Outcome=="cancelled"?cancellationReason:null,LocalPreparedAfter=preparedAfter,LocalCachedPromptTokens=localAttempt.Observation.PromptEvalCachedCount,LocalInputTokens=localAttempt.Observation.InputTokens};
+                    final=metrics with {LocalTimeline=localAttempt.Timeline(observed),LocalSeconds=Elapsed(localReady),LocalAttempted=localAttempt.Observation.Attempts>0,LocalOutcome=LocalOutcome(),LocalFirstProgressSeconds=localAttempt.FirstProgressSeconds,LocalPromptSeconds=localAttempt.Observation.ReportedPromptEvalSeconds,LocalGenerationSeconds=localAttempt.Observation.ReportedEvalSeconds,LocalOutputTokens=localAttempt.Observation.OutputTokens,LocalQueueSeconds=localAttempt.Observation.QueueWaitSeconds,LocalLoadSeconds=localAttempt.Observation.ReportedLoadSeconds,LocalFirstByteSeconds=localAttempt.Observation.FirstByteSeconds,LocalHttpStatus=localAttempt.Observation.UpstreamStatus,LocalFailureDetail=localAttempt.Observation.FailureDetail,LocalCancellationReason=localAttempt.Outcome=="cancelled"?cancellationReason:null,LocalPreparedAfter=preparedAfter,LocalCachedPromptTokens=localAttempt.Observation.PromptEvalCachedCount,LocalInputTokens=localAttempt.Observation.InputTokens};
                     if(!isVoiceProfile && cfg.AdaptiveFirstContentEnabled && localAttempt.Outcome=="valid") localLatency.Observe(latencyKey,localAttempt.FirstProgressSeconds,localAttempt.Observation.ReportedLoadSeconds);
                     if(isVoiceProfile && cfg.VoiceAdaptiveFirstContentEnabled && localAttempt.Outcome=="valid") voiceLatency.Observe(voiceLatencyKey,localAttempt.FirstUsableOfferSeconds,localAttempt.Observation.ReportedLoadSeconds,localWarmBeforeDispatch);
                     attempts+=localAttempt.Observation.Attempts;

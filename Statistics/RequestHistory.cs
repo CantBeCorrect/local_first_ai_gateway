@@ -13,7 +13,12 @@ public sealed class RequestObservation
     public Guid Id { get; } = Guid.NewGuid();
     public DateTimeOffset SubmittedAt { get; } = DateTimeOffset.UtcNow;
     private readonly long submitted = Stopwatch.GetTimestamp();
+    internal double? Offset(long? timestamp) => timestamp is > 0
+        ? Stopwatch.GetElapsedTime(submitted, timestamp.Value).TotalSeconds : null;
+    public double? QueueStartSeconds { get; set; }
+    public double? ReadinessStartSeconds { get; set; }
     private long? dispatched;
+    internal long? DispatchTimestamp => dispatched;
     private long? delivered;
     private DateTimeOffset? deliveredAt;
     private readonly TaskCompletionSource persisted=new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -246,7 +251,7 @@ public sealed class RequestObservation
         InputTokens, OutputTokens, EstimatedApiCostUsd, Attempts, status,
         aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null || toolCalls is not null || toolResults is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens,PromptEvalCachedCount,
         DeliveryMode, CommitRoute, CommitReason, FirstVisibleUpstreamTextSeconds, FirstDownstreamTextSeconds, FirstUsableToolOfferSeconds, ArbitrationWaitSeconds, BufferedDelaySeconds, TerminalStatus, PostCommitFailureReason, CloudDispatchCount,
-        ModelDigest, EffectiveContext, ContextSource, ResidencyEpoch, VoiceRunKey, VoiceCorrelationQuality, toolCalls, toolResults);
+        ModelDigest, EffectiveContext, ContextSource, ResidencyEpoch, VoiceRunKey, VoiceCorrelationQuality, toolCalls, toolResults, QueueStartSeconds, ReadinessStartSeconds);
 }
 public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOffset? StartedAt,
     DateTimeOffset CompletedAt, string Endpoint, string? ConversationId, string? Source,
@@ -258,17 +263,21 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null, HandoverMetrics? Handover=null, double? ReportedPromptEvalSeconds=null, double? ReportedEvalSeconds=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,long? PromptEvalCachedCount=null,
     string? DeliveryMode = null, string? CommitRoute = null, string? CommitReason = null, double? FirstVisibleUpstreamTextSeconds = null, double? FirstDownstreamTextSeconds = null, double? FirstUsableToolOfferSeconds = null, double? ArbitrationWaitSeconds = null, double? BufferedDelaySeconds = null, string? TerminalStatus = null, string? PostCommitFailureReason = null, int? CloudDispatchCount = null,
     string? ModelDigest=null,int? EffectiveContext=null,string? ContextSource=null,Guid? ResidencyEpoch=null,string? VoiceRunKey=null,string? VoiceCorrelationQuality=null,
-    IReadOnlyList<RetainedToolCall>? ToolCalls=null, IReadOnlyList<RetainedToolResult>? ToolResults=null) {
+    IReadOnlyList<RetainedToolCall>? ToolCalls=null, IReadOnlyList<RetainedToolResult>? ToolResults=null, double? QueueStartSeconds=null, double? ReadinessStartSeconds=null) {
     public double? PromptCacheHitPercent => Route=="local" && InputTokens is >0 && PromptEvalCachedCount is long cached && cached>=0 && cached<=InputTokens ? 100d*cached/InputTokens.Value:null;
     public double? UncachedPromptTokensPerSecond => PromptCacheHitPercent is not null && ReportedPromptEvalSeconds is >0 && InputTokens is long count && PromptEvalCachedCount is long c ? (count-c)/ReportedPromptEvalSeconds.Value:null;
 }
 public sealed record RetainedToolCall(string Name, string? Id, string? Arguments);
 public sealed record RetainedToolResult(string? Name, string? Id, string? Content);
+// Absolute offsets from the parent request's monotonic clock, including detached work.
+public sealed record AttemptTimeline(double? Start, double? Dispatch, double? Offer, double? Cancel, double? End,
+    double? QueueStart, double? QueueEnd, double? Downstream);
 public sealed record HandoverMetrics(string Mode, double? LocalSeconds, double? CloudSeconds, int CloudPenaltyPercent, bool LocalAffinityBefore, bool LocalAffinityAfter, bool LocalAttempted, bool CloudAttempted, decimal? CloudCostUsd, string? CloudOutcome, bool LocalBackgroundWarmup=false, string? LocalOutcome=null,
     string? FallbackTrigger=null, string? AffinityDecision=null, int? ConsecutiveLocalFailures=null,
     double? LocalFirstProgressSeconds=null,double? LocalPromptSeconds=null,double? LocalGenerationSeconds=null,long? LocalOutputTokens=null,double? CloudFirstProgressSeconds=null,
     double? LocalQueueSeconds=null,double? LocalLoadSeconds=null,double? LocalFirstByteSeconds=null,int? LocalHttpStatus=null,
-    double? CloudFirstByteSeconds=null,long? CloudOutputTokens=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,string? WinnerSelectionBasis=null,string? LocalFailureDetail=null,string? LocalCancellationReason=null,bool LocalPreparedBefore=false,bool LocalPreparedAfter=false,long? LocalCachedPromptTokens=null,long? LocalInputTokens=null,int? FirstContentBudgetMilliseconds=null,int? FirstContentSampleCount=null);
+    double? CloudFirstByteSeconds=null,long? CloudOutputTokens=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,string? WinnerSelectionBasis=null,string? LocalFailureDetail=null,string? LocalCancellationReason=null,bool LocalPreparedBefore=false,bool LocalPreparedAfter=false,long? LocalCachedPromptTokens=null,long? LocalInputTokens=null,int? FirstContentBudgetMilliseconds=null,int? FirstContentSampleCount=null,
+    AttemptTimeline? LocalTimeline=null, AttemptTimeline? CloudTimeline=null, double? SelectedAtSeconds=null);
 
 // Bounded, indexed metadata store. The existing usage ledger remains the billing authority.
 public sealed class RequestHistory

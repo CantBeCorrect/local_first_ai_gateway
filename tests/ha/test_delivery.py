@@ -14,6 +14,11 @@ ENTITY_PATTERN = r'\b(?:sensor|binary_sensor|button|switch|number|select|text)\.
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_pipeline_defaults_match_gateway(self):
+        from pipeline_defaults import defaults
+        card = (ROOT / 'custom_components/local_first_ai_gateway/frontend/pipeline-card.js').read_text()
+        self.assertIn("const DEFAULTS = " + defaults() + ";", card)
+
     def test_merge_preserves_views_templates_and_following_keys(self):
         for original in ('# important\ntitle: Home\nviews:\n- title: Home\n  path: start\n  cards: []\nbutton_card_templates: {x: {}}\n',
                          'title: Home\nviews:\n  - title: Home\n    path: start\n    cards: []\n# trailing comment\n'):
@@ -78,7 +83,7 @@ other_top_level: keep
         self.assertNotIn('optional YAML package', VIEW)
         self.assertNotIn('/config/integrations', VIEW)
         actions = set(yaml.safe_load((ROOT/'custom_components/local_first_ai_gateway/services.yaml').read_text()))
-        self.assertEqual(len(actions), 21)
+        self.assertEqual(len(actions), 24)
         self.assertTrue(set(re.findall(r'local_first_ai_gateway\.([a-z_]+)', VIEW)) <= actions)
         for view in views:
             nav = view['sections'][0]['cards'][0]

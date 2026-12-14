@@ -439,3 +439,63 @@ set_dynamic_entity_lists:
     config_entry_id:
       selector:
         text:
+
+run_health_check:
+  name: Run health check
+  description: Check gateway, Ollama, model readiness, cloud configuration and Windows agent without starting inference.
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: local_first_ai_gateway
+
+apply_pipeline_changes:
+  name: Apply pipeline changes
+  description: Apply the reviewed settings together if the gateway configuration revision still matches.
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: local_first_ai_gateway
+    revision:
+      required: true
+      selector:
+        number:
+          min: 0
+          mode: box
+    confirm:
+      required: true
+      selector:
+        boolean:
+    changes:
+      required: true
+      selector:
+        object:
+
+pipeline_snapshots:
+  name: Manage pipeline snapshots
+  description: Save, compare, restore or delete pipeline settings and profile model orders.
+  fields:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: local_first_ai_gateway
+    operation:
+      required: true
+      selector:
+        select:
+          options: [list, save, restore, delete]
+    name:
+      selector:
+        text:
+    snapshot_id:
+      selector:
+        text:
+    revision:
+      selector:
+        number:
+          min: 0
+          mode: box
+    confirm:
+      selector:
+        boolean:

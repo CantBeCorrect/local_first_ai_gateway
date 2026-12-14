@@ -127,7 +127,7 @@ class GatewayApi:
         result = await self.request("/gateway/manage/history?" + urlencode(query))
         if not isinstance(result, dict) or not isinstance(result.get("requests"), list):
             raise GatewayError("invalid_response")
-        fields = ("id", "submittedAt", "startedAt", "completedAt", "endpoint", "conversationId", "source",
+        fields = ("id", "queueStartSeconds", "readinessStartSeconds", "submittedAt", "startedAt", "completedAt", "endpoint", "conversationId", "source",
                   "requestedModel", "profile", "priority", "cloudAllowed", "route", "provider", "actualModel", "reason",
                   "preDispatchSeconds", "executionSeconds", "totalSeconds", "inputTokens", "outputTokens", "estimatedApiCostUsd",
                   "attempts", "httpStatus", "outcome", "conversationAttribution", "queueWaitSeconds", "localReadyWaitSeconds", "upstreamWaitSeconds", "firstByteSeconds", "reportedLoadSeconds", "reportedPromptEvalSeconds", "reportedEvalSeconds", "promptEvalCachedCount", "promptCacheHitPercent", "uncachedPromptTokensPerSecond", "cloudFirstContentSeconds", "cloudOutputWindowSeconds", "cloudReasoningTokens", "hasContent", "failureDetail", "upstreamStatus",
@@ -141,8 +141,16 @@ class GatewayApi:
                                          if k in trace and isinstance(trace[k], (str, bool, int, float, type(None)))}
             handover = row.get("handover")
             if isinstance(handover, dict):
-                value["handover"] = {k: handover[k] for k in ("mode", "localSeconds", "cloudSeconds", "cloudPenaltyPercent", "localAffinityBefore", "localAffinityAfter", "localAttempted", "cloudAttempted", "cloudCostUsd", "cloudOutcome", "localBackgroundWarmup", "localOutcome", "fallbackTrigger", "affinityDecision", "consecutiveLocalFailures", "localFirstProgressSeconds", "localPromptSeconds", "localGenerationSeconds", "localOutputTokens", "cloudFirstProgressSeconds", "localQueueSeconds", "localLoadSeconds", "localFirstByteSeconds", "localHttpStatus", "cloudFirstByteSeconds", "cloudOutputTokens", "cloudFirstContentSeconds", "cloudOutputWindowSeconds", "cloudReasoningTokens", "winnerSelectionBasis", "localFailureDetail", "localCancellationReason", "localPreparedBefore", "localPreparedAfter", "localCachedPromptTokens", "localInputTokens", "firstContentBudgetMilliseconds", "firstContentSampleCount")
+                value["handover"] = {k: handover[k] for k in ("mode", "localSeconds", "cloudSeconds", "cloudPenaltyPercent", "localAffinityBefore", "localAffinityAfter", "localAttempted", "cloudAttempted", "cloudCostUsd", "cloudOutcome", "localBackgroundWarmup", "localOutcome", "fallbackTrigger", "affinityDecision", "consecutiveLocalFailures", "localFirstProgressSeconds", "localPromptSeconds", "localGenerationSeconds", "localOutputTokens", "cloudFirstProgressSeconds", "localQueueSeconds", "localLoadSeconds", "localFirstByteSeconds", "localHttpStatus", "cloudFirstByteSeconds", "cloudOutputTokens", "cloudFirstContentSeconds", "cloudOutputWindowSeconds", "cloudReasoningTokens", "winnerSelectionBasis", "localFailureDetail", "localCancellationReason", "localPreparedBefore", "localPreparedAfter", "localCachedPromptTokens", "localInputTokens", "firstContentBudgetMilliseconds", "firstContentSampleCount", "selectedAtSeconds")
                                      if k in handover and isinstance(handover[k], (str, bool, int, float, type(None)))}
+                for lane in ("localTimeline", "cloudTimeline"):
+                    trace = handover.get(lane)
+                    if isinstance(trace, dict):
+                        value["handover"][lane] = {
+                            k: trace[k] for k in ("start", "dispatch", "offer", "cancel", "end",
+                                                  "queueStart", "queueEnd", "downstream")
+                            if type(trace.get(k)) in (int, float) and trace[k] >= 0
+                        }
             return value
         return {"requests": [safe_row(row) for row in result["requests"] if isinstance(row, dict)],
                 "nextOffset": result.get("nextOffset") if type(result.get("nextOffset")) is int else None} | {
@@ -323,6 +331,8 @@ class GatewayApi:
             return {k: value[k] for k in fields if k in value and isinstance(value[k], (str, int, float, bool, type(None)))} if isinstance(value, dict) else None
         return {k: doc.get(k) for k in ("queue", "active", "queueLimit", "instantQueueReserve", "instantDisplacements", "instantRejections", "readyQueue", "displacedQueue", "instantRestorations", "durableQueue", "voiceHoldRemainingSeconds", "voiceSessionCount", "desktopWorkActive", "cloudActive", "localModelReady", "warmupStage")} | {
             "voicePreparation": {k: doc["voicePreparation"][k] for k in ("mode", "profile", "targetModel", "active", "lastOutcome", "lastReason", "lastAttemptUtc", "startedCount", "coalescedCount", "cancelledCount", "blockedCount") if k in doc["voicePreparation"] and isinstance(doc["voicePreparation"][k], (str, bool, int, type(None)))} if isinstance(doc.get("voicePreparation"), dict) else {},
+            "sampledAt": doc.get("sampledAt") if isinstance(doc.get("sampledAt"), str) and
+                (doc.get("activeRequest") or doc.get("cloudRequests")) else None,
             "activeRequest": entry(doc.get("activeRequest")),
             "waiting": [entry(v) for v in doc["waiting"] if isinstance(v, dict)],
             "cloudRequests": [entry(v) for v in (doc.get("cloudRequests") or []) if isinstance(v, dict)]}

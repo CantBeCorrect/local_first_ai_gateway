@@ -43,6 +43,17 @@ public sealed class IsolatedChatAttempt : IDisposable
         Interlocked.Exchange(ref terminalDeliveredAt, 0);
     }
 
+    private long launchedAt, cancelledAt, finishedAt;
+    public long QueueStart { get; set; }
+    public long QueueEnd { get; set; }
+
+    public AttemptTimeline? Timeline(RequestObservation? parent) {
+        if (parent is null || !Launched) return null;
+        return new(parent.Offset(launchedAt), parent.Offset(Observation.DispatchTimestamp ?? DispatchStarted), parent.Offset(ReadyAt),
+            parent.Offset(Interlocked.Read(ref cancelledAt)), parent.Offset(Interlocked.Read(ref finishedAt)),
+            parent.Offset(QueueStart), parent.Offset(QueueEnd), parent.Offset(Interlocked.Read(ref firstDownstreamTextAt)));
+    }
+
     private long firstProgress, lastProgress, dispatchStarted, readyAt;
     private long upstreamFirstByteAt, firstParseableFrameAt, firstReasoningAt, firstVisibleTextAt, firstToolOfferAt, firstDownstreamTextAt, terminalDeliveredAt;
     private readonly long created = Stopwatch.GetTimestamp();
@@ -137,6 +148,7 @@ public sealed class IsolatedChatAttempt : IDisposable
 
     public async Task<IsolatedChatAttempt?> StartAsync(Func<HttpContext, CancellationToken, Task> run, CancellationToken ct)
     {
+        launchedAt = Stopwatch.GetTimestamp();
         Launched = true;
         Outcome = "running";
         Context.RequestAborted = ct;
@@ -151,6 +163,7 @@ public sealed class IsolatedChatAttempt : IDisposable
     {
         try
         {
+            using var registration = ct.Register(() => Interlocked.Exchange(ref cancelledAt, Stopwatch.GetTimestamp()));
             await run(Context, ct);
             ct.ThrowIfCancellationRequested();
             // Validate every byte, including terminal frame and tool schemas, before committing affinity.
@@ -201,7 +214,7 @@ public sealed class IsolatedChatAttempt : IDisposable
             offered.TrySetException(e);
             throw;
         }
-        finally { offered.TrySetResult(null); }
+        finally { Interlocked.Exchange(ref finishedAt, Stopwatch.GetTimestamp()); offered.TrySetResult(null); }
     }
 
     public async Task DeliverAsync(HttpContext real, CancellationToken ct, Action<NativeChatCandidate> accept)

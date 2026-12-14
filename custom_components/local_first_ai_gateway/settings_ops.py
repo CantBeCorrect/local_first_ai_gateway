@@ -60,3 +60,29 @@ def set_model_order(settings, profile, order):
     if len(order) != len(set(order)) or any(ref not in valid for ref in order):
         raise GatewayError("invalid_order")
     settings["profiles"][profile]["modelOrder"] = order
+
+
+def apply_pipeline_changes(settings, specs, changes):
+    """Only allow the typed entity settings, never arbitrary paths or credentials."""
+    allowed = {spec.key: spec for spec in specs if not spec.key.startswith("history_")}
+    if not changes or not changes.keys() <= allowed.keys():
+        raise GatewayError("invalid_value")
+    for key, value in changes.items():
+        spec = allowed[key]
+        valid = (
+            (spec.kind == "number" and type(value) is int and spec.minimum <= value <= spec.maximum)
+            or (spec.kind == "switch" and type(value) is bool)
+            or (spec.kind == "select" and isinstance(value, str) and value in spec.choices)
+            or (spec.kind == "text" and isinstance(value, str) and len(value) <= 255)
+        )
+        if not valid:
+            raise GatewayError("invalid_value")
+        path = spec.path
+        if path[:2] == ("profiles", "interactive") and "interactive" not in settings["profiles"]:
+            path = ("profiles", "balanced", *path[2:])
+        node = settings
+        for part in path:
+            if not isinstance(node, dict) or part not in node:
+                raise GatewayError("unsupported_version")
+            node = node[part]
+        update_field(settings, path, value.strip() if isinstance(value, str) else value)

@@ -27,6 +27,70 @@ def example():
                      "private": {"priority": "background", "allowCloud": False, "modelOrder": []}}}, "configuredKeys": ["p"]}
 
 
+class SnapshotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retention_and_restore(self):
+        from entity_inventory import setting_specs
+        from unittest.mock import AsyncMock
+        module = importlib.import_module("gateway_test.snapshots")
+        specs = setting_specs()
+        state = {}
+
+        async def write(data):
+            state.update(copy.deepcopy(data))
+
+        store = types.SimpleNamespace(async_load=AsyncMock(side_effect=lambda: copy.deepcopy(state)),
+                                      async_save=AsyncMock(side_effect=write))
+        snapshots = module.Snapshots(store, specs)
+        doc = example()
+        settings = doc["settings"]
+        settings["historyContentEnabled"] = True
+        await snapshots.save(doc, "Gaming")
+        with self.assertRaisesRegex(GatewayError, "duplicate_name"):
+            await snapshots.save(doc, " gaming ")
+        for revision in range(25):
+            doc["revision"] = revision
+            await snapshots.save(doc)
+        await snapshots.save(doc)
+        records = await snapshots.records()
+        self.assertEqual(len(records), 21)
+        self.assertEqual(records[0]["revision"], 24)
+        self.assertEqual(records[-1]["name"], "Gaming")
+        self.assertNotIn("mock-private-key", str(records))
+        self.assertNotIn("example.invalid", str(records))
+        self.assertNotIn("history_content_enabled", str(records))
+        settings["historyContentEnabled"] = False
+        settings["queueLimit"] = 5
+        settings["providers"][0]["apiKey"] = "replacement"
+        ops.update_field(settings, ("profiles", "instant", "allowCloud"), False)
+        module.restore(settings, specs, records[-1]["data"])
+        self.assertEqual(settings["queueLimit"], 16)
+        self.assertEqual(settings["profiles"]["instant"]["modelOrder"], ["p/a"])
+        self.assertFalse(settings["historyContentEnabled"])
+        self.assertEqual(settings["providers"][0]["apiKey"], "replacement")
+        settings["profiles"]["instant"]["modelOrder"] = []
+        settings["providers"] = []
+        with self.assertRaisesRegex(GatewayError, "invalid_order"):
+            module.restore(settings, specs, records[-1]["data"])
+        for i in range(9):
+            await snapshots.save(doc, str(i))
+        with self.assertRaisesRegex(GatewayError, "snapshot_limit"):
+            await snapshots.save(doc, "Overflow")
+
+
+class PipelineTests(unittest.TestCase):
+    def test_typed_settings_only(self):
+        from entity_inventory import setting_specs
+        specs = setting_specs()
+        settings = {"cloudTimeoutSeconds": 90, "profiles": {"voice": {"allowCloud": True, "modelOrder": ["p/model"]}}}
+        ops.apply_pipeline_changes(settings, specs, {"cloud_timeout_seconds": 100, "voice_allow_cloud": False})
+        self.assertEqual(settings["cloudTimeoutSeconds"], 100)
+        self.assertEqual(settings["profiles"]["voice"], {"allowCloud": False, "modelOrder": []})
+        for patch in ({"providers": "bad"}, {"history_content_enabled": True}, {"cloud_timeout_seconds": True},
+                      {"cloud_timeout_seconds": 0}, {"voice_allow_cloud": "false"}, {"voice_priority": "normal"}):
+            with self.assertRaises(GatewayError):
+                ops.apply_pipeline_changes(settings, specs, patch)
+
+
 class TerminalEventsTests(unittest.TestCase):
     def test_terminal_transition_and_privacy(self):
         tracker = importlib.import_module("gateway_test.deferred_events").DeferredTerminalEvents("entry-1")
@@ -97,7 +161,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.last = dict(request.query)
         if request.method == "DELETE":
             return web.json_response({"deleted": 1})
-        return web.json_response({"requests": [{"id": "test", "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt", "toolResults": [{"content": "secret tool result"}], "conversationAttribution": "inferred", "queueWaitSeconds": 0.25, "handover": {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "firstContentBudgetMilliseconds": 6000, "firstContentSampleCount": 3, "localCachedPromptTokens": 80, "localInputTokens": 100, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference", "secret": "do not retain"}, "sharedWarmup": {"id": "warm", "stage": "ready", "loadSeconds": 3.2, "private": "do not retain"}}], "nextOffset": 5, "displayCurrency": "EUR", "usdToDisplay": 0.8, "exchangeRateDate": "2026-12-08"})
+        return web.json_response({"requests": [{"id": "test", "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt", "toolResults": [{"content": "secret tool result"}], "conversationAttribution": "inferred", "queueWaitSeconds": 0.25, "handover": {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "firstContentBudgetMilliseconds": 6000, "firstContentSampleCount": 3, "localCachedPromptTokens": 80, "localInputTokens": 100, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference", "localTimeline": {"start": 0.1, "end": 0.6, "cancel": -3, "prompt": "sensitive"}, "selectedAtSeconds": 0.5, "secret": "do not retain"}, "sharedWarmup": {"id": "warm", "stage": "ready", "loadSeconds": 3.2, "private": "do not retain"}}], "nextOffset": 5, "displayCurrency": "EUR", "usdToDisplay": 0.8, "exchangeRateDate": "2026-12-08"})
 
     async def history_content(self, request):
         self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
@@ -297,7 +361,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doc["requests"][0]["estimatedApiCostUsd"], 0.001)
         self.assertEqual(doc["requests"][0]["conversationAttribution"], "inferred")
         self.assertEqual(doc["requests"][0]["queueWaitSeconds"], 0.25)
-        self.assertEqual(doc["requests"][0]["handover"], {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "firstContentBudgetMilliseconds": 6000, "firstContentSampleCount": 3, "localCachedPromptTokens": 80, "localInputTokens": 100, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference"})
+        self.assertEqual(doc["requests"][0]["handover"], {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "firstContentBudgetMilliseconds": 6000, "firstContentSampleCount": 3, "localCachedPromptTokens": 80, "localInputTokens": 100, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference", "localTimeline": {"start": 0.1, "end": 0.6}, "selectedAtSeconds": 0.5})
         self.assertEqual(doc["requests"][0]["sharedWarmup"], {"id": "warm", "stage": "ready", "loadSeconds": 3.2})
         with self.assertRaises(GatewayError):
             await self.client.delete_history()

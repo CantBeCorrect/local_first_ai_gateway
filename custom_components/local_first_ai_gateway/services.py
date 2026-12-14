@@ -1,4 +1,5 @@
 """Explicit deferred jobs. Never store prompt or result in entity state."""
+import asyncio
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import SupportsResponse
@@ -14,7 +15,10 @@ from .const import (
     CONF_DYNAMIC_PINNED_LABEL,
 )
 from .dynamic_entities.scope import ENTITY_ID_RE, DynamicEntitiesConfig
-from .settings_ops import provider_by_id, model_by_id, set_model_order
+from .entities import SETTINGS
+from .health import dashboard_checks
+from .coordinator import ERROR_TEXT
+from .settings_ops import apply_pipeline_changes, provider_by_id, model_by_id, set_model_order
 from .sensor import provider_attributes
 
 
@@ -78,6 +82,37 @@ def register_services(hass):
         entry, runtime = await entry_and_runtime(call)
         api = runtime.status.api
         try:
+            if call.service == "pipeline_snapshots":
+                if not call.context.user_id:
+                    raise HomeAssistantError("Only signed-in administrators can manage snapshots.")
+                if call.data["operation"] in ("restore", "delete") and not call.data.get("confirm"):
+                    raise HomeAssistantError("Confirm the snapshot operation first.")
+                if call.data["operation"] == "restore" and "revision" not in call.data:
+                    raise HomeAssistantError("Review the current revision before restoring.")
+                try:
+                    return await runtime.settings.manage_snapshots(call.data)
+                except GatewayError as exc:
+                    raise HomeAssistantError(ERROR_TEXT.get(exc.code, "Could not manage snapshots.")) from None
+            if call.service == "run_health_check":
+                async def probe(read):
+                    try:
+                        return await read()
+                    except GatewayError:
+                        return None
+
+                results = await asyncio.gather(probe(api.status), probe(api.queue), probe(runtime.settings.document))
+                return dashboard_checks(*results)
+            if call.service == "apply_pipeline_changes":
+                if not call.context.user_id or not call.data["confirm"]:
+                    raise HomeAssistantError("An administrator must confirm these changes.")
+                try:
+                    await runtime.settings.mutate(
+                        lambda settings: apply_pipeline_changes(settings, SETTINGS, call.data["changes"]),
+                        call.data["revision"],
+                    )
+                except GatewayError as exc:
+                    raise HomeAssistantError(ERROR_TEXT.get(exc.code, "Could not apply changes.")) from None
+                return {}
             if call.service == "get_dynamic_entity_lists":
                 return _dynamic_lists_snapshot(entry, runtime)
             if call.service == "set_dynamic_entity_lists":
@@ -218,6 +253,19 @@ def register_services(hass):
     base = {vol.Optional("config_entry_id"): cv.string}
     by_id = vol.Schema(base | {vol.Required("job_id"): cv.string})
     schemas = {
+        "pipeline_snapshots": vol.Schema(base | {
+            vol.Required("operation"): vol.In(("list", "save", "restore", "delete")),
+            vol.Optional("name"): vol.All(cv.string, vol.Length(max=60)),
+            vol.Optional("snapshot_id"): cv.string,
+            vol.Optional("revision"): vol.All(int, vol.Range(min=0)),
+            vol.Optional("confirm"): cv.boolean,
+        }),
+        "run_health_check": vol.Schema(base),
+        "apply_pipeline_changes": vol.Schema(base | {
+            vol.Required("revision"): vol.All(int, vol.Range(min=0)),
+            vol.Required("confirm"): cv.boolean,
+            vol.Required("changes"): {str: vol.Any(bool, int, str)},
+        }),
         "revalidate_metadata": vol.Schema(base),
         "load_model": vol.Schema(base | {
             vol.Required("model"): cv.string,

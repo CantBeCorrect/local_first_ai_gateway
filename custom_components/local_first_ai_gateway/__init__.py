@@ -205,3 +205,8 @@ async def async_unload_entry(hass, entry):
     if dyn is not None:
         await dyn.async_detach(entry.entry_id)
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass, entry):
+    from .snapshots import snapshot_store
+    await snapshot_store(hass, entry.entry_id).async_remove()

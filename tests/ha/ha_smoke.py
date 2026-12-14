@@ -12,8 +12,16 @@ integration = importlib.import_module(PREFIX)
 flow = importlib.import_module(PREFIX + ".config_flow")
 services = importlib.import_module(PREFIX + ".services")
 assert callable(importlib.import_module(PREFIX + ".model_library").register_model_library)
+comparison = importlib.import_module(PREFIX + ".model_library").comparison_settings({
+    "revision": 8, "settings": {"localPoolHeadroomMiB": 256, "localModel": "fake",
+    "providers": [{"apiKey": "never-expose"}], "profiles": {
+        "eventually": {}, "voice-private": {"localModelOverride": "small", "modelOrder": ["never-expose"]},
+        "interactive": {"localPool": "small,large"}}}})
+assert comparison["profiles"] == {"voice-private": {"override": "small", "pool": ""},
+                                  "interactive": {"override": "", "pool": "small,large"}}
+assert comparison["revision"] == 8 and "never-expose" not in str(comparison)
 assert callable(services.register_services)
-assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())) == {"submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model", "get_dynamic_entity_lists", "set_dynamic_entity_lists"}
+assert set(yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())) == {"pipeline_snapshots", "run_health_check", "apply_pipeline_changes", "submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model", "get_dynamic_entity_lists", "set_dynamic_entity_lists"}
 settings = importlib.import_module(PREFIX + ".entities").SETTINGS
 from homeassistant.config_entries import OptionsFlow
 assert issubclass(flow.GatewayOptionsFlow, OptionsFlow)
@@ -46,6 +54,104 @@ import asyncio
 from tempfile import TemporaryDirectory
 from homeassistant.core import HomeAssistant
 from unittest.mock import AsyncMock, Mock, patch
+
+async def validate_dashboard_services():
+    from types import SimpleNamespace
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.core import Context, ServiceCall
+
+    hass = Mock()
+    services.register_services(hass)
+    registered = {c.args[1]: (c.args[2], c.kwargs["schema"]) for c in hass.services.async_register.call_args_list}
+    api = Mock(status=AsyncMock(return_value={"ollamaReachable": True}),
+               queue=AsyncMock(return_value={"localModelReady": True}))
+    document = {"revision": 3, "settings": {"cloudTimeoutSeconds": 95, "cloudEnabled": False, "providers": []}}
+    coordinator = Mock(document=AsyncMock(return_value=document))
+
+    async def mutate(change, revision):
+        assert revision == 3
+        change(document["settings"])
+
+    coordinator.mutate = AsyncMock(side_effect=mutate)
+    runtime = SimpleNamespace(status=Mock(api=api), settings=coordinator)
+    hass.config_entries.async_entries.return_value = [SimpleNamespace(state=ConfigEntryState.LOADED, runtime_data=runtime)]
+    hass.auth.async_get_user = AsyncMock(return_value=Mock(is_admin=True))
+
+    async def invoke(name, data):
+        handler, schema = registered[name]
+        return await handler(ServiceCall(hass, services.DOMAIN, name, schema(data), context=Context(user_id="admin")))
+
+    check = await invoke("run_health_check", {})
+    assert check["ready"] and check["ollama"] and check["cloud"] is False
+    data = {"revision": 3, "changes": {"cloud_timeout_seconds": 90}, "confirm": True}
+    await invoke("apply_pipeline_changes", data)
+    assert document["settings"]["cloudTimeoutSeconds"] == 90
+    hass.auth.async_get_user.return_value = Mock(is_admin=False)
+    for service, payload in (("apply_pipeline_changes", data), ("run_health_check", {}), ("pipeline_snapshots", {"operation": "list"})):
+        try:
+            await invoke(service, payload)
+        except HomeAssistantError:
+            continue
+        raise AssertionError("Viewer could invoke " + service)
+    coordinator.mutate.assert_awaited_once()
+
+
+asyncio.run(validate_dashboard_services())
+
+async def validate_snapshot_storage():
+    from types import SimpleNamespace
+    from copy import deepcopy
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.core import Context, ServiceCall
+
+    with TemporaryDirectory() as config_dir:
+        hass = HomeAssistant(config_dir)
+        doc = {"revision": 3, "settings": {"cloudTimeoutSeconds": 90, "providers": [], "profiles": {}}}
+
+        async def replace(revision, values):
+            assert doc["revision"] == revision
+            doc.update(revision=revision + 1, settings=values)
+            return deepcopy(doc)
+
+        api = Mock(settings=AsyncMock(side_effect=lambda: deepcopy(doc)), replace=AsyncMock(side_effect=replace))
+        entry = SimpleNamespace(entry_id="snapshot-test", async_on_unload=Mock(), state=ConfigEntryState.LOADED)
+        coordinator = integration.GatewayCoordinator(hass, entry, api, "settings", 30)
+        coordinator.async_set_updated_data = Mock()
+        entry.runtime_data = SimpleNamespace(status=Mock(api=api), settings=coordinator)
+        service_hass = Mock()
+        service_hass.config_entries.async_entries.return_value = [entry]
+        service_hass.auth.async_get_user = AsyncMock(return_value=Mock(is_admin=True))
+        services.register_services(service_hass)
+        registration = next(c for c in service_hass.services.async_register.call_args_list if c.args[1] == "pipeline_snapshots")
+
+        async def invoke(operation, **params):
+            data = registration.kwargs["schema"]({"operation": operation, **params})
+            call = ServiceCall(hass, services.DOMAIN, "pipeline_snapshots", data, context=Context(user_id="admin"))
+            return await registration.args[2](call)
+
+        named = (await invoke("save", name="Quiet"))["records"][0]
+        await coordinator.set_field(("cloudTimeoutSeconds",), 110)
+        entry.runtime_data.settings = integration.GatewayCoordinator(hass, entry, api, "settings", 30)
+        entry.runtime_data.settings.async_set_updated_data = Mock()
+        assert len((await invoke("list"))["records"]) == 2
+        for revision, confirm in ((3, True), (4, False)):
+            try:
+                await invoke("restore", revision=revision, snapshot_id=named["id"], confirm=confirm)
+            except HomeAssistantError:
+                continue
+            raise AssertionError("Unconfirmed or stale rollback succeeded")
+        api.replace.assert_awaited_once()
+        result = await invoke("restore", revision=4, snapshot_id=named["id"], confirm=True)
+        assert result["current"]["values"]["cloud_timeout_seconds"] == 90
+        assert result["records"][0]["data"]["values"]["cloud_timeout_seconds"] == 110
+        assert len((await invoke("delete", snapshot_id=named["id"], confirm=True))["records"]) == 2
+        await integration.async_remove_entry(hass, entry)
+        assert not (await invoke("list"))["records"]
+
+
+asyncio.run(validate_snapshot_storage())
 
 async def validate_package_scripts():
     with TemporaryDirectory() as config_dir:

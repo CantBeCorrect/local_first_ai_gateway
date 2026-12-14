@@ -2,8 +2,25 @@
 import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntryState
-from .const import DOMAIN
+from .const import DOMAIN, PROFILE_NAMES
 from .api import GatewayError
+
+
+def comparison_settings(doc):
+    """Allowlist the profile references and GPU reservations shown to administrators."""
+    cfg = doc["settings"]
+    return {
+        "revision": doc["revision"],
+        "headroomMiB": cfg.get("localPoolHeadroomMiB"),
+        "plans": cfg.get("localPoolColdLoadPlans", ""),
+        "defaultModel": cfg.get("localModel", ""),
+        "profiles": {
+            name: {"override": profile.get("localModelOverride", ""),
+                   "pool": profile.get("localPool", "")}
+            for name, profile in cfg.get("profiles", {}).items()
+            if name in (*PROFILE_NAMES, "balanced") and name != "eventually"
+        },
+    }
 
 
 @websocket_api.websocket_command({
@@ -47,6 +64,10 @@ async def async_models(hass, connection, msg):
     try:
         if op == "list":
             result = await api.request("/gateway/manage/models", timeout=15)
+            # Only expose routing references needed to compare and assign local models.
+            doc = runtime.settings.data
+            if doc and runtime.settings.last_update_success:
+                result["routing"] = comparison_settings(doc)
         elif op in ("discover", "add"):
             data = {"provider": msg.get("provider"), "apiKey": msg.get("api_key") or None}
             if op == "add":

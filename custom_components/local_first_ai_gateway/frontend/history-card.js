@@ -32,6 +32,293 @@ function appendTools(parent, title, entries, valueKey) {
   }
   parent.append(details);
 }
+const reasons = {
+  first_content_timeout: ['Local inference did not produce usable content within the wait budget.', 'local_fallback_milliseconds'],
+  local_queue_timeout: ['No local slot opened before the queue deadline.', 'handover_queue_wait_milliseconds'],
+  local_wait_timeout: ['The wait for local availability expired.', 'local_wait_seconds'],
+  queue_full: ['The local queue had no room for this request.', 'queue_limit'],
+  local_busy: ['Local execution was already busy.', 'local_wait_seconds'],
+  generation_stalled: ['Local generation stopped making progress.', 'local_generation_stall_seconds'],
+  warmup_failed: ['The model did not warm up successfully. Check Ollama and desktop availability.', 'warmup_timeout_seconds'],
+  wake_failed: ['The gateway could not wake the desktop. Check Wake-on-LAN and desktop power.', 'wake_enabled'],
+  wake_disabled: ['Automatic wake is disabled. Local work needs an awake desktop.', 'wake_enabled'],
+  wake_timeout: ['The desktop did not respond before the wake deadline.', 'wake_timeout_seconds'],
+  power_transition: ['The desktop was changing power state.', 'power_transition_seconds'],
+  resident_pool_unavailable: ['No model in the local pool was available.', 'local_pool'],
+  local_model_unverified: ['The gateway could not verify the local model.', 'local_model'],
+  model_not_ready: ['The requested local model was not ready.', 'local_model'],
+  runner_context_mismatch: ['The loaded model had the wrong context size for this request.', 'warmup_context_tokens'],
+  local_affinity: ['An earlier local response gave local inference priority for this conversation.', 'conversation_affinity_enabled'],
+  local_affinity_fallback: ['The conversation preferred local inference, but the gateway fell back to cloud.', 'conversation_affinity_enabled'],
+  speculative_handover: ['The gateway compared eligible responses using its local preference and timing rules.', 'speculative_handover_enabled'],
+  duplicate_utterance_suppressed: ['The same voice request was recently detected. The gateway suppressed the duplicate.', 'voice_duplicate_utterance_window_milliseconds'],
+  eventually_deadline: ['The deferred request reached its deadline.', 'eventually_passive_seconds'],
+  local_after_preemption: ['The gateway retried local execution after higher-priority work interrupted it.', 'preempt_buffered_for_instant'],
+};
+
+function decision(row) {
+  const h = row.handover || {};
+  const code = [h.fallbackTrigger, h.localFailureDetail, row.failureDetail, row.reason, row.commitReason]
+    .find(v => typeof v === 'string' && (Object.hasOwn(reasons, v) || v.startsWith('desktop_')));
+  const [why, setting] = reasons[code] || (code?.startsWith('desktop_')
+    ? ['Desktop protection restricted local execution (' + code.slice(8).replaceAll('_', ' ') + ').', 'desktop_protection_enabled']
+    : []);
+  const box = element('div', null, 'decision');
+  const route = row.commitRoute || row.route;
+  const title = route === 'cloud' ? 'Cloud selected' : route === 'local' ? 'Local selected' : 'Routing decision';
+  box.append(element('strong', title + (row.profile ? ' · ' + row.profile : '')));
+  const details = [];
+  if (why) details.push(why);
+  if (code === 'first_content_timeout' && Number.isFinite(h.firstContentBudgetMilliseconds)) {
+    details.push(`The wait budget was ${h.firstContentBudgetMilliseconds} ms.`);
+  }
+  if (row.cloudAllowed === false) details.push('Cloud use was not permitted for this request.');
+  if (row.requestedModel && row.actualModel && row.requestedModel !== row.actualModel) {
+    details.push(`The gateway resolved ${row.requestedModel} to ${row.actualModel}.`);
+  }
+  if (row.outcome === 'failed' || row.postCommitFailureReason) {
+    const failure = row.postCommitFailureReason || row.failureDetail || row.reason;
+    details.push('Request failed' + (failure ? ' — ' + String(failure).replaceAll('_', ' ') : '') + '.');
+  } else if (['cancelled', 'disconnected', 'interrupted'].includes(row.outcome)) {
+    details.push('Request ' + row.outcome + '.');
+  }
+  if (!why && row.outcome !== 'failed') {
+    details.push(row.reason ? 'Recorded reason · ' + String(row.reason).replaceAll('_', ' ') : 'No routing reason was recorded.');
+  }
+  box.append(element('div', details.join(' ')));
+  const times = [
+    ['Queue', h.localQueueSeconds ?? row.queueWaitSeconds], ['Local readiness', row.localReadyWaitSeconds],
+    ['Model load', h.localLoadSeconds ?? row.reportedLoadSeconds], ['Local candidate', h.localSeconds],
+    ['Cloud candidate', h.cloudSeconds], ['First cloud content', h.cloudFirstContentSeconds ?? row.cloudFirstContentSeconds],
+    ['Total', row.totalSeconds],
+  ].filter(([,v]) => Number.isFinite(v) && v > 0);
+  if (times.length) box.append(element('div', times.map(([k,v]) => k + ' ' + fmtSec(v)).join(' · '), 'muted'));
+  if (setting) {
+    const link = element('a', 'Review related settings');
+    const target = setting === 'local_fallback_milliseconds' && String(row.profile).startsWith('voice')
+      ? 'voice_first_content_milliseconds' : setting;
+    link.href = 'ai-gateway-configuration?setting=' + target;
+    box.append(link);
+  }
+  return box;
+}
+
+const validTime = n => Number.isFinite(n) && n >= 0;
+const elapsed = n => n < 1 ? Math.round(n * 1000) + ' ms' : fmtSec(n);
+
+function requestTimeline(row) {
+  const box = element('section', null, 'timeline');
+  const h = row.handover;
+  const total = row.totalSeconds;
+  const bars = [];
+  const events = [];
+  const span = (label, start, end, kind) => {
+    if (validTime(start) && validTime(end) && end >= start) bars.push({label, start, end, kind});
+  };
+  const event = (label, at, kind) => {
+    if (validTime(at)) events.push({label, at, kind});
+  };
+  const duration = (label, start, length, kind) => {
+    if (validTime(length) && validTime(start)) span(label, start, start + length, kind);
+  };
+  const winner = row.commitRoute || row.route;
+  const traced = h?.localTimeline || h?.cloudTimeline;
+  span('Request', 0, total, 'request-time');
+  duration('Queue', row.queueStartSeconds, row.queueWaitSeconds, 'wait');
+  duration('Local readiness', row.readinessStartSeconds, row.localReadyWaitSeconds, 'wait');
+  if (traced) {
+    for (const [label, kind, trace] of [['Local', 'local', h.localTimeline], ['Cloud', 'cloud', h.cloudTimeline]]) {
+      if (!trace) continue;
+      const end = trace.end ?? trace.offer ?? trace.dispatch ?? trace.start;
+      span(label + (trace.end == null ? ' · partial' : ''), trace.start, end, kind);
+      span(label + ' queue', trace.queueStart, trace.queueEnd, 'wait');
+      event(label + (kind === 'cloud' && h.fallbackTrigger ? ' fallback started' : ' attempt started'), trace.start, kind);
+      event(label + ' dispatch', trace.dispatch, kind);
+      event(label + ' usable response', trace.offer, kind);
+      event(label + ' cancellation requested', trace.cancel, kind);
+      event('First text sent to client', trace.downstream, kind);
+      event(label + ' attempt ended', trace.end, kind);
+    }
+    event(winner === 'local' ? 'Local selected' : winner === 'cloud' ? 'Cloud selected' : 'Route selected', h.selectedAtSeconds, winner);
+  } else {
+    duration('Final dispatch', row.preDispatchSeconds, row.executionSeconds, winner);
+    if (validTime(row.preDispatchSeconds)) {
+      event('Final dispatch started', row.preDispatchSeconds, winner);
+      if (validTime(row.firstByteSeconds)) event('First byte', row.preDispatchSeconds + row.firstByteSeconds, winner);
+      if (!h && validTime(row.firstDownstreamTextSeconds)) {
+        event('First text sent to client', row.preDispatchSeconds + row.firstDownstreamTextSeconds, winner);
+      }
+    }
+  }
+  event(row.outcome === 'completed' ? 'Response completed' : 'Request ended', total, 'request-time');
+  const max = Math.max(0, ...bars.map(b => b.end), ...events.map(e => e.at));
+  box.append(element('strong', 'Request timeline'));
+  if (max > 0) {
+    const axis = element('div', null, 'time-axis');
+    axis.append(element('span', 'Start'), element('span', elapsed(max / 2)), element('span', elapsed(max)));
+    box.append(axis);
+    for (const b of bars) {
+      const line = element('div', null, 'time-line');
+      const label = element('div', null, 'time-label');
+      label.append(element('span', b.label), element('span', elapsed(b.end - b.start)));
+      const track = element('div', null, 'track');
+      const fill = element('div', null, 'interval ' + b.kind);
+      fill.style.left = (100 * b.start / max) + '%';
+      fill.style.width = (100 * (b.end - b.start) / max) + '%';
+      fill.title = elapsed(b.start) + ' – ' + elapsed(b.end);
+      track.append(fill);
+      if (validTime(h?.selectedAtSeconds)) {
+        const marker = element('span', null, 'selection');
+        marker.title = 'Winner selected at ' + elapsed(h.selectedAtSeconds);
+        marker.style.left = (100 * h.selectedAtSeconds / max) + '%';
+        track.append(marker);
+      }
+      line.append(label, track);
+      box.append(line);
+    }
+    if (validTime(h?.selectedAtSeconds)) box.append(element('p',
+      `Vertical line · ${winner || 'winner'} selected at ${elapsed(h.selectedAtSeconds)}. Overlapping times are not additive.`, 'muted'));
+    if (validTime(total) && max > total + 0.001) {
+      box.append(element('p', 'Some work continued after the client request ended.', 'muted'));
+    }
+    const log = element('details');
+    log.append(element('summary', 'Event times from request start'));
+    for (const e of events.sort((a,b) => a.at - b.at)) {
+      const line = element('div', null, 'event');
+      line.append(element('span', elapsed(e.at)), element('span', e.label));
+      log.append(line);
+    }
+    box.append(log);
+  } else box.append(element('p', 'No request-relative timestamps recorded.', 'muted'));
+
+  // Ollama phase lengths have no absolute offsets and may overlap the winning path.
+  const durations = [
+    ['Queue', h?.localQueueSeconds ?? row.queueWaitSeconds], ['Readiness', row.localReadyWaitSeconds],
+    ['Upstream wait', row.upstreamWaitSeconds], ['Model load', h?.localLoadSeconds ?? row.reportedLoadSeconds],
+    ['Prompt processing', h?.localPromptSeconds ?? row.reportedPromptEvalSeconds],
+    ['Generation', h?.localGenerationSeconds ?? row.reportedEvalSeconds],
+    ['Buffering delay', row.bufferedDelaySeconds],
+    ...(!traced ? [['Local candidate', h?.localSeconds], ['Cloud candidate', h?.cloudSeconds]] : []),
+  ].filter(([,n]) => validTime(n) && n > 0).sort((a,b) => b[1] - a[1]);
+  if (durations.length) {
+    box.append(element('p', 'Measured durations · longest first', 'muted'));
+    for (const [name,n] of durations) {
+      const line = element('div', null, 'phase');
+      const meter = element('meter');
+      meter.max = durations[0][1];
+      meter.value = n;
+      meter.setAttribute('aria-label', name);
+      line.append(element('span', name), meter, element('span', elapsed(n)));
+      box.append(line);
+    }
+  }
+  if (h && !traced) box.append(element('p', 'This record has no synchronized attempt timestamps. Candidate durations are shown separately when available.', 'muted'));
+  return box;
+}
+
+function percentile(values, fraction) {
+  const sorted = values.filter(v => Number.isFinite(v) && v >= 0).sort((a,b) => a - b);
+  return sorted[Math.ceil(sorted.length * fraction) - 1];
+}
+
+// Compare like profiles. Candidate durations can have different start times, so
+// neither subtract them nor infer when a cancelled answer would have arrived.
+function tuningSignals(rows, profile) {
+  const signals = [];
+  const completed = rows.filter(r => r.outcome === 'completed');
+  const cloud = completed.filter(r => r.route === 'cloud');
+  const local = completed.filter(r => r.route === 'local');
+  const warm = r => r.handover?.localLoadSeconds ?? r.reportedLoadSeconds;
+  const wait = r => r.handover?.localQueueSeconds ?? r.queueWaitSeconds;
+  const measured = v => Number.isFinite(v) && v >= 0;
+  const add = (title, sample, matches, evidence, suggestion, tradeoff, setting) => {
+    if (sample.length < 10 || matches.length < 3 || matches.length / sample.length < 0.2) return;
+    signals.push({ title, sample, matches, evidence, suggestion, tradeoff, setting,
+      confidence: sample.length >= 30 && matches.length >= 8 ? 'Moderate' : 'Limited' });
+  };
+  const timeouts = cloud.filter(r => r.handover?.fallbackTrigger === 'first_content_timeout');
+  const late = timeouts.filter(r => ['discarded_after_first_content','discarded_valid'].includes(r.handover.localOutcome)
+    && measured(r.handover.localSeconds));
+  const budget = percentile(late.map(r => r.handover.firstContentBudgetMilliseconds), 0.5);
+  const target = profile === 'interactive' ? 'balanced' : ['voice', 'instant', 'balanced'].includes(profile) ? profile : '';
+  add('Test a longer local wait', cloud, late,
+    'cloud completions had a first-content timeout and a usable local candidate that was discarded.' +
+      (budget == null ? '' : ` Median recorded wait budget for these cases was ${fmtNum(budget)} ms.`),
+    'If reducing cloud use matters, save a snapshot and test a small increase in the first-content wait. Compare cloud share and P95 on similar requests.',
+    'Longer waits can delay cloud replies. These traces cannot predict how many calls would switch to local.',
+    target ? target + '_local_fallback_milliseconds' : 'local_fallback_milliseconds');
+  const loads = local.filter(r => measured(warm(r)) && r.totalSeconds > 0);
+  add('Reduce repeated model loads', loads, loads.filter(r => warm(r) >= 1 && warm(r) >= 0.3 * r.totalSeconds),
+    'measured local completions spent at least 1 s and 30% of total time loading a model.',
+    'Try a longer Ollama keep-alive for closely spaced requests. Compare model load times after the change.',
+    'Keeping models resident uses GPU memory for longer.', 'keep_alive_seconds');
+  const queued = completed.filter(r => measured(wait(r)) && r.totalSeconds > 0);
+  add('Reduce queue delays', queued, queued.filter(r => wait(r) >= 0.5 && wait(r) >= 0.25 * r.totalSeconds),
+    'measured completions had a queue wait of at least 0.5 s and 25% of total duration.',
+    'Move non-urgent work to deferred jobs and compare queue waits during busy periods.',
+    'Deferred work may finish later. Queue time can overlap cloud work.', 'deferred_enabled');
+  const protectedRows = cloud.filter(r => String(r.handover?.fallbackTrigger || r.reason).startsWith('desktop_'));
+  add('Plan around desktop use', cloud, protectedRows,
+    'cloud completions recorded a desktop restriction.',
+    'Schedule flexible requests outside heavy desktop workloads. Check GPU protection before changing thresholds.',
+    'Reducing protection can slow foreground applications.', 'desktop_protection_enabled');
+  return signals;
+}
+
+function renderInsights(host, records, profile) {
+  const rows = records.filter(r => !profile || r.profile === profile);
+  const completed = rows.filter(r => r.outcome === 'completed');
+  const times = completed.map(r => r.totalSeconds).filter(v => Number.isFinite(v) && v >= 0);
+  const cloud = completed.filter(r => r.route === 'cloud').length;
+  const metrics = element('div', null, 'metrics');
+  const dates = rows.map(r => Date.parse(r.completedAt)).filter(Number.isFinite);
+  const range = dates.length ? ' · ' + new Date(Math.min(...dates)).toLocaleString() + ' – ' + new Date(Math.max(...dates)).toLocaleString() : '';
+  host.replaceChildren(element('p', `${rows.length} requests · ${completed.length} completed · ${times.length} timed${range}`, 'muted'), metrics);
+  for (const [label, value] of [
+    ['Median duration', fmtSec(percentile(times, 0.5))], ['P95 duration', fmtSec(percentile(times, 0.95))],
+    ['Cloud share', completed.length ? Math.round(cloud * 100 / completed.length) + '%' : '—'],
+    ['Failed requests', rows.filter(r => r.outcome === 'failed').length],
+  ]) {
+    const tile = element('div');
+    tile.append(element('div', label, 'muted'), element('strong', value));
+    metrics.append(tile);
+  }
+  const groups = new Map();
+  for (const row of rows) {
+    const key = row.profile || 'Unspecified';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  let count = 0;
+  for (const [name, group] of groups) {
+    for (const signal of tuningSignals(group, name)) {
+      count++;
+      const box = element('section', null, 'decision');
+      const { matches, sample } = signal;
+      box.append(element('strong', name + ' · ' + signal.title),
+        element('div', `${matches.length} of ${sample.length} ${signal.evidence}`),
+        element('div', signal.suggestion), element('div', signal.tradeoff, 'muted'),
+        element('div', signal.confidence + ' confidence · Observational data', 'muted'));
+      const evidence = element('details');
+      evidence.append(element('summary', 'Review evidence'));
+      for (const r of matches) {
+        const h = r.handover || {};
+        const facts = [['Total', r.totalSeconds], ['Queue', h.localQueueSeconds ?? r.queueWaitSeconds],
+          ['Load', h.localLoadSeconds ?? r.reportedLoadSeconds], ['Local candidate', h.localSeconds]]
+          .filter(([,v]) => Number.isFinite(v)).map(([k,v]) => k + ' ' + fmtSec(v));
+        if (Number.isFinite(h.firstContentBudgetMilliseconds)) facts.push('Budget ' + h.firstContentBudgetMilliseconds + ' ms');
+        evidence.append(element('p', [fmtTime(r.completedAt), r.id, h.fallbackTrigger || r.reason, h.localOutcome, ...facts].filter(Boolean).join(' · ')));
+      }
+      const link = element('a', 'Review setting');
+      link.href = 'ai-gateway-configuration?setting=' + encodeURIComponent(signal.setting);
+      box.append(evidence, link);
+      host.append(box);
+    }
+  }
+  if (!count) host.append(element('p', 'No repeated pattern meets the evidence threshold. Each suggestion needs at least 10 comparable requests in a profile, with 3 or more matches covering at least 20%.', 'muted'));
+  else host.append(element('p', 'Confidence is moderate with at least 30 comparable requests and 8 matches, otherwise limited. Settings may have changed during this sample. No changes are applied automatically.', 'muted'));
+}
+
 function groups(rows, grouped) {
   const result=new Map();
   for(const row of rows) {
@@ -65,17 +352,85 @@ class GatewayHistoryCard extends HTMLElement {
     if(!result || typeof result.response!=='object' || result.response===null) throw Error('Unexpected Home Assistant action response.');
     return result.response;
   }
+  _insightPanel() {
+    const panel = element('details', null, 'insights');
+    const summary = element('summary', 'Performance insights');
+    const note = element('p', 'Analyzes the latest 100 requests across all history pages, independent of the filters below. Durations and cloud share use completed requests only. P95 is the time within which 95% finished.', 'muted');
+    const controls = element('div', null, 'toolbar');
+    const results = element('div');
+    const status = element('div', '', 'muted');
+    status.setAttribute('role', 'status');
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', 'Insights profile');
+    let records = [];
+    const update = () => renderInsights(results, records, select.value);
+    const load = async () => {
+      refresh.disabled = select.disabled = true;
+      status.textContent = 'Analyzing recent requests…';
+      results.replaceChildren();
+      try {
+        const data = await this.service('list_history', {limit:100, offset:0});
+        if (!panel.isConnected || !this._hass?.user?.is_admin) return;
+        if (!Array.isArray(data.requests)) throw Error('Missing request data.');
+        records = data.requests.filter(r => r && typeof r.id === 'string').slice(0,100);
+        const previous = select.value;
+        const profiles = new Set(records.map(r => r.profile).filter(p => typeof p === 'string' && p));
+        select.replaceChildren(new Option('All profiles', ''));
+        for (const profile of [...profiles].sort()) select.append(new Option(profile, profile));
+        if (profiles.has(previous)) select.value = previous;
+        status.textContent = records.length ? '' : 'No history available for analysis.';
+        select.disabled = !records.length;
+        update();
+      } catch (e) {
+        status.textContent = 'Analysis failed. ' + (e?.message || 'Try refreshing insights.');
+      } finally {
+        refresh.disabled = false;
+      }
+    };
+    const refresh = this.button('Refresh insights', load);
+    select.addEventListener('change', update);
+    controls.append(select, refresh);
+    panel.append(summary, note, controls, status, results);
+    panel.addEventListener('toggle', () => { if (panel.open && !refresh.disabled) load(); });
+    return panel;
+  }
+
   initialize() {
     this.initialized=true;
-    const style=element('style',`:host{display:block;width:100%}ha-card{padding:18px 20px;box-sizing:border-box;border-radius:var(--ha-card-border-radius,14px)}h2{font-size:1.1rem;font-weight:600;margin:0 0 12px}h3{font-size:1rem;margin:0}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:8px 0}.toolbar label{display:flex;flex-direction:column;gap:4px;flex:1;min-width:120px;font-size:.82rem;color:var(--secondary-text-color)}input,select,button{font:inherit;font-size:.84rem;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:7px 10px;min-width:0;box-sizing:border-box}button{cursor:pointer;background:var(--secondary-background-color)}button:hover:not(:disabled){border-color:var(--primary-color)}button[aria-pressed="true"]{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 14%,transparent);color:var(--primary-color);font-weight:600}button:disabled{opacity:.45;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--primary-color)}.muted{color:var(--secondary-text-color);font-size:.82rem;overflow-wrap:anywhere}.error{color:var(--error-color,#c33)}.group{border:1px solid var(--divider-color);border-radius:12px;padding:12px;margin:10px 0;background:color-mix(in srgb,var(--secondary-background-color) 28%,var(--ha-card-background,var(--card-background-color,#fff)))}.request{border-top:1px solid var(--divider-color);margin-top:8px;padding:8px 0 0}summary{cursor:pointer;overflow-wrap:anywhere}.kv{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 10px;font-size:.84rem;margin:8px 0}.kv span{overflow-wrap:anywhere}.kv span:nth-child(odd){color:var(--secondary-text-color)}.danger{color:var(--error-color,#c33)}.status{margin-top:8px;min-height:1.3em}.page{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}.page .muted{flex:1}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:4px 0 12px}.transcript{margin-top:12px}.message{width:fit-content;max-width:90%;border:1px solid var(--divider-color);border-radius:12px;padding:8px 12px;margin:8px 0}.message.user{margin-left:auto;background:var(--secondary-background-color)}.message pre{margin-bottom:0}label.check{flex-direction:row;align-items:center;gap:6px;min-width:0;flex:0 1 auto}`);
+    const style=element('style',`:host{display:block;width:100%}
+      .insights { border:1px solid var(--divider-color); border-radius:12px; margin:12px 0; padding:14px; }
+      .insights > summary { cursor:pointer; font-weight:600; }
+      .metrics { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr)); }
+      .metrics > div { background:var(--secondary-background-color); padding:10px; border-radius:8px; }
+      .metrics strong { display:block; font-size:1.15rem; margin-top:4px; }
+      .timeline { margin:12px 0; padding:14px; border:1px solid var(--divider-color); border-radius:12px; font-size:.86rem; font-variant-numeric:tabular-nums; }
+      .time-axis, .time-label { display:flex; justify-content:space-between; margin:9px 0 4px; gap:5px; }
+      .time-axis { font-size:.78rem; color:var(--secondary-text-color); }
+      .track { height:10px; background:var(--secondary-background-color,#eee); position:relative; border-radius:4px; }
+      .interval { position:absolute; height:100%; background:var(--primary-color,#168acf); border-radius:4px; }
+      .interval.local { background:var(--success-color,#329464); }
+      .interval.cloud { background:#9167de; }
+      .interval.wait { background:var(--warning-color,#ec9c2c); }
+      .selection { position:absolute; top:-3px; height:16px; border-inline-start:2px solid var(--primary-text-color,#333); }
+      .timeline details { margin-top:12px; }
+      .event { display:grid; grid-template-columns:80px 1fr; gap:8px; padding:4px 0; }
+      .phase { display:grid; grid-template-columns:minmax(0,1.3fr) minmax(0,2fr) auto; gap:10px; margin:6px 0; align-items:center; }
+      .phase meter { width:100%; }
+      .decision { display:grid; gap:6px; margin:10px 0; padding:12px; line-height:1.45; overflow-wrap:anywhere;
+        background:var(--secondary-background-color); border-inline-start:3px solid var(--primary-color); border-radius:6px; }
+      .decision a { color:var(--primary-color); }
+      ha-card{padding:18px 20px;box-sizing:border-box;border-radius:var(--ha-card-border-radius,14px)}h2{font-size:1.1rem;font-weight:600;margin:0 0 12px}h3{font-size:1rem;margin:0}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:8px 0}.toolbar label{display:flex;flex-direction:column;gap:4px;flex:1;min-width:120px;font-size:.82rem;color:var(--secondary-text-color)}input,select,button{font:inherit;font-size:.84rem;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:7px 10px;min-width:0;box-sizing:border-box}button{cursor:pointer;background:var(--secondary-background-color)}button:hover:not(:disabled){border-color:var(--primary-color)}button[aria-pressed="true"]{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 14%,transparent);color:var(--primary-color);font-weight:600}button:disabled{opacity:.45;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--primary-color)}.muted{color:var(--secondary-text-color);font-size:.82rem;overflow-wrap:anywhere}.error{color:var(--error-color,#c33)}.group{border:1px solid var(--divider-color);border-radius:12px;padding:12px;margin:10px 0;background:color-mix(in srgb,var(--secondary-background-color) 28%,var(--ha-card-background,var(--card-background-color,#fff)))}.request{border-top:1px solid var(--divider-color);margin-top:8px;padding:8px 0 0}summary{cursor:pointer;overflow-wrap:anywhere}.kv{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 10px;font-size:.84rem;margin:8px 0}.kv span{overflow-wrap:anywhere}.kv span:nth-child(odd){color:var(--secondary-text-color)}.danger{color:var(--error-color,#c33)}.status{margin-top:8px;min-height:1.3em}.page{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}.page .muted{flex:1}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:4px 0 12px}.transcript{margin-top:12px}.message{width:fit-content;max-width:90%;border:1px solid var(--divider-color);border-radius:12px;padding:8px 12px;margin:8px 0}.message.user{margin-left:auto;background:var(--secondary-background-color)}.message pre{margin-bottom:0}label.check{flex-direction:row;align-items:center;gap:6px;min-width:0;flex:0 1 auto}`);
     this.card=element('ha-card'); this.shadowRoot.replaceChildren(style,this.card);
     this.card.append(element('h2',this.config.title||'Request history'));
     if(!this._hass?.user?.is_admin) { this.card.append(element('p','Request history is available only to Home Assistant administrators.','muted')); return; }
+    const route = new URLSearchParams(location.search).get('route');
+    if (['local', 'cloud'].includes(route)) this.filters.route = route;
     const modes=element('div',null,'toolbar');
     this.technicalMode=this.button('Technical history',()=>this.switchView('technical'));
     this.conversationMode=this.button('Conversation log',()=>this.switchView('conversation'));
     modes.append(this.technicalMode,this.conversationMode);
-    this.card.append(modes);
+    this.insights = this._insightPanel();
+    this.card.append(modes, this.insights);
     const filters=element('div',null,'toolbar'); this.card.append(filters);
     this.controls={};
     const select=(key,label,options)=>{const wrapper=element('label',label);const control=element('select');for(const [v,t] of options){const o=element('option',t);o.value=v;control.append(o);}control.value=this.filters[key]||'';wrapper.append(control);filters.append(wrapper);this.controls[key]=control;};
@@ -112,6 +467,7 @@ class GatewayHistoryCard extends HTMLElement {
     const technical=this.view==='technical';
     this.technicalMode.setAttribute('aria-pressed',String(technical));
     this.conversationMode.setAttribute('aria-pressed',String(!technical));
+    this.insights.hidden = !technical;
     for(const control of this.technicalControls) control.style.display=technical?'':'none';
   }
   button(label, fn, cls) { const button=element('button',label,cls);button.type='button';button.addEventListener('click',fn);return button; }
@@ -198,12 +554,18 @@ class GatewayHistoryCard extends HTMLElement {
       if(grouped){section.append(element('div',first.conversationId,'muted'));section.append(this.button('Filter this conversation',()=>{this.controls.conversation.value=first.conversationId;this.controls.source.value=first.source||'';this.filters={...this.filters,conversation:first.conversationId};if(first.source)this.filters.source=first.source;else delete this.filters.source;this.offset=0;this.load();}));}
       for(const row of rows) {
         const detail=element('details',null,'request');detail.append(element('summary',`${fmtTime(row.completedAt)} · ${row.route||'Not dispatched'} · ${row.actualModel||row.requestedModel||'Unknown model'} · ${row.outcome||'Unknown'} · ${fmtSec(row.totalSeconds)} · ${this.cost(row.estimatedApiCostUsd)}`));
+        detail.append(decision(row));
+        detail.addEventListener('toggle', () => {
+          if (detail.open && !detail.querySelector('.timeline')) detail.querySelector('.decision').after(requestTimeline(row));
+        });
         const kv=element('div',null,'kv');
         const add=(name,value)=>kv.append(element('span',name),element('span',value===null||value===undefined?'—':String(value)));
         for(const [name,key,format] of fields) add(name,format===fmtCost?this.cost(row[key]):format?format(row[key]):row[key]);
         const warm=row.sharedWarmup;if(warm && typeof warm==='object'){add('Shared warm-up ID',warm.id);add('Stage at completion',warm.stage);add('Shared gate wait',fmtSec(warm.gateWaitSeconds));add('Shared upstream wait',fmtSec(warm.upstreamWaitSeconds));add('Shared model load',fmtSec(warm.loadSeconds));add('Shared elapsed',fmtSec(warm.elapsedSeconds));add('Shared warm-up finished',warm.finished);}
         if(row.totalSeconds>0 && typeof row.outputTokens==='number')add('Effective end-to-end throughput',(row.outputTokens/row.totalSeconds).toFixed(1)+' tok/s');if(row.cloudOutputWindowSeconds>0 && typeof row.outputTokens==='number')add('Cloud observed output rate (estimate)',(row.outputTokens/row.cloudOutputWindowSeconds).toFixed(1)+' tok/s');const handover=row.handover;if(handover && typeof handover==='object'){add('Handover mode',handover.mode);add('Winner selection basis',handover.winnerSelectionBasis);add('Local candidate latency',fmtSec(handover.localSeconds));add('Cloud candidate latency',fmtSec(handover.cloudSeconds));add('Cloud penalty',typeof handover.cloudPenaltyPercent==='number'?handover.cloudPenaltyPercent+'%':null);add('Local affinity before',handover.localAffinityBefore);add('Local affinity after',handover.localAffinityAfter);add('Local dispatched',handover.localAttempted);add('Cloud dispatched',handover.cloudAttempted);add('Cloud attempt cost',this.cost(handover.cloudCostUsd));add('Cloud outcome',handover.cloudOutcome);add('Local background warm-up',handover.localBackgroundWarmup);add('Local outcome',handover.localOutcome);add('Local upstream failure',handover.localFailureDetail);add('Local cancellation reason',handover.localCancellationReason);add('Local prepared before',handover.localPreparedBefore);add('Local prepared after',handover.localPreparedAfter);add('Fallback trigger',handover.fallbackTrigger);add('Affinity decision',handover.affinityDecision);add('Consecutive local failures',handover.consecutiveLocalFailures);add('Local first progress',fmtSec(handover.localFirstProgressSeconds));add('Local prompt processing',fmtSec(handover.localPromptSeconds));add('Local cached prompt tokens',handover.localCachedPromptTokens);add('Local prompt tokens',handover.localInputTokens);add('First-content budget (ms)',handover.firstContentBudgetMilliseconds);add('Adaptive latency samples',handover.firstContentSampleCount);add('Local generation',fmtSec(handover.localGenerationSeconds));add('Local output tokens',handover.localOutputTokens);add('Cloud first progress',fmtSec(handover.cloudFirstProgressSeconds));add('Local queue wait',fmtSec(handover.localQueueSeconds));add('Local model load',fmtSec(handover.localLoadSeconds));add('Local first response byte',fmtSec(handover.localFirstByteSeconds));add('Local upstream HTTP status',handover.localHttpStatus);add('Cloud first response byte',fmtSec(handover.cloudFirstByteSeconds));add('Cloud output tokens',handover.cloudOutputTokens);add('Cloud first content',fmtSec(handover.cloudFirstContentSeconds));add('Cloud observed output window',fmtSec(handover.cloudOutputWindowSeconds));add('Cloud reasoning tokens',handover.cloudReasoningTokens);if(handover.cloudOutputWindowSeconds>0 && typeof handover.cloudOutputTokens==='number')add('Cloud observed output rate (estimate)',(handover.cloudOutputTokens/handover.cloudOutputWindowSeconds).toFixed(1)+' tok/s');if(typeof handover.localGenerationSeconds==='number' && handover.localGenerationSeconds>0 && typeof handover.localOutputTokens==='number')add('Local generation speed',(handover.localOutputTokens/handover.localGenerationSeconds).toFixed(1)+' tok/s');}
-        detail.append(kv);if(warm) detail.append(element('p','Shared warm-up timings can overlap between requests; they are not additive. Incomplete phases are unknown.','muted'));
+        const technical=element('details');
+        technical.append(element('summary','All timings and technical details'),kv);
+        detail.append(technical);if(warm) detail.append(element('p','Shared warm-up timings can overlap between requests; they are not additive. Incomplete phases are unknown.','muted'));
         if(row.hasContent===true){
           const box=element('div');let revealed=false;
           const show=this.button('Show retained text',async()=>{
@@ -236,7 +598,12 @@ class GatewayHistoryCard extends HTMLElement {
     if(this.view==='technical') this.pager.append(clear);
   }
   async remove(id) {
-    try {await this.service('delete_history',{confirm:true,...(id?{request_id:id}:{})});this.offset=0;await this.load();}
+    try {await this.service('delete_history',{confirm:true,...(id?{request_id:id}:{})});
+      this.insights.open = false;
+      const next = this._insightPanel();
+      this.insights.replaceWith(next);
+      this.insights = next;
+      this.offset=0;await this.load();}
     catch(error){if(this.status){this.status.textContent='Delete failed. '+(error.message||'Check gateway.');this.status.className='status error';}}
   }
   exportPage() {

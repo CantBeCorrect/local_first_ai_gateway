@@ -13,7 +13,15 @@ def main():
         page.set_content('<main></main>'); page.add_script_tag(path=str(CARD))
         page.evaluate('''() => {
           window.calls=[]; window.doc={online:true,activeModel:'fake:latest',providers:[{id:'openrouter',name:'OpenRouter',keyConfigured:false}],configured:[],local:[{id:'fake:latest',bytes:5368709120,vramBytes:4294967296,quantization:'Q4'}],jobs:[],performance:[],hardware:{stale:false,sample:{ramTotalBytes:17179869184,ramFreeBytes:8589934592,diskTotalBytes:107374182400,diskFreeBytes:53687091200,gpus:[]}}};
-          window.hassMock={user:{id:'admin',is_admin:true},callWS:async req=>{calls.push(req);switch(req.operation){
+          window.hassMock={user:{id:'admin',is_admin:true},callWS:async req=>{calls.push(req);
+            if(req.service==='apply_pipeline_changes'){
+              if(calls.filter(c=>c.service===req.service).length===1)throw Error('Settings changed. Review again.');
+              doc.routing.profiles.interactive={override:'other:8b',pool:''};
+              doc.routing.revision++;
+              return {response:{}};
+            }
+            switch(req.operation){
+            case 'detail':return {capabilities:['completion','tools']};
             case 'list':return doc;
             case 'discover':return {models:[{id:'org/model',context:8192,inputPrice:1,outputPrice:2,capabilities:['tools'],priceSource:'provider_reported'},{id:'<img src=x onerror=alert(1)>',capabilities:[]}]};
             case 'add':doc.providers[0].keyConfigured=true;doc.configured=[{providerPreset:'openrouter',model:req.model}];return {added:true};
@@ -42,6 +50,46 @@ def main():
         page.once('dialog',lambda d:d.accept()); page.get_by_role('button',name='Select / install',exact=True).first.click()
         page.get_by_text('select · qwen3:8b · waiting_for_desktop',exact=True).wait_for()
         assert page.evaluate('calls.find(x=>x.operation==="job").wake') is False
+        # Local comparison uses measured memory, matching plans and per-scenario results.
+        page.evaluate("""() => {
+          doc.routing={revision:8,headroomMiB:1024,defaultModel:'fake',plans:'other:8b@8192@4096@'+'a'.repeat(64),
+            profiles:{interactive:{override:'',pool:'fake,small:1b'},voice:{override:'fake',pool:''}}};
+          doc.local[0].running=true;
+          doc.local.push({id:'other:8b',bytes:4400000000,digest:'sha256:'+'a'.repeat(64)});
+          doc.hardware.sample.gpus=[{name:'GPU',vramTotalBytes:8589934592,vramUsedBytes:4294967296}];
+          doc.jobs=[{kind:'benchmark',state:'completed',model:'other:8b',scenario:'tool',seconds:2.5,tokensPerSecond:25,checkPassed:false},
+            {kind:'benchmark',state:'completed',model:'fake',scenario:'simple',seconds:2,tokensPerSecond:40}];
+          doc.performance=[{model:'fake',route:'local',samples:10,meanFirstByteSeconds:0.21,meanTokensPerSecond:48}];
+          return card.refresh();
+        }""")
+        matrix=page.locator('.matrix')
+        matrix.get_by_text('Assist actions may fail',exact=True).wait_for()
+        matrix.get_by_text('Unassigned',exact=True).wait_for()
+        matrix.get_by_text('40.0 tok/s',exact=True).wait_for()
+        matrix.get_by_text('0.21 s',exact=True).wait_for()
+        matrix.get_by_text('Exceeds available VRAM',exact=False).wait_for()
+        page.get_by_label('Compare workload').select_option('tool')
+        assert matrix.get_by_text('25.0 tok/s',exact=True).count()==1
+        assert matrix.get_by_text('40.0 tok/s',exact=True).count()==0
+        page.get_by_label('Target profile').select_option('interactive')
+        review=page.get_by_role('button',name='Review assignment · other:8b')
+        review.click()
+        page.get_by_text('This removes the profile',exact=False).wait_for()
+        page.get_by_text('The last tool-calling check failed',exact=False).wait_for()
+        page.get_by_role('button',name='Cancel assignment').click()
+        assert page.evaluate('calls.every(c=>c.type!=="call_service")')
+        review.click()
+        confirm=page.get_by_role('button',name='Confirm assignment')
+        confirm.click()
+        page.get_by_text('Settings changed. Review again.').wait_for()
+        assert page.evaluate('doc.routing.profiles.interactive.pool')=='fake,small:1b'
+        confirm.click()
+        page.get_by_text('other:8b assigned to interactive.').wait_for()
+        assert page.evaluate('calls.find(c=>c.service==="apply_pipeline_changes").service_data')=={
+            'revision':8,'confirm':True,'changes':{'balanced_local_model_override':'other:8b','balanced_local_pool':''}}
+        page.evaluate('''() => {doc.hardware.stale=true;doc.online=false;return card.refresh();}''')
+        page.get_by_text('Available VRAM unknown',exact=False).wait_for()
+        assert page.get_by_role('button',name='Review assignment · fake:latest').is_disabled()
         count=page.evaluate('calls.length'); page.evaluate('card.hass={...hassMock,user:{id:"admin",is_admin:false}}');page.get_by_text('Model management requires an administrator.').wait_for()
         assert page.get_by_label('Provider API key').count()==0
         assert page.evaluate('calls.length')==count
