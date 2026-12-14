@@ -1,4 +1,4 @@
-"""Serve the bundled Lovelace card through Home Assistant, not the gateway."""
+"""Serve the bundled Lovelace cards through Home Assistant, not the gateway."""
 import json
 from pathlib import Path
 from homeassistant.components.frontend import add_extra_js_url
@@ -10,12 +10,16 @@ URL = "/local_first_ai_gateway/frontend/history-card.js"
 PROVIDERS_URL = "/local_first_ai_gateway/frontend/providers-card.js"
 MODELS_URL = "/local_first_ai_gateway/frontend/models-card.js"
 DYNAMIC_ENTITIES_URL = "/local_first_ai_gateway/frontend/dynamic-entities-card.js"
+OVERVIEW_URL = "/local_first_ai_gateway/frontend/overview-card.js"
+PIPELINE_URL = "/local_first_ai_gateway/frontend/pipeline-card.js"
 
 _VERSION: str | None = None
 MODULE_URL = URL
 PROVIDERS_MODULE_URL = PROVIDERS_URL
 MODELS_MODULE_URL = MODELS_URL
 DYNAMIC_ENTITIES_MODULE_URL = DYNAMIC_ENTITIES_URL
+OVERVIEW_MODULE_URL = OVERVIEW_URL
+PIPELINE_MODULE_URL = PIPELINE_URL
 
 
 def _read_manifest_version() -> str:
@@ -23,12 +27,14 @@ def _read_manifest_version() -> str:
 
 
 def _set_version(version: str) -> str:
-    global _VERSION, MODULE_URL, PROVIDERS_MODULE_URL, MODELS_MODULE_URL, DYNAMIC_ENTITIES_MODULE_URL
+    global _VERSION, MODULE_URL, PROVIDERS_MODULE_URL, MODELS_MODULE_URL, DYNAMIC_ENTITIES_MODULE_URL, OVERVIEW_MODULE_URL, PIPELINE_MODULE_URL
     _VERSION = version
     MODULE_URL = URL + "?v=" + version
     PROVIDERS_MODULE_URL = PROVIDERS_URL + "?v=" + version
     MODELS_MODULE_URL = MODELS_URL + "?v=" + version
     DYNAMIC_ENTITIES_MODULE_URL = DYNAMIC_ENTITIES_URL + "?v=" + version
+    OVERVIEW_MODULE_URL = OVERVIEW_URL + "?v=" + version
+    PIPELINE_MODULE_URL = PIPELINE_URL + "?v=" + version
     return version
 
 
@@ -54,11 +60,18 @@ async def async_register_frontend(hass):
         StaticPathConfig(PROVIDERS_URL, str(path.with_name("providers-card.js")), False),
         StaticPathConfig(MODELS_URL, str(path.with_name("models-card.js")), False),
         StaticPathConfig(DYNAMIC_ENTITIES_URL, str(path.with_name("dynamic-entities-card.js")), False),
+        StaticPathConfig(OVERVIEW_URL, str(path.with_name("overview-card.js")), False),
+        StaticPathConfig(PIPELINE_URL, str(path.with_name("pipeline-card.js")), False),
     ])
     add_extra_js_url(hass, MODULE_URL)
     add_extra_js_url(hass, PROVIDERS_MODULE_URL)
     add_extra_js_url(hass, MODELS_MODULE_URL)
     add_extra_js_url(hass, DYNAMIC_ENTITIES_MODULE_URL)
+    add_extra_js_url(hass, OVERVIEW_MODULE_URL)
+    add_extra_js_url(hass, PIPELINE_MODULE_URL)
     hass.data[marker] = True
     import logging
-    logging.getLogger(__name__).info("Registered gateway frontend modules: %s, %s, %s, %s", MODULE_URL, PROVIDERS_MODULE_URL, MODELS_MODULE_URL, DYNAMIC_ENTITIES_MODULE_URL)
+    logging.getLogger(__name__).info(
+        "Registered gateway frontend modules: %s, %s, %s, %s, %s, %s",
+        MODULE_URL, PROVIDERS_MODULE_URL, MODELS_MODULE_URL, DYNAMIC_ENTITIES_MODULE_URL, OVERVIEW_MODULE_URL, PIPELINE_MODULE_URL,
+    )

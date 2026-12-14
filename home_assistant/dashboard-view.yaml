@@ -1,4 +1,5 @@
-# Gateway dashboard. Merge with tools/merge_dashboard.py.
+# Gateway dashboard (modern HA Sections + bundled custom cards, zero external HACS card dependencies).
+# Merge with tools/merge_dashboard.py --replace-gateway.
 views:
 - title: AI Gateway
   path: ai-gateway
@@ -6,43 +7,65 @@ views:
   type: sections
   max_columns: 3
   dense_section_placement: true
+  badges:
+  - type: entity
+    entity: sensor.local_first_ai_gateway_system_health
+    name: Health
+  - type: entity
+    entity: binary_sensor.local_first_ai_gateway_connected
+    name: Gateway
+  - type: entity
+    entity: binary_sensor.local_first_ai_gateway_ollama_reachable
+    name: Ollama
+  - type: entity
+    entity: binary_sensor.local_first_ai_gateway_local_model_ready
+    name: Model ready
+  - type: entity
+    entity: sensor.local_first_ai_gateway_desktop_protection_state
+    name: GPU protection
   sections:
   - type: grid
+    column_span: 3
     cards:
     - type: heading
-      heading: Overview
+      heading: AI Gateway
       heading_style: title
     - type: grid
-      columns: 3
+      columns: 5
       square: false
       cards:
       - type: button
         name: Queue
         icon: mdi:format-list-bulleted
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-queue
       - type: button
         name: History
         icon: mdi:history
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-history
       - type: button
         name: Statistics
         icon: mdi:chart-line
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-statistics
       - type: button
         name: Configuration
-        icon: mdi:cog
+        icon: mdi:tune-variant
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-configuration
       - type: button
         name: Models
         icon: mdi:brain
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-models
@@ -50,382 +73,188 @@ views:
         columns: 12
         rows: auto
   - type: grid
+    column_span: 3
     cards:
-    - type: heading
-      heading: Live gateway
-      heading_style: title
-    - type: entities
-      title: Gateway overview
-      show_header_toggle: false
+    - type: custom:local-first-ai-gateway-overview
+      title: Live AI Pipeline
       entities:
-      - binary_sensor.local_first_ai_gateway_connected
-      - binary_sensor.local_first_ai_gateway_ollama_reachable
-      - binary_sensor.local_first_ai_gateway_local_model_ready
-      - binary_sensor.local_first_ai_gateway_active
-      - sensor.local_first_ai_gateway_queue
-      - sensor.local_first_ai_gateway_queue_capacity
-      - sensor.local_first_ai_gateway_voice_hold_remaining_seconds
-      - sensor.local_first_ai_gateway_voice_session_count
-      - sensor.local_first_ai_gateway_voice_preparation_state
-      - sensor.local_first_ai_gateway_voice_runs_total
-      - sensor.local_first_ai_gateway_voice_p50_gateway_ms
-      - sensor.local_first_ai_gateway_voice_p95_gateway_ms
-      - sensor.local_first_ai_gateway_runner_cancellation_evidence
-      - sensor.local_first_ai_gateway_cloud_active
-      - sensor.local_first_ai_gateway_warmup_stage
-      - sensor.local_first_ai_gateway_loaded_local_models
-      - sensor.local_first_ai_gateway_runner_loaded_context
-      - sensor.local_first_ai_gateway_runner_requested_context
-      - type: attribute
-        entity: sensor.local_first_ai_gateway_runner_loaded_context
-        attribute: effectiveContext
-        name: Effective runner context
-      - type: attribute
-        entity: sensor.local_first_ai_gateway_runner_loaded_context
-        attribute: contextSource
-        name: Context requirement source
-      - type: attribute
-        entity: sensor.local_first_ai_gateway_runner_loaded_context
-        attribute: contextVerified
-        name: Runner context verified
-      - type: attribute
-        entity: sensor.local_first_ai_gateway_runner_loaded_context
-        attribute: lastPreparationDecision
-        name: Last preparation decision
-      - type: attribute
-        entity: sensor.local_first_ai_gateway_runner_loaded_context
-        attribute: sharedPreparationJoins
-        name: Compatible warm-up joins
-      - type: attribute
-        entity: sensor.local_first_ai_gateway_runner_loaded_context
-        attribute: incompatiblePreparationWaits
-        name: Incompatible warm-up waits
-      - sensor.local_first_ai_gateway_runner_preparation_loads
-      - sensor.local_first_ai_gateway_execution_route
-      - sensor.local_first_ai_gateway_configuration_revision
-      - sensor.local_first_ai_gateway_providers
-      - sensor.local_first_ai_gateway_cloud_models
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Daily usage
-      show_header_toggle: false
-      entities:
-      - sensor.local_first_ai_gateway_local_today_successes
-      - sensor.local_first_ai_gateway_cloud_today_successes
-      - type: conditional
-        conditions:
-        - entity: select.local_first_ai_gateway_currency
-          state: USD
-        row:
-          entity: sensor.local_first_ai_gateway_cloud_today_known_cost_usd
-      - type: conditional
-        conditions:
-        - entity: select.local_first_ai_gateway_currency
-          state: EUR
-        row:
-          entity: sensor.local_first_ai_gateway_cloud_today_known_cost_eur
-      - sensor.local_first_ai_gateway_cloud_today_unknown_cost
-      - sensor.local_first_ai_gateway_deferred_waiting
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: custom:auto-entities
-      card:
-        type: grid
-        title: Loaded in VRAM (tap to unload)
-        columns: 2
-        square: false
-      card_param: cards
-      show_empty: false
-      filter:
-        template: >
-          {% set loaded = state_attr('sensor.local_first_ai_gateway_loaded_local_models', 'loaded_models') or [] %}
-          {% set ns = namespace(cards=[]) %}
-          {% for m in loaded %}
-            {% set vram = ((m.vramBytes | float(0)) / 1073741824) | round(2) if m.vramBytes is not none else none %}
-            {% set label = 'Unload ' ~ m.id ~ (' (' ~ vram ~ ' GiB)' if vram is not none else '') %}
-            {% set ns.cards = ns.cards + [{
-              'type': 'button',
-              'name': label,
-              'icon': 'mdi:eject',
-              'tap_action': {
-                'action': 'perform-action',
-                'perform_action': 'local_first_ai_gateway.unload_model',
-                'data': {'model': m.id, 'confirm': true}
-              }
-            }] %}
-          {% endfor %}
-          {% if loaded | length > 1 %}
-            {% set ns.cards = ns.cards + [{
-              'type': 'button',
-              'name': 'Unload all models',
-              'icon': 'mdi:eject-outline',
-              'tap_action': {
-                'action': 'perform-action',
-                'perform_action': 'local_first_ai_gateway.unload_model',
-                'data': {'confirm': true}
-              }
-            }] %}
-          {% endif %}
-          {{ ns.cards | to_json }}
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: custom:auto-entities
-      card:
-        type: grid
-        title: Available to load
-        columns: 2
-        square: false
-      card_param: cards
-      show_empty: false
-      filter:
-        template: >
-          {% set unloaded = state_attr('sensor.local_first_ai_gateway_loaded_local_models', 'unloaded_models') or [] %}
-          {% set ns = namespace(cards=[]) %}
-          {% for m in unloaded %}
-            {% set ns.cards = ns.cards + [{
-              'type': 'button',
-              'name': 'Load ' ~ m,
-              'icon': 'mdi:play-box-outline',
-              'tap_action': {
-                'action': 'perform-action',
-                'perform_action': 'local_first_ai_gateway.load_model',
-                'data': {'model': m, 'confirm': true}
-              }
-            }] %}
-          {% endfor %}
-          {{ ns.cards | to_json }}
+        runner:
+        - binary_sensor.local_first_ai_gateway_connected
+        - binary_sensor.local_first_ai_gateway_ollama_reachable
+        - binary_sensor.local_first_ai_gateway_local_model_ready
+        - binary_sensor.local_first_ai_gateway_active
+        - sensor.local_first_ai_gateway_queue
+        - sensor.local_first_ai_gateway_queue_capacity
+        - sensor.local_first_ai_gateway_cloud_active
+        - sensor.local_first_ai_gateway_warmup_stage
+        - sensor.local_first_ai_gateway_loaded_local_models
+        - sensor.local_first_ai_gateway_runner_loaded_context
+        - sensor.local_first_ai_gateway_runner_requested_context
+        - sensor.local_first_ai_gateway_runner_preparation_loads
+        - sensor.local_first_ai_gateway_runner_cancellation_evidence
+        - sensor.local_first_ai_gateway_execution_route
+        - sensor.local_first_ai_gateway_configuration_revision
+        - sensor.local_first_ai_gateway_providers
+        - sensor.local_first_ai_gateway_cloud_models
+        - sensor.local_first_ai_gateway_voice_hold_remaining_seconds
+        - sensor.local_first_ai_gateway_voice_session_count
+        - sensor.local_first_ai_gateway_voice_preparation_state
+        - sensor.local_first_ai_gateway_voice_runs_total
+        - sensor.local_first_ai_gateway_voice_p50_gateway_ms
+        - sensor.local_first_ai_gateway_voice_p95_gateway_ms
+        agent:
+        - binary_sensor.local_first_ai_gateway_agent_configured
+        - binary_sensor.local_first_ai_gateway_agent_online
+        - binary_sensor.local_first_ai_gateway_wake_claimed
+        - binary_sensor.local_first_ai_gateway_safe_to_restore
+        - binary_sensor.local_first_ai_gateway_inhibition_active
+        - binary_sensor.local_first_ai_gateway_agent_ollama_reachable
+        - binary_sensor.local_first_ai_gateway_power_transition_pending
+        - binary_sensor.local_first_ai_gateway_agent_raw_safe_to_restore
+        - binary_sensor.local_first_ai_gateway_manual_restore_requested
+        - sensor.local_first_ai_gateway_power_previous_state
+        - sensor.local_first_ai_gateway_power_last_action
+        - sensor.local_first_ai_gateway_power_restore_block_reason
+        - sensor.local_first_ai_gateway_power_ownership_state
+        - sensor.local_first_ai_gateway_power_ownership_reason
+        - sensor.local_first_ai_gateway_power_wake_id
+        - sensor.local_first_ai_gateway_power_transition_id
+        - sensor.local_first_ai_gateway_agent_safety_state
+        - sensor.local_first_ai_gateway_agent_safety_reason
+        - sensor.local_first_ai_gateway_agent_protocol_version
+        - sensor.local_first_ai_gateway_power_manual_block_reason
+        - sensor.local_first_ai_gateway_power_restore_eligible_action
+        - sensor.local_first_ai_gateway_power_restore_countdown_seconds
+        - sensor.local_first_ai_gateway_agent_last_seen_seconds
+        - sensor.local_first_ai_gateway_power_observed_idle_seconds
+        releases:
+        - sensor.local_first_ai_gateway_system_health
+        - sensor.local_first_ai_gateway_installed_version
+        - sensor.local_first_ai_gateway_available_version
+        - sensor.local_first_ai_gateway_failed_version
+        - sensor.local_first_ai_gateway_update_state
+        - sensor.local_first_ai_gateway_last_update_check
+        - sensor.local_first_ai_gateway_ha_integration_version
+        - sensor.local_first_ai_gateway_agent_protocol_compatibility
+        - sensor.local_first_ai_gateway_linux_last_verified_version
+        - sensor.local_first_ai_gateway_windows_last_verified_version
+        - sensor.local_first_ai_gateway_linux_certificate_fingerprint
+        - sensor.local_first_ai_gateway_windows_certificate_fingerprint
+        - sensor.local_first_ai_gateway_linux_certificate_expiry
+        - sensor.local_first_ai_gateway_windows_certificate_expiry
+        - sensor.local_first_ai_gateway_windows_installed_version
+        - sensor.local_first_ai_gateway_windows_updater_runtime_version
+        - sensor.local_first_ai_gateway_windows_failure_stage
+        - sensor.local_first_ai_gateway_update_security_events
+        - sensor.local_first_ai_gateway_windows_target_version
+        - sensor.local_first_ai_gateway_windows_update_state
+        - sensor.local_first_ai_gateway_windows_last_update_check
+        - binary_sensor.local_first_ai_gateway_windows_update_active
+        - binary_sensor.local_first_ai_gateway_update_check_requested
+        - binary_sensor.local_first_ai_gateway_maintenance_active
+        - binary_sensor.local_first_ai_gateway_deployment_active
+        - sensor.local_first_ai_gateway_maintenance_remaining_seconds
+        actions:
+        - button.local_first_ai_gateway_check_update
+        - button.local_first_ai_gateway_check_windows_update
+        - button.local_first_ai_gateway_maintenance_start
+        - button.local_first_ai_gateway_maintenance_stop
       grid_options:
         columns: 12
         rows: auto
   - type: grid
+    column_span: 1
     cards:
     - type: heading
-      heading: Desktop status and restoration
-      heading_style: title
-    - type: entities
-      title: Windows agent
-      show_header_toggle: false
-      entities:
-      - binary_sensor.local_first_ai_gateway_agent_configured
-      - binary_sensor.local_first_ai_gateway_agent_online
-      - binary_sensor.local_first_ai_gateway_wake_claimed
-      - binary_sensor.local_first_ai_gateway_safe_to_restore
-      - binary_sensor.local_first_ai_gateway_inhibition_active
-      - binary_sensor.local_first_ai_gateway_agent_ollama_reachable
-      - binary_sensor.local_first_ai_gateway_power_transition_pending
-      - sensor.local_first_ai_gateway_power_previous_state
-      - sensor.local_first_ai_gateway_power_last_action
-      - sensor.local_first_ai_gateway_power_restore_block_reason
-      - sensor.local_first_ai_gateway_power_ownership_state
-      - sensor.local_first_ai_gateway_power_ownership_reason
-      - sensor.local_first_ai_gateway_power_wake_id
-      - sensor.local_first_ai_gateway_power_transition_id
-      - sensor.local_first_ai_gateway_agent_safety_state
-      - sensor.local_first_ai_gateway_agent_safety_reason
-      - sensor.local_first_ai_gateway_agent_protocol_version
-      - sensor.local_first_ai_gateway_power_manual_block_reason
-      - binary_sensor.local_first_ai_gateway_agent_raw_safe_to_restore
-      - sensor.local_first_ai_gateway_power_restore_eligible_action
-      - sensor.local_first_ai_gateway_power_restore_countdown_seconds
-      - binary_sensor.local_first_ai_gateway_manual_restore_requested
-      - sensor.local_first_ai_gateway_agent_last_seen_seconds
-      - sensor.local_first_ai_gateway_power_observed_idle_seconds
+      heading: Today at a glance
+      heading_style: subtitle
+    - type: tile
+      entity: sensor.local_first_ai_gateway_local_today_successes
+      name: Local completions
+      icon: mdi:chip
+      color: green
       grid_options:
-        columns: 12
-        rows: auto
-    - type: horizontal-stack
-      cards:
-      - type: button
-        name: Wake desktop
-        icon: mdi:power-on
-        tap_action:
-          action: perform-action
-          perform_action: local_first_ai_gateway.desktop_power
-          data:
-            operation: wake
-            confirm: true
-          confirmation:
-            text: Send manual Wake-on-LAN? Manual wake is not automatically restored.
-      - type: conditional
-        conditions:
-        - condition: state
-          entity: sensor.local_first_ai_gateway_power_manual_block_reason
-          state: eligible
-        card:
-          type: button
-          name: Sleep desktop (manual)
-          icon: mdi:sleep
-          tap_action:
-            action: perform-action
-            perform_action: local_first_ai_gateway.desktop_power
-            data:
-              operation: manual_sleep
-              confirm: true
-            confirmation:
-              text: Put the desktop to sleep now, even if it was manually started? Save your work first.
-      - type: conditional
-        conditions:
-        - condition: state
-          entity: sensor.local_first_ai_gateway_power_manual_block_reason
-          state: eligible
-        card:
-          type: button
-          name: Shut down desktop (manual)
-          icon: mdi:power
-          tap_action:
-            action: perform-action
-            perform_action: local_first_ai_gateway.desktop_power
-            data:
-              operation: manual_shutdown
-              confirm: true
-            confirmation:
-              text: Shut down the desktop even if it was manually started? Save your work first. Windows may block shutdown
-                for unsaved work.
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_cloud_today_successes
+      name: Cloud completions
+      icon: mdi:cloud-check-outline
+      color: blue
       grid_options:
-        columns: 12
-        rows: auto
-    - type: conditional
-      conditions:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_cloud_today_known_cost_usd
+      name: Cloud cost today
+      icon: mdi:currency-usd
+      color: amber
+      visibility:
       - condition: state
-        entity: sensor.local_first_ai_gateway_power_restore_eligible_action
-        state: sleep
-      card:
-        type: button
-        name: Restore sleep now (automatic wake)
-        icon: mdi:sleep
-        tap_action:
-          action: perform-action
-          perform_action: local_first_ai_gateway.desktop_power
-          data:
-            operation: sleep
-            confirm: true
-          confirmation:
-            text: Expedite safe automatic restoration to sleep?
+        entity: select.local_first_ai_gateway_currency
+        state: USD
       grid_options:
-        columns: 12
-        rows: auto
-    - type: conditional
-      conditions:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_cloud_today_known_cost_eur
+      name: Cloud cost today
+      icon: mdi:currency-eur
+      color: amber
+      visibility:
       - condition: state
-        entity: sensor.local_first_ai_gateway_power_restore_eligible_action
-        state: shutdown
-      card:
-        type: button
-        name: Restore shutdown now (automatic wake)
-        icon: mdi:power
-        tap_action:
-          action: perform-action
-          perform_action: local_first_ai_gateway.desktop_power
-          data:
-            operation: shutdown
-            confirm: true
-          confirmation:
-            text: Expedite safe automatic restoration to shutdown?
+        entity: select.local_first_ai_gateway_currency
+        state: EUR
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_voice_p50_gateway_ms
+      name: Voice p50 latency
+      icon: mdi:microphone-outline
+      color: purple
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_pool_vram_free_mib
+      name: Free VRAM
+      icon: mdi:memory
+      color: teal
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_deferred_waiting
+      name: Deferred waiting
+      icon: mdi:clock-outline
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_cloud_today_unknown_cost
+      name: Unknown-cost calls
+      icon: mdi:help-circle-outline
+      visibility:
+      - condition: numeric_state
+        entity: sensor.local_first_ai_gateway_cloud_today_unknown_cost
+        above: 0
       grid_options:
         columns: 12
-        rows: auto
+        rows: 1
   - type: grid
+    column_span: 2
     cards:
     - type: heading
-      heading: Deployment
-      heading_style: title
-    - type: entities
-      title: Release and maintenance
-      show_header_toggle: false
-      entities:
-      - sensor.local_first_ai_gateway_installed_version
-      - sensor.local_first_ai_gateway_system_health
-      - sensor.local_first_ai_gateway_ha_integration_version
-      - sensor.local_first_ai_gateway_agent_protocol_compatibility
-      - sensor.local_first_ai_gateway_linux_last_verified_version
-      - sensor.local_first_ai_gateway_windows_last_verified_version
-      - sensor.local_first_ai_gateway_linux_certificate_fingerprint
-      - sensor.local_first_ai_gateway_windows_certificate_fingerprint
-      - sensor.local_first_ai_gateway_linux_certificate_expiry
-      - sensor.local_first_ai_gateway_windows_certificate_expiry
-      - sensor.local_first_ai_gateway_windows_installed_version
-      - sensor.local_first_ai_gateway_windows_updater_runtime_version
-      - sensor.local_first_ai_gateway_windows_failure_stage
-      - sensor.local_first_ai_gateway_update_security_events
-      - sensor.local_first_ai_gateway_windows_target_version
-      - sensor.local_first_ai_gateway_windows_update_state
-      - sensor.local_first_ai_gateway_windows_last_update_check
-      - binary_sensor.local_first_ai_gateway_windows_update_active
-      - sensor.local_first_ai_gateway_available_version
-      - sensor.local_first_ai_gateway_failed_version
-      - sensor.local_first_ai_gateway_update_state
-      - sensor.local_first_ai_gateway_last_update_check
-      - binary_sensor.local_first_ai_gateway_update_check_requested
-      - binary_sensor.local_first_ai_gateway_maintenance_active
-      - binary_sensor.local_first_ai_gateway_deployment_active
-      - sensor.local_first_ai_gateway_maintenance_remaining_seconds
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: button
-      entity: button.local_first_ai_gateway_check_update
-      name: Check and install eligible update
-      tap_action:
-        action: perform-action
-        perform_action: button.press
-        target:
-          entity_id: button.local_first_ai_gateway_check_update
-        confirmation:
-          text: Check for a release and install it automatically when idle?
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: button
-      entity: button.local_first_ai_gateway_check_windows_update
-      name: Check Windows update (when online)
-      tap_action:
-        action: perform-action
-        perform_action: button.press
-        target:
-          entity_id: button.local_first_ai_gateway_check_windows_update
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: button
-      entity: button.local_first_ai_gateway_maintenance_start
-      name: Drain for maintenance
-      tap_action:
-        action: perform-action
-        perform_action: button.press
-        target:
-          entity_id: button.local_first_ai_gateway_maintenance_start
-        confirmation:
-          text: Temporarily reject new inference requests while existing requests finish?
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: button
-      entity: button.local_first_ai_gateway_maintenance_stop
-      name: Resume inference
-      tap_action:
-        action: perform-action
-        perform_action: button.press
-        target:
-          entity_id: button.local_first_ai_gateway_maintenance_stop
-      grid_options:
-        columns: 12
-        rows: auto
-  - type: grid
-    cards:
-    - type: heading
-      heading: Recent requests
-      heading_style: title
+      heading: Recent activity
+      heading_style: subtitle
     - type: custom:local-first-ai-gateway-history
       title: Recent requests
       page_size: 5
       grid_options:
         columns: 12
         rows: auto
-    column_span: 2
+
 - title: AI Gateway · Queue
   path: ai-gateway-queue
   icon: mdi:format-list-bulleted
@@ -433,43 +262,62 @@ views:
   max_columns: 3
   dense_section_placement: true
   subview: true
+  badges:
+  - type: entity
+    entity: sensor.local_first_ai_gateway_queue
+    name: Queue
+  - type: entity
+    entity: sensor.local_first_ai_gateway_cloud_active
+    name: Cloud active
+  - type: entity
+    entity: sensor.local_first_ai_gateway_deferred_waiting
+    name: Deferred waiting
+  - type: entity
+    entity: binary_sensor.local_first_ai_gateway_deferred_store_healthy
+    name: Deferred store
   sections:
   - type: grid
+    column_span: 3
     cards:
     - type: heading
-      heading: Queue
+      heading: Queue & Deferred Jobs
       heading_style: title
     - type: grid
-      columns: 3
+      columns: 5
       square: false
       cards:
       - type: button
         name: Overview
         icon: mdi:server-network
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway
       - type: button
         name: History
         icon: mdi:history
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-history
       - type: button
         name: Statistics
         icon: mdi:chart-line
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-statistics
       - type: button
         name: Configuration
-        icon: mdi:cog
+        icon: mdi:tune-variant
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-configuration
       - type: button
         name: Models
         icon: mdi:brain
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-models
@@ -477,102 +325,65 @@ views:
         columns: 12
         rows: auto
   - type: grid
-    cards:
-    - type: heading
-      heading: Inference queue
-      heading_style: title
-    - type: markdown
-      title: Live local and cloud requests
-      content: "{% set entity = 'sensor.local_first_ai_gateway_queue' %}\n{% if states(entity) in ['unknown','unavailable']\
-        \ %}\nGateway queue unavailable.\n{% else %}\n{% set active = state_attr(entity, 'active_request') %}\n{% set waiting\
-        \ = state_attr(entity, 'waiting') or [] %}\n{% set cloud = state_attr(entity, 'cloud_requests') or [] %}\n**Local\
-        \ active**\n{% if active %}\n- {{ active.profile | e }} · {{ active.effectivePriority | e }} · {{ active.stage | e\
-        \ }}\n- Privacy: {{ 'Cloud allowed' if active.allowCloud else 'Local only' }} · ID: `{{ active.id | e }}`\n{% else\
-        \ %}\nNo active local request.\n{% endif %}\n\n**Local queue ({{ waiting | length }} total; {{ state_attr(entity, 'displaced_queue') or 0 }} temporarily displaced; {{ state_attr(entity, 'durable_queue') or 0 }} durable)**\n{% for r in waiting %}\n\
-        {{ loop.index }}. {{ r.profile | e }} · {{ r.priority | e }} → {{ r.effectivePriority | e }}{% if r.stage == 'displaced_waiting' %} · parked, auto-rejoin{% endif %} · waited {{ r.waitSeconds\
-        \ | round(1) }} s · {{ 'Cloud allowed' if r.allowCloud else 'Local only' }}{% if r.remainingLocalWaitSeconds is not\
-        \ none %} · {{ r.remainingLocalWaitSeconds | round(1) }} s remaining{% endif %}\n   `{{ r.id | e }}`\n{% else %}\n\
-        No waiting requests.\n{% endfor %}\n\n**Cloud active ({{ cloud | length }})**\n{% for r in cloud %}\n- {{ r.profile\
-        \ | e }} · {{ r.provider | e }}/{{ r.model | e }} · {{ r.reason | e }} · `{{ r.id | e }}`\n{% else %}\nNo active cloud\
-        \ requests.\n{% endfor %}\n{% endif %}"
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: button
-      name: Clear waiting requests
-      icon: mdi:format-list-bulleted-remove
-      tap_action:
-        action: perform-action
-        perform_action: local_first_ai_gateway.clear_waiting_queue
-        data:
-          confirm: true
-        confirmation:
-          text: Cancel all waiting inference requests? Active requests will not be interrupted.
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: custom:auto-entities
-      card:
-        type: vertical-stack
-      card_param: cards
-      show_empty: false
-      filter:
-        template: "{% set ns = namespace(cards=[]) %}\n{% for r in state_attr('sensor.local_first_ai_gateway_queue','waiting')\
-          \ or [] %}\n  {% set buttons = namespace(items=[]) %}\n  {% for op, label, icon in [('background','Background','mdi:arrow-down'),('normal','Normal','mdi:minus'),('interactive','Interactive','mdi:arrow-up'),('cancel','Cancel','mdi:close')]\
-          \ %}\n    {% set tap = {'action':'perform-action','perform_action':'local_first_ai_gateway.manage_waiting_request','data':{'request_id':r.id,'operation':op,'confirm':true}}\
-          \ %}\n    {% if op == 'cancel' %}{% set tap = dict(tap, confirmation={'text':'Cancel this waiting request?'}) %}{%\
-          \ endif %}\n    {% set buttons.items = buttons.items + [{'type':'button','name':label,'icon':icon,'tap_action':tap,'show_state':false}]\
-          \ %}\n  {% endfor %}\n  {% set ns.cards = ns.cards + [{'type':'markdown','content':'**' ~ (r.profile | e) ~ '**\
-          \ · ' ~ (r.priority | e) ~ ' · ' ~ ('Cloud allowed' if r.allowCloud else 'Local only') ~ '\\n\\n`' ~ (r.id | e)\
-          \ ~ '`'}, {'type':'horizontal-stack','cards':buttons.items}] %}\n{% endfor %}\n{{ ns.cards | to_json }}"
-      grid_options:
-        columns: 12
-        rows: auto
     column_span: 2
-  - type: grid
     cards:
-    - type: heading
-      heading: Deferred local jobs
-      heading_style: title
-    - type: entities
-      title: Deferred job status
-      show_header_toggle: false
-      entities:
-      - binary_sensor.local_first_ai_gateway_deferred_store_healthy
-      - sensor.local_first_ai_gateway_deferred_waiting
-      - sensor.local_first_ai_gateway_deferred_running
-      - sensor.local_first_ai_gateway_deferred_completed
-      - sensor.local_first_ai_gateway_deferred_terminal
+    - type: custom:local-first-ai-gateway-queue
+      title: Live Inference Queue
       grid_options:
         columns: 12
         rows: auto
+  - type: grid
+    column_span: 1
+    cards:
+    - type: heading
+      heading: Deferred / Eventually jobs
+      heading_style: subtitle
+    - type: tile
+      entity: binary_sensor.local_first_ai_gateway_deferred_store_healthy
+      name: Store healthy
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_deferred_waiting
+      name: Waiting
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_deferred_running
+      name: Running
+      color: blue
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_deferred_completed
+      name: Completed
+      color: green
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_deferred_terminal
+      name: Terminal
+      grid_options:
+        columns: 12
+        rows: 1
     - type: markdown
-      title: Deferred / Eventually jobs
-      content: '{% for j in state_attr(''sensor.local_first_ai_gateway_deferred_waiting'', ''jobs'') or [] %}
-
-        - `{{ j.id | e }}` · **{{ j.state | e }}** · {{ j.model | e }} · {{ j.privacy | default(''local-only'') | e }} · passive deadline {{ j.deadline | e }}{% if j.cloudEligibleAt and j.privacy == ''cloud-allowed'' %}
-        · cloud eligible {{ j.cloudEligibleAt | e }}{% endif %} · expires {{ j.expiresAt | e }}{% if j.localActive %} · local running{% endif %}{% if j.cloudActive %}
-        · cloud running{% endif %}{% if j.winner %} · winner {{ j.winner | e }}{% endif %}{% if j.error %} · {{
-        j.error | e }}{% endif %}
-
+      title: Active deferred jobs
+      content: |
+        {% for j in state_attr('sensor.local_first_ai_gateway_deferred_waiting', 'jobs') or [] %}
+        - `{{ j.id | e }}` · **{{ j.state | e }}** · {{ j.model | e }} · {{ j.privacy | default('local-only') | e }} · deadline {{ j.deadline | e }}{% if j.cloudEligibleAt and j.privacy == 'cloud-allowed' %} · cloud eligible {{ j.cloudEligibleAt | e }}{% endif %} · expires {{ j.expiresAt | e }}{% if j.localActive %} · local running{% endif %}{% if j.cloudActive %} · cloud running{% endif %}{% if j.winner %} · winner {{ j.winner | e }}{% endif %}{% if j.error %} · {{ j.error | e }}{% endif %}
         {% else %}
-
-        No deferred jobs.
-
+        No deferred jobs queued.
         {% endfor %}
 
-        Submit, retrieve, cancel or delete using the integration''s actions in Tools / Developer Tools. Results and prompts
-        are never displayed here.'
+        Manage via `submit_deferred`, `list_deferred`, `get_deferred_result`, `cancel_deferred`, `delete_deferred` in Developer Tools → Actions. Listen for `local_first_ai_gateway_deferred_finished` in automations.
       grid_options:
         columns: 12
         rows: auto
-    - type: markdown
-      content: 'Deferred actions: `submit_deferred`, `list_deferred`, `get_deferred_result`, `cancel_deferred`, `delete_deferred`
-        in `local_first_ai_gateway`. Waiting requests can be cancelled; active work is not interrupted. Deferred prompts and
-        results are stored locally. Automations can listen for `local_first_ai_gateway_deferred_finished` and retrieve the result by job ID.'
-      grid_options:
-        columns: 12
-        rows: auto
+
 - title: AI Gateway · History
   path: ai-gateway-history
   icon: mdi:history
@@ -580,43 +391,56 @@ views:
   max_columns: 3
   dense_section_placement: true
   subview: true
+  badges:
+  - type: entity
+    entity: switch.local_first_ai_gateway_history_enabled
+    name: History
+  - type: entity
+    entity: switch.local_first_ai_gateway_history_content_enabled
+    name: Retain text
   sections:
   - type: grid
+    column_span: 3
     cards:
     - type: heading
-      heading: History
+      heading: Request History & Conversation Log
       heading_style: title
     - type: grid
-      columns: 3
+      columns: 5
       square: false
       cards:
       - type: button
         name: Overview
         icon: mdi:server-network
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway
       - type: button
         name: Queue
         icon: mdi:format-list-bulleted
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-queue
       - type: button
         name: Statistics
         icon: mdi:chart-line
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-statistics
       - type: button
         name: Configuration
-        icon: mdi:cog
+        icon: mdi:tune-variant
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-configuration
       - type: button
         name: Models
         icon: mdi:brain
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-models
@@ -624,42 +448,58 @@ views:
         columns: 12
         rows: auto
   - type: grid
+    column_span: 3
     cards:
-    - type: heading
-      heading: Request history and conversation log
-      heading_style: title
     - type: custom:local-first-ai-gateway-history
       title: Request history
       page_size: 30
       grid_options:
         columns: 12
         rows: auto
-    column_span: 3
   - type: grid
+    column_span: 2
     cards:
     - type: heading
-      heading: Retention and privacy
-      heading_style: title
+      heading: Retention & privacy
+      heading_style: subtitle
+    - type: tile
+      entity: switch.local_first_ai_gateway_history_enabled
+      name: History enabled
+      features:
+      - type: toggle
+      grid_options:
+        columns: 4
+        rows: 1
+    - type: tile
+      entity: switch.local_first_ai_gateway_history_content_enabled
+      name: Capture prompts & replies
+      features:
+      - type: toggle
+      grid_options:
+        columns: 4
+        rows: 1
+    - type: tile
+      entity: switch.local_first_ai_gateway_history_infer_conversations
+      name: Infer conversations
+      features:
+      - type: toggle
+      grid_options:
+        columns: 4
+        rows: 1
     - type: entities
-      title: Request history settings
       show_header_toggle: false
       entities:
-      - switch.local_first_ai_gateway_history_enabled
-      - switch.local_first_ai_gateway_history_content_enabled
-      - switch.local_first_ai_gateway_history_infer_conversations
       - number.local_first_ai_gateway_history_retention_days
       - number.local_first_ai_gateway_history_max_rows
       grid_options:
         columns: 12
         rows: auto
     - type: markdown
-      content: The Conversation log shows retained user and assistant messages. Technical history also shows retained tool calls
-        and results. Enable History content to capture future messages and tool details. The gateway stores this content
-        locally without encryption. Inferred conversation groups are best-effort.
+      content: Conversation log shows retained user/assistant messages; technical history also shows tool calls and results. Content is stored locally without encryption on the gateway host.
       grid_options:
         columns: 12
         rows: auto
-    column_span: 2
+
 - title: AI Gateway · Statistics
   path: ai-gateway-statistics
   icon: mdi:chart-line
@@ -667,43 +507,62 @@ views:
   max_columns: 3
   dense_section_placement: true
   subview: true
+  badges:
+  - type: entity
+    entity: binary_sensor.local_first_ai_gateway_usage_ledger_healthy
+    name: Ledger
+  - type: entity
+    entity: binary_sensor.local_first_ai_gateway_cloud_daily_budget_reached
+    name: Daily cap
+  - type: entity
+    entity: binary_sensor.local_first_ai_gateway_cloud_monthly_budget_reached
+    name: Monthly cap
+  - type: entity
+    entity: select.local_first_ai_gateway_currency
+    name: Currency
   sections:
   - type: grid
+    column_span: 3
     cards:
     - type: heading
-      heading: Statistics
+      heading: Usage, Latency & Pricing
       heading_style: title
     - type: grid
-      columns: 3
+      columns: 5
       square: false
       cards:
       - type: button
         name: Overview
         icon: mdi:server-network
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway
       - type: button
         name: Queue
         icon: mdi:format-list-bulleted
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-queue
       - type: button
         name: History
         icon: mdi:history
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-history
       - type: button
         name: Configuration
-        icon: mdi:cog
+        icon: mdi:tune-variant
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-configuration
       - type: button
         name: Models
         icon: mdi:brain
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-models
@@ -711,32 +570,45 @@ views:
         columns: 12
         rows: auto
   - type: grid
+    column_span: 1
     cards:
     - type: heading
-      heading: Usage today (UTC)
-      heading_style: title
-    - type: entities
-      title: Accounting health and budgets
-      show_header_toggle: false
-      entities:
-      - binary_sensor.local_first_ai_gateway_usage_ledger_healthy
-      - binary_sensor.local_first_ai_gateway_cloud_daily_budget_reached
-      - binary_sensor.local_first_ai_gateway_cloud_monthly_budget_reached
+      heading: Today (UTC)
+      heading_style: subtitle
+    - type: tile
+      entity: sensor.local_first_ai_gateway_local_today_successes
+      name: Local ok
+      color: green
       grid_options:
-        columns: 12
-        rows: auto
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_cloud_today_successes
+      name: Cloud ok
+      color: blue
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_local_today_average_latency_seconds
+      name: Local avg
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_cloud_today_average_latency_seconds
+      name: Cloud avg
+      grid_options:
+        columns: 6
+        rows: 1
     - type: entities
-      title: Today
+      title: Detailed counters (today)
       show_header_toggle: false
       entities:
       - sensor.local_first_ai_gateway_local_today_attempts
-      - sensor.local_first_ai_gateway_local_today_successes
       - sensor.local_first_ai_gateway_local_today_failures
-      - sensor.local_first_ai_gateway_local_today_average_latency_seconds
       - sensor.local_first_ai_gateway_cloud_today_attempts
-      - sensor.local_first_ai_gateway_cloud_today_successes
       - sensor.local_first_ai_gateway_cloud_today_failures
-      - sensor.local_first_ai_gateway_cloud_today_average_latency_seconds
       - type: conditional
         conditions:
         - entity: select.local_first_ai_gateway_currency
@@ -765,34 +637,57 @@ views:
         columns: 12
         rows: auto
   - type: grid
+    column_span: 1
     cards:
     - type: heading
-      heading: Usage this month (UTC)
-      heading_style: title
+      heading: This month (UTC)
+      heading_style: subtitle
+    - type: tile
+      entity: sensor.local_first_ai_gateway_local_month_successes
+      name: Local ok
+      color: green
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_cloud_month_successes
+      name: Cloud ok
+      color: blue
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_cloud_month_known_cost_usd
+      name: Month cost (USD)
+      color: amber
+      visibility:
+      - condition: state
+        entity: select.local_first_ai_gateway_currency
+        state: USD
+      grid_options:
+        columns: 12
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_cloud_month_known_cost_eur
+      name: Month cost (EUR)
+      color: amber
+      visibility:
+      - condition: state
+        entity: select.local_first_ai_gateway_currency
+        state: EUR
+      grid_options:
+        columns: 12
+        rows: 1
     - type: entities
-      title: Month
+      title: Detailed counters (month)
       show_header_toggle: false
       entities:
       - sensor.local_first_ai_gateway_local_month_attempts
-      - sensor.local_first_ai_gateway_local_month_successes
       - sensor.local_first_ai_gateway_local_month_failures
       - sensor.local_first_ai_gateway_local_month_average_latency_seconds
       - sensor.local_first_ai_gateway_cloud_month_attempts
-      - sensor.local_first_ai_gateway_cloud_month_successes
       - sensor.local_first_ai_gateway_cloud_month_failures
       - sensor.local_first_ai_gateway_cloud_month_average_latency_seconds
-      - type: conditional
-        conditions:
-        - entity: select.local_first_ai_gateway_currency
-          state: USD
-        row:
-          entity: sensor.local_first_ai_gateway_cloud_month_known_cost_usd
-      - type: conditional
-        conditions:
-        - entity: select.local_first_ai_gateway_currency
-          state: EUR
-        row:
-          entity: sensor.local_first_ai_gateway_cloud_month_known_cost_eur
       - sensor.local_first_ai_gateway_cloud_month_unknown_cost
       - sensor.local_first_ai_gateway_cloud_month_input_tokens
       - sensor.local_first_ai_gateway_cloud_month_output_tokens
@@ -805,28 +700,28 @@ views:
       entities:
       - sensor.local_first_ai_gateway_cloud_today_known_cost_usd
       - sensor.local_first_ai_gateway_cloud_month_known_cost_usd
-      grid_options:
-        columns: 12
-        rows: auto
       visibility:
       - condition: state
         entity: select.local_first_ai_gateway_currency
         state: USD
+      grid_options:
+        columns: 12
+        rows: auto
     - type: history-graph
       title: Estimated cloud API cost (EUR)
       hours_to_show: 24
       entities:
       - sensor.local_first_ai_gateway_cloud_today_known_cost_eur
       - sensor.local_first_ai_gateway_cloud_month_known_cost_eur
-      grid_options:
-        columns: 12
-        rows: auto
       visibility:
       - condition: state
         entity: select.local_first_ai_gateway_currency
         state: EUR
+      grid_options:
+        columns: 12
+        rows: auto
     - type: history-graph
-      title: Average inference latency (seconds)
+      title: Average inference latency (s)
       hours_to_show: 24
       entities:
       - sensor.local_first_ai_gateway_local_today_average_latency_seconds
@@ -835,23 +730,43 @@ views:
         columns: 12
         rows: auto
   - type: grid
+    column_span: 1
     cards:
     - type: heading
       heading: Effective prices
-      heading_style: title
-    - type: entities
-      title: Catalogue status
-      show_header_toggle: false
-      entities:
-      - sensor.local_first_ai_gateway_pricing_unknown_models
-      - sensor.local_first_ai_gateway_pricing_stale_models
-      - sensor.local_first_ai_gateway_usd_to_eur_rate
-      - button.local_first_ai_gateway_refresh_prices
+      heading_style: subtitle
+    - type: tile
+      entity: sensor.local_first_ai_gateway_pricing_unknown_models
+      name: Unknown prices
       grid_options:
-        columns: 12
-        rows: auto
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_pricing_stale_models
+      name: Stale prices
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: sensor.local_first_ai_gateway_usd_to_eur_rate
+      name: USD → EUR rate
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
+      entity: button.local_first_ai_gateway_refresh_prices
+      name: Refresh prices
+      icon: mdi:refresh
+      tap_action:
+        action: perform-action
+        perform_action: button.press
+        target:
+          entity_id: button.local_first_ai_gateway_refresh_prices
+      grid_options:
+        columns: 6
+        rows: 1
     - type: markdown
-      title: Effective model prices per million tokens
+      title: Model prices per million tokens
       content: |
         {% set entity = 'sensor.local_first_ai_gateway_pricing_unknown_models' %}
         {% for m in state_attr(entity, 'models') or [] %}
@@ -861,61 +776,77 @@ views:
         No pricing data available.
         {% endfor %}
         {% for src in state_attr(entity, 'sources') or [] %}
-        - {{ src.source | e }}: last successful refresh {{ src.lastSuccess or 'never' }}{% if src.error %} · refresh failed{% endif %}
+        - {{ src.source | e }}: last refresh {{ src.lastSuccess or 'never' }}{% if src.error %} · failed{% endif %}
         {% endfor %}
+
+        *Cost is an API estimate (not an invoice); local electricity is not included.*
       grid_options:
         columns: 12
         rows: auto
-    - type: markdown
-      content: Cost is an API estimate, not an invoice. EUR estimates convert the stored USD costs using the current reference rate. Unknown-cost attempts remain unknown; local electricity
-        is not included. Graphs show recorder samples and may reset at UTC day/month boundaries.
-      grid_options:
-        columns: 12
-        rows: auto
+
 - title: AI Gateway · Configuration
   path: ai-gateway-configuration
-  icon: mdi:cog
+  icon: mdi:tune-variant
   type: sections
   max_columns: 3
   dense_section_placement: true
   subview: true
+  badges:
+  - type: entity
+    entity: switch.local_first_ai_gateway_inference_enabled
+    name: Inference
+  - type: entity
+    entity: switch.local_first_ai_gateway_cloud_enabled
+    name: Cloud
+  - type: entity
+    entity: switch.local_first_ai_gateway_desktop_protection_enabled
+    name: GPU guard
+  - type: entity
+    entity: switch.local_first_ai_gateway_power_management_enabled
+    name: Power mgmt
   sections:
   - type: grid
+    column_span: 3
     cards:
     - type: heading
-      heading: Configuration
+      heading: Pipeline Configuration
       heading_style: title
     - type: grid
-      columns: 3
+      columns: 5
       square: false
       cards:
       - type: button
         name: Overview
         icon: mdi:server-network
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway
       - type: button
         name: Queue
         icon: mdi:format-list-bulleted
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-queue
       - type: button
         name: History
         icon: mdi:history
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-history
       - type: button
         name: Statistics
         icon: mdi:chart-line
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-statistics
       - type: button
         name: Models
         icon: mdi:brain
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-models
@@ -923,402 +854,279 @@ views:
         columns: 12
         rows: auto
   - type: grid
+    column_span: 3
     cards:
-    - type: heading
-      heading: Gateway and scheduler
-      heading_style: title
-    - type: entities
-      title: Gateway and scheduler
-      show_header_toggle: false
+    - type: custom:local-first-ai-gateway-pipeline
+      title: Pipeline & Profile Configurator
       entities:
-      - switch.local_first_ai_gateway_inference_enabled
-      - number.local_first_ai_gateway_queue_limit
-      - select.local_first_ai_gateway_default_priority
-      - number.local_first_ai_gateway_priority_aging_seconds
-      - number.local_first_ai_gateway_metadata_cache_seconds
-      - number.local_first_ai_gateway_probe_timeout_seconds
-      - number.local_first_ai_gateway_metadata_timeout_seconds
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Wake and model readiness
-      show_header_toggle: false
-      entities:
-      - switch.local_first_ai_gateway_wake_enabled
-      - number.local_first_ai_gateway_wake_timeout_seconds
-      - number.local_first_ai_gateway_wake_retry_seconds
-      - number.local_first_ai_gateway_wake_poll_seconds
-      - text.local_first_ai_gateway_local_model
-      - number.local_first_ai_gateway_keep_alive_seconds
-      - number.local_first_ai_gateway_warmup_context_tokens
-      - number.local_first_ai_gateway_warmup_timeout_seconds
-      - number.local_first_ai_gateway_warmup_cooldown_seconds
-      - number.local_first_ai_gateway_readiness_poll_seconds
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: button
-      name: Revalidate model metadata
-      icon: mdi:refresh
-      tap_action:
-        action: perform-action
-        perform_action: local_first_ai_gateway.revalidate_metadata
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Inference authentication
-      show_header_toggle: false
-      entities:
-      - binary_sensor.local_first_ai_gateway_inference_auth_required
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: markdown
-      title: Native inference tests
-      content: Run `local_first_ai_gateway.test_ai_task` or `local_first_ai_gateway.test_conversation` in Home Assistant Tools
-        / Developer Tools → Actions. Select a gateway-backed Ollama entity and confirm. Use a private profile for a no-cloud
-        test; disable device tools for the diagnostic conversation agent. The result reports `passed`; use History for the
-        actual route, cost and timings.
+        routing:
+        - binary_sensor.local_first_ai_gateway_inference_auth_required
+        - switch.local_first_ai_gateway_inference_enabled
+        - switch.local_first_ai_gateway_wake_enabled
+        - text.local_first_ai_gateway_local_model
+        - switch.local_first_ai_gateway_cloud_enabled
+        - switch.local_first_ai_gateway_cloud_native_streaming_enabled
+        - number.local_first_ai_gateway_cloud_timeout_seconds
+        - number.local_first_ai_gateway_cloud_concurrency
+        - switch.local_first_ai_gateway_speculative_handover_enabled
+        - switch.local_first_ai_gateway_conversation_affinity_enabled
+        - switch.local_first_ai_gateway_preempt_deferred_for_instant
+        - switch.local_first_ai_gateway_preempt_buffered_for_instant
+        - number.local_first_ai_gateway_cloud_penalty_percent
+        - number.local_first_ai_gateway_max_cloud_grace_milliseconds
+        - number.local_first_ai_gateway_local_fallback_milliseconds
+        - switch.local_first_ai_gateway_adaptive_first_content_enabled
+        - number.local_first_ai_gateway_adaptive_first_content_max_milliseconds
+        expert:
+        - number.local_first_ai_gateway_queue_limit
+        - select.local_first_ai_gateway_default_priority
+        - number.local_first_ai_gateway_priority_aging_seconds
+        - number.local_first_ai_gateway_instant_queue_reserve
+        - number.local_first_ai_gateway_buffered_preemption_retry_limit
+        - number.local_first_ai_gateway_metadata_cache_seconds
+        - number.local_first_ai_gateway_probe_timeout_seconds
+        - number.local_first_ai_gateway_metadata_timeout_seconds
+        - number.local_first_ai_gateway_wake_timeout_seconds
+        - number.local_first_ai_gateway_wake_retry_seconds
+        - number.local_first_ai_gateway_wake_poll_seconds
+        - number.local_first_ai_gateway_keep_alive_seconds
+        - number.local_first_ai_gateway_warmup_context_tokens
+        - number.local_first_ai_gateway_warmup_timeout_seconds
+        - number.local_first_ai_gateway_warmup_cooldown_seconds
+        - number.local_first_ai_gateway_readiness_poll_seconds
+        - number.local_first_ai_gateway_local_generation_stall_seconds
+        - number.local_first_ai_gateway_local_maximum_execution_seconds
+        - number.local_first_ai_gateway_local_affinity_failure_tolerance
+        - number.local_first_ai_gateway_readiness_failure_tolerance
+        - switch.local_first_ai_gateway_retain_affinity_on_cloud_win
+        - number.local_first_ai_gateway_handover_queue_wait_milliseconds
+        - number.local_first_ai_gateway_handover_loser_warmup_milliseconds
+        - number.local_first_ai_gateway_conversation_affinity_minutes
+        voice:
+        - select.local_first_ai_gateway_voice_delivery_mode
+        - number.local_first_ai_gateway_voice_response_target_words
+        - number.local_first_ai_gateway_voice_conversation_hold_seconds
+        - number.local_first_ai_gateway_voice_duplicate_utterance_window_milliseconds
+        - number.local_first_ai_gateway_voice_first_content_milliseconds
+        - switch.local_first_ai_gateway_voice_adaptive_first_content_enabled
+        - number.local_first_ai_gateway_voice_adaptive_first_content_max_milliseconds
+        - select.local_first_ai_gateway_voice_preparation_mode
+        - select.local_first_ai_gateway_voice_preparation_profile
+        - number.local_first_ai_gateway_voice_preparation_context_tokens
+        - number.local_first_ai_gateway_voice_preparation_ttl_seconds
+        - number.local_first_ai_gateway_voice_preparation_cooldown_seconds
+        - number.local_first_ai_gateway_voice_session_max_seconds
+        - number.local_first_ai_gateway_voice_telemetry_retention_days
+        - number.local_first_ai_gateway_voice_telemetry_max_rows
+        desktop_gpu:
+        - sensor.local_first_ai_gateway_desktop_protection_state
+        - sensor.local_first_ai_gateway_external_gpu_utilization_percent
+        - sensor.local_first_ai_gateway_managed_ollama_gpu_utilization_percent
+        - sensor.local_first_ai_gateway_unidentified_gpu_utilization_percent
+        - sensor.local_first_ai_gateway_protected_gpu_utilization_percent
+        - sensor.local_first_ai_gateway_gpu_attribution_age_seconds
+        - sensor.local_first_ai_gateway_pool_vram_free_mib
+        - sensor.local_first_ai_gateway_gaming_eviction_state
+        - switch.local_first_ai_gateway_desktop_protection_enabled
+        - number.local_first_ai_gateway_external_gpu_threshold_percent
+        - number.local_first_ai_gateway_gpu_attribution_max_age_seconds
+        - number.local_first_ai_gateway_desktop_recovery_seconds
+        - number.local_first_ai_gateway_local_pool_headroom_mib
+        - text.local_first_ai_gateway_local_pool_cold_load_plans
+        - switch.local_first_ai_gateway_exclusive_ollama_model_management
+        - switch.local_first_ai_gateway_local_pool_idle_eviction_enabled
+        - switch.local_first_ai_gateway_gaming_model_eviction_enabled
+        - number.local_first_ai_gateway_instant_model_residency_seconds
+        profiles:
+        - text.local_first_ai_gateway_instant_local_model_override
+        - text.local_first_ai_gateway_instant_local_pool
+        - select.local_first_ai_gateway_instant_priority
+        - number.local_first_ai_gateway_instant_local_wait_seconds
+        - switch.local_first_ai_gateway_instant_allow_cloud
+        - select.local_first_ai_gateway_instant_selection_strategy
+        - number.local_first_ai_gateway_instant_cloud_penalty_percent
+        - number.local_first_ai_gateway_instant_max_cloud_grace_milliseconds
+        - number.local_first_ai_gateway_instant_handover_queue_wait_milliseconds
+        - number.local_first_ai_gateway_instant_local_fallback_milliseconds
+        - switch.local_first_ai_gateway_instant_queue_first
+        - text.local_first_ai_gateway_voice_local_model_override
+        - text.local_first_ai_gateway_voice_local_pool
+        - select.local_first_ai_gateway_voice_priority
+        - number.local_first_ai_gateway_voice_local_wait_seconds
+        - switch.local_first_ai_gateway_voice_allow_cloud
+        - select.local_first_ai_gateway_voice_selection_strategy
+        - number.local_first_ai_gateway_voice_cloud_penalty_percent
+        - number.local_first_ai_gateway_voice_max_cloud_grace_milliseconds
+        - number.local_first_ai_gateway_voice_handover_queue_wait_milliseconds
+        - number.local_first_ai_gateway_voice_local_fallback_milliseconds
+        - switch.local_first_ai_gateway_voice_queue_first
+        - text.local_first_ai_gateway_voice_private_local_model_override
+        - text.local_first_ai_gateway_voice_private_local_pool
+        - select.local_first_ai_gateway_voice_private_priority
+        - number.local_first_ai_gateway_voice_private_local_wait_seconds
+        - number.local_first_ai_gateway_voice_private_cloud_penalty_percent
+        - number.local_first_ai_gateway_voice_private_max_cloud_grace_milliseconds
+        - number.local_first_ai_gateway_voice_private_handover_queue_wait_milliseconds
+        - number.local_first_ai_gateway_voice_private_local_fallback_milliseconds
+        - switch.local_first_ai_gateway_voice_private_queue_first
+        - text.local_first_ai_gateway_balanced_local_model_override
+        - text.local_first_ai_gateway_balanced_local_pool
+        - select.local_first_ai_gateway_balanced_priority
+        - number.local_first_ai_gateway_balanced_local_wait_seconds
+        - switch.local_first_ai_gateway_balanced_allow_cloud
+        - select.local_first_ai_gateway_balanced_selection_strategy
+        - number.local_first_ai_gateway_balanced_cloud_penalty_percent
+        - number.local_first_ai_gateway_balanced_max_cloud_grace_milliseconds
+        - number.local_first_ai_gateway_balanced_handover_queue_wait_milliseconds
+        - number.local_first_ai_gateway_balanced_local_fallback_milliseconds
+        - switch.local_first_ai_gateway_balanced_queue_first
+        - text.local_first_ai_gateway_background_local_model_override
+        - text.local_first_ai_gateway_background_local_pool
+        - select.local_first_ai_gateway_background_priority
+        - number.local_first_ai_gateway_background_local_wait_seconds
+        - switch.local_first_ai_gateway_background_allow_cloud
+        - select.local_first_ai_gateway_background_selection_strategy
+        - switch.local_first_ai_gateway_eventually_allow_cloud
+        - select.local_first_ai_gateway_eventually_selection_strategy
+        - number.local_first_ai_gateway_eventually_passive_seconds
+        - number.local_first_ai_gateway_eventually_grace_seconds
+        - number.local_first_ai_gateway_eventually_completion_seconds
+        - select.local_first_ai_gateway_eventually_wake
+        - text.local_first_ai_gateway_private_local_model_override
+        - text.local_first_ai_gateway_private_local_pool
+        - select.local_first_ai_gateway_private_priority
+        - number.local_first_ai_gateway_private_local_wait_seconds
+        - text.local_first_ai_gateway_private_interactive_local_model_override
+        - text.local_first_ai_gateway_private_interactive_local_pool
+        - select.local_first_ai_gateway_private_interactive_priority
+        - number.local_first_ai_gateway_private_interactive_local_wait_seconds
+        power_budgets_updates_deferred:
+        - switch.local_first_ai_gateway_power_management_enabled
+        - select.local_first_ai_gateway_power_restore_policy
+        - number.local_first_ai_gateway_power_idle_seconds
+        - number.local_first_ai_gateway_power_minimum_awake_seconds
+        - number.local_first_ai_gateway_power_agent_poll_seconds
+        - number.local_first_ai_gateway_power_lease_seconds
+        - number.local_first_ai_gateway_power_wake_claim_seconds
+        - number.local_first_ai_gateway_power_transition_seconds
+        - select.local_first_ai_gateway_currency
+        - number.local_first_ai_gateway_usd_to_eur_rate_micros
+        - number.local_first_ai_gateway_cloud_daily_budget_cents
+        - number.local_first_ai_gateway_cloud_monthly_budget_cents
+        - number.local_first_ai_gateway_usage_retention_days
+        - number.local_first_ai_gateway_cost_input_weight
+        - switch.local_first_ai_gateway_automatic_pricing_enabled
+        - number.local_first_ai_gateway_pricing_refresh_hours
+        - number.local_first_ai_gateway_pricing_max_age_hours
+        - switch.local_first_ai_gateway_automatic_updates_enabled
+        - switch.local_first_ai_gateway_windows_automatic_updates_enabled
+        - switch.local_first_ai_gateway_windows_update_before_restore
+        - number.local_first_ai_gateway_windows_update_check_interval_seconds
+        - number.local_first_ai_gateway_update_check_interval_seconds
+        - number.local_first_ai_gateway_maintenance_lease_seconds
+        - switch.local_first_ai_gateway_deferred_enabled
+        - switch.local_first_ai_gateway_deferred_wake_at_deadline
+        - number.local_first_ai_gateway_deferred_capacity
+        - number.local_first_ai_gateway_deferred_default_wait_seconds
+        - number.local_first_ai_gateway_deferred_deadline_grace_seconds
+        - number.local_first_ai_gateway_deferred_poll_seconds
+        - number.local_first_ai_gateway_deferred_execution_timeout_seconds
+        - number.local_first_ai_gateway_deferred_retention_hours
+        - number.local_first_ai_gateway_deferred_max_output_tokens
       grid_options:
         columns: 12
         rows: auto
   - type: grid
+    column_span: 1
     cards:
     - type: heading
-      heading: Profiles and selection
-      heading_style: title
-    - type: entities
-      title: Cloud settings
-      show_header_toggle: false
-      entities:
-      - switch.local_first_ai_gateway_cloud_enabled
-      - switch.local_first_ai_gateway_cloud_native_streaming_enabled
-      - number.local_first_ai_gateway_cloud_timeout_seconds
-      - number.local_first_ai_gateway_cloud_concurrency
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Experimental desktop protection and resident pools
-      show_header_toggle: false
-      entities:
-      - sensor.local_first_ai_gateway_desktop_protection_state
-      - sensor.local_first_ai_gateway_external_gpu_utilization_percent
-      - sensor.local_first_ai_gateway_managed_ollama_gpu_utilization_percent
-      - sensor.local_first_ai_gateway_unidentified_gpu_utilization_percent
-      - sensor.local_first_ai_gateway_protected_gpu_utilization_percent
-      - sensor.local_first_ai_gateway_gpu_attribution_age_seconds
-      - sensor.local_first_ai_gateway_pool_vram_free_mib
-      - switch.local_first_ai_gateway_desktop_protection_enabled
-      - number.local_first_ai_gateway_external_gpu_threshold_percent
-      - number.local_first_ai_gateway_gpu_attribution_max_age_seconds
-      - number.local_first_ai_gateway_desktop_recovery_seconds
-      - number.local_first_ai_gateway_local_pool_headroom_mib
-      - text.local_first_ai_gateway_local_pool_cold_load_plans
-      - switch.local_first_ai_gateway_exclusive_ollama_model_management
-      - switch.local_first_ai_gateway_local_pool_idle_eviction_enabled
-      - switch.local_first_ai_gateway_gaming_model_eviction_enabled
-      - sensor.local_first_ai_gateway_gaming_eviction_state
-      - number.local_first_ai_gateway_instant_model_residency_seconds
-      - number.local_first_ai_gateway_voice_conversation_hold_seconds
-      - number.local_first_ai_gateway_voice_session_max_seconds
-      - number.local_first_ai_gateway_voice_response_target_words
-      - select.local_first_ai_gateway_voice_delivery_mode
-      - number.local_first_ai_gateway_voice_duplicate_utterance_window_milliseconds
-      - number.local_first_ai_gateway_voice_first_content_milliseconds
-      - switch.local_first_ai_gateway_voice_adaptive_first_content_enabled
-      - number.local_first_ai_gateway_voice_adaptive_first_content_max_milliseconds
-      - select.local_first_ai_gateway_voice_preparation_mode
-      - select.local_first_ai_gateway_voice_preparation_profile
-      - number.local_first_ai_gateway_voice_preparation_context_tokens
-      - number.local_first_ai_gateway_voice_preparation_ttl_seconds
-      - number.local_first_ai_gateway_voice_preparation_cooldown_seconds
-      - number.local_first_ai_gateway_voice_telemetry_retention_days
-      - number.local_first_ai_gateway_voice_telemetry_max_rows
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Intelligent handover
-      show_header_toggle: false
-      entities:
-      - switch.local_first_ai_gateway_preempt_deferred_for_instant
-      - switch.local_first_ai_gateway_preempt_buffered_for_instant
-      - number.local_first_ai_gateway_instant_queue_reserve
-      - number.local_first_ai_gateway_buffered_preemption_retry_limit
-      - switch.local_first_ai_gateway_speculative_handover_enabled
-      - switch.local_first_ai_gateway_conversation_affinity_enabled
-      - number.local_first_ai_gateway_cloud_penalty_percent
-      - number.local_first_ai_gateway_max_cloud_grace_milliseconds
-      - entity: number.local_first_ai_gateway_local_fallback_milliseconds
-        name: First-content timeout
-      - switch.local_first_ai_gateway_adaptive_first_content_enabled
-      - number.local_first_ai_gateway_adaptive_first_content_max_milliseconds
-      - number.local_first_ai_gateway_local_generation_stall_seconds
-      - number.local_first_ai_gateway_local_maximum_execution_seconds
-      - number.local_first_ai_gateway_local_affinity_failure_tolerance
-      - number.local_first_ai_gateway_readiness_failure_tolerance
-      - switch.local_first_ai_gateway_retain_affinity_on_cloud_win
-      - number.local_first_ai_gateway_handover_queue_wait_milliseconds
-      - number.local_first_ai_gateway_handover_loser_warmup_milliseconds
-      - number.local_first_ai_gateway_conversation_affinity_minutes
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Instant
-      show_header_toggle: false
-      entities:
-      - text.local_first_ai_gateway_instant_local_model_override
-      - text.local_first_ai_gateway_instant_local_pool
-      - select.local_first_ai_gateway_instant_priority
-      - number.local_first_ai_gateway_instant_local_wait_seconds
-      - switch.local_first_ai_gateway_instant_allow_cloud
-      - number.local_first_ai_gateway_instant_cloud_penalty_percent
-      - number.local_first_ai_gateway_instant_max_cloud_grace_milliseconds
-      - number.local_first_ai_gateway_instant_handover_queue_wait_milliseconds
-      - number.local_first_ai_gateway_instant_local_fallback_milliseconds
-      - switch.local_first_ai_gateway_instant_queue_first
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Voice — fast streaming
-      show_header_toggle: false
-      entities:
-      - text.local_first_ai_gateway_voice_local_model_override
-      - text.local_first_ai_gateway_voice_local_pool
-      - select.local_first_ai_gateway_voice_priority
-      - number.local_first_ai_gateway_voice_local_wait_seconds
-      - switch.local_first_ai_gateway_voice_allow_cloud
-      - number.local_first_ai_gateway_voice_cloud_penalty_percent
-      - number.local_first_ai_gateway_voice_max_cloud_grace_milliseconds
-      - number.local_first_ai_gateway_voice_handover_queue_wait_milliseconds
-      - number.local_first_ai_gateway_voice_local_fallback_milliseconds
-      - switch.local_first_ai_gateway_voice_queue_first
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Voice Private — local only
-      show_header_toggle: false
-      entities:
-      - text.local_first_ai_gateway_voice_private_local_model_override
-      - text.local_first_ai_gateway_voice_private_local_pool
-      - select.local_first_ai_gateway_voice_private_priority
-      - number.local_first_ai_gateway_voice_private_local_wait_seconds
-      - number.local_first_ai_gateway_voice_private_cloud_penalty_percent
-      - number.local_first_ai_gateway_voice_private_max_cloud_grace_milliseconds
-      - number.local_first_ai_gateway_voice_private_handover_queue_wait_milliseconds
-      - number.local_first_ai_gateway_voice_private_local_fallback_milliseconds
-      - switch.local_first_ai_gateway_voice_private_queue_first
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Interactive (Balanced compatibility)
-      show_header_toggle: false
-      entities:
-      - text.local_first_ai_gateway_balanced_local_model_override
-      - text.local_first_ai_gateway_balanced_local_pool
-      - select.local_first_ai_gateway_balanced_priority
-      - number.local_first_ai_gateway_balanced_local_wait_seconds
-      - switch.local_first_ai_gateway_balanced_allow_cloud
-      - number.local_first_ai_gateway_balanced_cloud_penalty_percent
-      - number.local_first_ai_gateway_balanced_max_cloud_grace_milliseconds
-      - number.local_first_ai_gateway_balanced_handover_queue_wait_milliseconds
-      - number.local_first_ai_gateway_balanced_local_fallback_milliseconds
-      - switch.local_first_ai_gateway_balanced_queue_first
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Background
-      show_header_toggle: false
-      entities:
-      - text.local_first_ai_gateway_background_local_model_override
-      - text.local_first_ai_gateway_background_local_pool
-      - select.local_first_ai_gateway_background_priority
-      - number.local_first_ai_gateway_background_local_wait_seconds
-      - switch.local_first_ai_gateway_background_allow_cloud
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Eventually — durable policy
-      show_header_toggle: false
-      entities:
-      - switch.local_first_ai_gateway_eventually_allow_cloud
-      - number.local_first_ai_gateway_eventually_passive_seconds
-      - number.local_first_ai_gateway_eventually_grace_seconds
-      - number.local_first_ai_gateway_eventually_completion_seconds
-      - select.local_first_ai_gateway_eventually_wake
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Private — local only
-      show_header_toggle: false
-      entities:
-      - text.local_first_ai_gateway_private_local_model_override
-      - text.local_first_ai_gateway_private_local_pool
-      - select.local_first_ai_gateway_private_priority
-      - number.local_first_ai_gateway_private_local_wait_seconds
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Private Interactive — local only
-      show_header_toggle: false
-      entities:
-      - text.local_first_ai_gateway_private_interactive_local_model_override
-      - text.local_first_ai_gateway_private_interactive_local_pool
-      - select.local_first_ai_gateway_private_interactive_priority
-      - number.local_first_ai_gateway_private_interactive_local_wait_seconds
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Cloud spending and model selection
-      show_header_toggle: false
-      entities:
-      - select.local_first_ai_gateway_currency
-      - number.local_first_ai_gateway_usd_to_eur_rate_micros
-      - number.local_first_ai_gateway_cloud_daily_budget_cents
-      - number.local_first_ai_gateway_cloud_monthly_budget_cents
-      - number.local_first_ai_gateway_usage_retention_days
-      - number.local_first_ai_gateway_cost_input_weight
-      - select.local_first_ai_gateway_instant_selection_strategy
-      - select.local_first_ai_gateway_voice_selection_strategy
-      - select.local_first_ai_gateway_balanced_selection_strategy
-      - select.local_first_ai_gateway_background_selection_strategy
-      - select.local_first_ai_gateway_eventually_selection_strategy
+      heading: Dynamic Entities & Satellites
+      heading_style: subtitle
+    - type: custom:local-first-ai-gateway-dynamic-entities
+      title: Private, Pinned & Voice Lists
       grid_options:
         columns: 12
         rows: auto
   - type: grid
+    column_span: 2
     cards:
     - type: heading
-      heading: Power, pricing and updates
-      heading_style: title
-    - type: entities
-      title: Windows power settings
-      show_header_toggle: false
-      entities:
-      - switch.local_first_ai_gateway_power_management_enabled
-      - select.local_first_ai_gateway_power_restore_policy
-      - number.local_first_ai_gateway_power_idle_seconds
-      - number.local_first_ai_gateway_power_minimum_awake_seconds
-      - number.local_first_ai_gateway_power_agent_poll_seconds
-      - number.local_first_ai_gateway_power_lease_seconds
-      - number.local_first_ai_gateway_power_wake_claim_seconds
-      - number.local_first_ai_gateway_power_transition_seconds
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Automatic pricing
-      show_header_toggle: false
-      entities:
-      - switch.local_first_ai_gateway_automatic_pricing_enabled
-      - number.local_first_ai_gateway_pricing_refresh_hours
-      - number.local_first_ai_gateway_pricing_max_age_hours
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Automatic deployment
-      show_header_toggle: false
-      entities:
-      - switch.local_first_ai_gateway_automatic_updates_enabled
-      - switch.local_first_ai_gateway_windows_automatic_updates_enabled
-      - switch.local_first_ai_gateway_windows_update_before_restore
-      - number.local_first_ai_gateway_windows_update_check_interval_seconds
-      - number.local_first_ai_gateway_update_check_interval_seconds
-      - number.local_first_ai_gateway_maintenance_lease_seconds
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: entities
-      title: Deferred scheduling
-      show_header_toggle: false
-      entities:
-      - switch.local_first_ai_gateway_deferred_enabled
-      - switch.local_first_ai_gateway_deferred_wake_at_deadline
-      - number.local_first_ai_gateway_deferred_capacity
-      - number.local_first_ai_gateway_deferred_default_wait_seconds
-      - number.local_first_ai_gateway_deferred_deadline_grace_seconds
-      - number.local_first_ai_gateway_deferred_poll_seconds
-      - number.local_first_ai_gateway_deferred_execution_timeout_seconds
-      - number.local_first_ai_gateway_deferred_retention_hours
-      - number.local_first_ai_gateway_deferred_max_output_tokens
-      grid_options:
-        columns: 12
-        rows: auto
-  - type: grid
-    cards:
-    - type: heading
-      heading: Cloud providers and models
-      heading_style: title
+      heading: Cloud Providers & Model Order
+      heading_style: subtitle
     - type: custom:local-first-ai-gateway-providers
       title: Cloud providers and models
       grid_options:
         columns: 12
         rows: auto
     - type: markdown
-      title: Advanced configuration
-      content: 'For provider/model creation, API keys, per-model prices and budgets, and coordinator polling intervals: Settings
-        → Devices & services → Local First AI Gateway → Configure. The provider card below supports enable/disable and profile
-        order directly. Inference authentication is a protected gateway setting; never put tokens in dashboard YAML.'
+      title: Diagnostics & advanced setup
+      content: |
+        - **Provider/model keys & polling intervals**: Settings → Devices & services → Local First AI Gateway → Configure.
+        - **Native inference tests**: Run `local_first_ai_gateway.test_ai_task` or `local_first_ai_gateway.test_conversation` in Developer Tools → Actions (use a diagnostic conversation agent with device tools disabled).
+        - Inference authentication is a protected gateway setting; never store tokens in dashboard YAML.
       grid_options:
         columns: 12
         rows: auto
-    column_span: 2
+
 - title: AI Gateway · Models
   path: ai-gateway-models
   icon: mdi:brain
   subview: true
   type: sections
   max_columns: 2
+  badges:
+  - type: entity
+    entity: sensor.local_first_ai_gateway_loaded_local_models
+    name: Loaded models
+  - type: entity
+    entity: sensor.local_first_ai_gateway_pool_vram_free_mib
+    name: Free VRAM
+  - type: entity
+    entity: sensor.local_first_ai_gateway_cloud_models
+    name: Cloud models
   sections:
   - type: grid
+    column_span: 2
     cards:
     - type: heading
-      heading: Model Library
+      heading: Model Library & Benchmarks
       heading_style: title
     - type: grid
-      columns: 3
+      columns: 5
       square: false
       cards:
       - type: button
         name: Overview
         icon: mdi:server-network
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway
       - type: button
         name: Queue
         icon: mdi:format-list-bulleted
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-queue
       - type: button
         name: History
         icon: mdi:history
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-history
       - type: button
         name: Statistics
         icon: mdi:chart-line
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-statistics
       - type: button
         name: Configuration
-        icon: mdi:cog
+        icon: mdi:tune-variant
+        icon_height: 22px
         tap_action:
           action: navigate
           navigation_path: ai-gateway-configuration
@@ -1326,6 +1134,7 @@ views:
         columns: 12
         rows: auto
   - type: grid
+    column_span: 2
     cards:
     - type: custom:local-first-ai-gateway-models
       title: Models and benchmarks

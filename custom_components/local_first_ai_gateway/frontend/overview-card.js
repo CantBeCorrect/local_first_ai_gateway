@@ -1,0 +1,927 @@
+/* Live pipeline hero, VRAM manager, power/update controls, diagnostics drawer, and interactive queue card.
+ * Pure DOM rendering (no innerHTML). Uses native Home Assistant theme tokens. */
+const DOMAIN = 'local_first_ai_gateway';
+const PFX = 'local_first_ai_gateway_';
+
+const el = (tag, text, cls) => {
+  const n = document.createElement(tag);
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  if (cls) n.className = cls;
+  return n;
+};
+
+const stObj = (hass, eid) => hass?.states?.[eid] || null;
+const stVal = (hass, eid) => stObj(hass, eid)?.state;
+const stAttr = (hass, eid, attr) => stObj(hass, eid)?.attributes?.[attr];
+const numVal = (hass, eid) => {
+  const v = Number(stVal(hass, eid));
+  return Number.isFinite(v) ? v : null;
+};
+const isOn = (hass, eid) => stVal(hass, eid) === 'on';
+const fmtVal = (hass, eid) => {
+  const o = stObj(hass, eid);
+  if (!o) return '—';
+  if (o.state === 'unknown' || o.state === 'unavailable') return o.state;
+  const u = o.attributes?.unit_of_measurement;
+  return u ? `${o.state} ${u}` : String(o.state);
+};
+const fmtGib = (bytes) => (typeof bytes === 'number' && Number.isFinite(bytes) ? `${(bytes / 1073741824).toFixed(2)} GiB` : null);
+
+const fireMoreInfo = (node, entityId) => {
+  if (!entityId) return;
+  node.dispatchEvent(new CustomEvent('hass-more-info', { bubbles: true, composed: true, detail: { entityId } }));
+};
+
+const SHARED_STYLE = `
+  :host { display: block; }
+  ha-card {
+    padding: 18px;
+    border-radius: var(--ha-card-border-radius, 14px);
+    background: var(--ha-card-background, var(--card-background-color, #fff));
+    color: var(--primary-text-color);
+  }
+  .hdr {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 14px;
+  }
+  .hdr-title { display: flex; align-items: center; gap: 10px; }
+  .hdr-title h2 { margin: 0; font-size: 1.18rem; font-weight: 600; letter-spacing: -0.01em; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+    border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+    background: var(--secondary-background-color); border: 1px solid var(--divider-color);
+    color: var(--primary-text-color); white-space: nowrap;
+  }
+  .pill.ok { border-color: color-mix(in srgb, var(--success-color, #43a047) 45%, transparent); background: color-mix(in srgb, var(--success-color, #43a047) 14%, transparent); color: var(--success-color, #2e7d32); }
+  .pill.warn { border-color: color-mix(in srgb, var(--warning-color, #fb8c00) 45%, transparent); background: color-mix(in srgb, var(--warning-color, #fb8c00) 14%, transparent); color: var(--warning-color, #e65100); }
+  .pill.err { border-color: color-mix(in srgb, var(--error-color, #e53935) 45%, transparent); background: color-mix(in srgb, var(--error-color, #e53935) 14%, transparent); color: var(--error-color, #c62828); }
+  .pill.info { border-color: color-mix(in srgb, var(--primary-color, #03a9f4) 45%, transparent); background: color-mix(in srgb, var(--primary-color, #03a9f4) 14%, transparent); color: var(--primary-color, #0277bd); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
+  .dot.pulse { animation: lfag-pulse 1.6s ease-in-out infinite; }
+  @keyframes lfag-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.85); } }
+  .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+  .alert {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 14px; border-radius: 10px; font-size: 0.86rem;
+    border: 1px solid var(--divider-color); background: var(--secondary-background-color);
+  }
+  .alert.warn { border-color: color-mix(in srgb, var(--warning-color, #fb8c00) 50%, transparent); background: color-mix(in srgb, var(--warning-color, #fb8c00) 11%, transparent); }
+  .alert.err { border-color: color-mix(in srgb, var(--error-color, #e53935) 50%, transparent); background: color-mix(in srgb, var(--error-color, #e53935) 11%, transparent); }
+  .alert.info { border-color: color-mix(in srgb, var(--primary-color, #03a9f4) 50%, transparent); background: color-mix(in srgb, var(--primary-color, #03a9f4) 11%, transparent); }
+  .flow {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px;
+  }
+  @media (max-width: 820px) { .flow { grid-template-columns: 1fr; } }
+  .stage {
+    position: relative; border: 1px solid var(--divider-color); border-radius: 12px;
+    padding: 14px; background: color-mix(in srgb, var(--secondary-background-color) 55%, var(--ha-card-background, var(--card-background-color, #fff)));
+    display: flex; flex-direction: column; gap: 8px; min-width: 0;
+  }
+  .stage.active { border-color: var(--primary-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-color) 30%, transparent); }
+  .stage.blocked { border-color: var(--warning-color, #fb8c00); }
+  .stage-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .stage-label { font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--secondary-text-color); font-weight: 600; }
+  .stage-main { font-size: 1.05rem; font-weight: 600; overflow-wrap: anywhere; }
+  .stage-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: 0.8rem; color: var(--secondary-text-color); }
+  .meter { margin-top: 2px; }
+  .meter-lbl { display: flex; justify-content: space-between; font-size: 0.76rem; color: var(--secondary-text-color); margin-bottom: 4px; }
+  .bar { height: 7px; border-radius: 999px; background: var(--divider-color); overflow: hidden; display: flex; }
+  .bar-seg { height: 100%; transition: width 0.25s ease; }
+  .bar-seg.local { background: var(--primary-color, #03a9f4); }
+  .bar-seg.ext { background: var(--warning-color, #fb8c00); }
+  .bar-seg.unid { background: var(--error-color, #e53935); }
+  .bar-seg.vram { background: linear-gradient(90deg, var(--primary-color, #03a9f4), var(--accent-color, #ff9800)); }
+  .section-box {
+    border: 1px solid var(--divider-color); border-radius: 12px; padding: 12px 14px;
+    margin-bottom: 12px; background: var(--ha-card-background, var(--card-background-color, #fff));
+  }
+  .section-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .section-title { font-size: 0.86rem; font-weight: 600; color: var(--primary-text-color); }
+  .muted { color: var(--secondary-text-color); font-size: 0.8rem; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 0.82rem; font-weight: 500;
+    color: var(--primary-text-color); background: var(--secondary-background-color);
+    border: 1px solid var(--divider-color); border-radius: 8px; padding: 6px 11px; cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--primary-color); }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .btn.primary { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); }
+  .btn.danger { color: var(--error-color, #c62828); border-color: color-mix(in srgb, var(--error-color, #e53935) 40%, transparent); }
+  .btn.model-loaded { border-color: color-mix(in srgb, var(--success-color, #43a047) 50%, transparent); background: color-mix(in srgb, var(--success-color, #43a047) 10%, transparent); }
+  .btn.sm { padding: 4px 8px; font-size: 0.76rem; }
+  .actions-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .status-line { font-size: 0.8rem; color: var(--secondary-text-color); min-height: 1.1em; margin-top: 6px; }
+  details.diag {
+    border: 1px solid var(--divider-color); border-radius: 12px; padding: 10px 14px;
+    background: color-mix(in srgb, var(--secondary-background-color) 40%, transparent);
+  }
+  details.diag summary {
+    cursor: pointer; font-size: 0.86rem; font-weight: 600; list-style: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; user-select: none;
+  }
+  details.diag summary::-webkit-details-marker { display: none; }
+  .diag-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 10px; }
+  .diag-tab {
+    font: inherit; font-size: 0.78rem; padding: 4px 10px; border-radius: 999px; cursor: pointer;
+    border: 1px solid var(--divider-color); background: transparent; color: var(--secondary-text-color);
+  }
+  .diag-tab.active { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); font-weight: 600; }
+  .kv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 6px 14px; }
+  .kv {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+    padding: 5px 8px; border-radius: 6px; font-size: 0.8rem; cursor: pointer;
+    border-bottom: 1px solid color-mix(in srgb, var(--divider-color) 55%, transparent);
+  }
+  .kv:hover { background: var(--secondary-background-color); }
+  .kv-k { color: var(--secondary-text-color); overflow: hidden; text-overflow: ellipsis; }
+  .kv-v { font-weight: 500; text-align: right; overflow-wrap: anywhere; max-width: 58%; font-family: var(--code-font-family, monospace); font-size: 0.76rem; }
+  .q-list { display: flex; flex-direction: column; gap: 8px; }
+  .q-item {
+    border: 1px solid var(--divider-color); border-radius: 10px; padding: 10px 12px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    background: color-mix(in srgb, var(--secondary-background-color) 45%, transparent);
+  }
+  .q-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .q-id { font-family: var(--code-font-family, monospace); font-size: 0.72rem; color: var(--secondary-text-color); }
+`;
+
+const DEFAULT_DIAG_GROUPS = {
+  runner: [
+    ['Connected', `binary_sensor.${PFX}connected`],
+    ['Ollama reachable', `binary_sensor.${PFX}ollama_reachable`],
+    ['Local model ready', `binary_sensor.${PFX}local_model_ready`],
+    ['Active', `binary_sensor.${PFX}active`],
+    ['Execution route', `sensor.${PFX}execution_route`],
+    ['Warmup stage', `sensor.${PFX}warmup_stage`],
+    ['Loaded context', `sensor.${PFX}runner_loaded_context`],
+    ['Requested context', `sensor.${PFX}runner_requested_context`],
+    ['Preparation loads', `sensor.${PFX}runner_preparation_loads`],
+    ['Cancellation evidence', `sensor.${PFX}runner_cancellation_evidence`],
+    ['Voice sessions', `sensor.${PFX}voice_session_count`],
+    ['Voice hold remaining', `sensor.${PFX}voice_hold_remaining_seconds`],
+    ['Voice prep state', `sensor.${PFX}voice_preparation_state`],
+    ['Voice runs total', `sensor.${PFX}voice_runs_total`],
+    ['Voice p50 gateway ms', `sensor.${PFX}voice_p50_gateway_ms`],
+    ['Voice p95 gateway ms', `sensor.${PFX}voice_p95_gateway_ms`],
+    ['Config revision', `sensor.${PFX}configuration_revision`],
+    ['Providers', `sensor.${PFX}providers`],
+    ['Cloud models', `sensor.${PFX}cloud_models`],
+  ],
+  agent: [
+    ['Agent configured', `binary_sensor.${PFX}agent_configured`],
+    ['Agent online', `binary_sensor.${PFX}agent_online`],
+    ['Agent Ollama reachable', `binary_sensor.${PFX}agent_ollama_reachable`],
+    ['Agent protocol', `sensor.${PFX}agent_protocol_version`],
+    ['Protocol compatibility', `sensor.${PFX}agent_protocol_compatibility`],
+    ['Last seen', `sensor.${PFX}agent_last_seen_seconds`],
+    ['Wake claimed', `binary_sensor.${PFX}wake_claimed`],
+    ['Safe to restore', `binary_sensor.${PFX}safe_to_restore`],
+    ['Agent raw safe', `binary_sensor.${PFX}agent_raw_safe_to_restore`],
+    ['Inhibition active', `binary_sensor.${PFX}inhibition_active`],
+    ['Power transition pending', `binary_sensor.${PFX}power_transition_pending`],
+    ['Previous state', `sensor.${PFX}power_previous_state`],
+    ['Last power action', `sensor.${PFX}power_last_action`],
+    ['Restore eligible action', `sensor.${PFX}power_restore_eligible_action`],
+    ['Restore countdown', `sensor.${PFX}power_restore_countdown_seconds`],
+    ['Restore block reason', `sensor.${PFX}power_restore_block_reason`],
+    ['Manual block reason', `sensor.${PFX}power_manual_block_reason`],
+    ['Manual restore requested', `binary_sensor.${PFX}manual_restore_requested`],
+    ['Ownership state', `sensor.${PFX}power_ownership_state`],
+    ['Ownership reason', `sensor.${PFX}power_ownership_reason`],
+    ['Agent safety state', `sensor.${PFX}agent_safety_state`],
+    ['Agent safety reason', `sensor.${PFX}agent_safety_reason`],
+    ['Observed idle', `sensor.${PFX}power_observed_idle_seconds`],
+    ['Wake ID', `sensor.${PFX}power_wake_id`],
+    ['Transition ID', `sensor.${PFX}power_transition_id`],
+  ],
+  releases: [
+    ['System health', `sensor.${PFX}system_health`],
+    ['Linux installed', `sensor.${PFX}installed_version`],
+    ['Linux available', `sensor.${PFX}available_version`],
+    ['Linux failed', `sensor.${PFX}failed_version`],
+    ['Linux update state', `sensor.${PFX}update_state`],
+    ['Linux last check', `sensor.${PFX}last_update_check`],
+    ['Linux last verified', `sensor.${PFX}linux_last_verified_version`],
+    ['Linux cert expiry', `sensor.${PFX}linux_certificate_expiry`],
+    ['Linux cert SHA-256', `sensor.${PFX}linux_certificate_fingerprint`],
+    ['Windows installed', `sensor.${PFX}windows_installed_version`],
+    ['Windows target', `sensor.${PFX}windows_target_version`],
+    ['Windows update state', `sensor.${PFX}windows_update_state`],
+    ['Windows update active', `binary_sensor.${PFX}windows_update_active`],
+    ['Windows updater runtime', `sensor.${PFX}windows_updater_runtime_version`],
+    ['Windows failure stage', `sensor.${PFX}windows_failure_stage`],
+    ['Windows last check', `sensor.${PFX}windows_last_update_check`],
+    ['Windows last verified', `sensor.${PFX}windows_last_verified_version`],
+    ['Windows cert expiry', `sensor.${PFX}windows_certificate_expiry`],
+    ['Windows cert SHA-256', `sensor.${PFX}windows_certificate_fingerprint`],
+    ['HA integration version', `sensor.${PFX}ha_integration_version`],
+    ['Update check requested', `binary_sensor.${PFX}update_check_requested`],
+    ['Update security events', `sensor.${PFX}update_security_events`],
+    ['Maintenance active', `binary_sensor.${PFX}maintenance_active`],
+    ['Maintenance remaining', `sensor.${PFX}maintenance_remaining_seconds`],
+    ['Deployment active', `binary_sensor.${PFX}deployment_active`],
+  ],
+};
+
+class GatewayOverviewCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: 'open' });
+    this.config = {};
+    this.diagOpen = false;
+    this.diagTab = 'runner';
+    this.busy = false;
+    this.statusMessage = '';
+    this.lastFingerprint = '';
+  }
+
+  setConfig(config) {
+    this.config = { ...config };
+    this.lastFingerprint = '';
+    if (this.isConnected && this._hass) this.render(true);
+  }
+
+  set hass(value) {
+    this._hass = value;
+    if (this.isConnected) this.render(false);
+  }
+
+  connectedCallback() {
+    if (this._hass) this.render(true);
+  }
+
+  disconnectedCallback() {
+    this.lastFingerprint = '';
+    this.shadowRoot.replaceChildren();
+  }
+
+  getCardSize() {
+    return 7;
+  }
+
+  static getStubConfig() {
+    return { title: 'AI Gateway Pipeline' };
+  }
+
+  _watchedEntityIds() {
+    const ids = new Set([
+      `binary_sensor.${PFX}connected`,
+      `binary_sensor.${PFX}ollama_reachable`,
+      `binary_sensor.${PFX}local_model_ready`,
+      `binary_sensor.${PFX}active`,
+      `binary_sensor.${PFX}maintenance_active`,
+      `binary_sensor.${PFX}deployment_active`,
+      `binary_sensor.${PFX}cloud_daily_budget_reached`,
+      `binary_sensor.${PFX}cloud_monthly_budget_reached`,
+      `binary_sensor.${PFX}agent_online`,
+      `binary_sensor.${PFX}agent_configured`,
+      `switch.${PFX}cloud_enabled`,
+      `switch.${PFX}inference_enabled`,
+      `select.${PFX}currency`,
+      `sensor.${PFX}system_health`,
+      `sensor.${PFX}queue`,
+      `sensor.${PFX}queue_capacity`,
+      `sensor.${PFX}cloud_active`,
+      `sensor.${PFX}execution_route`,
+      `sensor.${PFX}warmup_stage`,
+      `sensor.${PFX}loaded_local_models`,
+      `sensor.${PFX}runner_loaded_context`,
+      `sensor.${PFX}desktop_protection_state`,
+      `sensor.${PFX}external_gpu_utilization_percent`,
+      `sensor.${PFX}managed_ollama_gpu_utilization_percent`,
+      `sensor.${PFX}unidentified_gpu_utilization_percent`,
+      `sensor.${PFX}pool_vram_free_mib`,
+      `sensor.${PFX}gaming_eviction_state`,
+      `sensor.${PFX}local_today_successes`,
+      `sensor.${PFX}cloud_today_successes`,
+      `sensor.${PFX}cloud_today_known_cost_usd`,
+      `sensor.${PFX}cloud_today_known_cost_eur`,
+      `sensor.${PFX}cloud_today_unknown_cost`,
+      `sensor.${PFX}deferred_waiting`,
+      `sensor.${PFX}voice_session_count`,
+      `sensor.${PFX}voice_hold_remaining_seconds`,
+      `sensor.${PFX}voice_preparation_state`,
+      `sensor.${PFX}voice_p50_gateway_ms`,
+      `sensor.${PFX}power_manual_block_reason`,
+      `sensor.${PFX}power_restore_eligible_action`,
+      `sensor.${PFX}power_restore_countdown_seconds`,
+      `sensor.${PFX}installed_version`,
+      `sensor.${PFX}available_version`,
+      `sensor.${PFX}update_state`,
+      `sensor.${PFX}windows_update_state`,
+      `sensor.${PFX}agent_protocol_compatibility`,
+    ]);
+    for (const rows of Object.values(DEFAULT_DIAG_GROUPS)) {
+      for (const [, eid] of rows) ids.add(eid);
+    }
+    return [...ids];
+  }
+
+  _fingerprint() {
+    const h = this._hass;
+    if (!h) return '';
+    const parts = [h.user?.id || '', h.user?.is_admin ? '1' : '0', this.diagOpen ? '1' : '0', this.diagTab, this.busy ? '1' : '0', this.statusMessage];
+    for (const eid of this._watchedEntityIds()) {
+      const o = h.states?.[eid];
+      parts.push(o ? `${o.state}|${o.last_updated || ''}` : '-');
+    }
+    const loaded = stAttr(h, `sensor.${PFX}loaded_local_models`, 'loaded_models');
+    const unloaded = stAttr(h, `sensor.${PFX}loaded_local_models`, 'unloaded_models');
+    parts.push(JSON.stringify(loaded || []), JSON.stringify(unloaded || []));
+    return parts.join(';');
+  }
+
+  async _runAction(label, fn, confirmText = null) {
+    if (this.busy) return;
+    if (!this._hass?.user?.is_admin) {
+      this.statusMessage = 'Administrator access required.';
+      this.render(true);
+      return;
+    }
+    if (confirmText && !window.confirm(confirmText)) return;
+    this.busy = true;
+    this.statusMessage = `${label}…`;
+    this.render(true);
+    try {
+      await fn();
+      this.statusMessage = `${label} requested.`;
+    } catch (e) {
+      this.statusMessage = e?.message ? `${label} failed: ${e.message}` : `${label} failed.`;
+    } finally {
+      this.busy = false;
+      this.render(true);
+    }
+  }
+
+  _callService(domain, service, data = {}) {
+    return this._hass.callService(domain, service, data);
+  }
+
+  _buildAlerts(hass, isAdmin) {
+    const alerts = [];
+    const connected = isOn(hass, `binary_sensor.${PFX}connected`);
+    if (stObj(hass, `binary_sensor.${PFX}connected`) && !connected) {
+      alerts.push({ kind: 'err', text: 'Gateway is unreachable from Home Assistant.' });
+    }
+    if (isOn(hass, `binary_sensor.${PFX}maintenance_active`)) {
+      const rem = fmtVal(hass, `sensor.${PFX}maintenance_remaining_seconds`);
+      alerts.push({
+        kind: 'warn',
+        text: `Maintenance mode active — new inference requests are draining (${rem} remaining).`,
+        action: isAdmin ? { label: 'Resume inference', fn: () => this._runAction('Resume inference', () => this._callService('button', 'press', { entity_id: `button.${PFX}maintenance_stop` })) } : null,
+      });
+    }
+    if (stVal(hass, `sensor.${PFX}agent_protocol_compatibility`) === 'incompatible') {
+      alerts.push({ kind: 'err', text: 'Windows power agent protocol is incompatible with the gateway. Update the Windows agent.' });
+    }
+    const inst = stVal(hass, `sensor.${PFX}installed_version`);
+    const avail = stVal(hass, `sensor.${PFX}available_version`);
+    const updState = stVal(hass, `sensor.${PFX}update_state`);
+    if (updState === 'failed' || updState === 'signature_failed') {
+      alerts.push({ kind: 'err', text: `Linux gateway update state: ${updState}. Check deployment diagnostics.` });
+    } else if (avail && inst && avail !== inst && avail !== 'unknown' && avail !== 'unavailable') {
+      alerts.push({
+        kind: 'info',
+        text: `Gateway update available: ${inst} → ${avail}.`,
+        action: isAdmin ? {
+          label: 'Install when idle',
+          fn: () => this._runAction('Check & install update', () => this._callService('button', 'press', { entity_id: `button.${PFX}check_update` }), 'Check for a release and install it automatically when idle?'),
+        } : null,
+      });
+    }
+    const winState = stVal(hass, `sensor.${PFX}windows_update_state`);
+    if (winState && ['failed', 'signature_failed', 'recovery_required', 'updater_refresh_failed'].includes(winState)) {
+      alerts.push({ kind: 'err', text: `Windows updater attention needed: ${winState}.` });
+    }
+    if (isOn(hass, `binary_sensor.${PFX}cloud_daily_budget_reached`) || isOn(hass, `binary_sensor.${PFX}cloud_monthly_budget_reached`)) {
+      alerts.push({ kind: 'warn', text: 'Cloud spending budget reached — cloud fallback is capped.' });
+    }
+    const prot = stVal(hass, `sensor.${PFX}desktop_protection_state`);
+    const gaming = stVal(hass, `sensor.${PFX}gaming_eviction_state`);
+    if (prot && ['external_busy', 'unidentified_busy', 'recovering'].includes(prot)) {
+      alerts.push({ kind: 'warn', text: `Desktop GPU protection active (${prot.replace(/_/g, ' ')}) — local inference paused for desktop workload.` });
+    } else if (gaming && gaming !== 'disabled' && gaming !== 'idle' && gaming !== 'unknown' && gaming !== 'unavailable') {
+      alerts.push({ kind: 'info', text: `Gaming eviction state: ${gaming}.` });
+    }
+    return alerts;
+  }
+
+  render(force = false) {
+    const hass = this._hass;
+    if (!hass) return;
+    const fp = this._fingerprint();
+    if (!force && fp === this.lastFingerprint) return;
+    this.lastFingerprint = fp;
+
+    const isAdmin = Boolean(hass.user?.is_admin);
+    const style = el('style', SHARED_STYLE);
+    const card = el('ha-card');
+
+    // Header + overall health pill
+    const hdr = el('div', null, 'hdr');
+    const titleWrap = el('div', null, 'hdr-title');
+    titleWrap.append(el('h2', this.config.title || 'AI Gateway Pipeline'));
+    const health = stVal(hass, `sensor.${PFX}system_health`) || 'unknown';
+    const connected = isOn(hass, `binary_sensor.${PFX}connected`);
+    const healthCls = !connected || health === 'error' || health === 'critical' ? 'err' : health === 'degraded' || health === 'warning' ? 'warn' : 'ok';
+    const healthPill = el('span', null, `pill ${healthCls}`);
+    healthPill.append(el('span', null, `dot${isOn(hass, `binary_sensor.${PFX}active`) ? ' pulse' : ''}`), el('span', connected ? `Health: ${health}` : 'Disconnected'));
+    healthPill.style.cursor = 'pointer';
+    healthPill.addEventListener('click', () => fireMoreInfo(this, `sensor.${PFX}system_health`));
+    titleWrap.append(healthPill);
+    hdr.append(titleWrap);
+
+    const versionStr = stVal(hass, `sensor.${PFX}installed_version`);
+    if (versionStr && versionStr !== 'unknown' && versionStr !== 'unavailable') {
+      const verPill = el('span', `${versionStr} · HA ${stVal(hass, `sensor.${PFX}ha_integration_version`) || '?'}`, 'pill');
+      hdr.append(verPill);
+    }
+    card.append(hdr);
+
+    // Dynamic alert banner stack
+    const alerts = this._buildAlerts(hass, isAdmin);
+    if (alerts.length) {
+      const alertBox = el('div', null, 'alerts');
+      for (const a of alerts) {
+        const row = el('div', null, `alert ${a.kind}`);
+        row.append(el('span', a.text));
+        if (a.action) {
+          const b = el('button', a.action.label, 'btn sm primary');
+          b.type = 'button';
+          b.disabled = this.busy;
+          b.addEventListener('click', a.action.fn);
+          row.append(b);
+        }
+        alertBox.append(row);
+      }
+      card.append(alertBox);
+    }
+
+    // Visual 3-stage pipeline flow
+    const flow = el('div', null, 'flow');
+
+    // Stage 1: Ingress / Queue / Voice
+    const queueCount = numVal(hass, `sensor.${PFX}queue`) ?? 0;
+    const active = isOn(hass, `binary_sensor.${PFX}active`);
+    const s1 = el('div', null, `stage${active ? ' active' : ''}`);
+    const s1Top = el('div', null, 'stage-top');
+    s1Top.append(el('span', '1 · Ingress & Voice', 'stage-label'));
+    const infOn = stVal(hass, `switch.${PFX}inference_enabled`) !== 'off';
+    const s1Pill = el('span', !infOn ? 'Paused' : active ? 'Active' : 'Idle', `pill ${!infOn ? 'warn' : active ? 'info' : 'ok'}`);
+    s1Top.append(s1Pill);
+    s1.append(s1Top);
+    const route = stVal(hass, `sensor.${PFX}execution_route`) || 'idle';
+    s1.append(el('div', `Queue: ${queueCount} · Route: ${route}`, 'stage-main'));
+    const s1Meta = el('div', null, 'stage-meta');
+    const voiceSessions = numVal(hass, `sensor.${PFX}voice_session_count`) ?? 0;
+    const voiceP50 = numVal(hass, `sensor.${PFX}voice_p50_gateway_ms`);
+    const deferredWaiting = numVal(hass, `sensor.${PFX}deferred_waiting`) ?? 0;
+    s1Meta.append(
+      el('span', `Voice sessions: ${voiceSessions}`),
+      el('span', voiceP50 !== null ? `· p50 ${Math.round(voiceP50)} ms` : '· Voice p50 —'),
+      el('span', `· Deferred: ${deferredWaiting}`),
+    );
+    s1.append(s1Meta);
+    flow.append(s1);
+
+    // Stage 2: Local GPU & Ollama
+    const ollamaUp = isOn(hass, `binary_sensor.${PFX}ollama_reachable`);
+    const modelReady = isOn(hass, `binary_sensor.${PFX}local_model_ready`);
+    const protState = stVal(hass, `sensor.${PFX}desktop_protection_state`) || 'disabled';
+    const protBlocked = ['external_busy', 'unidentified_busy', 'recovering'].includes(protState);
+    const s2 = el('div', null, `stage${protBlocked ? ' blocked' : modelReady && active ? ' active' : ''}`);
+    const s2Top = el('div', null, 'stage-top');
+    s2Top.append(el('span', '2 · Local GPU (Ollama)', 'stage-label'));
+    const s2Status = protBlocked ? 'Protected' : modelReady ? 'Model Ready' : ollamaUp ? (stVal(hass, `sensor.${PFX}warmup_stage`) || 'Awake') : 'Sleeping / Offline';
+    const s2Cls = protBlocked ? 'warn' : modelReady ? 'ok' : ollamaUp ? 'info' : '';
+    s2Top.append(el('span', s2Status, `pill ${s2Cls}`));
+    s2.append(s2Top);
+
+    const loadedModels = stAttr(hass, `sensor.${PFX}loaded_local_models`, 'loaded_models') || [];
+    const loadedNames = loadedModels.map((m) => m.id).join(', ');
+    s2.append(el('div', loadedNames || (ollamaUp ? 'No model loaded in VRAM' : 'Desktop idle / unreachable'), 'stage-main'));
+
+    // VRAM meter (from desktopProtection attributes or free MiB sensor)
+    const dpAttrs = stObj(hass, `sensor.${PFX}desktop_protection_state`)?.attributes || {};
+    const vramTotal = typeof dpAttrs.vramTotalBytes === 'number' ? dpAttrs.vramTotalBytes : null;
+    const vramUsed = typeof dpAttrs.vramUsedBytes === 'number' ? dpAttrs.vramUsedBytes : null;
+    const vramFreeMib = numVal(hass, `sensor.${PFX}pool_vram_free_mib`);
+    if (vramTotal && vramTotal > 0 && vramUsed !== null) {
+      const pct = Math.max(0, Math.min(100, (vramUsed / vramTotal) * 100));
+      const meter = el('div', null, 'meter');
+      const lbl = el('div', null, 'meter-lbl');
+      lbl.append(el('span', 'VRAM'), el('span', `${fmtGib(vramUsed)} / ${fmtGib(vramTotal)} (${Math.round(pct)}%)`));
+      const bar = el('div', null, 'bar');
+      const seg = el('div', null, 'bar-seg vram');
+      seg.style.width = `${pct.toFixed(1)}%`;
+      bar.append(seg);
+      meter.append(lbl, bar);
+      s2.append(meter);
+    } else if (vramFreeMib !== null) {
+      s2.append(el('div', `Free VRAM: ${(vramFreeMib / 1024).toFixed(2)} GiB`, 'stage-meta'));
+    }
+
+    // GPU utilization split bar (Managed vs External vs Unidentified)
+    const managedGpu = numVal(hass, `sensor.${PFX}managed_ollama_gpu_utilization_percent`);
+    const extGpu = numVal(hass, `sensor.${PFX}external_gpu_utilization_percent`);
+    const unidGpu = numVal(hass, `sensor.${PFX}unidentified_gpu_utilization_percent`);
+    if (managedGpu !== null || extGpu !== null) {
+      const m = Math.max(0, Math.min(100, managedGpu ?? 0));
+      const e = Math.max(0, Math.min(100 - m, extGpu ?? 0));
+      const u = Math.max(0, Math.min(100 - m - e, unidGpu ?? 0));
+      const meter = el('div', null, 'meter');
+      const lbl = el('div', null, 'meter-lbl');
+      lbl.append(el('span', 'GPU Load'), el('span', `Ollama ${Math.round(m)}% · Ext ${Math.round(e)}%`));
+      const bar = el('div', null, 'bar');
+      const sLoc = el('div', null, 'bar-seg local'); sLoc.style.width = `${m}%`;
+      const sExt = el('div', null, 'bar-seg ext'); sExt.style.width = `${e}%`;
+      const sUn = el('div', null, 'bar-seg unid'); sUn.style.width = `${u}%`;
+      bar.append(sLoc, sExt, sUn);
+      meter.append(lbl, bar);
+      s2.append(meter);
+    }
+
+    const loadedCtx = stVal(hass, `sensor.${PFX}runner_loaded_context`);
+    const s2Meta = el('div', null, 'stage-meta');
+    s2Meta.append(
+      el('span', `Ctx: ${loadedCtx && loadedCtx !== 'unknown' ? loadedCtx : '—'}`),
+      el('span', `· Agent: ${isOn(hass, `binary_sensor.${PFX}agent_online`) ? 'online' : 'offline'}`),
+    );
+    s2.append(s2Meta);
+    flow.append(s2);
+
+    // Stage 3: Cloud Fallback & Today Split
+    const cloudEnabled = isOn(hass, `switch.${PFX}cloud_enabled`);
+    const cloudActive = numVal(hass, `sensor.${PFX}cloud_active`) ?? 0;
+    const s3 = el('div', null, `stage${cloudActive > 0 ? ' active' : ''}`);
+    const s3Top = el('div', null, 'stage-top');
+    s3Top.append(el('span', '3 · Cloud Fallback', 'stage-label'));
+    s3Top.append(el('span', !cloudEnabled ? 'Disabled' : cloudActive > 0 ? `${cloudActive} active` : 'Standby', `pill ${!cloudEnabled ? '' : cloudActive > 0 ? 'info' : 'ok'}`));
+    s3.append(s3Top);
+
+    const localToday = numVal(hass, `sensor.${PFX}local_today_successes`) ?? 0;
+    const cloudToday = numVal(hass, `sensor.${PFX}cloud_today_successes`) ?? 0;
+    const totalToday = localToday + cloudToday;
+    const localShare = totalToday > 0 ? Math.round((localToday / totalToday) * 100) : null;
+    s3.append(el('div', localShare !== null ? `${localShare}% local today (${localToday} / ${totalToday})` : 'No requests today yet', 'stage-main'));
+
+    const currency = stVal(hass, `select.${PFX}currency`) === 'EUR' ? 'EUR' : 'USD';
+    const costEid = currency === 'EUR' ? `sensor.${PFX}cloud_today_known_cost_eur` : `sensor.${PFX}cloud_today_known_cost_usd`;
+    const costVal = fmtVal(hass, costEid);
+    const unknownCost = numVal(hass, `sensor.${PFX}cloud_today_unknown_cost`) ?? 0;
+    const s3Meta = el('div', null, 'stage-meta');
+    s3Meta.append(
+      el('span', `Today cost: ${costVal}`),
+      el('span', unknownCost > 0 ? `· ${unknownCost} unknown` : `· ${stVal(hass, `sensor.${PFX}cloud_models`) || 0} cloud models`),
+    );
+    s3.append(s3Meta);
+    flow.append(s3);
+
+    card.append(flow);
+
+    // VRAM Model Quick-Swap section (replaces custom:auto-entities)
+    const unloadedModels = stAttr(hass, `sensor.${PFX}loaded_local_models`, 'unloaded_models') || [];
+    if (loadedModels.length || unloadedModels.length) {
+      const vramBox = el('div', null, 'section-box');
+      const vh = el('div', null, 'section-hdr');
+      vh.append(el('span', `VRAM models (${loadedModels.length} loaded · ${unloadedModels.length} ready to load)`, 'section-title'));
+      if (isAdmin && loadedModels.length > 1) {
+        const unloadAll = el('button', 'Unload all', 'btn sm danger');
+        unloadAll.type = 'button';
+        unloadAll.disabled = this.busy;
+        unloadAll.addEventListener('click', () => this._runAction('Unload all models', () => this._callService(DOMAIN, 'unload_model', { confirm: true })));
+        vh.append(unloadAll);
+      }
+      vramBox.append(vh);
+      const chips = el('div', null, 'chip-row');
+      for (const m of loadedModels) {
+        const vramTxt = fmtGib(m.vramBytes);
+        const label = vramTxt ? `${m.id} (${vramTxt}) · Unload` : `${m.id} · Unload`;
+        const b = el('button', label, 'btn model-loaded');
+        b.type = 'button';
+        b.disabled = !isAdmin || this.busy;
+        b.title = isAdmin ? `Unload ${m.id} from VRAM` : 'Administrator access required';
+        b.addEventListener('click', () => this._runAction(`Unload ${m.id}`, () => this._callService(DOMAIN, 'unload_model', { model: m.id, confirm: true })));
+        chips.append(b);
+      }
+      for (const m of unloadedModels) {
+        const b = el('button', `Load ${m}`, 'btn');
+        b.type = 'button';
+        b.disabled = !isAdmin || this.busy;
+        b.title = isAdmin ? `Load ${m} into VRAM` : 'Administrator access required';
+        b.addEventListener('click', () => this._runAction(`Load ${m}`, () => this._callService(DOMAIN, 'load_model', { model: m, confirm: true })));
+        chips.append(b);
+      }
+      vramBox.append(chips);
+      card.append(vramBox);
+    }
+
+    // Power & Maintenance Control Bar (admin actions, dynamic eligibility)
+    const ctrlBox = el('div', null, 'section-box');
+    const ch = el('div', null, 'section-hdr');
+    const countdown = numVal(hass, `sensor.${PFX}power_restore_countdown_seconds`);
+    const restoreAction = stVal(hass, `sensor.${PFX}power_restore_eligible_action`);
+    ch.append(
+      el('span', 'Desktop power & maintenance', 'section-title'),
+      el('span', countdown !== null && restoreAction && restoreAction !== 'none' ? `Auto-${restoreAction} in ${Math.round(countdown)} s` : (isAdmin ? 'Admin controls' : 'View-only'), 'muted'),
+    );
+    ctrlBox.append(ch);
+    const bar = el('div', null, 'actions-bar');
+    const addBtn = (label, cls, fn, confirmMsg = null) => {
+      const b = el('button', label, `btn ${cls}`);
+      b.type = 'button';
+      b.disabled = !isAdmin || this.busy;
+      b.addEventListener('click', () => this._runAction(label, fn, confirmMsg));
+      bar.append(b);
+    };
+    addBtn('Wake desktop', '', () => this._callService(DOMAIN, 'desktop_power', { operation: 'wake', confirm: true }), 'Send manual Wake-on-LAN? Manual wake is not automatically restored.');
+    if (restoreAction === 'sleep') {
+      addBtn('Restore sleep now', 'primary', () => this._callService(DOMAIN, 'desktop_power', { operation: 'sleep', confirm: true }), 'Expedite safe automatic restoration to sleep?');
+    } else if (restoreAction === 'shutdown') {
+      addBtn('Restore shutdown now', 'danger', () => this._callService(DOMAIN, 'desktop_power', { operation: 'shutdown', confirm: true }), 'Expedite safe automatic restoration to shutdown?');
+    }
+    if (stVal(hass, `sensor.${PFX}power_manual_block_reason`) === 'eligible') {
+      addBtn('Sleep desktop', '', () => this._callService(DOMAIN, 'desktop_power', { operation: 'manual_sleep', confirm: true }), 'Put the desktop to sleep now, even if manually started? Save your work first.');
+      addBtn('Shut down desktop', 'danger', () => this._callService(DOMAIN, 'desktop_power', { operation: 'manual_shutdown', confirm: true }), 'Shut down the desktop now? Save your work first.');
+    }
+    if (isOn(hass, `binary_sensor.${PFX}maintenance_active`)) {
+      addBtn('Resume inference', 'primary', () => this._callService('button', 'press', { entity_id: `button.${PFX}maintenance_stop` }));
+    } else {
+      addBtn('Drain for maintenance', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}maintenance_start` }), 'Temporarily reject new inference requests while existing requests finish?');
+    }
+    addBtn('Check Linux update', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}check_update` }), 'Check for a release and install it automatically when idle?');
+    addBtn('Check Windows update', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}check_windows_update` }));
+    ctrlBox.append(bar);
+    if (this.statusMessage) {
+      const sl = el('div', this.statusMessage, 'status-line');
+      sl.setAttribute('role', 'status');
+      ctrlBox.append(sl);
+    }
+    card.append(ctrlBox);
+
+    // Collapsible System, Agent & Release Diagnostics Drawer
+    const diag = el('details', null, 'diag');
+    diag.open = this.diagOpen;
+    diag.addEventListener('toggle', () => {
+      this.diagOpen = diag.open;
+    });
+    const sum = el('summary');
+    sum.append(el('span', 'System, agent & signing diagnostics'), el('span', this.diagOpen ? 'Hide details' : 'Expand details', 'muted'));
+    diag.append(sum);
+
+    const tabRow = el('div', null, 'diag-tabs');
+    for (const [key, label] of [['runner', 'Runner & Voice'], ['agent', 'Windows Power Agent'], ['releases', 'Releases & Certificates']]) {
+      const tb = el('button', label, `diag-tab${this.diagTab === key ? ' active' : ''}`);
+      tb.type = 'button';
+      tb.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        this.diagTab = key;
+        this.diagOpen = true;
+        this.render(true);
+      });
+      tabRow.append(tb);
+    }
+    diag.append(tabRow);
+
+    const grid = el('div', null, 'kv-grid');
+    for (const [label, eid] of DEFAULT_DIAG_GROUPS[this.diagTab] || []) {
+      const kv = el('div', null, 'kv');
+      kv.title = eid;
+      kv.append(el('span', label, 'kv-k'), el('span', fmtVal(hass, eid), 'kv-v'));
+      kv.addEventListener('click', () => fireMoreInfo(this, eid));
+      grid.append(kv);
+    }
+    if (this.diagTab === 'runner') {
+      const ctxAttrs = stObj(hass, `sensor.${PFX}runner_loaded_context`)?.attributes || {};
+      for (const [label, key] of [
+        ['Effective context', 'effectiveContext'],
+        ['Context source', 'contextSource'],
+        ['Context verified', 'contextVerified'],
+        ['Last prep decision', 'lastPreparationDecision'],
+        ['Compatible warmup joins', 'sharedPreparationJoins'],
+        ['Incompatible warmup waits', 'incompatiblePreparationWaits'],
+      ]) {
+        const kv = el('div', null, 'kv');
+        kv.append(el('span', label, 'kv-k'), el('span', ctxAttrs[key] ?? '—', 'kv-v'));
+        kv.addEventListener('click', () => fireMoreInfo(this, `sensor.${PFX}runner_loaded_context`));
+        grid.append(kv);
+      }
+    }
+    diag.append(grid);
+    card.append(diag);
+
+    this.shadowRoot.replaceChildren(style, card);
+  }
+}
+
+class GatewayQueueCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: 'open' });
+    this.config = {};
+    this.busy = false;
+    this.statusMessage = '';
+    this.lastFingerprint = '';
+  }
+
+  setConfig(config) {
+    this.config = { ...config };
+    this.lastFingerprint = '';
+    if (this.isConnected && this._hass) this.render(true);
+  }
+
+  set hass(value) {
+    this._hass = value;
+    if (this.isConnected) this.render(false);
+  }
+
+  connectedCallback() {
+    if (this._hass) this.render(true);
+  }
+
+  disconnectedCallback() {
+    this.lastFingerprint = '';
+    this.shadowRoot.replaceChildren();
+  }
+
+  getCardSize() {
+    return 6;
+  }
+
+  static getStubConfig() {
+    return { title: 'Live Inference Queue' };
+  }
+
+  _fingerprint() {
+    const h = this._hass;
+    if (!h) return '';
+    const q = stObj(h, `sensor.${PFX}queue`);
+    const def = stObj(h, `sensor.${PFX}deferred_waiting`);
+    return JSON.stringify([
+      h.user?.is_admin || false,
+      this.busy,
+      this.statusMessage,
+      q?.state,
+      q?.attributes?.active_request,
+      q?.attributes?.waiting,
+      q?.attributes?.cloud_requests,
+      q?.attributes?.displaced_queue,
+      q?.attributes?.durable_queue,
+      def?.state,
+      def?.attributes?.jobs,
+    ]);
+  }
+
+  async _run(label, fn, confirmText = null) {
+    if (this.busy || !this._hass?.user?.is_admin) return;
+    if (confirmText && !window.confirm(confirmText)) return;
+    this.busy = true;
+    this.statusMessage = `${label}…`;
+    this.render(true);
+    try {
+      await fn();
+      this.statusMessage = `${label} completed.`;
+    } catch {
+      this.statusMessage = `${label} failed.`;
+    } finally {
+      this.busy = false;
+      this.render(true);
+    }
+  }
+
+  render(force = false) {
+    const hass = this._hass;
+    if (!hass) return;
+    const fp = this._fingerprint();
+    if (!force && fp === this.lastFingerprint) return;
+    this.lastFingerprint = fp;
+
+    const isAdmin = Boolean(hass.user?.is_admin);
+    const style = el('style', SHARED_STYLE);
+    const card = el('ha-card');
+
+    const qObj = stObj(hass, `sensor.${PFX}queue`);
+    const attrs = qObj?.attributes || {};
+    const active = attrs.active_request || null;
+    const waiting = Array.isArray(attrs.waiting) ? attrs.waiting : [];
+    const cloud = Array.isArray(attrs.cloud_requests) ? attrs.cloud_requests : [];
+
+    const hdr = el('div', null, 'hdr');
+    const tw = el('div', null, 'hdr-title');
+    tw.append(
+      el('h2', this.config.title || 'Live Inference Queue'),
+      el('span', `${waiting.length} waiting · ${cloud.length} cloud`, `pill ${active || waiting.length || cloud.length ? 'info' : 'ok'}`),
+    );
+    hdr.append(tw);
+    if (isAdmin && waiting.length) {
+      const clearBtn = el('button', 'Clear waiting queue', 'btn sm danger');
+      clearBtn.type = 'button';
+      clearBtn.disabled = this.busy;
+      clearBtn.addEventListener('click', () => this._run(
+        'Clear waiting queue',
+        () => hass.callService(DOMAIN, 'clear_waiting_queue', { confirm: true }),
+        'Cancel all waiting inference requests? Active requests will not be interrupted.',
+      ));
+      hdr.append(clearBtn);
+    }
+    card.append(hdr);
+
+    // Active local & cloud summary
+    const activeBox = el('div', null, 'section-box');
+    activeBox.append(el('div', 'Active execution', 'section-title'));
+    const activeList = el('div', null, 'q-list');
+    activeList.style.marginTop = '8px';
+    if (active) {
+      const item = el('div', null, 'q-item');
+      const meta = el('div', null, 'q-meta');
+      meta.append(
+        el('strong', `Local · ${active.profile || 'local'} · ${active.effectivePriority || active.priority || ''}`),
+        el('span', `${active.stage || 'running'} · ${active.allowCloud ? 'Cloud allowed' : 'Local only'}`, 'muted'),
+        el('span', active.id || '', 'q-id'),
+      );
+      item.append(meta, el('span', 'Running', 'pill info'));
+      activeList.append(item);
+    }
+    for (const c of cloud) {
+      const item = el('div', null, 'q-item');
+      const meta = el('div', null, 'q-meta');
+      meta.append(
+        el('strong', `Cloud · ${c.profile || ''} · ${c.provider || ''}/${c.model || ''}`),
+        el('span', c.reason || 'cloud dispatch', 'muted'),
+        el('span', c.id || '', 'q-id'),
+      );
+      item.append(meta, el('span', 'Cloud', 'pill info'));
+      activeList.append(item);
+    }
+    if (!active && !cloud.length) {
+      activeList.append(el('span', 'No active local or cloud requests.', 'muted'));
+    }
+    activeBox.append(activeList);
+    card.append(activeBox);
+
+    // Interactive waiting queue (replaces custom:auto-entities)
+    const waitBox = el('div', null, 'section-box');
+    const wh = el('div', null, 'section-hdr');
+    wh.append(
+      el('span', `Waiting requests (${waiting.length})`, 'section-title'),
+      el('span', `${attrs.displaced_queue || 0} displaced · ${attrs.durable_queue || 0} durable`, 'muted'),
+    );
+    waitBox.append(wh);
+    const waitList = el('div', null, 'q-list');
+    for (const r of waiting) {
+      const item = el('div', null, 'q-item');
+      const meta = el('div', null, 'q-meta');
+      const waitTxt = typeof r.waitSeconds === 'number' ? `waited ${r.waitSeconds.toFixed(1)} s` : '';
+      const remTxt = typeof r.remainingLocalWaitSeconds === 'number' ? ` · ${r.remainingLocalWaitSeconds.toFixed(1)} s left` : '';
+      meta.append(
+        el('strong', `${r.profile || ''} · ${r.priority || ''} → ${r.effectivePriority || r.priority || ''}`),
+        el('span', `${r.allowCloud ? 'Cloud allowed' : 'Local only'}${r.stage === 'displaced_waiting' ? ' · parked' : ''}${waitTxt ? ' · ' + waitTxt : ''}${remTxt}`, 'muted'),
+        el('span', r.id || '', 'q-id'),
+      );
+      item.append(meta);
+      if (isAdmin && r.id) {
+        const ops = el('div', null, 'actions-bar');
+        for (const [op, lbl, cls] of [['background', 'Bg', ''], ['normal', 'Norm', ''], ['interactive', 'High', ''], ['cancel', 'Cancel', 'danger']]) {
+          const b = el('button', lbl, `btn sm ${cls}`);
+          b.type = 'button';
+          b.disabled = this.busy;
+          b.addEventListener('click', () => this._run(
+            `${lbl} request`,
+            () => hass.callService(DOMAIN, 'manage_waiting_request', { request_id: r.id, operation: op, confirm: true }),
+            op === 'cancel' ? 'Cancel this waiting request?' : null,
+          ));
+          ops.append(b);
+        }
+        item.append(ops);
+      }
+      waitList.append(item);
+    }
+    if (!waiting.length) waitList.append(el('span', 'No waiting requests in queue.', 'muted'));
+    waitBox.append(waitList);
+    card.append(waitBox);
+
+    if (this.statusMessage) {
+      const sl = el('div', this.statusMessage, 'status-line');
+      sl.setAttribute('role', 'status');
+      card.append(sl);
+    }
+
+    this.shadowRoot.replaceChildren(style, card);
+  }
+}
+
+if (!customElements.get('local-first-ai-gateway-overview')) {
+  customElements.define('local-first-ai-gateway-overview', GatewayOverviewCard);
+}
+if (!customElements.get('local-first-ai-gateway-queue')) {
+  customElements.define('local-first-ai-gateway-queue', GatewayQueueCard);
+}
+window.customCards = window.customCards || [];
+for (const meta of [
+  { type: 'local-first-ai-gateway-overview', name: 'AI Gateway Pipeline Overview', description: 'Live pipeline hero, VRAM model switcher, power/update actions, and diagnostics drawer' },
+  { type: 'local-first-ai-gateway-queue', name: 'AI Gateway Live Queue', description: 'Interactive live local/cloud queue monitor with priority and cancel controls' },
+]) {
+  if (!window.customCards.some((c) => c.type === meta.type)) window.customCards.push(meta);
+}

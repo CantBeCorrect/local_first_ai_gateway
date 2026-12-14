@@ -15,7 +15,7 @@ class HacsCompatibility(unittest.TestCase):
         manifest=json.loads((integration/'manifest.json').read_text())
         self.assertEqual(manifest['domain'],'local_first_ai_gateway')
         self.assertRegex(manifest['version'],r'^\d+\.\d+\.\d+$')
-        for file in ('__init__.py','manifest.json','frontend/history-card.js','frontend/providers-card.js'):
+        for file in ('__init__.py','manifest.json','frontend/history-card.js','frontend/providers-card.js','frontend/models-card.js','frontend/dynamic-entities-card.js','frontend/overview-card.js','frontend/pipeline-card.js'):
             self.assertTrue((integration/file).is_file(),file)
         workflow=yaml.safe_load((ROOT/'.github/workflows/release.yml').read_text())
         release=workflow['jobs']['release']

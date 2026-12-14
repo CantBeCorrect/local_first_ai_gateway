@@ -137,6 +137,7 @@ jobs:
           fi
           python tests/ha/test_history_card.py
           python tests/ha/test_models_card.py
+          python tests/ha/test_pipeline_cards.py
   windows_agent:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-validation/v1.5.0'
     runs-on: windows-latest

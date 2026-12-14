@@ -66,17 +66,23 @@ async def validate_frontend_registration():
         await module.async_register_frontend(hass)
         await module.async_register_frontend(hass)
         hass.http.async_register_static_paths.assert_awaited_once()
-        assert add_url.call_count == 4
+        assert add_url.call_count == 6
         assert module.MODULE_URL.endswith("?v=" + manifest["version"])
         assert module.PROVIDERS_MODULE_URL.endswith("?v=" + manifest["version"])
         add_url.assert_any_call(hass, module.MODULE_URL)
         add_url.assert_any_call(hass, module.PROVIDERS_MODULE_URL)
         add_url.assert_any_call(hass, module.MODELS_MODULE_URL)
         add_url.assert_any_call(hass, module.DYNAMIC_ENTITIES_MODULE_URL)
+        add_url.assert_any_call(hass, module.OVERVIEW_MODULE_URL)
+        add_url.assert_any_call(hass, module.PIPELINE_MODULE_URL)
         assert module.MODELS_MODULE_URL.endswith("?v=" + manifest["version"])
         assert module.DYNAMIC_ENTITIES_MODULE_URL.endswith("?v=" + manifest["version"])
+        assert module.OVERVIEW_MODULE_URL.endswith("?v=" + manifest["version"])
+        assert module.PIPELINE_MODULE_URL.endswith("?v=" + manifest["version"])
         assert (ROOT / "custom_components/local_first_ai_gateway/frontend/history-card.js").is_file()
         assert (ROOT / "custom_components/local_first_ai_gateway/frontend/dynamic-entities-card.js").is_file()
+        assert (ROOT / "custom_components/local_first_ai_gateway/frontend/overview-card.js").is_file()
+        assert (ROOT / "custom_components/local_first_ai_gateway/frontend/pipeline-card.js").is_file()
 
 asyncio.run(validate_frontend_registration())
 
