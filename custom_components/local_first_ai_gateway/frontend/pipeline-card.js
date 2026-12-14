@@ -398,12 +398,14 @@ class GatewayPipelineCard extends HTMLElement {
   }
 
   set hass(value) {
+    const prevUser = this._hass?.user;
     this._hass = value;
     if (!this.isConnected) return;
-    // Never interrupt typing inside a text/number/search input.
+    const userChanged = prevUser?.id !== value?.user?.id || prevUser?.is_admin !== value?.user?.is_admin;
+    // Never interrupt typing inside a text/number/search input unless the signed-in user changed.
     const activeEl = this.shadowRoot?.activeElement;
-    if (activeEl && activeEl.tagName === 'INPUT') return;
-    this.render(false);
+    if (!userChanged && activeEl && activeEl.tagName === 'INPUT') return;
+    this.render(userChanged);
   }
 
   connectedCallback() {
