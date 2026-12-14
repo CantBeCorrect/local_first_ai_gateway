@@ -113,6 +113,7 @@ void OnModelInvalidated(string model) { localLatency.InvalidateModel(model); voi
 var router = new HybridRouter(settings, client, upstream, localGate,
     ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,residentModels,desktopProtection,Probe,OnModelInvalidated);
 var readinessPoll = router.PollAsync();
+(RuntimeSettings Settings, HybridRouter Router) CurrentSnapshot() { lock(admission) return (settings, router); }
 var inference = new HashSet<string>(EndpointPolicy.InferencePaths,StringComparer.Ordinal);
 var discovery = new HashSet<string>(StringComparer.Ordinal) {
     "/api/tags", "/api/version", "/v1/models"
@@ -235,12 +236,19 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
     if (report is null || !VoiceRunTelemetryStore.ValidEvent(report, out parsedReqId, out validationError))
         return Results.BadRequest(new { error = validationError ?? "Invalid voice session report." });
 
+    bool deduplicated;
+    double voiceHoldRemainingSeconds;
+    string prepOutcome = "none";
+    string prepMode;
+    int voiceHoldSeconds;
+    int voiceTelemetryRetentionDays, voiceTelemetryMaxRows;
+    int historyRetentionDays, historyMaxRows;
     lock(admission) {
         if (report.Profile is not null && (!settings.Profiles.ContainsKey(RuntimeSettings.CanonicalProfile(report.Profile)) || RuntimeSettings.CanonicalProfile(report.Profile) == "eventually"))
             return Results.BadRequest(new { error = "Invalid voice session profile." });
         var outcome = scheduler.ReportVoiceSession(report.Satellite, report.Session, report.Phase, report.Sequence, report.RunId, report.Profile, report.GroupKey, report.ArbitrationOutcome);
         if(!outcome.Accepted) return Results.BadRequest(new {error="Invalid voice session report or session limit reached."});
-        string prepOutcome = "none";
+        deduplicated = outcome.Deduplicated;
         if (outcome.CancelPreparation) {
             if (voicePrep.CancelPending("session_released_or_ended")) router.CancelProactiveWarmup();
         }
@@ -272,23 +280,31 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
                         voicePrep.CompleteAttempt(ok, activeRouter.WarmupStage);
                     }
                 });
-                detachedWarmups.RemoveAll(t => t.IsCompletedSuccessfully);
+                detachedWarmups.RemoveAll(t => t.IsCompleted);
                 detachedWarmups.Add(prepTask);
             }
         }
-        voiceRuns.ObserveEvent(report, parsedReqId, prepOutcome, settings.VoiceTelemetryRetentionDays, settings.VoiceTelemetryMaxRows);
-        if (parsedReqId is Guid reqId && history.Find(reqId, settings.HistoryRetentionDays, settings.HistoryMaxRows) is {} histRow) {
-            voiceRuns.CorrelateGatewayRequest(histRow, VoiceRunTelemetryStore.KeyFor(report.Satellite, report.Session, report.RunId), "explicit", histRow.Handover?.Mode is "local_affinity" or "resident_local_first", false, settings.VoiceTelemetryRetentionDays, settings.VoiceTelemetryMaxRows);
-        }
+        voiceHoldRemainingSeconds = scheduler.Snapshot().VoiceHoldRemainingSeconds;
+        prepMode = settings.VoicePreparationMode;
+        voiceHoldSeconds = settings.VoiceConversationHoldSeconds;
+        voiceTelemetryRetentionDays = settings.VoiceTelemetryRetentionDays;
+        voiceTelemetryMaxRows = settings.VoiceTelemetryMaxRows;
+        historyRetentionDays = settings.HistoryRetentionDays;
+        historyMaxRows = settings.HistoryMaxRows;
         power.ObserveWork(PowerBusy()); deferredLocalSignal.Pulse();
-        return Results.Json(new {
-            accepted = true,
-            deduplicated = outcome.Deduplicated,
-            voiceHoldRemainingSeconds = scheduler.Snapshot().VoiceHoldRemainingSeconds,
-            preparationOutcome = prepOutcome,
-            capabilities = new { protocolVersion = 1, runEvents = true, preparationMode = settings.VoicePreparationMode, holdSeconds = settings.VoiceConversationHoldSeconds }
-        });
     }
+    // Persist SQLite telemetry outside the global admission lock so disk I/O never stalls inference or heartbeats.
+    voiceRuns.ObserveEvent(report, parsedReqId, prepOutcome, voiceTelemetryRetentionDays, voiceTelemetryMaxRows);
+    if (parsedReqId is Guid reqId && history.Find(reqId, historyRetentionDays, historyMaxRows) is {} histRow) {
+        voiceRuns.CorrelateGatewayRequest(histRow, VoiceRunTelemetryStore.KeyFor(report.Satellite, report.Session, report.RunId), "explicit", histRow.Handover?.Mode is "local_affinity" or "resident_local_first", false, voiceTelemetryRetentionDays, voiceTelemetryMaxRows);
+    }
+    return Results.Json(new {
+        accepted = true,
+        deduplicated,
+        voiceHoldRemainingSeconds,
+        preparationOutcome = prepOutcome,
+        capabilities = new { protocolVersion = 1, runEvents = true, preparationMode = prepMode, holdSeconds = voiceHoldSeconds }
+    });
 });
 app.MapGet("/gateway/manage/voice/runs", (int? limit, int? offset, string? route, string? outcome, string? profile, string? model) => {
     var cfg = CurrentSettings();
@@ -805,8 +821,9 @@ app.MapPost("/gateway/agent/update/release/{id:guid}", (Guid id) => {
 app.MapGet("/gateway/manage/windows-update", () => { lock(admission) return Results.Json(new {reservationId=operations.WindowsLease}); });
 app.MapPost("/gateway/manage/windows-update/release/{id:guid}", (Guid id) => { lock(admission) return Results.Json(new {released=operations.EndWindowsUpdate(id)}); });
 app.MapPost("/gateway/agent/gpu-attribution", (GpuAttribution sample) => {
-    if(!desktopProtection.Report(sample,gpuWork.OverlappedRecentWork(TimeSpan.FromMilliseconds(Math.Clamp(sample.ObservationWindowMilliseconds,0,15000)+Math.Clamp(sample.CollectionMilliseconds,0,10000)+2000),settings.ExclusiveOllamaModelManagement),settings.ExternalGpuThresholdPercent,settings.GpuAttributionMaxAgeSeconds)) return Results.BadRequest(new {error="Invalid GPU attribution sample."});
-    if(sample.Reliable && sample.EffectiveProtectedPercent is <=10 && sample.CollectionMilliseconds<=settings.GpuAttributionMaxAgeSeconds*1000 && sample.ManagedOllamaPercent is double managed) runnerCancellation.ObserveSample(System.Diagnostics.Stopwatch.GetTimestamp(),managed,sample.ObservationWindowMilliseconds,sample.CollectionMilliseconds);
+    var cfg = CurrentSettings();
+    if(!desktopProtection.Report(sample,gpuWork.OverlappedRecentWork(TimeSpan.FromMilliseconds(Math.Clamp(sample.ObservationWindowMilliseconds,0,15000)+Math.Clamp(sample.CollectionMilliseconds,0,10000)+2000),cfg.ExclusiveOllamaModelManagement),cfg.ExternalGpuThresholdPercent,cfg.GpuAttributionMaxAgeSeconds)) return Results.BadRequest(new {error="Invalid GPU attribution sample."});
+    if(sample.Reliable && sample.EffectiveProtectedPercent is <=10 && sample.CollectionMilliseconds<=cfg.GpuAttributionMaxAgeSeconds*1000 && sample.ManagedOllamaPercent is double managed) runnerCancellation.ObserveSample(System.Diagnostics.Stopwatch.GetTimestamp(),managed,sample.ObservationWindowMilliseconds,sample.CollectionMilliseconds);
     else runnerCancellation.InvalidateSamples();
     lock(admission) {
         deferredLocalSignal.Pulse();
@@ -828,13 +845,12 @@ app.MapGet("/health", () => Results.Json(new { status = "ok", service = "local-f
 app.MapGet("/gateway/status", async (CancellationToken ct) => {
     var reachable = await Probe(ct);
     await models.RefreshInventory(reachable,ct);
-    var snapshot = scheduler.Snapshot();
-    object powerStatus, deploymentStatus, deferredStatus; bool powerPending, workActive, desktopWorkActive; RuntimeSettings observed;
-    lock (admission) { observed=settings; powerStatus = power.Status(settings,PowerBusy() || operations.Blocked || ProtectionStatus().BlockLocal,operations.DelayForWindowsUpdate(settings,installedVersion)); powerPending = power.Pending; desktopWorkActive=PowerBusy(); workActive=GatewayWorkBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); deferredStatus=deferred.Status(settings); }
+    object powerStatus, deploymentStatus, deferredStatus, desktopProtectionStatus; bool powerPending, workActive, desktopWorkActive; RuntimeSettings observed; HybridRouter observedRouter; QueueSnapshot snapshot;
+    lock (admission) { observed=settings; observedRouter=router; snapshot=scheduler.Snapshot(); desktopProtectionStatus=ProtectionStatus(); powerStatus = power.Status(settings,PowerBusy() || operations.Blocked || ProtectionStatus().BlockLocal,operations.DelayForWindowsUpdate(settings,installedVersion)); powerPending = power.Pending; desktopWorkActive=PowerBusy(); workActive=GatewayWorkBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); deferredStatus=deferred.Status(settings); }
     return Results.Json(new { ollamaReachable = reachable, queue = snapshot.Queue,
         active = workActive || powerPending, desktopWorkActive,
-        localModelReady = router.LatestReady, warmupStage = router.WarmupStage, runnerContext=router.RunnerStatus(),
-        cloudActive = router.CloudActive, cloudEnabled = router.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=ProtectionStatus(), voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,router.TargetModelForProfile(observed.VoicePreparationProfile)), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
+        localModelReady = observedRouter.LatestReady, warmupStage = observedRouter.WarmupStage, runnerContext=observedRouter.RunnerStatus(),
+        cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {
@@ -848,19 +864,23 @@ app.MapGet("/gateway/queue", (HttpContext ctx) => {
             cloudRequests = router.CloudRequests, localModelReady = router.LatestReady, warmupStage = router.WarmupStage });
     }
 });
-app.MapGet("/gateway/statistics", () => Results.Json(usage.Snapshot(settings)));
-app.MapGet("/gateway/profiles", () => Results.Json(router.Profiles.Select(p => {
-    var hasProfile = settings.Profiles.TryGetValue(p.Value.Name, out var ps);
-    return new {
-        model = p.Key, profile = p.Value.Name, priority = p.Value.Priority.ToString().ToLowerInvariant(),
-        localWaitSeconds = p.Value.LocalWaitSeconds, allowCloud = p.Value.AllowCloud,
-        cloudEnabled = router.CloudEnabled, cloudConsentRequired=p.Value.Name=="eventually",
-        localModel = router.TargetModelForProfile(p.Value.Name),
-        localModelOverride = ps?.LocalModelOverride ?? "",
-        localPool = hasProfile ? ps!.LocalPool : ""
-    };
-})));
+app.MapGet("/gateway/statistics", () => Results.Json(usage.Snapshot(CurrentSettings())));
+app.MapGet("/gateway/profiles", () => {
+    var (cfg, activeRouter) = CurrentSnapshot();
+    return Results.Json(activeRouter.Profiles.Select(p => {
+        var hasProfile = cfg.Profiles.TryGetValue(p.Value.Name, out var ps);
+        return new {
+            model = p.Key, profile = p.Value.Name, priority = p.Value.Priority.ToString().ToLowerInvariant(),
+            localWaitSeconds = p.Value.LocalWaitSeconds, allowCloud = p.Value.AllowCloud,
+            cloudEnabled = activeRouter.CloudEnabled, cloudConsentRequired=p.Value.Name=="eventually",
+            localModel = activeRouter.TargetModelForProfile(p.Value.Name),
+            localModelOverride = ps?.LocalModelOverride ?? "",
+            localPool = hasProfile ? ps!.LocalPool : ""
+        };
+    }));
+});
 app.MapFallback("{**path}", async ctx => {
+    var (fallbackSettings, fallbackRouter) = CurrentSnapshot();
     var path = ctx.Request.Path.Value ?? "";
     var method = ctx.Request.Method;
     var ct = ctx.RequestAborted;
@@ -869,11 +889,11 @@ app.MapFallback("{**path}", async ctx => {
     var isDiscovery = isShow || (HttpMethods.IsGet(method) && (discovery.Contains(path) || path.StartsWith("/v1/models/", StringComparison.Ordinal)));
     var isPs = HttpMethods.IsGet(method) && path == "/api/ps";
     // A logical alias is configured, not downloadable. Advertise it even with no local inventory.
-    if (HttpMethods.IsGet(method) && path.StartsWith("/v1/models/",StringComparison.Ordinal) && router.Resolve(path[11..]) is not null) {
+    if (HttpMethods.IsGet(method) && path.StartsWith("/v1/models/",StringComparison.Ordinal) && fallbackRouter.Resolve(path[11..]) is not null) {
         await ctx.Response.WriteAsJsonAsync(new {id=path[11..],@object="model",owned_by="local-first-ai-gateway",created=0},ct); return;
     }
     if (!isInference && !isDiscovery && !isPs) { await Error(ctx, 404, "Endpoint not enabled by gateway."); return; }
-    if (isInference && !settings.InferenceEnabled) { await Error(ctx, 503, "Inference is disabled by the administrator."); return; }
+    if (isInference && !fallbackSettings.InferenceEnabled) { await Error(ctx, 503, "Inference is disabled by the administrator."); return; }
     // Never wake the desktop for cached metadata or /api/ps polling.
     try {
         byte[]? body = null;
@@ -2233,7 +2253,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
                     history.UpdateHandover(rowId,final,attempts);
                 }
             });
-            lock(admission) { detachedWarmups.RemoveAll(t=>t.IsCompletedSuccessfully); detachedWarmups.Add(task); }
+            lock(admission) { detachedWarmups.RemoveAll(t=>t.IsCompleted); detachedWarmups.Add(task); }
         } else {
             bool noNewWork; lock(admission) noNewWork=inferenceAdmitted==1;
             if(residentPool is null && winner?.Route==HandoverRoute.Cloud && cancellationReason is not ("new_inference" or "external_gpu_activity") && router.RecoveryMatchesLatest(requiredContext, targetModel) && !router.ReadyFor(targetModel, requiredContext) && !ct.IsCancellationRequested && noNewWork)

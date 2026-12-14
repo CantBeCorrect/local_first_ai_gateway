@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/AgentDiagnostics.cs" Link="AgentDiagnostics.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/GpuEngineSampler.cs" Link="GpuEngineSampler.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/GpuProcessIdentity.cs" Link="GpuProcessIdentity.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/GpuProcessSnapshot.cs" Link="GpuProcessSnapshot.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/HardwareReporter.cs" Link="HardwareReporter.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/NvmlGpuReader.cs" Link="NvmlGpuReader.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/ResumeEventPolicy.cs" Link="ResumeEventPolicy.cs" />
+  </ItemGroup>
+</Project>

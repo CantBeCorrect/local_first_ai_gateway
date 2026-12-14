@@ -47,7 +47,9 @@ sealed class DesktopService : ServiceBase
         lastUpdateTrigger=Stopwatch.GetTimestamp();
         try {
             using var p=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"schtasks.exe"),"/Run /TN LocalFirstAiGatewayUpdater") {UseShellExecute=false,CreateNoWindow=true});
-            Log("Gateway requested scheduled update check.");
+            if(p is null) { Log("Could not start updater scheduled task."); return; }
+            if(p.WaitForExit(5000) && p.ExitCode!=0) Log($"Updater scheduled task trigger exited with code {p.ExitCode}.");
+            else Log("Gateway requested scheduled update check.");
         } catch(Exception ex) { Log("Could not trigger updater: "+ex.GetType().Name); }
     }
     private string Marker => Path.Combine(data, "shutdown.json");
@@ -75,7 +77,7 @@ sealed class DesktopService : ServiceBase
         } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { disarmed = true; }
         Log($"Agent started; previous={previous}; transition={transition}");
         worker = new Thread(Loop) { IsBackground = true, Name = "Gateway power lease" }; worker.Start();
-        hardwareWorker=Task.WhenAll(Task.Run(()=>HardwareReporter.Run(cfg,cancellation.Token)),Task.Run(()=>HardwareReporter.RunAttribution(cfg,cancellation.Token)));
+        hardwareWorker=Task.WhenAll(Task.Run(()=>HardwareReporter.Run(cfg,cancellation.Token,Log)),Task.Run(()=>HardwareReporter.RunAttribution(cfg,cancellation.Token,Log)));
     }
     protected override void OnStop() => StopWorker();
     protected override void OnShutdown() {
@@ -86,6 +88,8 @@ sealed class DesktopService : ServiceBase
     private void StopWorker() {
         stop.Set(); cancellation.Cancel(); worker?.Join(TimeSpan.FromSeconds(10));
         try { hardwareWorker?.Wait(TimeSpan.FromSeconds(5)); } catch(AggregateException) { }
+        cancellation.Dispose();
+        stop.Dispose();
     }
     private void Disarm(string reason) {
         if(!disarmed || unsafeReason!=reason) Log($"Automatic restore disarmed: {reason}; transition={transition}");
@@ -161,15 +165,18 @@ sealed class DesktopService : ServiceBase
     }
     private void Loop() {
         using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false, UseCookies=false, UseProxy=false }) { Timeout=TimeSpan.FromSeconds(3) };
+        using var probeHttp = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false, UseCookies=false, UseProxy=false }) { Timeout=TimeSpan.FromMilliseconds(1500) };
+        var errors = new RateLimitedErrorLogger(Log);
         var gateway = cfg.GatewayUrl.TrimEnd('/');
         var probe = $"http://{cfg.ListenAddress}:11434/api/version";
         long leaseStart = 0; int leaseSeconds = 0, pollSeconds = 2;
         try {
             while (!stop.IsSet) {
                 try {
-                    ollamaReachable = Probe(http,probe);
+                    ollamaReachable = Probe(probeHttp,probe);
                     var reply = Post<AgentDirective>(http,gateway+"/gateway/agent/heartbeat",Report());
                     if (reply.PollSeconds is <1 or >10 || reply.LeaseSeconds is <15 or >300 || reply.LeaseSeconds < 3*reply.PollSeconds+5 || reply.RestoreAction is not ("none" or "sleep" or "shutdown" or "manual_sleep" or "manual_shutdown")) throw new InvalidDataException();
+                    errors.RecordSuccess("heartbeat","Gateway heartbeat restored.");
                     if(reply.CheckForUpdate || reply.MinimumProtocol>2 || reply.MaximumProtocol<2) TriggerUpdater();
                     if(reply.MinimumProtocol>2 || reply.MaximumProtocol<2) throw new InvalidDataException("Incompatible gateway protocol.");
                     pollSeconds = reply.PollSeconds;
@@ -201,7 +208,9 @@ sealed class DesktopService : ServiceBase
                     // No power restoration on network/authentication/protocol failure. Existing inhibition expires.
                     if (leaseStart != 0 && Stopwatch.GetElapsedTime(leaseStart).TotalSeconds >= leaseSeconds) leaseStart=0;
                     SetInhibition(leaseStart != 0);
-                    if (ex is not (HttpRequestException or OperationCanceledException)) Log("Agent cycle error: " + ex.GetType().Name);
+                    var key = ex is HttpRequestException hre && hre.StatusCode is { } status ? $"http_{(int)status}" : ex.GetType().Name;
+                    var detail = ex is HttpRequestException hre2 && hre2.StatusCode is { } st ? $"HTTP {(int)st}" : ex.GetType().Name;
+                    errors.RecordError("heartbeat", key, "Agent heartbeat error: " + detail);
                 }
                 stop.Wait(TimeSpan.FromSeconds(pollSeconds));
             }

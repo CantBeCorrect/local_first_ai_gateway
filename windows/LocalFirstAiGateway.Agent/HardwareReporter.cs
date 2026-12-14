@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Runtime.InteropServices;
@@ -9,7 +10,7 @@ using System.Text.Json;
 // never delays heartbeat/restore authorization, never runs a PATH executable.
 static class HardwareReporter
 {
-    private sealed record Gpu(string Name,long? VramTotalBytes,long? VramUsedBytes,int? TemperatureC,int? UtilizationPercent);
+    internal sealed record Gpu(string Name,long? VramTotalBytes,long? VramUsedBytes,int? TemperatureC,int? UtilizationPercent);
     private sealed record Sample(long? RamTotalBytes,long? RamFreeBytes,long? DiskTotalBytes,long? DiskFreeBytes,Gpu[] Gpus);
     [StructLayout(LayoutKind.Sequential)]
     private struct MemoryStatus {
@@ -19,39 +20,81 @@ static class HardwareReporter
     [DllImport("kernel32.dll", SetLastError=true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
-    public static async Task Run(AgentConfig cfg,CancellationToken stopping) {
+
+    public static async Task Run(AgentConfig cfg,CancellationToken stopping,Action<string>? log=null) {
+        using var nvml=new NvmlGpuReader();
         using var http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseProxy=false,UseCookies=false }) {Timeout=TimeSpan.FromSeconds(4)};
+        var errors=new RateLimitedErrorLogger(log ?? (_=>{}));
         try {
             while(!stopping.IsCancellationRequested) {
                 try {
-                    var sample=await Collect(stopping);
+                    var sample=await Collect(nvml,stopping);
                     using var request=new HttpRequestMessage(HttpMethod.Post,cfg.GatewayUrl.TrimEnd('/')+"/gateway/agent/hardware") {Content=JsonContent.Create(sample)};
                     request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",cfg.Token);
                     using var response=await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,stopping);
-                    // Older gateways may return 404. Hardware telemetry is optional.
-                } catch(Exception e) when(e is not OperationCanceledException || !stopping.IsCancellationRequested) { }
+                    if(response.IsSuccessStatusCode) errors.RecordSuccess("hardware","Hardware telemetry restored.");
+                    else if(response.StatusCode!=HttpStatusCode.NotFound) errors.RecordError("hardware",$"http_{(int)response.StatusCode}",$"Hardware telemetry rejected: HTTP {(int)response.StatusCode}.");
+                } catch(Exception e) when(e is not OperationCanceledException || !stopping.IsCancellationRequested) {
+                    errors.RecordError("hardware",e.GetType().Name,$"Hardware telemetry error: {e.GetType().Name}.");
+                }
                 await Task.Delay(TimeSpan.FromSeconds(60),stopping);
             }
         } catch(OperationCanceledException) when(stopping.IsCancellationRequested) { }
     }
-    public static async Task RunAttribution(AgentConfig cfg,CancellationToken stopping) {
+
+    public static async Task RunAttribution(AgentConfig cfg,CancellationToken stopping,Action<string>? log=null) {
         using var sampler=new GpuEngineSampler();
+        using var nvml=new NvmlGpuReader();
         using var http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseProxy=false,UseCookies=false }) {Timeout=TimeSpan.FromSeconds(2)};
+        var errors=new RateLimitedErrorLogger(log ?? (_=>{}));
+        long lastFallbackSmiAt=0;
+        Gpu[] cachedFallbackGpus=[];
         try { while(!stopping.IsCancellationRequested) {
             try {
                 var observedAt=Stopwatch.GetTimestamp();
                 var sample=sampler.Sample();
-                var gpus=await Nvidia(stopping);
-                if(gpus is [{VramTotalBytes:long total,VramUsedBytes:long used}] && total>0 && used>=0 && used<=total) sample=sample with {VramTotalBytes=total,VramUsedBytes=used};
+                Gpu[] gpus;
+                if(nvml.TryQuery(out gpus)) {
+                    errors.RecordSuccess("nvml","NVML GPU telemetry active.");
+                } else {
+                    // Never spawn nvidia-smi.exe every 2s if NVML is unavailable; throttle fallback to 15s.
+                    if(lastFallbackSmiAt==0 || Stopwatch.GetElapsedTime(lastFallbackSmiAt)>=TimeSpan.FromSeconds(15)) {
+                        lastFallbackSmiAt=Stopwatch.GetTimestamp();
+                        cachedFallbackGpus=await NvidiaSmi(stopping);
+                    }
+                    gpus=cachedFallbackGpus;
+                }
+                if(SelectSingleGpuVram(gpus) is { } vram) sample=sample with {VramTotalBytes=vram.Total,VramUsedBytes=vram.Used};
                 sample=sample with {CollectionMilliseconds=(int)Math.Min(10001,Stopwatch.GetElapsedTime(observedAt).TotalMilliseconds)};
                 using var request=new HttpRequestMessage(HttpMethod.Post,cfg.GatewayUrl.TrimEnd('/')+"/gateway/agent/gpu-attribution") {Content=JsonContent.Create(sample)};
                 request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",cfg.Token);
                 using var response=await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,stopping);
-            } catch(Exception e) when(e is not OperationCanceledException || !stopping.IsCancellationRequested) { }
+                if(response.IsSuccessStatusCode) errors.RecordSuccess("attribution","GPU attribution reporting restored.");
+                else if(response.StatusCode!=HttpStatusCode.NotFound) errors.RecordError("attribution",$"http_{(int)response.StatusCode}",$"GPU attribution rejected: HTTP {(int)response.StatusCode}.");
+            } catch(Exception e) when(e is not OperationCanceledException || !stopping.IsCancellationRequested) {
+                errors.RecordError("attribution",e.GetType().Name,$"GPU attribution error: {e.GetType().Name}.");
+            }
             await Task.Delay(TimeSpan.FromSeconds(2),stopping);
         } } catch(OperationCanceledException) when(stopping.IsCancellationRequested) { }
     }
-    private static async Task<Sample> Collect(CancellationToken ct) {
+
+    internal static (long Total,long Used)? SelectSingleGpuVram(Gpu[] gpus) =>
+        gpus is [{VramTotalBytes:long total,VramUsedBytes:long used}] && total>0 && used>=0 && used<=total
+            ? (total,used) : null;
+
+    internal static Gpu[] ParseNvidiaSmiCsv(string output) {
+        if(output.Length>8192) return [];
+        static int? Number(string v)=>int.TryParse(v.Trim(),NumberStyles.Integer,CultureInfo.InvariantCulture,out var n)&&n>=0?n:null;
+        var gpus=new List<Gpu>();
+        foreach(var row in output.Split('\n',StringSplitOptions.RemoveEmptyEntries).Take(8)) {
+            var fields=row.Split(',').Select(s=>s.Trim()).ToArray();
+            if(fields.Length!=5 || fields[0].Length is <1 or >128 || fields[0].Any(char.IsControl)) continue;
+            gpus.Add(new(fields[0],Number(fields[1])*1048576L,Number(fields[2])*1048576L,Number(fields[3]),Number(fields[4])));
+        }
+        return gpus.ToArray();
+    }
+
+    private static async Task<Sample> Collect(NvmlGpuReader nvml,CancellationToken ct) {
         long? totalRam=null,freeRam=null,totalDisk=null,freeDisk=null;
         var mem=new MemoryStatus {Length=(uint)Marshal.SizeOf<MemoryStatus>()};
         if(GlobalMemoryStatusEx(ref mem)) {totalRam=(long)mem.TotalPhysical;freeRam=(long)mem.AvailablePhysical;}
@@ -65,9 +108,11 @@ static class HardwareReporter
                 }
             }
         } catch(Exception e) when(e is IOException or UnauthorizedAccessException or JsonException or ArgumentException or KeyNotFoundException or InvalidOperationException) { }
-        return new(totalRam,freeRam,totalDisk,freeDisk,await Nvidia(ct));
+        var gpus=nvml.TryQuery(out var nvmlGpus) ? nvmlGpus : await NvidiaSmi(ct);
+        return new(totalRam,freeRam,totalDisk,freeDisk,gpus);
     }
-    private static async Task<Gpu[]> Nvidia(CancellationToken ct) {
+
+    private static async Task<Gpu[]> NvidiaSmi(CancellationToken ct) {
         var exe=new[]{Path.Combine(Environment.SystemDirectory,"nvidia-smi.exe"),Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"NVIDIA Corporation","NVSMI","nvidia-smi.exe")}.FirstOrDefault(File.Exists);
         if(exe is null) return [];
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(4));
@@ -79,15 +124,7 @@ static class HardwareReporter
             var read=p.StandardOutput.ReadToEndAsync(deadline.Token);
             await p.WaitForExitAsync(deadline.Token);
             var output=await read;
-            if(p.ExitCode!=0 || output.Length>8192) return [];
-            static int? Number(string v)=>int.TryParse(v.Trim(),NumberStyles.Integer,CultureInfo.InvariantCulture,out var n)&&n>=0?n:null;
-            var gpus=new List<Gpu>();
-            foreach(var row in output.Split('\n',StringSplitOptions.RemoveEmptyEntries).Take(8)) {
-                var fields=row.Split(',').Select(s=>s.Trim()).ToArray();
-                if(fields.Length!=5 || fields[0].Length is <1 or >128 || fields[0].Any(char.IsControl)) continue;
-                gpus.Add(new(fields[0],Number(fields[1])*1048576L,Number(fields[2])*1048576L,Number(fields[3]),Number(fields[4])));
-            }
-            return gpus.ToArray();
+            return p.ExitCode!=0 ? [] : ParseNvidiaSmiCsv(output);
         } catch(Exception e) when(e is IOException or InvalidOperationException or OperationCanceledException or System.ComponentModel.Win32Exception) {
             try { if(!p.HasExited) p.Kill(true); } catch { }
             ct.ThrowIfCancellationRequested(); return [];

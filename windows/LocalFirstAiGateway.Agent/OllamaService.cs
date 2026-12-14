@@ -12,7 +12,9 @@ sealed class OllamaService : ServiceBase
     private Thread? worker;
     private Process? child;
     private OllamaConfig cfg = null!;
-    private readonly object logGate = new();
+    private BufferedRotatingLog? serviceLog, stdoutLog, stderrLog;
+    private Timer? flushTimer;
+
     public OllamaService() { ServiceName="LocalFirstAiGatewayOllama"; CanStop=true; CanShutdown=true; AutoLog=false; }
     protected override void OnStart(string[] args) {
         cfg=JsonSerializer.Deserialize<OllamaConfig>(File.ReadAllText(Path.Combine(data,"ollama.json")),new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new InvalidOperationException("Missing Ollama service configuration.");
@@ -20,11 +22,27 @@ sealed class OllamaService : ServiceBase
             !Path.IsPathFullyQualified(cfg.ModelsDirectory) || !Directory.Exists(cfg.ModelsDirectory) ||
             !IPAddress.TryParse(cfg.ListenAddress,out var ip) || ip.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork || IPAddress.Any.Equals(ip))
             throw new InvalidOperationException("Invalid Ollama service configuration.");
+        var logDir = Path.Combine(data, "logs");
+        serviceLog = new BufferedRotatingLog(Path.Combine(logDir, "service.log"));
+        stdoutLog = new BufferedRotatingLog(Path.Combine(logDir, "ollama.stdout.log"));
+        stderrLog = new BufferedRotatingLog(Path.Combine(logDir, "ollama.stderr.log"));
+        flushTimer = new Timer(_ => FlushLogs(), null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
         worker=new Thread(Run) { IsBackground=true,Name="Ollama service supervisor" }; worker.Start();
     }
     protected override void OnStop() => StopChild();
     protected override void OnShutdown() => StopChild();
-    private void StopChild() { stop.Set(); worker?.Join(TimeSpan.FromSeconds(10)); }
+    private void StopChild() {
+        stop.Set();
+        worker?.Join(TimeSpan.FromSeconds(10));
+        flushTimer?.Dispose(); flushTimer = null;
+        serviceLog?.Dispose(); stdoutLog?.Dispose(); stderrLog?.Dispose();
+        stop.Dispose();
+    }
+    private void FlushLogs() {
+        serviceLog?.Flush();
+        stdoutLog?.Flush();
+        stderrLog?.Flush();
+    }
     private void Run() {
         using var http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseProxy=false,UseCookies=false }) { Timeout=TimeSpan.FromSeconds(2) };
         string probe=$"http://{cfg.ListenAddress}:11434/api/version";
@@ -46,6 +64,7 @@ sealed class OllamaService : ServiceBase
         } finally {
             try { if(child is { HasExited:false }) { child.Kill(entireProcessTree:true); child.WaitForExit(3000); } } catch(Exception) { }
             child?.Dispose();
+            FlushLogs();
         }
     }
     private void Launch() {
@@ -55,16 +74,13 @@ sealed class OllamaService : ServiceBase
         // Never allow an Ollama cloud model through a request marked local-only by the gateway.
         start.Environment["OLLAMA_NO_CLOUD"]="1";
         child=Process.Start(start);
-        if(child is not null) { child.OutputDataReceived+=(_,e)=>{ if(e.Data is string line) LogLine("ollama.stdout.log",line); }; child.ErrorDataReceived+=(_,e)=>{ if(e.Data is string line) LogLine("ollama.stderr.log",line); }; child.BeginOutputReadLine(); child.BeginErrorReadLine(); Log("Started Ollama service process."); }
+        if(child is not null) {
+            child.OutputDataReceived+=(_,e)=>{ if(e.Data is string line) stdoutLog?.WriteLine(line); };
+            child.ErrorDataReceived+=(_,e)=>{ if(e.Data is string line) stderrLog?.WriteLine(line); };
+            child.BeginOutputReadLine();
+            child.BeginErrorReadLine();
+            Log("Started Ollama service process.");
+        }
     }
-    private void Log(string text) => LogLine("service.log",text);
-    private void LogLine(string name,string text) {
-        // Three independent logs, 1 MiB current + one previous file each. Restricted existing service log directory.
-        lock(logGate) try {
-            var file=Path.Combine(data,"logs",name);
-            if(File.Exists(file) && new FileInfo(file).Length>=1024*1024) File.Move(file,file+".previous",true);
-            if(text.Length>16384) text=text[..16384]+" [truncated]";
-            File.AppendAllText(file,$"{DateTimeOffset.UtcNow:O} {text}\n");
-        } catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { }
-    }
+    private void Log(string text) { serviceLog?.WriteLine(text); serviceLog?.Flush(); }
 }

@@ -103,6 +103,17 @@ try {
   throw $originalError
 }
 Get-Service -Name $ollamaName,$agentName
+# Retain at most the two newest pre-upgrade backups and failed snapshots so repeated
+# automatic updates do not accumulate ~100 MB self-contained runtime copies indefinitely.
+foreach ($prefix in @('agent.pre-upgrade-','agent.failed-')) {
+  $old = @(Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+    Sort-Object Name -Descending |
+    Select-Object -Skip 2)
+  foreach ($dir in $old) {
+    Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
 Write-Host "Upgrade validated. Previous binaries retained at $backup. Existing models, Ollama executable, service settings and credentials unchanged."
 Write-Host 'Verify gateway heartbeat and locked GPU inference before re-enabling automatic restoration.'
 

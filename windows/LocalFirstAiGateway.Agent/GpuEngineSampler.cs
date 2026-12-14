@@ -11,6 +11,9 @@ internal sealed class GpuEngineSampler : IDisposable
     private bool primed;
     private long lastCollect;
     private long lastCollectFileTime;
+    private DateTime cachedConfigWriteUtc;
+    private string? cachedExecutable;
+
     internal sealed record Attribution(bool Reliable, double? ExternalPercent, double? ManagedOllamaPercent,long? VramTotalBytes=null,long? VramUsedBytes=null,int CollectionMilliseconds=0,int ObservationWindowMilliseconds=0,double? UnidentifiedPercent=null,double? ProtectedPercent=null,int AttributionVersion=2,double? ConfirmedExternalPercent=null);
     [StructLayout(LayoutKind.Sequential)] private struct CounterValue { public uint Status; public double Value; }
     [StructLayout(LayoutKind.Sequential)] private struct CounterItem { public IntPtr Name; public CounterValue Value; }
@@ -20,14 +23,48 @@ internal sealed class GpuEngineSampler : IDisposable
     [DllImport("pdh.dll", EntryPoint="PdhGetFormattedCounterArrayW")] private static extern uint ArrayValues(IntPtr counter,uint format,ref uint bytes,out uint count,IntPtr buffer);
     [DllImport("pdh.dll", EntryPoint="PdhCloseQuery")] private static extern uint Close(IntPtr query);
     private static readonly Regex Instance=new(@"^pid_(\d+)_(luid_.*_engtype_.*)$",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant,TimeSpan.FromMilliseconds(50));
-    private static string? ManagedExecutable() {
+
+    // PDH per-instance status codes emitted when a process exits between Collect and Format.
+    private const uint PdhCstatusValidData = 0x00000000;
+    private const uint PdhCstatusNewData = 0x00000001;
+    private const uint PdhCstatusNoObject = 0x800007D0;
+    private const uint PdhCstatusNoInstance = 0x800007D1;
+    private const uint PdhCstatusItemNotValidated = 0x800007D3;
+    private const uint PdhCalcNegativeDenominator = 0x800007D6;
+    private const uint PdhCalcNegativeValue = 0x800007D8;
+    private const uint PdhCstatusInvalidData = 0xC0000BC6;
+
+    internal enum CounterParseOutcome { Valid, SkipTransient, FatalInvalid }
+
+    internal static CounterParseOutcome TryParseCounterItem(uint status, double value, string? instanceName, out int pid, out string engine)
+    {
+        pid = 0;
+        engine = "";
+        if (status is PdhCstatusNoInstance or PdhCstatusNoObject or PdhCstatusInvalidData or PdhCstatusItemNotValidated or PdhCalcNegativeDenominator or PdhCalcNegativeValue)
+            return CounterParseOutcome.SkipTransient;
+        if (status is not (PdhCstatusValidData or PdhCstatusNewData) || !double.IsFinite(value) || value < 0)
+            return CounterParseOutcome.FatalInvalid;
+        var match = Instance.Match(instanceName ?? "");
+        if (!match.Success || !int.TryParse(match.Groups[1].Value, out pid))
+            return CounterParseOutcome.FatalInvalid;
+        engine = match.Groups[2].Value;
+        return CounterParseOutcome.Valid;
+    }
+
+    private string? ManagedExecutable() {
         try {
             var config=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"LocalFirstAiGatewayOllama","ollama.json");
+            var info=new FileInfo(config);
+            if(!info.Exists) { cachedConfigWriteUtc=default; cachedExecutable=null; return null; }
+            if(info.LastWriteTimeUtc==cachedConfigWriteUtc && cachedExecutable is not null) return cachedExecutable;
             using var doc=JsonDocument.Parse(File.ReadAllText(config));
             var path=doc.RootElement.GetProperty("ollamaExecutable").GetString();
-            return path is not null && Path.IsPathFullyQualified(path)?Path.GetFullPath(path):null;
-        } catch { return null; }
+            cachedExecutable=path is not null && Path.IsPathFullyQualified(path)?Path.GetFullPath(path):null;
+            cachedConfigWriteUtc=info.LastWriteTimeUtc;
+            return cachedExecutable;
+        } catch { cachedConfigWriteUtc=default; cachedExecutable=null; return null; }
     }
+
     public Attribution Sample() {
         if(!OperatingSystem.IsWindows()) return new(false,null,null);
         try {
@@ -56,13 +93,16 @@ internal sealed class GpuEngineSampler : IDisposable
                 var unidentified=new Dictionary<string,double>(StringComparer.OrdinalIgnoreCase);
                 var protectedEngines=new Dictionary<string,double>(StringComparer.OrdinalIgnoreCase);
                 var items=new List<(int Pid,string Engine,double Value)>();
+                int validCount = 0;
                 for(int i=0;i<count;i++) {
                     var item=Marshal.PtrToStructure<CounterItem>(IntPtr.Add(buffer,i*Marshal.SizeOf<CounterItem>()));
-                    if(item.Value.Status is not (0 or 1) || !double.IsFinite(item.Value.Value) || item.Value.Value<0) return new(false,null,null);
-                    var match=Instance.Match(Marshal.PtrToStringUni(item.Name)??"");
-                    if(!match.Success || !int.TryParse(match.Groups[1].Value,out var pid)) return new(false,null,null);
-                    if(item.Value.Value>0) items.Add((pid,match.Groups[2].Value,item.Value.Value));
+                    var parsed=TryParseCounterItem(item.Value.Status,item.Value.Value,Marshal.PtrToStringUni(item.Name),out var pid,out var engine);
+                    if(parsed==CounterParseOutcome.FatalInvalid) return new(false,null,null);
+                    if(parsed==CounterParseOutcome.SkipTransient) continue;
+                    validCount++;
+                    if(item.Value.Value>0) items.Add((pid,engine,item.Value.Value));
                 }
+                if(validCount==0) return new(false,null,null);
                 var servicePid=GpuProcessSnapshot.ServicePid();
                 var identities=GpuProcessSnapshot.Read(items.Select(i=>i.Pid),servicePid);
                 // SCM must still report the same service instance after snapshot.

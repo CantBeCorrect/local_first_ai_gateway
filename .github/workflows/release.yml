@@ -112,6 +112,9 @@ jobs:
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_dynamic_index_ranking.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_dynamic_tools_actions_history.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_dynamic_privacy_security.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_satellite_arbitration.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_voice_run_events.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_v16_ha_integration.py
   frontend:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-validation/v1.5.0'
     runs-on: ubuntu-latest
@@ -150,6 +153,8 @@ jobs:
           New-Item -ItemType Directory -Path $root | Out-Null
           dotnet publish windows/LocalFirstAiGateway.Agent/LocalFirstAiGateway.Agent.csproj -c Release -r win-x64 --self-contained true -o (Join-Path $root 'agent')
           if ($LASTEXITCODE -ne 0) { throw 'Windows agent publish failed' }
+          dotnet run --project tests/WindowsAgentTests/WindowsAgentTests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Windows agent unit tests failed' }
           foreach ($script in @('install-agent.ps1','upgrade-agent.ps1','uninstall-agent.ps1','enable-auto-update.ps1','auto-update-agent.ps1','updater-common.ps1','release-signature.ps1','update-worker.ps1','updater-task.ps1')) {
             $tokens=$null; $errors=$null
             [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD ('windows/'+$script)),[ref]$tokens,[ref]$errors) | Out-Null

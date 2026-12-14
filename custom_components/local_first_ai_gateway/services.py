@@ -235,7 +235,7 @@ def register_services(hass):
         "desktop_power": vol.Schema(base | {vol.Required("operation"): vol.In(["wake", "sleep", "shutdown"]), vol.Required("confirm"): cv.boolean}),
         "list_provider_configuration": vol.Schema(base),
         "set_cloud_target_enabled": vol.Schema(base | {vol.Required("provider_id"): cv.string, vol.Optional("model_id"): cv.string, vol.Required("enabled"): cv.boolean, vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
-        "set_profile_model_order": vol.Schema(base | {vol.Required("profile"): vol.In(["instant", "interactive", "balanced", "background", "eventually"]), vol.Required("model_order"): [cv.string], vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
+        "set_profile_model_order": vol.Schema(base | {vol.Required("profile"): vol.In(["instant", "interactive", "balanced", "voice", "background", "eventually"]), vol.Required("model_order"): [cv.string], vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
         "test_ai_task": vol.Schema(base | {vol.Required("entity_id"): cv.entity_id, vol.Required("confirm"): cv.boolean}),
         "test_conversation": vol.Schema(base | {vol.Required("entity_id"): cv.entity_id, vol.Required("confirm"): cv.boolean}),
         "list_history": vol.Schema(base | {vol.Optional("limit", default=50): vol.All(vol.Coerce(int), vol.Range(min=1,max=200)),

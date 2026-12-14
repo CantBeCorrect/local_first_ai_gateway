@@ -2,7 +2,7 @@ from .health import assess
 from homeassistant.components.sensor import SensorEntity
 from .entities import GatewayEntity
 from .const import PROFILE_NAMES
-from .frontend import _VERSION
+from . import frontend
 
 class GatewaySensor(GatewayEntity, SensorEntity):
     # Queue changes can be frequent; never write request lists to recorder history.
@@ -76,7 +76,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "status", "pricing_unknown_models", "Pricing unknown models", lambda d: sum(m.get("quote", {}).get("input") is None or m.get("quote", {}).get("output") is None for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, lambda d: {"models": d.get("pricing", {}).get("models", []), "sources": d.get("pricing", {}).get("sources", [])}),
         GatewaySensor(entry, "status", "pricing_stale_models", "Pricing stale models", lambda d: sum(m.get("quote", {}).get("stale") is True for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None),
         GatewaySensor(entry, "status", "system_health", "System health", lambda d: assess(d)[0]),
-        GatewaySensor(entry, "status", "ha_integration_version", "HA integration version", lambda d: _VERSION),
+        GatewaySensor(entry, "status", "ha_integration_version", "HA integration version", lambda d: frontend.get_version()),
         GatewaySensor(entry, "status", "agent_protocol_compatibility", "Agent protocol compatibility", lambda d: d.get("power", {}).get("agentProtocolCompatibility")),
         GatewaySensor(entry, "status", "linux_last_verified_version", "Linux last verified version", lambda d: d.get("deployment", {}).get("linuxLastVerifiedVersion")),
         GatewaySensor(entry, "status", "windows_last_verified_version", "Windows last verified version", lambda d: d.get("deployment", {}).get("windowsLastVerifiedVersion")),

@@ -102,15 +102,16 @@ class DynamicEntityRuntime:
         """Register or unregister the unified HA LLM API with dynamic tainting."""
         self._unregister_apis()
         self._detach_listeners()
-        self._close_light_programs()
 
         if not self.config.enabled:
+            self._close_light_programs()
             self.public_state = CapabilityState.DISABLED
             self.private_state = CapabilityState.DISABLED
             self.private_blocker_reason = None
             return
 
         if not self.config.config_valid:
+            self._close_light_programs()
             self.public_state = CapabilityState.BLOCKED
             self.private_state = CapabilityState.BLOCKED
             self.private_blocker_reason = self.config.validation_error
@@ -118,6 +119,7 @@ class DynamicEntityRuntime:
 
         detect_ha_capabilities()
         if not HA_AVAILABLE:
+            self._close_light_programs()
             self.public_state = CapabilityState.BLOCKED
             self.private_state = CapabilityState.PRIVATE_UNVERIFIED
             self.private_blocker_reason = "home_assistant_runtime_unavailable"
@@ -131,10 +133,13 @@ class DynamicEntityRuntime:
 
         state_reader = HaStateReader(self.hass)
         executor = HaActionExecutor(self.hass)
-        self._light_programs = LightPrograms(
-            executor, self.hass.states.get, light_color_to_rgb, self.hass.async_create_background_task
-        )
-        self._scheduled_actions = ScheduledActions(executor, self.hass.async_create_background_task)
+        # Preserve running light programs and delayed/auto-off schedules across non-destructive reconfigures.
+        if self._light_programs is None:
+            self._light_programs = LightPrograms(
+                executor, self.hass.states.get, light_color_to_rgb, self.hass.async_create_background_task
+            )
+        if self._scheduled_actions is None:
+            self._scheduled_actions = ScheduledActions(executor, self.hass.async_create_background_task)
         action_ctrl = ActionController(executor, self.replay_guard, self._light_programs, self._scheduled_actions)
         history_svc = BoundedHistoryService(HaHistoryProvider(self.hass), self.config)
         hist_enabled = self.config.history_enabled_public or self.config.history_enabled_private

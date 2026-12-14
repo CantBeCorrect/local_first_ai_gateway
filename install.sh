@@ -20,7 +20,9 @@ if [[ -z "$config_file" && ! -f /opt/local-first-ai-gateway/appsettings.Producti
   exit 1
 fi
 apt-get update
-apt-get install -y ca-certificates libc6 libgcc-s1 libgssapi-krb5-2 libicu76 libssl3t64 libstdc++6 tzdata
+icu_pkg=$(apt-cache pkgnames libicu | grep -E '^libicu[0-9]+$' | sort -V | tail -n 1 || true)
+ssl_pkg=$(apt-cache show libssl3t64 >/dev/null 2>&1 && echo libssl3t64 || echo libssl3)
+apt-get install -y ca-certificates libc6 libgcc-s1 libgssapi-krb5-2 ${icu_pkg:-libicu76} "$ssl_pkg" libstdc++6 tzdata
 if ! id local-first-ai-gateway >/dev/null 2>&1; then
   useradd --system --user-group --home-dir /var/lib/local-first-ai-gateway --shell /usr/sbin/nologin local-first-ai-gateway
 fi

@@ -94,8 +94,8 @@ def main():
         page.wait_for_function("() => !!customElements.get('local-first-ai-gateway-providers')")
         page.evaluate('''() => {
           window.providerCalls=[];
-          window.providerMock={revision:3,providers:[{id:'p',enabled:true,key_configured:true,models:[{id:'m',model:'<img src=x onerror=alert(1)>',enabled:true}]}],profiles:{instant:{allow_cloud:true,model_order:['p/m'],selection_strategy:'ordered'}}};
-          window.providerHass={user:{id:'admin',is_admin:true},callWS:async req=>{providerCalls.push(req);const d=req.service_data;if(req.service==='list_provider_configuration')return {response:providerMock};if(req.service==='set_cloud_target_enabled'){providerMock.providers[0].models[0].enabled=d.enabled;providerMock.revision++;return {response:{updated:true}};}if(req.service==='set_profile_model_order'){providerMock.profiles.instant.model_order=d.model_order;providerMock.revision++;return {response:{updated:true}};}throw Error('Unexpected request');}};
+          window.providerMock={revision:3,providers:[{id:'p',enabled:true,key_configured:true,models:[{id:'m',model:'<img src=x onerror=alert(1)>',enabled:true}]}],profiles:{instant:{allow_cloud:true,model_order:['p/m'],selection_strategy:'ordered'},voice:{allow_cloud:true,model_order:[],selection_strategy:'ordered'}}};
+          window.providerHass={user:{id:'admin',is_admin:true},callWS:async req=>{providerCalls.push(req);const d=req.service_data;if(req.service==='list_provider_configuration')return {response:providerMock};if(req.service==='set_cloud_target_enabled'){providerMock.providers[0].models[0].enabled=d.enabled;providerMock.revision++;return {response:{updated:true}};}if(req.service==='set_profile_model_order'){providerMock.profiles[d.profile].model_order=d.model_order;providerMock.revision++;return {response:{updated:true}};}throw Error('Unexpected request');}};
           window.providerCard=document.createElement('local-first-ai-gateway-providers');providerCard.setConfig({});providerCard.hass=providerHass;document.querySelector('main').append(providerCard);
         }''')
         page.get_by_text('Settings revision 3').wait_for()
@@ -109,6 +109,10 @@ def main():
         page.once('dialog', lambda d: d.accept())
         page.get_by_role('button', name='Save instant order').click()
         page.get_by_text('Settings revision 5').wait_for()
+        page.get_by_role('textbox', name='voice model order').fill('p/m')
+        page.once('dialog', lambda d: d.accept())
+        page.get_by_role('button', name='Save voice order').click()
+        page.get_by_text('Settings revision 6').wait_for()
         page.evaluate('providerCard.hass={...providerHass,user:{id:"admin",is_admin:false}}')
         page.get_by_text('Provider management is available only to Home Assistant administrators.').wait_for()
         assert page.get_by_role('button', name='Enable model', exact=True).count() == 0

@@ -111,7 +111,7 @@ class GatewayConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(step_id="reconfigure", data_schema=connection_schema(entry.data[CONF_URL]), errors=errors)
 
 
-class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
+class GatewayOptionsFlow(config_entries.OptionsFlow):
     """Use fresh revision per edit; no API keys stored in config entry options."""
     def __init__(self):
         self.doc = None
