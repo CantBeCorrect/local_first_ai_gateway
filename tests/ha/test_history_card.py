@@ -1,4 +1,5 @@
 """Real browser test with a mock Home Assistant websocket; no gateway secrets."""
+import json
 import os
 from pathlib import Path
 from playwright.sync_api import sync_playwright
@@ -128,6 +129,80 @@ def main():
         page.get_by_text('Request history is available only to Home Assistant administrators.').wait_for()
         assert page.locator('.group').count() == 0
         assert page.evaluate('window.calls.length') == count
+        # Split turns across pages, including a private turn in an otherwise public group.
+        page.evaluate("""() => {
+          window.sample=null;
+          card.filters={};
+          window.records=Array.from({length:23},(_,i)=>({
+            id:String(i),conversationId:'conv'+i,source:'office',hasContent:true,
+            profile:({1:'private',2:'voice-private',21:'private-interactive'})[i] || 'voice',
+            totalSeconds:i
+          }));
+          records.push({...records[0],id:'older',profile:'private'}, {...records[3],id:'first',totalSeconds:99});
+          const original=hassMock.callWS;
+          card.hass={...hassMock,callWS:async req=>{
+            if(window.failRead && req.service==='get_history_content') throw Error('Read failed');
+            if(req.service!=='list_history') return original(req);
+            const {conversation,offset}=req.service_data;
+            const rows=records.filter(r=>!conversation || r.conversationId===conversation);
+            return {response:{requests:rows.slice(offset,offset+20),nextOffset:offset+20<rows.length?offset+20:null}};
+          }};
+          window.calls=[];
+        }""")
+        page.get_by_role('button', name='Conversation log', exact=True).click()
+        open_export = page.get_by_role('button', name='Export conversations')
+        open_export.click()
+        dialog = page.get_by_role('dialog')
+        choices = dialog.locator('.choices input')
+        dialog.get_by_text('Download JSON (17)').wait_for()
+        assert choices.count() == 20
+        assert all(not choices.nth(i).is_checked() for i in [0, 1, 2])
+        choices.nth(4).uncheck()
+        dialog.get_by_text('Select 20 more').click()
+        dialog.get_by_text('Download JSON (18)').wait_for()
+        assert choices.count() == 23 and not choices.nth(21).is_checked()
+        assert not choices.nth(4).is_checked()
+        assert not page.evaluate('calls.some(c=>c.service==="get_history_content")')
+        dialog.get_by_text('Options', exact=True).click()
+        dialog.get_by_text('Deselect all', exact=True).click()
+        assert dialog.get_by_text('Download JSON (18)').is_disabled()
+        dialog.get_by_text('Select all', exact=True).click()
+        assert dialog.locator('details input:not(:checked)').count() == 0
+        assert not choices.nth(0).is_checked()
+        dialog.get_by_text('Restore default').click()
+        dialog.get_by_label('Assistant messages').uncheck()
+        with page.expect_download() as downloaded:
+            dialog.get_by_text('Download JSON (18)').click()
+        dialog.wait_for(state='hidden')
+        assert downloaded.value.suggested_filename == 'gateway-conversations.json'
+        data = json.loads(downloaded.value.path().read_text())['conversations']
+        assert len(data) == 18
+        turns = data[0]['requests']
+        assert [r['totalSeconds'] for r in turns] == [99, 3]
+        assert turns[0]['toolCalls'][0]['name'] == 'read_test'
+        assert 'tool result' in turns[0]['toolResults'][0]['content']
+        assert 'promptText' in turns[0] and not {'responseText','id','source'}.intersection(turns[0])
+        assert not set(page.evaluate('calls.map(c=>c.service_data.request_id)')).intersection({'older','0','1','2','4','21'})
+        page.evaluate('window.calls=[]')
+        open_export.click()
+        dialog.get_by_text('Download JSON (17)').wait_for()
+        choices.nth(2).check()
+        dialog.get_by_text('Options', exact=True).click()
+        dialog.get_by_text('Deselect all', exact=True).click()
+        dialog.get_by_label('Request and conversation IDs').check()
+        with page.expect_download() as downloaded:
+            dialog.get_by_text('Download JSON (18)').click()
+        assert json.loads(downloaded.value.path().read_text())['conversations'][0]['requests'] == [
+            {'id':'2','conversationId':'conv2'}]
+        assert not page.evaluate('calls.some(c=>c.service==="get_history_content")')
+        # A failed read must leave the selection available for retry or cancellation.
+        page.evaluate('window.failRead=true')
+        open_export.click()
+        dialog.get_by_text('Download JSON (17)').click()
+        dialog.get_by_text('Export failed. Read failed').wait_for()
+        assert dialog.get_by_text('Download JSON (17)').is_enabled()
+        dialog.get_by_text('Cancel', exact=True).click()
+        dialog.wait_for(state='hidden')
         assert not errors, errors
         page.add_script_tag(path=str(CARD.with_name('providers-card.js')), type='module')
         page.wait_for_function("() => !!customElements.get('local-first-ai-gateway-providers')")

@@ -319,11 +319,43 @@ function renderInsights(host, records, profile) {
   else host.append(element('p', 'Confidence is moderate with at least 30 comparable requests and 8 matches, otherwise limited. Settings may have changed during this sample. No changes are applied automatically.', 'muted'));
 }
 
+function conversationKey(row) {
+  // Unassigned requests must never become one fictitious conversation.
+  return row.conversationId
+    ? JSON.stringify([row.conversationAttribution || 'explicit', row.source || '', row.conversationId])
+    : `request:${row.id}`;
+}
+
+const exportFields = [
+  {label:'User messages', keys:['promptText'], content:true, selected:true},
+  {label:'Assistant messages', keys:['responseText'], content:true, selected:true},
+  {label:'Tool calls and arguments', keys:['toolCalls'], content:true, selected:true},
+  {label:'Tool results', keys:['toolResults'], content:true, selected:true},
+  {label:'Profile and model', keys:['profile','requestedModel','actualModel','provider'], selected:true},
+  {label:'Routing', keys:['endpoint','route','reason','cloudAllowed','commitRoute','commitReason'], selected:true},
+  {label:'Outcome and errors', keys:['outcome','httpStatus','upstreamStatus','failureDetail','postCommitFailureReason','hasContent'], selected:true},
+  {label:'Timing (seconds)', keys:['totalSeconds','queueWaitSeconds','firstByteSeconds','executionSeconds','firstUsableToolOfferSeconds'], selected:true},
+  {label:'Tokens and context', keys:['inputTokens','outputTokens','effectiveContext','promptEvalCachedCount']},
+  {label:'Estimated cost (USD)', keys:['estimatedApiCostUsd']},
+  {label:'Timestamps', keys:['submittedAt','startedAt','completedAt']},
+  {label:'Request and conversation IDs', keys:['id','conversationId','conversationAttribution']},
+  {label:'Source ID', keys:['source']},
+  {label:'Dispatch and handover details', keys:['attempts','handover','sharedWarmup']}
+];
+
+function downloadJson(data, filename) {
+  const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  const link=element('a');
+  link.href=url;
+  link.download=filename;
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
 function groups(rows, grouped) {
   const result=new Map();
   for(const row of rows) {
-    // Unassigned rows must never become one fictitious conversation. Explicit IDs are caller supplied.
-    const id=grouped && row.conversationId ? JSON.stringify([row.conversationAttribution || 'explicit',row.source || '',row.conversationId]) : `request:${row.id}`;
+    const id=grouped ? conversationKey(row) : row.id;
     if(!result.has(id)) result.set(id,[]); result.get(id).push(row);
   }
   return [...result.values()];
@@ -398,6 +430,17 @@ class GatewayHistoryCard extends HTMLElement {
   initialize() {
     this.initialized=true;
     const style=element('style',`:host{display:block;width:100%}
+      dialog { width:min(580px,88vw); max-height:85dvh; box-sizing:border-box; border:0; border-radius:16px;
+        padding:20px; background:var(--card-background-color,#fff); color:var(--primary-text-color); }
+      dialog::backdrop { background:rgba(0,0,0,.5); }
+      dialog label { display:flex; gap:9px; align-items:center; padding:9px 4px; cursor:pointer; font-size:.88rem; overflow-wrap:anywhere; }
+      dialog input { flex:none; width:17px; height:17px; accent-color:var(--primary-color); }
+      dialog .choices { margin:12px 0; max-height:36dvh; overflow:auto; }
+      dialog .choices label { border-top:1px solid var(--divider-color); }
+      dialog label:hover { background:var(--secondary-background-color); }
+      dialog .field-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr)); }
+      dialog .toolbar:last-child { justify-content:flex-end; margin-bottom:0; }
+      dialog .toolbar:last-child button:last-child { background:var(--primary-color); color:var(--text-primary-color,#fff); }
       .insights { border:1px solid var(--divider-color); border-radius:12px; margin:12px 0; padding:14px; }
       .insights > summary { cursor:pointer; font-weight:600; }
       .metrics { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr)); }
@@ -443,7 +486,9 @@ class GatewayHistoryCard extends HTMLElement {
     const refresh=this.button('Refresh',()=>{this.offset=0;this.load();});
     const groupLabel=element('label',null,'check');const check=element('input');check.type='checkbox';check.checked=this.grouped;check.addEventListener('change',()=>{this.grouped=check.checked;this.renderRows();});groupLabel.append(check,element('span','Group conversations'));actions.append(apply,refresh,groupLabel);
     this.exportButton=this.button('Export displayed JSON',()=>this.exportPage()); actions.append(this.exportButton);
-    this.technicalHelp=element('p','Lists and exports contain metadata. Retained text and tool details are fetched on demand. Inferred groups can split on retries, tool calls, history trimming or restarts. Totals and groups describe this page.','muted');
+    this.conversationExport=this.button('Export conversations',()=>this.openConversationExport());
+    actions.append(this.conversationExport);
+    this.technicalHelp=element('p','Technical history lists and page exports contain metadata. Retained text and tool details are fetched on demand. Inferred groups can split on retries, tool calls, history trimming or restarts. Totals and groups describe this page.','muted');
     this.card.append(this.technicalHelp);
     this.technicalControls=[groupLabel,this.exportButton,this.technicalHelp,this.controls.route.parentElement,this.controls.outcome.parentElement];
     this.updateViewControls();
@@ -468,6 +513,7 @@ class GatewayHistoryCard extends HTMLElement {
     this.technicalMode.setAttribute('aria-pressed',String(technical));
     this.conversationMode.setAttribute('aria-pressed',String(!technical));
     this.insights.hidden = !technical;
+    this.conversationExport.hidden=technical;
     for(const control of this.technicalControls) control.style.display=technical?'':'none';
   }
   button(label, fn, cls) { const button=element('button',label,cls);button.type='button';button.addEventListener('click',fn);return button; }
@@ -550,7 +596,7 @@ class GatewayHistoryCard extends HTMLElement {
       const section=element('div',null,'group');
       section.append(element('h3',grouped?(first.source||'Conversation'):'Individual request'));
       const known=rows.filter(r=>typeof r.estimatedApiCostUsd==='number');const total=known.reduce((sum,r)=>sum+r.estimatedApiCostUsd,0);
-      section.append(element('div',`${rows.length} request(s) · known API cost ${this.cost(total)}${known.length<rows.length?' + unknown costs':''}${grouped?' · '+(first.conversationAttribution||'explicit'):''}`,'muted'));
+      section.append(element('div',`${rows.length} request${rows.length===1?'':'s'} · known API cost ${this.cost(total)}${known.length<rows.length?' + unknown costs':''}${grouped?' · '+(first.conversationAttribution||'explicit'):''}`,'muted'));
       if(grouped){section.append(element('div',first.conversationId,'muted'));section.append(this.button('Filter this conversation',()=>{this.controls.conversation.value=first.conversationId;this.controls.source.value=first.source||'';this.filters={...this.filters,conversation:first.conversationId};if(first.source)this.filters.source=first.source;else delete this.filters.source;this.offset=0;this.load();}));}
       for(const row of rows) {
         const detail=element('details',null,'request');detail.append(element('summary',`${fmtTime(row.completedAt)} · ${row.route||'Not dispatched'} · ${row.actualModel||row.requestedModel||'Unknown model'} · ${row.outcome||'Unknown'} · ${fmtSec(row.totalSeconds)} · ${this.cost(row.estimatedApiCostUsd)}`));
@@ -606,10 +652,170 @@ class GatewayHistoryCard extends HTMLElement {
       this.offset=0;await this.load();}
     catch(error){if(this.status){this.status.textContent='Delete failed. '+(error.message||'Check gateway.');this.status.className='status error';}}
   }
+  async *historyPages(filters, active) {
+    let offset=0;
+    while(active()) {
+      const {requests,nextOffset}=await this.service('list_history',{...filters,limit:200,offset});
+      if(!active()) return;
+      if(!Array.isArray(requests) || requests.some(row=>!row?.id) ||
+         (nextOffset!=null && (!Number.isInteger(nextOffset) || nextOffset<=offset))) {
+        throw Error('Invalid history page.');
+      }
+      yield {requests,nextOffset};
+      if(nextOffset==null) return;
+      offset=nextOffset;
+    }
+  }
+
+  async *exportGroups(active) {
+    const seen=new Set();
+    for await(const {requests,nextOffset} of this.historyPages(this.filters,active)) {
+      const pending=groups(requests,true).filter(rows=>!seen.has(conversationKey(rows[0])));
+      for(const rows of pending) {
+        const first=rows[0], key=conversationKey(first);
+        seen.add(key);
+        // Older pages may contain more turns, including private ones. Resolve only
+        // the conversations being offered, without scanning the entire database.
+        if(first.conversationId && nextOffset!=null) {
+          const complete=new Map();
+          const filters={conversation:first.conversationId};
+          if(first.source) filters.source=first.source;
+          for await(const page of this.historyPages(filters,active)) {
+            for(const row of page.requests) {
+              if(conversationKey(row)===key) complete.set(row.id,row);
+            }
+          }
+          if(!active()) return;
+          if(!complete.has(first.id)) throw Error('History changed. Reopen the export dialog.');
+          yield {rows:[...complete.values()],last:false};
+        } else {
+          yield {rows,last:nextOffset==null && rows===pending.at(-1)};
+        }
+      }
+    }
+  }
+
+  openConversationExport() {
+    const dialog=element('dialog');
+    dialog.setAttribute('aria-label','Export conversations');
+    const active=()=>dialog.open && dialog.isConnected && this._hass?.user?.is_admin;
+    const list=element('div',null,'choices');
+    const options=element('details');
+    const tools=element('div',null,'toolbar');
+    const fieldsBox=element('div',null,'field-options');
+    options.append(element('summary','Options'),tools,fieldsBox);
+    const status=element('div',null,'status muted');
+    status.setAttribute('role','status');
+    const footer=element('div',null,'toolbar');
+    const choices=[];
+    let busy=false;
+    const update=()=>{
+      const count=choices.filter(item=>item.check.checked).length;
+      submit.textContent=`Download JSON (${count})`;
+      submit.disabled=busy || !count || !fields.some(item=>item.check.checked);
+      more.disabled=busy;
+    };
+    const checkbox=(parent,label,checked)=>{
+      const wrapper=element('label');
+      const check=element('input');
+      check.type='checkbox';
+      check.checked=checked;
+      check.addEventListener('change',update);
+      wrapper.append(check,element('span',label));
+      parent.append(wrapper);
+      return check;
+    };
+    const fields=exportFields.map(field=>({...field,check:checkbox(fieldsBox,field.label,!!field.selected)}));
+    for(const [label,value] of [['Select all',true],['Deselect all',false],['Restore default',null]]) {
+      tools.append(this.button(label,()=>{
+        for(const field of fields) field.check.checked=value ?? !!field.selected;
+        update();
+      }));
+    }
+
+    const iterator=this.exportGroups(active);
+    const more=this.button('Select 20 more',async()=>{
+      busy=true;
+      update();
+      status.textContent='Loading conversations…';
+      try {
+        for(let i=0;i<20;i++) {
+          const {value,done}=await iterator.next();
+          if(!active()) return;
+          if(done) { more.hidden=true; break; }
+          const {rows,last}=value;
+          const first=rows[0];
+          const profiles=[...new Set(rows.map(r=>r.profile).filter(Boolean))];
+          // Match RuntimeSettings.IsPrivateProfile, including the voice alias.
+          const isPrivate=profiles.some(profile=>/^private/i.test(profile) || profile==='voice-private');
+          const label=[isPrivate?'Private':null,fmtTime(first.completedAt),profiles.join(', '),
+            first.source,first.conversationId || first.id,`${rows.length} request${rows.length===1?'':'s'}`,
+            rows.some(r=>r.hasContent)?null:'Metadata only'].filter(Boolean).join(' · ');
+          choices.push({rows,check:checkbox(list,label,!isPrivate)});
+          if(last) { more.hidden=true; break; }
+        }
+        status.textContent=choices.length?'':'No conversations match the current filters.';
+      } catch(error) {
+        more.hidden=true;
+        status.textContent='Could not load more conversations. '+error.message;
+      } finally {
+        busy=false;
+        update();
+      }
+    });
+    const submit=this.button('Download JSON',async()=>{
+      const selected=choices.filter(item=>item.check.checked);
+      const included=fields.filter(field=>field.check.checked);
+      if(!active() || busy || !selected.length || !included.length) return;
+      busy=true;
+      update();
+      const controls=dialog.querySelectorAll('input, details button');
+      for(const control of controls) control.disabled=true;
+      try {
+        const conversations=[];
+        const needsContent=included.some(field=>field.content);
+        for(const {rows} of selected) {
+          status.textContent=`Preparing conversation ${conversations.length+1} of ${selected.length}…`;
+          const requests=[];
+          for(const row of [...rows].reverse()) {
+            let content={};
+            if(needsContent && row.hasContent) {
+              content=await this.service('get_history_content',{request_id:row.id,confirm:true});
+              if(!active()) return;
+              if(!content.hasContent || content.id!==row.id) throw Error('Retained content unavailable.');
+            }
+            const request={};
+            for(const field of included) {
+              const data=field.content?content:row;
+              for(const key of field.keys) if(data[key]!=null) request[key]=data[key];
+            }
+            requests.push(request);
+          }
+          conversations.push({requests});
+        }
+        downloadJson({conversations},'gateway-conversations.json');
+        dialog.close();
+      } catch(error) {
+        status.textContent='Export failed. '+error.message;
+        for(const control of controls) control.disabled=false;
+        busy=false;
+        update();
+      }
+    });
+    footer.append(this.button('Cancel',()=>dialog.close()),submit);
+    dialog.append(element('h2','Export conversations'),
+      element('p','Newest first, using current filters. Private conversations start unchecked. Messages and tool data can contain sensitive information. Review the file before sharing.','muted'),
+      options,list,more,status,footer);
+    dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+    this.card.append(dialog);
+    dialog.showModal();
+    more.click();
+  }
+
   exportPage() {
     // Export only what was already delivered to this administrator; no silent bulk fetch.
-    const url=URL.createObjectURL(new Blob([JSON.stringify({filters:this.filters,offset:this.offset,displayCurrency:this.currency,usdToDisplay:this.usdToDisplay,exchangeRateDate:this.exchangeRateDate,requests:this.rows},null,2)],{type:'application/json'}));
-    const a=element('a');a.href=url;a.download='gateway-request-history-page.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    downloadJson({filters:this.filters,offset:this.offset,displayCurrency:this.currency,usdToDisplay:this.usdToDisplay,
+      exchangeRateDate:this.exchangeRateDate,requests:this.rows},'gateway-request-history-page.json');
   }
 }
 if(!customElements.get('local-first-ai-gateway-history'))customElements.define('local-first-ai-gateway-history',GatewayHistoryCard);

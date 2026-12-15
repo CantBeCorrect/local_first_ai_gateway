@@ -145,3 +145,11 @@ See [the v1.0 acceptance guide](home-assistant-acceptance.md) for the installabl
 ## v1.1 current workflow
 
 Use the five gateway views in `home_assistant/dashboard-view.yaml` and the merge utility with `--replace-gateway` for an existing dashboard. The history card has metadata-only defaults, explicit content retrieval, filters and page export. Provider/model enablement and order can be changed directly on its card; creation, keys, prices and budgets remain Configure forms. Queue actions and safeguarded desktop actions are direct dashboard controls. The native `test_ai_task` and `test_conversation` actions replace the optional package. See [upgrade guide](v1.1-upgrade.md) and [inventory](home-assistant-entities.md). Inferred conversation IDs are not authoritative HA conversation IDs.
+
+## Export conversations for LLM troubleshooting
+
+As an administrator, open **Request history → Conversation log → Export conversations**. The dialog uses the applied source and conversation filters across history pages. It shows the latest 20 conversations. **Select 20 more** adds another batch and preserves earlier choices. Any conversation containing a `private`, `private-interactive` or `voice-private` request starts unchecked. You can opt in individually.
+
+Expand **Options** to choose fields. The defaults include user and assistant messages, tool calls with arguments, tool results, profile, model, routing, outcome, errors and timing. IDs, timestamps, token counts, costs and detailed handover diagnostics are optional. **Select all**, **Deselect all** and **Restore default** only change the fields.
+
+**Download JSON** retrieves selected content and saves `gateway-conversations.json` with requests in chronological order within each conversation. History content must have been enabled at the time to include messages and tool data. The gateway may truncate these values and does not retain system prompts or tool schemas. Review the file for personal information, entity names and secrets before sharing it with an LLM. The card does not upload the file. **Technical history → Export displayed JSON** still exports only the current page of metadata.
