@@ -87,7 +87,16 @@
           "queue_control": "Cancel or reprioritize a waiting request",
           "clear_queue": "Clear waiting requests",
           "voice_satellites": "Voice satellites",
-          "dynamic_entities": "Dynamic entity discovery"
+          "dynamic_entities": "Dynamic entity discovery",
+          "web_lookup": "Web lookup"
+        }
+      },
+      "web_lookup": {
+        "title": "Web lookup",
+        "description": "Add general web search to Dynamic Home Control. Home Assistant sends public search terms to Brave. Key status: {key_status}.",
+        "data": {
+          "key_action": "Credential operation",
+          "brave_search_key": "Brave Search API key"
         }
       },
       "polling": {

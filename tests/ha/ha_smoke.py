@@ -258,4 +258,106 @@ assert fields["minutes"] == 30
 assert fields["rainbow_delay_amount"] * fields["rainbow_delay_unit"] == 300
 assert fields["rainbow_amount"] * fields["rainbow_unit"] == 1620
 
-print("Home Assistant class imports, script schema, dashboard coverage and light sentences passed.")
+async def validate_web_lookup():
+    from types import SimpleNamespace
+
+    from aiohttp import ClientSession, web
+    from aiohttp.test_utils import TestServer
+    from homeassistant.components.ollama.entity import _format_tool
+    from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.helpers import aiohttp_client, llm
+
+    lookup = importlib.import_module(PREFIX + ".web_lookup")
+    dynamic = importlib.import_module(PREFIX + ".dynamic_entities")
+    requests = []
+
+    async def search(request):
+        requests.append(dict(request.query))
+        assert request.headers["X-Subscription-Token"] == "search-secret"
+        return web.json_response({"web": {"results": [
+            {"title": "Bad URL", "url": "javascript:alert(1)"},
+            {"title": "Breaking Bad <b>season 1</b>", "url": "https://example.com/breaking-bad",
+             "description": "The first episode premiered on January 20, 2008."},
+        ]}})
+
+    async def redirect(_request):
+        raise web.HTTPFound("/search")
+
+    app = web.Application()
+    app.router.add_get("/search", search)
+    app.router.add_get("/redirect", redirect)
+
+    gateway = SimpleNamespace(state=ConfigEntryState.LOADED, data={"url": "http://gateway:11434"}, options={})
+    options = {"model": "local-model:latest", "llm_hass_api": [dynamic.PUBLIC_API_ID]}
+    ollama = SimpleNamespace(domain="ollama", data={"url": "http://gateway:11434/"},
+                             subentries={"agent": SimpleNamespace(data=options)})
+    registry = Mock()
+    registry.async_get.return_value = SimpleNamespace(config_entry_id="ollama", config_subentry_id="agent")
+    context = llm.LLMContext(platform="ollama", assistant="conversation", context=None,
+                             language="en", device_id=None, agent_id="conversation.web")
+    config = dynamic.DynamicEntitiesConfig(enabled=True, gateway_local_url=gateway.data["url"])
+    suite = dynamic.DynamicToolSuite(
+        scope=dynamic.ScopeKind.PUBLIC, policy=dynamic.ScopePolicy(config),
+        index=dynamic.EntityMetadataIndex(tuple), metrics=dynamic.MetricsRecorder(),
+        state_reader=SimpleNamespace(area_for_device=lambda _device_id: (None, None)),
+        action_controller=Mock(), history_service=None,
+    )
+    chat_id = "test-web-conversation"
+
+    async with TestServer(app) as server, ClientSession() as session:
+        with TemporaryDirectory() as config_dir:
+            hass = HomeAssistant(config_dir)
+            hass.config_entries = Mock()
+            hass.config_entries.async_entries.return_value = [gateway]
+            hass.config_entries.async_get_entry.return_value = ollama
+            llm.async_register_api(hass, adapter.DynamicHomeControlAPI(
+                hass, api_id=dynamic.PUBLIC_API_ID, name=dynamic.PUBLIC_API_NAME, suite=suite,
+            ))
+
+            async def get_api():
+                return await llm.async_get_api(hass, dynamic.PUBLIC_API_ID, context)
+
+            with (
+                patch.object(adapter.er, "async_get", return_value=registry),
+                patch.object(lookup, "BRAVE_SEARCH_URL", str(server.make_url("/search"))),
+                patch.object(aiohttp_client, "async_get_clientsession", return_value=session),
+                patch.object(adapter.ha_chat_log, "current_chat_log", Mock(get=lambda: SimpleNamespace(conversation_id=chat_id))),
+            ):
+                home = await get_api()
+                home_tools = [tool.name for tool in home.tools]
+                assert "control_entities" in home_tools and "search_web" not in home_tools
+
+                gateway.options[adapter.CONF_BRAVE_SEARCH_KEY] = "search-secret"
+                instance = await get_api()
+                assert [tool.name for tool in instance.tools] == [*home_tools, "search_web"]
+                assert "Use search_web" in instance.api_prompt
+                assert "answer directly without calling tools" not in instance.api_prompt
+                _format_tool(instance.tools[-1], instance.custom_serializer)
+                result = await instance.async_call_tool(llm.ToolInput(tool_name="search_web", tool_args={}))
+                assert result.error and not requests
+                search_input = llm.ToolInput(
+                    tool_name="search_web", tool_args={"query": "  Breaking Bad  season 1 premiere "},
+                )
+                result = await instance.async_call_tool(search_input)
+                assert result.data == {"ok": True, "results": [{
+                    "title": "Breaking Bad season 1", "url": "https://example.com/breaking-bad",
+                    "snippet": "The first episode premiered on January 20, 2008.",
+                }]}
+                assert requests == [{"q": "Breaking Bad season 1 premiere", "count": "6", "text_decorations": "false"}]
+
+                with patch.object(lookup, "BRAVE_SEARCH_URL", str(server.make_url("/redirect"))):
+                    assert (await instance.async_call_tool(search_input)).error
+                for private_model in ("gateway-voice-private:latest", "gateway-private", "gateway-private-interactive:latest"):
+                    options["model"] = private_model
+                    assert [tool.name for tool in (await get_api()).tools] == home_tools
+                    assert (await instance.async_call_tool(search_input)).error
+                options["model"] = "local-model:latest"
+                suite.taint_tracker.mark_tainted(chat_id, config.policy_generation)
+                assert [tool.name for tool in (await get_api()).tools] == home_tools
+                assert (await instance.async_call_tool(search_input)).error
+                assert len(requests) == 1
+
+
+asyncio.run(validate_web_lookup())
+
+print("Home Assistant class imports, script schema, dashboard coverage, light sentences and web lookup passed.")

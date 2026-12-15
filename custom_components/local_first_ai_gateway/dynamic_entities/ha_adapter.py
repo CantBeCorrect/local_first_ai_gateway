@@ -9,18 +9,18 @@ from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
 
+from ..const import CONF_BRAVE_SEARCH_KEY, CONF_URL, DOMAIN
 from .actions import ALLOWED_ACTIONS, ActionExecutor, ActionInvocationOutcome
 from .context import build_initial_context, is_german_language
 from .history import HistoryProvider, HistorySample, RecorderUnavailableError
 from .index import EntityRecord
 from .presence import PresenceReading, resolve_presence_hint
-from .scope import CallerInfo, STRICT_PRIVATE_MODELS, ScopeKind
-from .tools import DynamicToolSuite
+from .scope import CallerInfo, PUBLIC_API_ID, STRICT_PRIVATE_MODELS, ScopeKind, normalize_url_origin
+from .tools import DynamicToolSuite, enforce_result_byte_budget
 
-DOMAIN = "local_first_ai_gateway"
-CONF_URL = "url"
 CONF_MODEL = "model"
 CONF_LLM_HASS_API = "llm_hass_api"
+_PRIVATE_WEB_PROFILES = {"gateway-private", "gateway-private-interactive", "gateway-voice-private"}
 
 _CONTROL_DESCRIPTION = (
     "Control exposed devices. For lights, use turn_on for brightness or color, turn_off, "
@@ -42,6 +42,7 @@ _GERMAN_CONTROL_DESCRIPTION = (
 
 try:
     from homeassistant.components.homeassistant.exposed_entities import async_should_expose
+    from homeassistant.config_entries import ConfigEntryState
     from homeassistant.core import Context, HomeAssistant
     from homeassistant.exceptions import HomeAssistantError, Unauthorized
     from homeassistant.helpers import (
@@ -676,6 +677,25 @@ class ConversationIdleResetManager:
 
 if HA_AVAILABLE:
 
+    def _brave_search_key(hass: HomeAssistant, suite: DynamicToolSuite, caller: CallerInfo) -> str | None:
+        model = (caller.agent_model or "").strip().casefold()
+        if (
+            suite.scope is not ScopeKind.PUBLIC
+            or PUBLIC_API_ID not in caller.selected_api_ids
+            or not model
+            or model.split(":", 1)[0] in _PRIVATE_WEB_PROFILES
+            or not caller.conversation_id
+            or suite.taint_tracker.is_tainted(caller.conversation_id, suite.policy.config.policy_generation)
+        ):
+            return None
+        origin = normalize_url_origin(caller.agent_endpoint_url or "")
+        if not origin:
+            return None
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            if entry.state is ConfigEntryState.LOADED and origin == normalize_url_origin(entry.data[CONF_URL]):
+                return entry.options.get(CONF_BRAVE_SEARCH_KEY)
+        return None
+
     class _DynamicTool(llm.Tool):
         """HA Tool delegating directly to DynamicToolSuite."""
 
@@ -709,6 +729,38 @@ if HA_AVAILABLE:
             )
             if hasattr(llm, "ToolResult"):
                 return llm.ToolResult(data=result, error=not result.get("ok", True))
+            return result
+
+
+    class _WebSearchTool(llm.Tool):
+        """Use a configured Brave credential for public lookups from the existing API."""
+
+        integration = DOMAIN
+        name = "search_web"
+        description = "Search the public web for factual information and return source links and snippets."
+        if hasattr(llm, "ToolAnnotations"):
+            annotations = llm.ToolAnnotations(read_only=True, destructive=False, open_world=True)
+
+        def __init__(self, suite: DynamicToolSuite) -> None:
+            self._suite = suite
+            self.parameters = _build_schema({"query": (str, True, "Short public search query without personal data")})
+
+        async def async_call(
+            self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+        ) -> Any:
+            from homeassistant.helpers.aiohttp_client import async_get_clientsession
+            from ..web_lookup import async_search_web
+
+            caller = inspect_ollama_caller(hass, llm_context)
+            verification = self._suite.policy.verify_caller(self._suite.scope, caller)
+            key = _brave_search_key(hass, self._suite, caller) if verification.allowed else None
+            if key:
+                result = await async_search_web(async_get_clientsession(hass), tool_input.tool_args.get("query"), key)
+                result, _ = enforce_result_byte_budget(result, self._suite.policy.config.result_bytes)
+            else:
+                result = {"ok": False, "error": "Web search is unavailable for this conversation."}
+            if hasattr(llm, "ToolResult"):
+                return llm.ToolResult(data=result, error=not result["ok"])
             return result
 
 
@@ -785,6 +837,7 @@ if HA_AVAILABLE:
                 )
 
             language = caller.language or self.hass.config.language
+            web_search_enabled = bool(_brave_search_key(self.hass, self._suite, caller))
             prompt, _ = build_initial_context(
                 snap,
                 cfg,
@@ -793,6 +846,7 @@ if HA_AVAILABLE:
                 language=language,
                 satellite_area_name=sat_area_name or sat_area_id,
                 presence_hint=presence_hint,
+                web_search_enabled=web_search_enabled,
             )
             self._suite.metrics.last_initial_context_bytes = len(prompt.encode("utf-8"))
 
@@ -925,6 +979,9 @@ if HA_AVAILABLE:
                         read_only=True,
                     )
                 )
+
+            if web_search_enabled:
+                tools.append(_WebSearchTool(self._suite))
 
             return llm.APIInstance(
                 api=self,

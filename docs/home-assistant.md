@@ -71,6 +71,14 @@ Use the official Ollama integration with the same gateway URL. Add separate AI T
 
 Use the private aliases for sensitive household/calendar or finance tasks; their cloud prohibition is broker-enforced. Ordinary local model names also stay local at the gateway level. The official integration must discover model metadata: start the desktop and let the gateway cache it once if not yet populated. Use the actual AI Task entities HA creates; do not invent fixed entity IDs or duplicate them in YAML. For long local waits, HA's own client timeout must be long enough, otherwise the request is cancelled; the gateway cannot extend HA's timeout. The gateway's private guarantee does not protect against a misconfigured upstream that itself sends requests to a cloud backend.
 
+### General web search
+
+Keep **Local First AI Gateway — Dynamic Home Control** selected in your Ollama conversation agent. Open **Local First AI Gateway → Configure → Web lookup**, choose **replace**, and enter a Brave Search API key. The same agent can then answer public factual questions using search snippets and source links. Try “Search the web and tell me when the first season of Breaking Bad premiered.”
+
+Brave Search is a search engine with an API for applications. The key authenticates Home Assistant's requests with Brave. Home Assistant needs outbound HTTPS access to `api.search.brave.com` and sends the search terms to Brave. Ollama can still run the model locally. Private gateway profiles and conversations that have accessed private entities keep web search disabled.
+
+For a fixed headline briefing, Home Assistant's Feedreader integration already creates an event entity for the latest item. A trigger-based template sensor can collect several titles from `feedreader` events, and an Assist-triggered script can read them aloud. [Home Assistant Feedreader](https://www.home-assistant.io/integrations/feedreader/)
+
 ## Dashboard preview
 
 `home_assistant/dashboard-view.yaml` is a **single view**, not a full dashboard. It uses standard entities, markdown and button cards, no extra frontend dependency. For testing, add it as a new view under your existing dashboard's `views:` list in the raw editor (preserve the existing views). Alternatively create a separate temporary dashboard with a `views:` list containing this one view. Verify the default entity IDs against your registry; existing names or a second entry can create suffixes. The provider-management button opens the integrations page; use Configure on the gateway entry for the forms. The preview intentionally omits unsupported power/update/cost/queue mutation controls.

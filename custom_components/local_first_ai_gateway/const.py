@@ -2,6 +2,7 @@
 DOMAIN = "local_first_ai_gateway"
 CONF_URL = "url"
 CONF_TOKEN = "token"
+CONF_BRAVE_SEARCH_KEY = "brave_search_key"
 CONF_QUEUE_INTERVAL = "queue_interval"
 CONF_SETTINGS_INTERVAL = "settings_interval"
 CONF_STATUS_INTERVAL = "status_interval"

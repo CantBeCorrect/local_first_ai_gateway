@@ -13,7 +13,7 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 from .api import GatewayApi, GatewayError, normalize_url
-from .const import (DOMAIN, CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INTERVAL,
+from .const import (DOMAIN, CONF_URL, CONF_TOKEN, CONF_BRAVE_SEARCH_KEY, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INTERVAL,
                     CONF_STATUS_INTERVAL, DEFAULT_QUEUE_INTERVAL, DEFAULT_SETTINGS_INTERVAL, DEFAULT_STATUS_INTERVAL, PROFILE_NAMES,
                     CONF_ARBITRATION_DRY_RUN, CONF_ARBITRATION_MODE, CONF_ARBITRATION_WINDOW_MS,
                     CONF_ARBITRATION_PREFERRED_SATELLITES, CONF_ARBITRATION_PRESENCE_MODE,
@@ -142,7 +142,31 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
         return self.async_create_entry(title="", data=dict(self.config_entry.options))
 
     async def async_step_init(self, user_input=None):
-        return self.async_show_menu(step_id="init", menu_options=["polling", "voice_satellites", "dynamic_entities", "add_provider", "edit_provider", "delete_provider", "add_model", "edit_model", "delete_model", "profile_order"])
+        return self.async_show_menu(step_id="init", menu_options=["polling", "voice_satellites", "dynamic_entities", "web_lookup", "add_provider", "edit_provider", "delete_provider", "add_model", "edit_model", "delete_model", "profile_order"])
+
+    async def async_step_web_lookup(self, user_input=None):
+        options = dict(self.config_entry.options)
+        errors = {}
+        if user_input is not None:
+            action = user_input["key_action"]
+            key = user_input.get(CONF_BRAVE_SEARCH_KEY, "").strip()
+            if (action == "replace") != bool(key) or (key and not re.fullmatch(r"[!-~]{1,256}", key)):
+                errors[CONF_BRAVE_SEARCH_KEY] = "invalid_key"
+            else:
+                if action == "replace":
+                    options[CONF_BRAVE_SEARCH_KEY] = key
+                elif action == "clear":
+                    options.pop(CONF_BRAVE_SEARCH_KEY, None)
+                return self.async_create_entry(title="", data=options)
+        return self.async_show_form(
+            step_id="web_lookup",
+            data_schema=vol.Schema({
+                vol.Required("key_action", default="keep"): vol.In(["keep", "replace", "clear"]),
+                vol.Optional(CONF_BRAVE_SEARCH_KEY): PASSWORD,
+            }),
+            description_placeholders={"key_status": "configured" if options.get(CONF_BRAVE_SEARCH_KEY) else "not configured"},
+            errors=errors,
+        )
 
     async def async_step_dynamic_entities(self, user_input=None):
         errors = {}
