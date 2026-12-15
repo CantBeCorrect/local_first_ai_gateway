@@ -16,8 +16,8 @@ HTTP_TIMEOUT = aiohttp.ClientTimeout(total=8)
 def _plain_text(value: object, limit: int) -> str:
     if not isinstance(value, str):
         return ""
-    without_tags = re.sub(r"<[^<>]*>", " ", unescape(value))
-    return " ".join(without_tags.split())[:limit]
+    without_tags = re.sub(r"<[^<>]*>", " ", value)
+    return " ".join(unescape(without_tags).split())[:limit]
 
 
 def _source_link(value: object) -> str:
@@ -40,7 +40,7 @@ async def async_search_web(session: aiohttp.ClientSession, raw_query: object, ke
     try:
         async with session.get(
             BRAVE_SEARCH_URL,
-            params={"q": query, "count": RESULT_LIMIT, "text_decorations": "false"},
+            params={"q": query, "count": RESULT_LIMIT, "text_decorations": "false", "result_filter": "web"},
             headers={"Accept": "application/json", "X-Subscription-Token": key},
             timeout=HTTP_TIMEOUT,
             allow_redirects=False,
@@ -57,10 +57,17 @@ async def async_search_web(session: aiohttp.ClientSession, raw_query: object, ke
                 if len(body) > MAX_RESPONSE_BYTES:
                     raise ValueError("response too large")
         payload = json.loads(body)
-        if not isinstance(payload, dict) or not isinstance(payload.get("web", {}), dict):
+        if not isinstance(payload, dict):
             raise ValueError("invalid search payload")
-        entries = payload.get("web", {}).get("results", [])
-        if not isinstance(entries, list):
+        web = payload.get("web")
+        if web is None:
+            web = {}
+        elif not isinstance(web, dict):
+            raise ValueError("invalid search payload")
+        entries = web.get("results")
+        if entries is None:
+            entries = []
+        elif not isinstance(entries, list):
             raise ValueError("invalid search results")
     except (aiohttp.ClientError, TimeoutError, ValueError, RecursionError):
         return {"ok": False, "error": "Brave Search is unavailable. Try again later."}

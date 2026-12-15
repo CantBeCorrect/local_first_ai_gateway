@@ -112,7 +112,7 @@ class GatewayConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class GatewayOptionsFlow(config_entries.OptionsFlow):
-    """Use fresh revision per edit; no API keys stored in config entry options."""
+    """Use fresh revision per edit; provider API keys are kept on the gateway, not in config entry options."""
     def __init__(self):
         self.doc = None
         self.provider_id = None
@@ -149,7 +149,7 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
         errors = {}
         if user_input is not None:
             action = user_input["key_action"]
-            key = user_input.get(CONF_BRAVE_SEARCH_KEY, "").strip()
+            key = (user_input.get(CONF_BRAVE_SEARCH_KEY) or "").strip()
             if (action == "replace") != bool(key) or (key and not re.fullmatch(r"[!-~]{1,256}", key)):
                 errors[CONF_BRAVE_SEARCH_KEY] = "invalid_key"
             else:
@@ -158,10 +158,11 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
                 elif action == "clear":
                     options.pop(CONF_BRAVE_SEARCH_KEY, None)
                 return self.async_create_entry(title="", data=options)
+        default_action = "keep" if options.get(CONF_BRAVE_SEARCH_KEY) else "replace"
         return self.async_show_form(
             step_id="web_lookup",
             data_schema=vol.Schema({
-                vol.Required("key_action", default="keep"): vol.In(["keep", "replace", "clear"]),
+                vol.Required("key_action", default=default_action): vol.In(["keep", "replace", "clear"]),
                 vol.Optional(CONF_BRAVE_SEARCH_KEY): PASSWORD,
             }),
             description_placeholders={"key_status": "configured" if options.get(CONF_BRAVE_SEARCH_KEY) else "not configured"},

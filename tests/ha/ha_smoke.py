@@ -343,7 +343,10 @@ async def validate_web_lookup():
                     "title": "Breaking Bad season 1", "url": "https://example.com/breaking-bad",
                     "snippet": "The first episode premiered on January 20, 2008.",
                 }]}
-                assert requests == [{"q": "Breaking Bad season 1 premiere", "count": "6", "text_decorations": "false"}]
+                assert requests == [{
+                    "q": "Breaking Bad season 1 premiere", "count": "6",
+                    "text_decorations": "false", "result_filter": "web",
+                }]
 
                 with patch.object(lookup, "BRAVE_SEARCH_URL", str(server.make_url("/redirect"))):
                     assert (await instance.async_call_tool(search_input)).error
