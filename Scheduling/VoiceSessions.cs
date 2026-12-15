@@ -61,6 +61,11 @@ public sealed class VoiceSessions(TimeProvider clock, TimeSpan followUp, int max
         var matching=sessions.Where(kv=>kv.Value.Phase=="processing" && Left(kv.Value,now)>TimeSpan.Zero).Take(2).ToArray();
         return matching.Length==1?(matching[0].Key,matching[0].Value.Id):null;
     }
+    public ActiveVoiceSession? ActiveForSatellite(string satellite) {
+        if (!sessions.TryGetValue(satellite, out var s) || Left(s, clock.GetTimestamp()) <= TimeSpan.Zero
+            || s.Phase is not ("processing" or "listening" or "wake_detected" or "responding")) return null;
+        return new(satellite, s.Id, s.Phase, s.RunId, s.Profile, s.GroupKey);
+    }
     public ActiveVoiceSession? UniqueActiveForCorrelation() {
         var now=clock.GetTimestamp();
         var processing=sessions.Where(kv=>kv.Value.Phase=="processing" && Left(kv.Value,now)>TimeSpan.Zero).Take(2).ToArray();

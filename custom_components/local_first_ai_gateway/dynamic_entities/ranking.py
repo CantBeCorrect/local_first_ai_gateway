@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 import re
 import unicodedata
 
@@ -218,6 +219,7 @@ def _score_record(
     norm_query: str,
     query_tokens: tuple[str, ...],
     *,
+    field_tokens: Callable[[str], tuple[str, ...]],
     satellite_area_id: str | None,
     presence_area_id: str | None,
     allow_partial: bool = True,
@@ -265,10 +267,12 @@ def _score_record(
         *rec.labels,
         rec.entity_id.replace(".", " ").replace("_", " "),
     )
-    cand_tokens = tuple(dict.fromkeys(tok for text in field_texts if text for tok in tokenize(text, max_tokens=32)))
+    cand_tokens = tuple(dict.fromkeys(tok for text in field_texts if text for tok in field_tokens(text)))
     cand_canons = {_TOKEN_TO_CANONICAL[ct] for ct in cand_tokens if ct in _TOKEN_TO_CANONICAL}
-    name_tokens = set(tokenize(rec.name)) | set(tokenize(rec.device_name or "")) | {tok for a in rec.aliases for tok in tokenize(a)}
-    area_tokens = set(tokenize(rec.area_name or "")) | {tok for a in rec.area_aliases for tok in tokenize(a)}
+    name_tokens = {token for text in (rec.name, rec.device_name, *rec.aliases) if text
+                   for token in field_tokens(text)[:MAX_QUERY_TOKENS]}
+    area_tokens = {token for text in (rec.area_name, *rec.area_aliases) if text
+                   for token in field_tokens(text)[:MAX_QUERY_TOKENS]}
 
     if not exact_text:
         matched = 0
@@ -368,6 +372,11 @@ def search_entities(
         if not any(_matches_device_class_filter(rec, effective_dc) for rec in snapshot.sorted_records if is_visible(rec)):
             effective_dc = None
 
+    # Reuse repeated area, device and domain tokens only within this lookup.
+    @lru_cache(maxsize=256)
+    def field_tokens(value: str) -> tuple[str, ...]:
+        return tokenize(value, max_tokens=32)
+
     scored: list[RankedEntity] = []
     filtered: list[EntityRecord] = []
     # Pre-filter strictly by live visibility and structural constraints before scoring/counting.
@@ -387,6 +396,7 @@ def search_entities(
             rec,
             norm_query,
             query_tokens,
+            field_tokens=field_tokens,
             satellite_area_id=satellite_area_id,
             presence_area_id=presence_area_id,
             allow_partial=allow_partial,

@@ -104,7 +104,7 @@ class FakeHistoryProvider:
         return {eid: self.data.get(eid, []) for eid in entity_ids}
 
 
-def make_fixture(options=None, history_provider=None, executor=None, now=None):
+def make_fixture(options=None, history_provider=None, executor=None, now=None, extra=()):
     records = [
         idx_mod.EntityRecord(entity_id="light.desk_lamp", domain="light", name="Schreibtischlampe", area_id="office", area_name="Büro"),
         idx_mod.EntityRecord(entity_id="light.living_1", domain="light", name="Stehlampe", area_id="living", area_name="Wohnzimmer"),
@@ -126,6 +126,7 @@ def make_fixture(options=None, history_provider=None, executor=None, now=None):
         ),
         idx_mod.EntityRecord(entity_id="light.priv_member", domain="light", name="Geheimes Schlafzimmerlicht", area_id="bedroom"),
     ]
+    records.extend(extra)
     states = {
         r.entity_id: tools_mod.LiveEntityState(
             r.entity_id,
@@ -345,6 +346,64 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("„Um 10 % dimmen“ setzt relative_brightness_pct=-10", prompt)
                 self.assertIn("„auf 10 % dimmen“ brightness_pct=10", prompt)
                 self.assertLessEqual(len(prompt.encode("utf-8")), suite.policy.config.initial_context_bytes)
+
+    async def test_forecast_home_assistant_service(self):
+        from unittest.mock import AsyncMock, Mock, patch
+        from local_first_ai_gateway.dynamic_entities import ha_adapter
+
+        service = AsyncMock(return_value={"weather.home": {"forecast": [
+            {"datetime": "2026-12-16T12:00:00Z", "temperature": 10, "condition": "cloudy"}
+        ]}})
+        hass = types.SimpleNamespace(services=types.SimpleNamespace(async_call=service), states=Mock())
+        hass.states.get.return_value = types.SimpleNamespace(state="sunny", attributes={"temperature_unit": "°C"})
+        clock = types.SimpleNamespace(now=lambda: datetime(2026, 12, 15, 18, tzinfo=timezone.utc))
+        with patch.dict(sys.modules, {"homeassistant.util": types.SimpleNamespace(dt=clock)}), patch.object(
+            ha_adapter, "Context", types.SimpleNamespace, create=True
+        ):
+            reader = ha_adapter.HaStateReader(hass)
+            result = await reader.async_daily_forecast("weather.home", "tomorrow", "user")
+        self.assertEqual(result["condition"], "cloudy")
+        self.assertEqual(result["temperature"], 10)
+        service.assert_awaited_once_with(
+            "weather", "get_forecasts", {"entity_id": "weather.home", "type": "daily"},
+            blocking=True, return_response=True, context=types.SimpleNamespace(user_id="user"),
+        )
+
+    async def test_weather_forecast(self):
+        from datetime import date
+        from zoneinfo import ZoneInfo
+        from unittest.mock import AsyncMock
+        from local_first_ai_gateway.dynamic_entities.forecast import daily_forecast, forecast_day
+
+        target = forecast_day("tomorrow", date(2026, 12, 31))
+        self.assertEqual(target, date(2027, 1, 1))
+        with self.assertRaises(ValueError):
+            forecast_day("yesterday", target)
+        rows = [{"datetime": "bad"}, {"datetime": "2026-12-31T12:00:00Z", "temperature": 42},
+                {"datetime": "2026-12-31T23:00:00Z", "temperature": 6, "templow": 0,
+                 "precipitation_probability": 0, "secret": "hidden"}]
+        zone = ZoneInfo("Europe/Berlin")
+        forecast = daily_forecast(rows, target, zone, {"temperature_unit": "°C"})
+        self.assertEqual(forecast, {"date": "2027-01-01", "temperature": 6, "templow": 0,
+                                    "precipitation_probability": 0, "temperature_unit": "°C"})
+        self.assertIsNone(daily_forecast(rows, date(2027, 1, 2), zone, {}))
+        weather = idx_mod.EntityRecord(entity_id="weather.home", domain="weather", name="Home")
+        suite, reader, *_ = make_fixture(extra=[weather])
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", agent_id="conversation.pub")
+        args = {"entity_id": weather.entity_id, "day": "tomorrow"}
+        reader.async_daily_forecast = AsyncMock(return_value=forecast)
+        result = await suite.call_tool("get_weather_forecast", args, caller)
+        self.assertEqual(result["temperature"], 6)
+        reader.async_daily_forecast.assert_awaited_once_with("weather.home", "tomorrow", caller.user_id)
+        reader.async_daily_forecast.return_value = None
+        self.assertEqual((await suite.call_tool("get_weather_forecast", args, caller))["error"], "forecast_unavailable")
+        reader.exposed.clear()
+        self.assertFalse((await suite.call_tool("get_weather_forecast", args, caller))["ok"])
+        self.assertEqual(reader.async_daily_forecast.await_count, 2)
+        suite, reader, *_ = make_fixture({"dynamic_private_entities": ["weather.home"]}, extra=[weather])
+        reader.async_daily_forecast = AsyncMock(return_value=forecast)
+        self.assertFalse((await suite.call_tool("get_weather_forecast", args, caller))["ok"])
+        reader.async_daily_forecast.assert_not_awaited()
 
     async def test_state_attribute_allowlist_and_search_tools(self):
         suite, _, _, _, _ = make_fixture()
@@ -1054,6 +1113,13 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         en_prompt, _ = ctx_mod.build_initial_context(
             index.snapshot, priv_cfg, scope_mod.ScopeKind.PUBLIC, is_visible=lambda r: r.entity_id != "light.secret_room", language="en-US"
         )
+        web_prompt, _ = ctx_mod.build_initial_context(
+            index.snapshot, priv_cfg, scope_mod.ScopeKind.PUBLIC, is_visible=lambda r: False,
+            language="de-DE", web_search_enabled=True,
+        )
+        self.assertIn("Name sources only if explicitly asked", web_prompt)
+        self.assertIn("Never read URLs aloud", web_prompt)
+        self.assertNotIn("Briefly name the source", web_prompt)
         self.assertIn("relative_brightness_pct=50", de_prompt)
         self.assertIn("keinen Vorabtext", de_prompt)
         self.assertIn("relative_brightness_pct", en_prompt)

@@ -133,6 +133,9 @@ class StateReader(Protocol):
     def get_state(self, entity_id: str) -> LiveEntityState | None:
         ...
 
+    async def async_daily_forecast(self, entity_id: str, day: str, user_id: str | None) -> dict[str, Any] | None:
+        ...
+
     def area_for_device(self, device_id: str | None) -> tuple[str | None, str | None]:
         ...
 
@@ -264,6 +267,7 @@ class DynamicToolSuite:
 
     def available_tool_names(self) -> tuple[str, ...]:
         names = ["search_entities", "get_area_entities", "get_entity_states", "control_entities", "get_todo_items", "get_calendar_events"]
+        names.append("get_weather_forecast")
         history_on = (
             self.policy.config.history_enabled_private
             if self.scope is ScopeKind.PRIVATE
@@ -1027,6 +1031,26 @@ class DynamicToolSuite:
                     break
             payload = {"ok": True, "events": events_out, "truncated": truncated}
             return self._finalize(_stamp_taint(payload) if tainted else payload)
+
+        if tool_name == "get_weather_forecast":
+            entity_id = _opt_str(clean_args.get("entity_id"))
+            rec = snap.records_by_id.get(entity_id)
+            if not rec or rec.domain != "weather" or not allow_all_visible(rec):
+                return self._finalize({"ok": False, "error": "entity_not_found"})
+            private = _touches_priv(rec)
+            if private and not await _authorize_private():
+                return self._finalize({"ok": False, "error": "entity_not_found"})
+            try:
+                forecast = await self.state_reader.async_daily_forecast(
+                    entity_id, _opt_str(clean_args.get("day")) or "tomorrow", caller.user_id
+                )
+            except ValueError:
+                return self._finalize({"ok": False, "error": "invalid_day"})
+            except Exception:
+                forecast = None
+            result = ({"ok": True, "entity_id": entity_id, **forecast} if forecast
+                      else {"ok": False, "error": "forecast_unavailable"})
+            return self._finalize(_stamp_taint(result) if private else result)
 
         if tool_name == "get_entity_history":
             if self.history_service is None:

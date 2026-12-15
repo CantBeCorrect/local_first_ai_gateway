@@ -20,6 +20,7 @@ from .health import dashboard_checks
 from .coordinator import ERROR_TEXT
 from .settings_ops import apply_pipeline_changes, provider_by_id, model_by_id, set_model_order
 from .sensor import provider_attributes
+from .voice_sessions import label_satellites
 
 
 def _as_entity_list(raw):
@@ -220,7 +221,11 @@ def register_services(hass):
                     passed = isinstance(response, dict) and "GATEWAY_OK" in str(response.get("response", {}).get("speech", {}).get("plain", {}).get("speech", ""))
                 return {"passed": passed, "entity_id": entity_id}
             if call.service == "list_history":
-                return await api.history(call.data["limit"], call.data["offset"], **{k: call.data[k] for k in ("conversation", "source", "route", "outcome") if k in call.data})
+                page = await api.history(call.data["limit"], call.data["offset"], **{k: call.data[k] for k in ("conversation", "source", "route", "outcome") if k in call.data})
+                satellites = [s for s in _as_entity_list(entry.options.get("voice_satellites"))
+                              if s.startswith("assist_satellite.")]
+                label_satellites(page["requests"], entry.entry_id, satellites)
+                return page
             if call.service == "delete_history":
                 return await api.delete_history(call.data.get("request_id"), call.data["confirm"])
             if call.service == "manage_waiting_request":

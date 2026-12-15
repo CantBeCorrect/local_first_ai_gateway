@@ -103,6 +103,14 @@ public sealed class RequestObservation
     public int? EffectiveContext { get; set; }
     public string? ContextSource { get; set; }
     public Guid? ResidencyEpoch { get; set; }
+    public string? SatelliteKey { get; set; }
+    public Guid? DuplicateOf { get; set; }
+    public double? DuplicateDelayMs { get; set; }
+    public void LabelAssistConversation(string? conversation) {
+        if (conversation is null || ConversationAttribution == "explicit") return;
+        ConversationId = conversation;
+        ConversationAttribution = "home_assistant";
+    }
     public string? VoiceRunKey { get; set; }
     public string? VoiceCorrelationQuality { get; set; }
     public void ApplyTarget(ResolvedLocalTarget target) {
@@ -251,8 +259,11 @@ public sealed class RequestObservation
         InputTokens, OutputTokens, EstimatedApiCostUsd, Attempts, status,
         aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null || toolCalls is not null || toolResults is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens,PromptEvalCachedCount,
         DeliveryMode, CommitRoute, CommitReason, FirstVisibleUpstreamTextSeconds, FirstDownstreamTextSeconds, FirstUsableToolOfferSeconds, ArbitrationWaitSeconds, BufferedDelaySeconds, TerminalStatus, PostCommitFailureReason, CloudDispatchCount,
-        ModelDigest, EffectiveContext, ContextSource, ResidencyEpoch, VoiceRunKey, VoiceCorrelationQuality, toolCalls, toolResults, QueueStartSeconds, ReadinessStartSeconds);
+        ModelDigest, EffectiveContext, ContextSource, ResidencyEpoch, VoiceRunKey, VoiceCorrelationQuality, toolCalls, toolResults, QueueStartSeconds, ReadinessStartSeconds, SatelliteKey, DuplicateOf, DuplicateDelayMs);
 }
+public sealed record HistoryPage(HistoryRow[] Requests, int? NextOffset, string DisplayCurrency,
+    decimal? UsdToDisplay, DateOnly? ExchangeRateDate);
+
 public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOffset? StartedAt,
     DateTimeOffset CompletedAt, string Endpoint, string? ConversationId, string? Source,
     string? RequestedModel, string Profile, string? Priority, bool CloudAllowed,
@@ -263,7 +274,8 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     double? FirstByteSeconds = null, double? ReportedLoadSeconds = null, WarmupMetrics? SharedWarmup = null, bool HasContent=false, string? PromptText=null, string? ResponseText=null, string? FailureDetail=null, int? UpstreamStatus=null, HandoverMetrics? Handover=null, double? ReportedPromptEvalSeconds=null, double? ReportedEvalSeconds=null,double? CloudFirstContentSeconds=null,double? CloudOutputWindowSeconds=null,long? CloudReasoningTokens=null,long? PromptEvalCachedCount=null,
     string? DeliveryMode = null, string? CommitRoute = null, string? CommitReason = null, double? FirstVisibleUpstreamTextSeconds = null, double? FirstDownstreamTextSeconds = null, double? FirstUsableToolOfferSeconds = null, double? ArbitrationWaitSeconds = null, double? BufferedDelaySeconds = null, string? TerminalStatus = null, string? PostCommitFailureReason = null, int? CloudDispatchCount = null,
     string? ModelDigest=null,int? EffectiveContext=null,string? ContextSource=null,Guid? ResidencyEpoch=null,string? VoiceRunKey=null,string? VoiceCorrelationQuality=null,
-    IReadOnlyList<RetainedToolCall>? ToolCalls=null, IReadOnlyList<RetainedToolResult>? ToolResults=null, double? QueueStartSeconds=null, double? ReadinessStartSeconds=null) {
+    IReadOnlyList<RetainedToolCall>? ToolCalls=null, IReadOnlyList<RetainedToolResult>? ToolResults=null, double? QueueStartSeconds=null, double? ReadinessStartSeconds=null,
+    string? SatelliteKey=null, Guid? DuplicateOf=null, double? DuplicateDelayMs=null, PlaybackDiagnostics? Playback=null) {
     public double? PromptCacheHitPercent => Route=="local" && InputTokens is >0 && PromptEvalCachedCount is long cached && cached>=0 && cached<=InputTokens ? 100d*cached/InputTokens.Value:null;
     public double? UncachedPromptTokensPerSecond => PromptCacheHitPercent is not null && ReportedPromptEvalSeconds is >0 && InputTokens is long count && PromptEvalCachedCount is long c ? (count-c)/ReportedPromptEvalSeconds.Value:null;
 }
@@ -384,14 +396,15 @@ public sealed class RequestHistory
         lock(gate) try { if (File.Exists(path)) { using var connection = Open(); Prune(connection,days,maxRows); } }
         catch(Exception e) when(StorageError(e)) { log.LogWarning("Request history retention failed ({Type})",e.GetType().Name); }
     }
-    public object List(int limit,int offset,string? conversation,string? source,string? route,string? outcome,int days,int maxRows,CurrencyView? currency=null) {
+    public HistoryPage List(int limit,int offset,string? conversation,string? source,string? route,string? outcome,int days,int maxRows,CurrencyView? currency=null) {
         lock(gate) {
             using var connection = Open(); Prune(connection,days,maxRows); using var cmd = connection.CreateCommand();
             cmd.CommandText = "SELECT payload FROM request_history WHERE ($conversation IS NULL OR conversation=$conversation) AND ($source IS NULL OR source=$source) AND ($route IS NULL OR route=$route) AND ($outcome IS NULL OR outcome=$outcome) ORDER BY completed DESC,id DESC LIMIT $limit OFFSET $offset";
             Param(cmd,"$conversation",conversation); Param(cmd,"$source",source); Param(cmd,"$route",route); Param(cmd,"$outcome",outcome); Param(cmd,"$limit",limit+1); Param(cmd,"$offset",offset);
             using var reader=cmd.ExecuteReader(); var rows=new List<HistoryRow>();
             while(reader.Read()) { var row=JsonSerializer.Deserialize<HistoryRow>(reader.GetString(0),json)!; rows.Add(row with { PromptText=null,ResponseText=null,ToolCalls=null,ToolResults=null }); }
-            return new { requests=rows.Take(limit).ToArray(), nextOffset=rows.Count>limit ? (int?)(offset+limit) : null, displayCurrency=currency?.DisplayCurrency??"USD", usdToDisplay=currency is null?1m:currency.UsdToDisplay, exchangeRateDate=currency?.FixingDate };
+            return new HistoryPage(rows.Take(limit).ToArray(), rows.Count > limit ? offset + limit : null,
+                currency?.DisplayCurrency ?? "USD", currency is null ? 1m : currency.UsdToDisplay, currency?.FixingDate);
         }
     }
     public object[] ModelPerformance() {
@@ -413,13 +426,20 @@ public sealed class RequestHistory
             modelPerformanceAt=Stopwatch.GetTimestamp(); return modelPerformanceCache;
         } catch(Exception e) when(StorageError(e)||e is JsonException) { return []; }
     }
-    public HistoryRow? Find(Guid id,int days,int maxRows) {
+    public HistoryRow? BindVoiceRun(Guid id, VoiceRunRecord run, int days, int maxRows) {
         lock(gate) try {
             if(!File.Exists(path)) return null;
             using var connection=Open(); Prune(connection,days,maxRows); using var cmd=connection.CreateCommand();
             cmd.CommandText="SELECT payload FROM request_history WHERE id=$id"; Param(cmd,"$id",id.ToString());
             if(cmd.ExecuteScalar() is not string payload) return null;
-            return JsonSerializer.Deserialize<HistoryRow>(payload,json);
+            var row = JsonSerializer.Deserialize<HistoryRow>(payload, json);
+            if (row is null || (row.VoiceCorrelationQuality == "explicit" && row.VoiceRunKey != run.RunKey)) return null;
+            var bound = row with { SatelliteKey = run.SatelliteKey, VoiceRunKey = run.RunKey, VoiceCorrelationQuality = "explicit" };
+            using var update = connection.CreateCommand();
+            update.CommandText = "UPDATE request_history SET payload=$payload WHERE id=$id";
+            Param(update, "$payload", JsonSerializer.Serialize(bound, json));
+            Param(update, "$id", id.ToString());
+            return update.ExecuteNonQuery() == 1 ? bound : null;
         } catch(Exception e) when(StorageError(e)||e is JsonException) { return null; }
     }
     public object? Content(Guid id,int days,int maxRows) {
