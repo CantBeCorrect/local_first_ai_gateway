@@ -74,8 +74,8 @@ other_top_level: keep
         self.assertFalse(views[0].get('subview', False))
         self.assertTrue(all(v.get('subview') for v in views[1:]))
         ids = set(inventory())
-        self.assertEqual(len(ids), 288)
-        self.assertEqual(len(setting_specs()), 164)
+        self.assertEqual(len(ids), 300)
+        self.assertEqual(len(setting_specs()), 176)
         self.assertEqual(set(re.findall(ENTITY_PATTERN, VIEW)), ids)
         docs = (ROOT / 'docs/home-assistant-entities.md').read_text().split('## Complete default native entity ID index (v1.1)', 1)[1]
         self.assertEqual(set(re.findall(ENTITY_PATTERN, docs)), ids)

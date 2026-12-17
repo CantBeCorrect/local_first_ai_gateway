@@ -232,7 +232,11 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 ### number (57)
 
 - `number.local_first_ai_gateway_background_local_wait_seconds`
+- `number.local_first_ai_gateway_background_local_maximum_execution_seconds`
+- `number.local_first_ai_gateway_background_cloud_timeout_seconds`
 - `number.local_first_ai_gateway_balanced_local_wait_seconds`
+- `number.local_first_ai_gateway_balanced_local_maximum_execution_seconds`
+- `number.local_first_ai_gateway_balanced_cloud_timeout_seconds`
 - `number.local_first_ai_gateway_cloud_concurrency`
 - `select.local_first_ai_gateway_currency`
 - `number.local_first_ai_gateway_usd_to_eur_rate_micros`
@@ -247,6 +251,7 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `number.local_first_ai_gateway_eventually_passive_seconds`
 - `number.local_first_ai_gateway_eventually_grace_seconds`
 - `number.local_first_ai_gateway_eventually_completion_seconds`
+- `number.local_first_ai_gateway_eventually_cloud_timeout_seconds`
 - `number.local_first_ai_gateway_deferred_default_wait_seconds`
 - `number.local_first_ai_gateway_deferred_execution_timeout_seconds`
 - `number.local_first_ai_gateway_deferred_max_output_tokens`
@@ -257,6 +262,8 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `number.local_first_ai_gateway_history_max_rows`
 - `number.local_first_ai_gateway_history_retention_days`
 - `number.local_first_ai_gateway_instant_local_wait_seconds`
+- `number.local_first_ai_gateway_instant_local_maximum_execution_seconds`
+- `number.local_first_ai_gateway_instant_cloud_timeout_seconds`
 - `number.local_first_ai_gateway_keep_alive_seconds`
 - `number.local_first_ai_gateway_warmup_context_tokens`
 - `number.local_first_ai_gateway_local_fallback_milliseconds`
@@ -282,7 +289,9 @@ All 185 IDs below are represented across the six gateway views. Verify the live 
 - `number.local_first_ai_gateway_pricing_refresh_hours`
 - `number.local_first_ai_gateway_priority_aging_seconds`
 - `number.local_first_ai_gateway_private_interactive_local_wait_seconds`
+- `number.local_first_ai_gateway_private_interactive_local_maximum_execution_seconds`
 - `number.local_first_ai_gateway_private_local_wait_seconds`
+- `number.local_first_ai_gateway_private_local_maximum_execution_seconds`
 - `number.local_first_ai_gateway_probe_timeout_seconds`
 - `number.local_first_ai_gateway_queue_limit`
 - `number.local_first_ai_gateway_readiness_poll_seconds`
@@ -508,8 +517,10 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `text.local_first_ai_gateway_voice_local_pool`
 - `select.local_first_ai_gateway_voice_priority`
 - `number.local_first_ai_gateway_voice_local_wait_seconds`
+- `number.local_first_ai_gateway_voice_local_maximum_execution_seconds`
 - `switch.local_first_ai_gateway_voice_allow_cloud`
 - `select.local_first_ai_gateway_voice_selection_strategy`
+- `number.local_first_ai_gateway_voice_cloud_timeout_seconds`
 - `number.local_first_ai_gateway_voice_cloud_penalty_percent`
 - `number.local_first_ai_gateway_voice_max_cloud_grace_milliseconds`
 - `number.local_first_ai_gateway_voice_handover_queue_wait_milliseconds`
@@ -519,6 +530,7 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `text.local_first_ai_gateway_voice_private_local_pool`
 - `select.local_first_ai_gateway_voice_private_priority`
 - `number.local_first_ai_gateway_voice_private_local_wait_seconds`
+- `number.local_first_ai_gateway_voice_private_local_maximum_execution_seconds`
 - `number.local_first_ai_gateway_voice_private_cloud_penalty_percent`
 - `number.local_first_ai_gateway_voice_private_max_cloud_grace_milliseconds`
 - `number.local_first_ai_gateway_voice_private_handover_queue_wait_milliseconds`

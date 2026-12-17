@@ -740,8 +740,10 @@ views:
         - text.local_first_ai_gateway_instant_local_pool
         - select.local_first_ai_gateway_instant_priority
         - number.local_first_ai_gateway_instant_local_wait_seconds
+        - number.local_first_ai_gateway_instant_local_maximum_execution_seconds
         - switch.local_first_ai_gateway_instant_allow_cloud
         - select.local_first_ai_gateway_instant_selection_strategy
+        - number.local_first_ai_gateway_instant_cloud_timeout_seconds
         - number.local_first_ai_gateway_instant_cloud_penalty_percent
         - number.local_first_ai_gateway_instant_max_cloud_grace_milliseconds
         - number.local_first_ai_gateway_instant_handover_queue_wait_milliseconds
@@ -751,8 +753,10 @@ views:
         - text.local_first_ai_gateway_voice_local_pool
         - select.local_first_ai_gateway_voice_priority
         - number.local_first_ai_gateway_voice_local_wait_seconds
+        - number.local_first_ai_gateway_voice_local_maximum_execution_seconds
         - switch.local_first_ai_gateway_voice_allow_cloud
         - select.local_first_ai_gateway_voice_selection_strategy
+        - number.local_first_ai_gateway_voice_cloud_timeout_seconds
         - number.local_first_ai_gateway_voice_cloud_penalty_percent
         - number.local_first_ai_gateway_voice_max_cloud_grace_milliseconds
         - number.local_first_ai_gateway_voice_handover_queue_wait_milliseconds
@@ -762,6 +766,7 @@ views:
         - text.local_first_ai_gateway_voice_private_local_pool
         - select.local_first_ai_gateway_voice_private_priority
         - number.local_first_ai_gateway_voice_private_local_wait_seconds
+        - number.local_first_ai_gateway_voice_private_local_maximum_execution_seconds
         - number.local_first_ai_gateway_voice_private_cloud_penalty_percent
         - number.local_first_ai_gateway_voice_private_max_cloud_grace_milliseconds
         - number.local_first_ai_gateway_voice_private_handover_queue_wait_milliseconds
@@ -771,8 +776,10 @@ views:
         - text.local_first_ai_gateway_balanced_local_pool
         - select.local_first_ai_gateway_balanced_priority
         - number.local_first_ai_gateway_balanced_local_wait_seconds
+        - number.local_first_ai_gateway_balanced_local_maximum_execution_seconds
         - switch.local_first_ai_gateway_balanced_allow_cloud
         - select.local_first_ai_gateway_balanced_selection_strategy
+        - number.local_first_ai_gateway_balanced_cloud_timeout_seconds
         - number.local_first_ai_gateway_balanced_cloud_penalty_percent
         - number.local_first_ai_gateway_balanced_max_cloud_grace_milliseconds
         - number.local_first_ai_gateway_balanced_handover_queue_wait_milliseconds
@@ -782,10 +789,13 @@ views:
         - text.local_first_ai_gateway_background_local_pool
         - select.local_first_ai_gateway_background_priority
         - number.local_first_ai_gateway_background_local_wait_seconds
+        - number.local_first_ai_gateway_background_local_maximum_execution_seconds
         - switch.local_first_ai_gateway_background_allow_cloud
         - select.local_first_ai_gateway_background_selection_strategy
+        - number.local_first_ai_gateway_background_cloud_timeout_seconds
         - switch.local_first_ai_gateway_eventually_allow_cloud
         - select.local_first_ai_gateway_eventually_selection_strategy
+        - number.local_first_ai_gateway_eventually_cloud_timeout_seconds
         - number.local_first_ai_gateway_eventually_passive_seconds
         - number.local_first_ai_gateway_eventually_grace_seconds
         - number.local_first_ai_gateway_eventually_completion_seconds
@@ -794,10 +804,12 @@ views:
         - text.local_first_ai_gateway_private_local_pool
         - select.local_first_ai_gateway_private_priority
         - number.local_first_ai_gateway_private_local_wait_seconds
+        - number.local_first_ai_gateway_private_local_maximum_execution_seconds
         - text.local_first_ai_gateway_private_interactive_local_model_override
         - text.local_first_ai_gateway_private_interactive_local_pool
         - select.local_first_ai_gateway_private_interactive_priority
         - number.local_first_ai_gateway_private_interactive_local_wait_seconds
+        - number.local_first_ai_gateway_private_interactive_local_maximum_execution_seconds
         power_budgets_updates_deferred:
         - switch.local_first_ai_gateway_power_management_enabled
         - select.local_first_ai_gateway_power_restore_policy
