@@ -82,7 +82,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewayBinarySensor(entry, "status", "manual_restore_requested", "Manual restore requested", lambda d: d.get("power", {}).get("manualRestoreRequested")),
         GatewayBinarySensor(entry, "status", "power_transition_pending", "Power transition pending", lambda d: d.get("power", {}).get("transitionPending")),
     ]
-    progress_cue = getattr(entry.runtime_data, "progress_cue", None)
+    progress_cue = getattr(getattr(entry, "runtime_data", None), "progress_cue", None)
     if progress_cue is not None:
         entities.append(VoiceProgressCueBinarySensor(entry, progress_cue))
     async_add_entities(entities)
