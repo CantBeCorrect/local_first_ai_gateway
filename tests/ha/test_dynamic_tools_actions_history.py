@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import importlib.util
+import json
 import pathlib
 import sys
 import types
@@ -341,10 +342,160 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
                     suite.index.snapshot, suite.policy.config, suite.scope,
                     is_visible=suite._visibility_checker(caller), language=language,
                 )
+                self.assertIn("If a lookup fails (ok=false), say you could not check", prompt)
                 self.assertIn("„In/nach“ setzt delay_seconds", prompt)
                 self.assertIn("„Um 10 % dimmen“ setzt relative_brightness_pct=-10", prompt)
                 self.assertIn("„auf 10 % dimmen“ brightness_pct=10", prompt)
                 self.assertLessEqual(len(prompt.encode("utf-8")), suite.policy.config.initial_context_bytes)
+
+    async def test_domain_state_lookup(self):
+        suite, reader, *_ = make_fixture({"dynamic_search_limit": 1})
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", agent_id="conversation.pub", user_id="user")
+        args = {"domain": "sensor"}
+        result = await suite.call_tool("get_entity_states", args, caller)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(result["entities"]), 1)
+
+        reader.readable = {"sensor.office_temp"}
+        result = await suite.call_tool("get_entity_states", args, caller)
+        self.assertFalse(result["truncated"])
+        self.assertEqual([e["entity_id"] for e in result["entities"]], ["sensor.office_temp"])
+        self.assertEqual(result["entities"][0]["state"], "21.5")
+        self.assertNotIn("access_token", result["entities"][0]["attributes"])
+        for domain in (" ", "*", "all", "missing"):
+            result = await suite.call_tool("get_entity_states", {"domain": domain}, caller)
+            self.assertFalse(result["ok"])
+        reader.exposed.remove("sensor.office_temp")
+        result = await suite.call_tool("get_entity_states", args, caller)
+        self.assertEqual(result["error"], "not_found_or_unauthorized")
+
+    async def test_live_filters_precede_paging_and_preserve_unavailable(self):
+        suite, reader, *_ = make_fixture({"dynamic_search_limit": 1})
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation")
+        async def lookup(**filters):
+            return await suite.call_tool("get_entity_states", filters, caller)
+
+        for eid in ("light.living_2", "light.kitchen_ceil"):
+            reader.states[eid] = tools_mod.LiveEntityState(eid, "off")
+        first = await lookup(domain="light", state="on")
+        self.assertEqual([x["entity_id"] for x in first["entities"]], ["light.desk_lamp"])
+        self.assertEqual(first["next_cursor"], "1")
+        second = await lookup(domain="light", state="on", cursor=first["next_cursor"])
+        self.assertEqual([x["entity_id"] for x in second["entities"]], ["light.living_1"])
+        self.assertFalse(second["has_more"])
+        self.assertFalse(second["truncated"])
+        area = await lookup(area="Wohnzimmer", limit=20)
+        lights = {"light.living_1", "light.living_2"}
+        self.assertEqual({x["entity_id"] for x in area["entities"]}, lights | {"script.evening_routine"})
+        area_lights = await lookup(area="Wohnzimmer", domain="light", limit=20)
+        self.assertEqual({x["entity_id"] for x in area_lights["entities"]}, lights)
+        empty = await lookup(domain="light", state="unavailable")
+        self.assertTrue(empty["ok"])
+        self.assertEqual(empty["entities"], [])
+        self.assertFalse(empty["truncated"])
+        reader.states["light.desk_lamp"] = tools_mod.LiveEntityState("light.desk_lamp", "unavailable")
+        unavailable = await lookup(state="unavailable")
+        self.assertEqual(unavailable["entities"][0]["entity_id"], "light.desk_lamp")
+        self.assertFalse(unavailable["entities"][0]["available"])
+        window = "binary_sensor.window_office"
+        reader.states[window] = tools_mod.LiveEntityState(window, "on")
+        result = await lookup(domain="binary_sensor", device_class="window", state="on")
+        self.assertEqual(result["entities"][0]["entity_id"], window)
+        self.assertFalse((await lookup(query="Bürofenster", device_class="door"))["ok"])
+        self.assertFalse((await lookup(area="*"))["ok"])
+
+    async def test_paged_byte_budget_never_skips_or_claims_empty_success(self):
+        suite, reader, *_ = make_fixture({"dynamic_result_bytes": 1024})
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation")
+        records = [
+            idx_mod.EntityRecord(entity_id=f"light.test_{i:02}", domain="light", name=f"{i:02} " + "ü" * 75, area_id="office")
+            for i in range(13)
+        ]
+        suite.index = idx_mod.EntityMetadataIndex(lambda: records)
+        suite.index.rebuild_sync()
+        for rec in records:
+            reader.exposed.add(rec.entity_id)
+            reader.states[rec.entity_id] = tools_mod.LiveEntityState(rec.entity_id, "on")
+        for tool, key in (("search_entities", "matches"), ("get_area_entities", "entities"), ("get_entity_states", "entities")):
+            args = {"area": "office", "limit": 10}
+            if tool == "get_entity_states":
+                args["state"] = "on"
+            seen = []
+            for _ in range(len(records)):
+                page = await suite.call_tool(tool, args, caller)
+                self.assertTrue(page["ok"], page)
+                self.assertLessEqual(len(json.dumps(page, separators=(",", ":"), ensure_ascii=False).encode()), 1024)
+                self.assertTrue(page[key])
+                seen.extend(item["entity_id"] for item in page[key])
+                if not page["has_more"]:
+                    self.assertIsNone(page["next_cursor"])
+                    break
+                self.assertTrue(page["truncated"])
+                self.assertEqual(page["next_cursor"], str(len(seen)))
+                args["cursor"] = page["next_cursor"]
+            self.assertEqual(seen, [rec.entity_id for rec in records])
+        eid = records[0].entity_id
+        reader.states[eid] = tools_mod.LiveEntityState(eid, "on", attributes={"effect_list": ["a" * 2000]})
+        result = await suite.call_tool("get_entity_states", {"entity_id": eid}, caller)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "result_too_large")
+
+    async def test_group_typos_require_clarification_but_discovery_is_fuzzy(self):
+        suite, _, executor, *_ = make_fixture()
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation")
+        args = {"domain": "light", "area": "living", "query": "Stehlamxe"}
+        discovery = await suite.call_tool("search_entities", args, caller)
+        self.assertEqual(discovery["matches"][0]["entity_id"], "light.living_1")
+        for group, query in ((False, "Stehlamxe"), (True, "Stehlamxe"), (True, "alle Stehlamxen")):
+            result = await suite.call_tool("control_entities", {
+                **args, "query": query, "action": "turn_off", "group_intent": group,
+            }, caller)
+            self.assertEqual(result["error"], "ambiguous_or_fuzzy_clarification_required")
+            self.assertTrue(result["ambiguous"])
+        self.assertFalse(executor.calls)
+        exact = await suite.call_tool("control_entities", {
+            "domain": "light", "area": "living", "query": "alle Lichter", "action": "turn_off", "group_intent": True,
+        }, caller)
+        self.assertTrue(exact["ok"], exact)
+        self.assertEqual(len(executor.calls), 2)
+
+    async def test_list_reads_check_completeness_limits_and_access_after_await(self):
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", user_id="user")
+        for domain, tool, key in (("todo", "get_todo_items", "items"), ("calendar", "get_calendar_events", "events")):
+            suite, reader, *_ = make_fixture({"dynamic_search_limit": 1})
+            records = [idx_mod.EntityRecord(entity_id=f"{domain}.list_{i}", domain=domain, name=str(i)) for i in range(21)]
+            suite.index = idx_mod.EntityMetadataIndex(lambda: records)
+            suite.index.rebuild_sync()
+            ids = [r.entity_id for r in records]
+            reader.exposed.update(ids)
+
+            async def fetch(entity_ids, **kwargs):
+                if mode == "missing":
+                    return {}
+                if mode == "empty":
+                    return {eid: [] for eid in entity_ids}
+                if mode == "revoked":
+                    reader.readable = set()
+                return {eid: [{"summary": "example"}] for eid in entity_ids}
+
+            setattr(reader, "async_" + tool, fetch)
+            mode = "missing"
+            failure = await suite.call_tool(tool, {}, caller)
+            self.assertFalse(failure["ok"])
+            self.assertIn("incomplete_response", failure["error"])
+            mode = "empty"
+            empty = await suite.call_tool(tool, {"entity_id": ids[0]}, caller)
+            self.assertTrue(empty["ok"])
+            self.assertEqual(empty[key], [])
+            self.assertFalse(empty["truncated"])
+            mode = "partial"
+            for args, count in (({}, 1), ({"entity_ids": ids}, 20)):
+                result = await suite.call_tool(tool, args, caller)
+                self.assertTrue(result["truncated"])
+                self.assertEqual(len(result[key]), count)
+            mode = "revoked"
+            denied = await suite.call_tool(tool, {}, caller)
+            self.assertEqual(denied, {"ok": False, "error": "not_found_or_unauthorized"})
 
     async def test_state_attribute_allowlist_and_search_tools(self):
         suite, _, _, _, _ = make_fixture()

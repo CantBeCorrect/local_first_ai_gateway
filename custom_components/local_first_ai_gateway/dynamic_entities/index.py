@@ -48,6 +48,33 @@ class IndexSnapshot:
     sorted_records: tuple[EntityRecord, ...]
     truncated: bool = False
 
+    def all_members_match(self, root: EntityRecord, check: Callable[[EntityRecord], bool]) -> bool:
+        """Check the entity and its nested groups. Reject missing members and cycles."""
+        if not root.is_group:
+            return check(root)
+        pending = [(root, False)]
+        active: set[str] = set()
+        done: set[str] = set()
+        while pending:
+            rec, leaving = pending.pop()
+            if leaving:
+                active.remove(rec.entity_id)
+                done.add(rec.entity_id)
+                continue
+            if rec.entity_id in done:
+                continue
+            if rec.entity_id in active or not check(rec):
+                return False
+            active.add(rec.entity_id)
+            pending.append((rec, True))
+            if rec.is_group:
+                for eid in rec.group_member_ids:
+                    member = self.records_by_id.get(eid)
+                    if member is None:
+                        return False
+                    pending.append((member, False))
+        return True
+
 
 class EntityMetadataIndex:
     """Thread-safe/event-loop-safe immutable snapshot index with debounced rebuild coalescing."""

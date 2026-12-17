@@ -160,7 +160,9 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
         area_name, area_aliases, floor_id, floor_name, floor_aliases = _area_and_floor(effective_area_id)
         attrs = state.attributes if state is not None else {}
         member_ids = tuple(str(m) for m in (attrs.get("entity_id") or ()) if isinstance(m, str))
-        is_group = bool(member_ids) and entry.domain in ("group", "light", "switch", "cover", "fan")
+        is_group = bool(member_ids) and (
+            getattr(entry, "platform", None) == "group" or entry.domain in ("group", "light", "switch", "cover", "fan")
+        )
         name = (
             (state.name if state is not None else None)
             or entry.name
@@ -239,20 +241,24 @@ class HaStateReader:
         self._users: dict[str, Any] = {}
 
     async def async_warm_user(self, user_id: str | None) -> None:
-        if not user_id or user_id in self._users:
+        if not user_id:
             return
-        auth = getattr(self._hass, "auth", None)
-        getter = getattr(auth, "async_get_user", None)
-        if getter is None:
-            return
+        getter = getattr(getattr(self._hass, "auth", None), "async_get_user", None)
         try:
-            user = getter(user_id)
+            user = getter(user_id) if getter else None
             if inspect.isawaitable(user):
                 user = await user
-            if user is not None:
-                self._users[user_id] = user
         except Exception:  # noqa: BLE001
-            pass
+            user = None
+        if user is None:
+            self._users.pop(user_id, None)
+        else:
+            self._users[user_id] = user
+
+    def group_members_current(self, rec: EntityRecord) -> bool:
+        """Block stale groups until their new members have been indexed."""
+        state = self._hass.states.get(rec.entity_id)
+        return state is not None and set(state.attributes.get("entity_id") or ()) == set(rec.group_member_ids)
 
     def is_exposed(self, assistant: str, entity_id: str) -> bool:
         return bool(async_should_expose(self._hass, assistant, entity_id))
@@ -278,8 +284,8 @@ class HaStateReader:
             # Matches native Assist voice satellite behavior where context.user_id is absent.
             return True
         user = self._users.get(user_id)
-        if user is None or not hasattr(user, "permissions"):
-            return True
+        if user is None or not user.is_active or not hasattr(user, "permissions"):
+            return False
         return bool(user.permissions.check_entity(entity_id, policy))
 
     def get_state(self, entity_id: str):
@@ -352,7 +358,7 @@ class HaStateReader:
             for eid in entity_ids:
                 entry = raw.get(eid)
                 if isinstance(entry, dict) and isinstance(entry.get("items"), list):
-                    out[eid] = [item for item in entry["items"] if isinstance(item, dict)]
+                    out[eid] = entry["items"]
         return out
 
     async def async_get_calendar_events(
@@ -394,7 +400,7 @@ class HaStateReader:
             for eid in entity_ids:
                 entry = raw.get(eid)
                 if isinstance(entry, dict) and isinstance(entry.get("events"), list):
-                    out[eid] = [ev for ev in entry["events"] if isinstance(ev, dict)]
+                    out[eid] = entry["events"]
         return out
 
 
@@ -825,17 +831,7 @@ if HA_AVAILABLE:
                     known_area_ids=self._suite.index.known_area_ids(),
                 )
 
-            def _visible(rec: EntityRecord) -> bool:
-                return self._suite.policy.is_entity_visible(
-                    prompt_scope,
-                    rec.entity_id,
-                    exposed=self._suite.state_reader.is_exposed(caller.assistant, rec.entity_id),
-                    user_can_read=self._suite.state_reader.can_read(caller.user_id, rec.entity_id),
-                    registry_id=rec.registry_id,
-                    unique_id=rec.unique_id,
-                    labels=rec.labels,
-                )
-
+            _visible = self._suite._visibility_checker(caller, prompt_scope)
             language = caller.language or self.hass.config.language
             web_search_enabled = bool(_brave_search_key(self.hass, self._suite, caller))
             prompt, _ = build_initial_context(
@@ -882,13 +878,18 @@ if HA_AVAILABLE:
                 _DynamicTool(
                     self._suite,
                     "get_entity_states",
-                    "Fetch live state and allowlisted attributes for discovered entities.",
+                    "Fetch live states by IDs or filters. Use domain=light and state=on for lit lights. Follow next_cursor with the same filters.",
                     _build_schema({
                         "entity_ids": (list, False, "List of exact entity IDs"),
                         "entity_id": (str, False, "Single exact entity ID"),
                         "query": (str, False, "Optional query when ID was not yet looked up"),
-                        "area": (str, False, "Optional area filter"),
-                        "domain": (str, False, "Optional domain filter"),
+                        "area": (str, False, "Area name or ID, usable alone"),
+                        "floor": (str, False, "Floor name or ID"),
+                        "domain": (str, False, "Domain, usable alone"),
+                        "device_class": (str, False, "Device class, e.g. window for binary_sensor"),
+                        "state": (str, False, "Exact live HA state, e.g. on, off, unlocked, unavailable. Applied before paging."),
+                        "limit": (int, False, "Page size (1-20)"),
+                        "cursor": (str, False, "next_cursor from the previous page"),
                     }),
                     read_only=True,
                 ),
@@ -927,7 +928,7 @@ if HA_AVAILABLE:
                 ),
             ]
             if any(
-                rec.domain == "todo" and self._suite.state_reader.is_exposed(caller.assistant, rec.entity_id)
+                rec.domain == "todo" and _visible(rec)
                 for rec in snap.sorted_records
             ):
                 tools.append(
@@ -945,7 +946,7 @@ if HA_AVAILABLE:
                     )
                 )
             if any(
-                rec.domain == "calendar" and self._suite.state_reader.is_exposed(caller.assistant, rec.entity_id)
+                rec.domain == "calendar" and _visible(rec)
                 for rec in snap.sorted_records
             ):
                 tools.append(

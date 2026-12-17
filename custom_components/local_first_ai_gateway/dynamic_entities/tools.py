@@ -15,7 +15,10 @@ from .history import BoundedHistoryService
 from .index import EntityMetadataIndex, EntityRecord
 from .metrics import MetricsRecorder
 from .presence import PresenceReading, resolve_presence_hint
-from .ranking import resolve_action_targets, resolve_entity_id_relaxed, search_entities
+from .ranking import (
+    SearchResult, cursor_offset, has_specific_area, has_specific_domain, rank_entities,
+    resolve_action_targets, resolve_entity_id_relaxed, search_entities,
+)
 from .scope import (
     TAINT_KEY,
     TAINT_VALUE,
@@ -196,38 +199,54 @@ def _parse_entity_id_args(raw_ids: Any, raw_single: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(items))
 
 
-def enforce_result_byte_budget(payload: dict[str, Any], max_bytes: int) -> tuple[dict[str, Any], bool]:
-    """Ensure serialized JSON response stays within UTF-8 byte budget without breaking valid JSON."""
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if len(raw) <= max_bytes:
+def enforce_result_byte_budget(
+    payload: dict[str, Any], max_bytes: int, *, offset: int = 0,
+) -> tuple[dict[str, Any], bool]:
+    """Trim whole rows and advance cursors only past rows actually returned."""
+    def fits(value: dict[str, Any]) -> bool:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= max_bytes
+
+    if fits(payload):
         return payload, False
 
-    trimmed = dict(payload)
-    trimmed["truncated"] = True
-    # Drop list items cleanly until within budget.
-    if isinstance(trimmed.get("public_browse_hint"), dict) and isinstance(
-        trimmed["public_browse_hint"].get("sample_entities"), list
-    ):
+    trimmed = {**payload, "truncated": True}
+    if "public_browse_hint" in trimmed:
         hint = dict(trimmed["public_browse_hint"])
-        items = list(hint["sample_entities"])
-        while items:
-            hint["sample_entities"] = items
-            trimmed["public_browse_hint"] = hint
-            if len(json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= max_bytes:
-                return trimmed, True
-            items.pop()
-        hint["sample_entities"] = []
         trimmed["public_browse_hint"] = hint
-    for list_key in ("matches", "entities", "results", "candidates", "items", "events"):
-        if isinstance(trimmed.get(list_key), list):
-            items = list(trimmed[list_key])
-            while items:
-                trimmed[list_key] = items
-                if len(json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= max_bytes:
-                    return trimmed, True
-                items.pop()
-            trimmed[list_key] = []
-    return trimmed, True
+        samples = list(hint["sample_entities"])
+        hint["sample_entities"] = samples
+        while samples:
+            samples.pop()
+            hint["sample_has_more"] = True
+            hint["sample_next_cursor"] = str(len(samples)) if samples else None
+            if fits(trimmed):
+                return trimmed, True
+        del trimmed["public_browse_hint"]
+        if fits(trimmed):
+            return trimmed, True
+
+    for key in ("matches", "entities", "results", "candidates", "items", "events"):
+        if not trimmed.get(key) or not isinstance(trimmed[key], list):
+            continue
+        rows = list(trimmed[key])
+        trimmed[key] = rows
+        while rows:
+            rows.pop()
+            if "next_cursor" in trimmed:
+                trimmed.update(has_more=True, next_cursor=str(offset + len(rows)))
+            if not rows and key != "candidates" and not (key == "results" and "action" in payload):
+                break
+            if fits(trimmed):
+                return trimmed, True
+
+    # A missing read result is not evidence that the requested list was empty.
+    # Preserve the outcome of an already-dispatched action to prevent retries.
+    fallback = {"ok": False, "error": "result_too_large", "truncated": True}
+    if "results" in payload and "action" in payload:
+        fallback = {"ok": payload["ok"], "truncated": True, "results": []}
+    if TAINT_KEY in payload:
+        fallback[TAINT_KEY] = payload[TAINT_KEY]
+    return fallback, True
 
 
 class DynamicToolSuite:
@@ -273,12 +292,17 @@ class DynamicToolSuite:
             names.append("get_entity_history")
         return tuple(names)
 
-    def _visibility_checker(self, caller: CallerInfo) -> Callable[[EntityRecord], bool]:
-        def _visible(rec: EntityRecord) -> bool:
+    def _visibility_checker(
+        self, caller: CallerInfo, scope: ScopeKind | None = None,
+    ) -> Callable[[EntityRecord], bool]:
+        scope = scope or self.scope
+        members_current = getattr(self.state_reader, "group_members_current", None)
+
+        def _single_visible(rec: EntityRecord) -> bool:
             exposed = self.state_reader.is_exposed(caller.assistant, rec.entity_id)
             can_read = self.state_reader.can_read(caller.user_id, rec.entity_id)
             visible = self.policy.is_entity_visible(
-                self.scope,
+                scope,
                 rec.entity_id,
                 exposed=exposed,
                 user_can_read=can_read,
@@ -286,21 +310,22 @@ class DynamicToolSuite:
                 unique_id=rec.unique_id,
                 labels=rec.labels,
             )
-            if not visible and exposed and can_read and self.scope is ScopeKind.PUBLIC:
+            if not visible and exposed and can_read and scope is ScopeKind.PUBLIC:
                 self.metrics.private_exclusions += 1
+            if visible and rec.is_group and members_current is not None:
+                return members_current(rec)
             return visible
+
+        def _visible(rec: EntityRecord) -> bool:
+            current = self.index.snapshot
+            if current is None or current.records_by_id.get(rec.entity_id) != rec:
+                return False
+            return current.all_members_match(rec, _single_visible)
 
         return _visible
 
     def _visibility_checker_all(self, caller: CallerInfo) -> Callable[[EntityRecord], bool]:
-        def _visible_all(rec: EntityRecord) -> bool:
-            return (
-                self.policy.config.config_valid
-                and self.state_reader.is_exposed(caller.assistant, rec.entity_id)
-                and self.state_reader.can_read(caller.user_id, rec.entity_id)
-            )
-
-        return _visible_all
+        return self._visibility_checker(caller, ScopeKind.PRIVATE)
 
     def _control_checker(self, caller: CallerInfo) -> Callable[[EntityRecord], bool]:
         def _can_control(rec: EntityRecord) -> bool:
@@ -397,8 +422,8 @@ class DynamicToolSuite:
                 pres_area_id = hint.area_id
         return sat_area_id, pres_area_id
 
-    def _finalize(self, payload: dict[str, Any]) -> dict[str, Any]:
-        bounded, was_truncated = enforce_result_byte_budget(payload, self.policy.config.result_bytes)
+    def _finalize(self, payload: dict[str, Any], *, offset: int = 0) -> dict[str, Any]:
+        bounded, was_truncated = enforce_result_byte_budget(payload, self.policy.config.result_bytes, offset=offset)
         if was_truncated:
             self.metrics.truncated_responses += 1
         if not bounded.get("ok", True):
@@ -462,11 +487,11 @@ class DynamicToolSuite:
             return self.policy.is_private_entity(eid)
 
         def _touches_priv(rec: EntityRecord) -> bool:
-            if _is_priv_rec(rec):
-                return True
-            if rec.is_group and any(_is_priv_id(m) for m in rec.group_member_ids):
-                return True
-            return False
+            return not snap.all_members_match(rec, lambda member: not _is_priv_rec(member))
+
+        def _id_touches_priv(eid: str) -> bool:
+            rec = snap.records_by_id.get(eid)
+            return _touches_priv(rec) if rec else _is_priv_id(eid)
 
         def _can_expose_and_read_id(eid: str) -> bool:
             return (
@@ -508,52 +533,44 @@ class DynamicToolSuite:
             self.metrics.private_tainted_responses += 1
             return stamped
 
-        if tool_name == "search_entities":
+        async def _rank_read(**filters: Any) -> tuple[SearchResult, bool]:
+            # Authorize the complete candidate set before computing counts, cursors
+            # or live state filters. A private row can otherwise shift later pages.
+            def _rank(visible: Callable[[EntityRecord], bool]) -> SearchResult:
+                return rank_entities(snap, is_visible=visible, **filters)
+
+            ranked = _rank(allow_all_visible if has_private_cfg else is_visible_public)
+            if any(_touches_priv(m.record) for m in ranked.matches):
+                if await _authorize_private():
+                    # Exposure or group membership may have changed during the route check.
+                    return _rank(allow_all_visible), True
+                ranked = _rank(is_visible_public)
+            return ranked, False
+
+        if tool_name in ("search_entities", "get_area_entities"):
             t0 = time.perf_counter()
+            listing_area = tool_name == "get_area_entities"
             sat_area_id, pres_area_id = self._contextual_areas(caller)
-            q_str = _opt_str(clean_args.get("query")) or ""
             area_str = _opt_str(clean_args.get("area"))
             floor_str = _opt_str(clean_args.get("floor"))
+            if listing_area and not area_str and not floor_str:
+                return self._finalize({"ok": False, "error": "area_or_floor_required"})
             domain_str = _opt_str(clean_args.get("domain"))
-            dc_str = _opt_str(clean_args.get("device_class"))
-            limit_val = _opt_limit(clean_args.get("limit"), self.policy.config.search_limit)
+            limit_val = _opt_limit(clean_args.get("limit"), 20 if listing_area else self.policy.config.search_limit)
             cursor_str = _opt_str(clean_args.get("cursor"))
-            probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
-            res = search_entities(
-                snap,
-                is_visible=probe_visible,
-                query=q_str,
+            ranked, tainted = await _rank_read(
+                query="" if listing_area else (_opt_str(clean_args.get("query")) or ""),
                 area=area_str,
                 floor=floor_str,
                 domain=domain_str,
-                device_class=dc_str,
-                limit=limit_val,
-                cursor=cursor_str,
+                device_class=None if listing_area else _opt_str(clean_args.get("device_class")),
                 satellite_area_id=sat_area_id,
                 presence_area_id=pres_area_id,
             )
-            touched = any(_touches_priv(m.record) for m in res.matches)
-            tainted = False
-            if touched:
-                if await _authorize_private():
-                    tainted = True
-                else:
-                    res = search_entities(
-                        snap,
-                        is_visible=is_visible_public,
-                        query=q_str,
-                        area=area_str,
-                        floor=floor_str,
-                        domain=domain_str,
-                        device_class=dc_str,
-                        limit=limit_val,
-                        cursor=cursor_str,
-                        satellite_area_id=sat_area_id,
-                        presence_area_id=pres_area_id,
-                    )
+            res = ranked.page(limit_val, cursor_str)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.metrics.record_search(elapsed_ms, count=len(res.matches), ambiguous=res.ambiguous)
-            _LOGGER.debug("Dynamic tool search_entities returned %d matches (tainted=%s)", len(res.matches), tainted)
+            _LOGGER.debug("Dynamic tool %s returned %d matches (tainted=%s)", tool_name, len(res.matches), tainted)
 
             def _serialize_match(rec: EntityRecord) -> dict[str, Any]:
                 return {
@@ -566,14 +583,15 @@ class DynamicToolSuite:
 
             payload: dict[str, Any] = {
                 "ok": True,
-                "matches": [_serialize_match(m.record) for m in res.matches],
-                "ambiguous": res.ambiguous,
+                "entities" if listing_area else "matches": [_serialize_match(m.record) for m in res.matches],
+                "truncated": res.has_more,
                 "has_more": res.has_more,
                 "next_cursor": res.next_cursor,
             }
-            if not res.matches and not tainted and not cursor_str:
-                def _public_browse_visible(rec: EntityRecord) -> bool:
-                    return _can_expose_and_read_id(rec.entity_id) and not _touches_priv(rec)
+            if not listing_area:
+                payload["ambiguous"] = res.ambiguous
+            if not listing_area and not res.matches and not tainted and not cursor_str:
+                _public_browse_visible = self._visibility_checker(caller, ScopeKind.PUBLIC)
 
                 domain_counts: dict[str, int] = {}
                 for rec in snap.records_by_id.values():
@@ -606,144 +624,73 @@ class DynamicToolSuite:
                     "sample_has_more": sample_res.has_more,
                     "sample_next_cursor": sample_res.next_cursor,
                 }
-            return self._finalize(_stamp_taint(payload) if tainted else payload)
-
-        if tool_name == "get_area_entities":
-            area_arg = _opt_str(clean_args.get("area"))
-            floor_arg = _opt_str(clean_args.get("floor"))
-            if not area_arg and not floor_arg:
-                return self._finalize({"ok": False, "error": "area_or_floor_required"})
-            t0 = time.perf_counter()
-            sat_area_id, pres_area_id = self._contextual_areas(caller)
-            domain_str = _opt_str(clean_args.get("domain"))
-            limit_val = _opt_limit(clean_args.get("limit"), 20)
-            cursor_str = _opt_str(clean_args.get("cursor"))
-            probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
-            res = search_entities(
-                snap,
-                is_visible=probe_visible,
-                query="",
-                area=area_arg,
-                floor=floor_arg,
-                domain=domain_str,
-                limit=limit_val,
-                cursor=cursor_str,
-                satellite_area_id=sat_area_id,
-                presence_area_id=pres_area_id,
+            return self._finalize(
+                _stamp_taint(payload) if tainted else payload, offset=cursor_offset(cursor_str)
             )
-            touched = any(_touches_priv(m.record) for m in res.matches)
-            tainted = False
-            if touched:
-                if await _authorize_private():
-                    tainted = True
-                else:
-                    res = search_entities(
-                        snap,
-                        is_visible=is_visible_public,
-                        query="",
-                        area=area_arg,
-                        floor=floor_arg,
-                        domain=domain_str,
-                        limit=limit_val,
-                        cursor=cursor_str,
-                        satellite_area_id=sat_area_id,
-                        presence_area_id=pres_area_id,
-                    )
-            self.metrics.record_search((time.perf_counter() - t0) * 1000.0, count=len(res.matches), ambiguous=False)
-            _LOGGER.debug("Dynamic tool get_area_entities returned %d entities (tainted=%s)", len(res.matches), tainted)
-            payload = {
-                "ok": True,
-                "entities": [
-                    {
-                        "entity_id": m.record.entity_id,
-                        "name": m.record.name,
-                        "domain": m.record.domain,
-                        "area": m.record.area_name or m.record.area_id,
-                        "available": m.record.available,
-                    }
-                    for m in res.matches
-                ],
-                "truncated": res.has_more,
-                "has_more": res.has_more,
-                "next_cursor": res.next_cursor,
-            }
-            return self._finalize(_stamp_taint(payload) if tainted else payload)
 
         if tool_name == "get_entity_states":
             t0 = time.perf_counter()
             target_ids = _parse_entity_id_args(clean_args.get("entity_ids"), clean_args.get("entity_id"))
-            explicit_ids = bool(target_ids)
-
-            tainted = False
-            effective_visible = is_visible_public if self.scope is ScopeKind.PUBLIC else allow_all_visible
-
-            if explicit_ids:
-                touched = False
+            query = _opt_str(clean_args.get("query")) or ""
+            domain = _opt_str(clean_args.get("domain"))
+            area = _opt_str(clean_args.get("area"))
+            floor = _opt_str(clean_args.get("floor"))
+            device_class = _opt_str(clean_args.get("device_class"))
+            state_filter = _opt_str(clean_args.get("state"))
+            offset = cursor_offset(_opt_str(clean_args.get("cursor")))
+            default_limit = MAX_STATE_LOOKUP_ENTITIES if target_ids else self.policy.config.search_limit
+            limit = max(1, min(MAX_STATE_LOOKUP_ENTITIES, _opt_limit(clean_args.get("limit"), default_limit)))
+            denied = {"ok": False, "error": "not_found_or_unauthorized"}
+            records: list[EntityRecord] = []
+            if target_ids:
+                seen: set[str] = set()
                 for eid in target_ids:
-                    rec = snap.records_by_id.get(eid) or resolve_entity_id_relaxed(snap, eid, is_visible=allow_all_visible)
-                    if _is_priv_id(eid) or (rec is not None and _touches_priv(rec)):
-                        touched = True
-                        break
-                if touched:
-                    if await _authorize_private():
-                        effective_visible = allow_all_visible
-                        tainted = True
-                    else:
-                        return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
-            elif clean_args.get("query"):
-                sat_area_id, pres_area_id = self._contextual_areas(caller)
-                probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
-                found = search_entities(
-                    snap,
-                    is_visible=probe_visible,
-                    query=str(clean_args["query"]),
-                    area=clean_args.get("area"),
-                    domain=clean_args.get("domain"),
-                    limit=self.policy.config.search_limit,
-                    satellite_area_id=sat_area_id,
-                    presence_area_id=pres_area_id,
-                )
-                touched = any(_touches_priv(m.record) for m in found.matches)
-                if touched:
-                    if await _authorize_private():
-                        effective_visible = allow_all_visible
-                        tainted = True
-                    else:
-                        found = search_entities(
-                            snap,
-                            is_visible=is_visible_public,
-                            query=str(clean_args["query"]),
-                            area=clean_args.get("area"),
-                            domain=clean_args.get("domain"),
-                            limit=self.policy.config.search_limit,
-                            satellite_area_id=sat_area_id,
-                            presence_area_id=pres_area_id,
-                        )
-                target_ids = tuple(m.record.entity_id for m in found.matches)
-
-            if not target_ids:
-                return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
-            if len(target_ids) > MAX_STATE_LOOKUP_ENTITIES:
-                target_ids = target_ids[:MAX_STATE_LOOKUP_ENTITIES]
-                exceeded = True
+                    rec = resolve_entity_id_relaxed(snap, eid, is_visible=allow_all_visible)
+                    if rec is None:
+                        return self._finalize(denied)
+                    if rec.entity_id not in seen:
+                        seen.add(rec.entity_id)
+                        records.append(rec)
+                tainted = any(_touches_priv(rec) for rec in records) or any(_is_priv_id(eid) for eid in target_ids)
+                if tainted and not await _authorize_private():
+                    return self._finalize(denied)
             else:
-                exceeded = False
+                if not (query or has_specific_domain(domain) or has_specific_area(area)
+                        or floor or has_specific_domain(device_class) or state_filter):
+                    return self._finalize(denied)
+                sat_area_id, pres_area_id = self._contextual_areas(caller)
+                ranked, tainted = await _rank_read(
+                    query=query, area=area, floor=floor, domain=domain,
+                    device_class=device_class, strict_device_class=True,
+                    satellite_area_id=sat_area_id, presence_area_id=pres_area_id,
+                )
+                records = [match.record for match in ranked.matches]
+                if not records:
+                    return self._finalize(denied)
 
+            effective_visible = allow_all_visible if tainted else is_visible_public
             states_out: list[dict[str, Any]] = []
-            seen_state_ids: set[str] = set()
-            for eid in target_ids:
-                rec = resolve_entity_id_relaxed(snap, eid, is_visible=effective_visible)
-                if rec is None:
-                    return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
-                if rec.entity_id in seen_state_ids:
-                    continue
-                seen_state_ids.add(rec.entity_id)
-                live = self.state_reader.get_state(rec.entity_id)
-                if live is None:
-                    return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
-                # Re-check visibility after reading live state in case exposure/scope changed.
+            # Without a live filter, skip previous pages without reading them.
+            more = False
+            skip = offset if state_filter is not None else 0
+            if state_filter is None:
+                more = len(records) > offset + limit
+                records = records[offset:offset + limit]
+            for rec in records:
                 if not effective_visible(rec):
-                    return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+                    return self._finalize(denied)
+                live = self.state_reader.get_state(rec.entity_id)
+                if live is None or not effective_visible(rec):
+                    return self._finalize(denied)
+                if state_filter is not None:
+                    if live.state != state_filter:
+                        continue
+                    if skip:
+                        skip -= 1
+                        continue
+                    if len(states_out) == limit:
+                        more = True
+                        break
                 filtered_attrs = {
                     k: v
                     for k, v in dict(live.attributes or {}).items()
@@ -758,8 +705,11 @@ class DynamicToolSuite:
                     "attributes": filtered_attrs,
                 })
             self.metrics.record_state((time.perf_counter() - t0) * 1000.0)
-            payload = {"ok": True, "entities": states_out, "truncated": exceeded}
-            return self._finalize(_stamp_taint(payload) if tainted else payload)
+            payload = {
+                "ok": True, "entities": states_out, "truncated": more,
+                "has_more": more, "next_cursor": str(offset + len(states_out)) if more else None,
+            }
+            return self._finalize(_stamp_taint(payload) if tainted else payload, offset=offset)
 
         if tool_name == "control_entities":
             t0 = time.perf_counter()
@@ -853,179 +803,95 @@ class DynamicToolSuite:
                 res = _stamp_taint(res)
             return self._finalize(res)
 
-        if tool_name == "get_todo_items":
-            if not hasattr(self.state_reader, "async_get_todo_items"):
-                return self._finalize({"ok": False, "error": "todo_read_unavailable"})
-            target_ids = _parse_entity_id_args(clean_args.get("entity_ids"), clean_args.get("entity_id"))
-            status_filter = _opt_str(clean_args.get("status")) or "needs_action"
-            if status_filter not in ("needs_action", "completed", "all"):
-                return self._finalize({"ok": False, "error": "invalid_value:status"})
-            tainted = False
-            effective_visible = is_visible_public if self.scope is ScopeKind.PUBLIC else allow_all_visible
-            if target_ids:
-                if any(_is_priv_id(eid) for eid in target_ids):
-                    if await _authorize_private():
-                        effective_visible = allow_all_visible
-                        tainted = True
-                    else:
-                        return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+        if tool_name in ("get_todo_items", "get_calendar_events"):
+            todo = tool_name == "get_todo_items"
+            domain = "todo" if todo else "calendar"
+            read = getattr(self.state_reader, f"async_{tool_name}", None)
+            if read is None:
+                return self._finalize({"ok": False, "error": f"{domain}_read_unavailable"})
+            options: dict[str, Any] = {"user_id": caller.user_id}
+            if todo:
+                status = _opt_str(clean_args.get("status")) or "needs_action"
+                if status not in ("needs_action", "completed", "all"):
+                    return self._finalize({"ok": False, "error": "invalid_value:status"})
+                options["status"] = status
             else:
-                sat_area_id, pres_area_id = self._contextual_areas(caller)
-                probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
-                found = search_entities(
-                    snap,
-                    is_visible=probe_visible,
-                    query=_opt_str(clean_args.get("query")) or "",
-                    domain="todo",
-                    limit=self.policy.config.search_limit,
-                    satellite_area_id=sat_area_id,
-                    presence_area_id=pres_area_id,
-                )
-                if any(_touches_priv(m.record) for m in found.matches):
-                    if await _authorize_private():
-                        effective_visible = allow_all_visible
-                        tainted = True
-                    else:
-                        found = search_entities(
-                            snap,
-                            is_visible=is_visible_public,
-                            query=_opt_str(clean_args.get("query")) or "",
-                            domain="todo",
-                            limit=self.policy.config.search_limit,
-                            satellite_area_id=sat_area_id,
-                            presence_area_id=pres_area_id,
-                        )
-                target_ids = tuple(m.record.entity_id for m in found.matches)
-            if not target_ids:
-                return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
-            valid_ids: list[str] = []
-            for eid in target_ids[:MAX_STATE_LOOKUP_ENTITIES]:
-                rec = snap.records_by_id.get(eid)
-                if rec is None or rec.domain != "todo" or not effective_visible(rec):
-                    return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
-                valid_ids.append(eid)
-            try:
-                raw_items = await self.state_reader.async_get_todo_items(
-                    tuple(valid_ids), status=status_filter, user_id=caller.user_id
-                )
-            except Exception as err:  # noqa: BLE001
-                return self._finalize({"ok": False, "error": f"todo_read_failed:{type(err).__name__}"})
-            items_out: list[dict[str, Any]] = []
-            truncated = False
-            for eid in valid_ids:
-                rec = snap.records_by_id[eid]
-                for entry in raw_items.get(eid, ()):
-                    if len(items_out) >= MAX_TODO_ITEMS:
-                        truncated = True
-                        break
-                    row: dict[str, Any] = {
-                        "entity_id": eid,
-                        "list_name": rec.name,
-                        "summary": str(entry.get("summary", "")),
-                        "status": str(entry.get("status", "needs_action")),
-                    }
-                    if entry.get("due"):
-                        row["due"] = str(entry["due"])
-                    if entry.get("description"):
-                        row["description"] = str(entry["description"])[:256]
-                    items_out.append(row)
-                if truncated:
-                    break
-            payload = {"ok": True, "items": items_out, "truncated": truncated}
-            return self._finalize(_stamp_taint(payload) if tainted else payload)
-
-        if tool_name == "get_calendar_events":
-            if not hasattr(self.state_reader, "async_get_calendar_events"):
-                return self._finalize({"ok": False, "error": "calendar_read_unavailable"})
-            target_ids = _parse_entity_id_args(clean_args.get("entity_ids"), clean_args.get("entity_id"))
-            raw_hours = clean_args.get("hours")
-            hours_val = 24.0
-            if raw_hours is not None:
                 try:
-                    hours_val = float(raw_hours)
+                    hours = float(clean_args["hours"]) if clean_args.get("hours") is not None else 24.0
                 except (TypeError, ValueError):
                     return self._finalize({"ok": False, "error": "invalid_range:hours"})
-                if not (0.0 < hours_val <= MAX_CALENDAR_HOURS):
+                if not 0.0 < hours <= MAX_CALENDAR_HOURS:
                     return self._finalize({"ok": False, "error": "invalid_range:hours"})
-            start_str = _opt_str(clean_args.get("start_date_time"))
-            end_str = _opt_str(clean_args.get("end_date_time"))
-            tainted = False
-            effective_visible = is_visible_public if self.scope is ScopeKind.PUBLIC else allow_all_visible
+                options.update(
+                    hours=hours,
+                    start_date_time=_opt_str(clean_args.get("start_date_time")),
+                    end_date_time=_opt_str(clean_args.get("end_date_time")),
+                )
+
+            target_ids = _parse_entity_id_args(clean_args.get("entity_ids"), clean_args.get("entity_id"))
+            denied = {"ok": False, "error": "not_found_or_unauthorized"}
             if target_ids:
-                if any(_is_priv_id(eid) for eid in target_ids):
-                    if await _authorize_private():
-                        effective_visible = allow_all_visible
-                        tainted = True
-                    else:
-                        return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+                tainted = any(_id_touches_priv(eid) for eid in target_ids)
+                if tainted and not await _authorize_private():
+                    return self._finalize(denied)
+                truncated = len(target_ids) > MAX_STATE_LOOKUP_ENTITIES
+                target_ids = target_ids[:MAX_STATE_LOOKUP_ENTITIES]
             else:
                 sat_area_id, pres_area_id = self._contextual_areas(caller)
-                probe_visible = allow_all_visible if (self.scope is ScopeKind.PRIVATE or has_private_cfg) else is_visible_public
-                found = search_entities(
-                    snap,
-                    is_visible=probe_visible,
-                    query=_opt_str(clean_args.get("query")) or "",
-                    domain="calendar",
-                    limit=self.policy.config.search_limit,
-                    satellite_area_id=sat_area_id,
-                    presence_area_id=pres_area_id,
+                ranked, tainted = await _rank_read(
+                    query=_opt_str(clean_args.get("query")) or "", domain=domain,
+                    satellite_area_id=sat_area_id, presence_area_id=pres_area_id,
                 )
-                if any(_touches_priv(m.record) for m in found.matches):
-                    if await _authorize_private():
-                        effective_visible = allow_all_visible
-                        tainted = True
-                    else:
-                        found = search_entities(
-                            snap,
-                            is_visible=is_visible_public,
-                            query=_opt_str(clean_args.get("query")) or "",
-                            domain="calendar",
-                            limit=self.policy.config.search_limit,
-                            satellite_area_id=sat_area_id,
-                            presence_area_id=pres_area_id,
-                        )
-                target_ids = tuple(m.record.entity_id for m in found.matches)
-            if not target_ids:
-                return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
-            valid_ids = []
-            for eid in target_ids[:MAX_STATE_LOOKUP_ENTITIES]:
-                rec = snap.records_by_id.get(eid)
-                if rec is None or rec.domain != "calendar" or not effective_visible(rec):
-                    return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
-                valid_ids.append(eid)
+                page = ranked.page(self.policy.config.search_limit, None)
+                target_ids = tuple(m.record.entity_id for m in page.matches)
+                truncated = page.has_more
+
+            visible = allow_all_visible if tainted else is_visible_public
+
+            def _authorized() -> bool:
+                return bool(target_ids) and all(
+                    (rec := snap.records_by_id.get(eid)) is not None and rec.domain == domain and visible(rec)
+                    for eid in target_ids
+                )
+
+            if not _authorized():
+                return self._finalize(denied)
             try:
-                raw_events = await self.state_reader.async_get_calendar_events(
-                    tuple(valid_ids),
-                    start_date_time=start_str,
-                    end_date_time=end_str,
-                    hours=hours_val,
-                    user_id=caller.user_id,
-                )
+                raw = await read(target_ids, **options)
+                if hasattr(self.state_reader, "async_warm_user"):
+                    await self.state_reader.async_warm_user(caller.user_id)
             except Exception as err:  # noqa: BLE001
-                return self._finalize({"ok": False, "error": f"calendar_read_failed:{type(err).__name__}"})
-            events_out: list[dict[str, Any]] = []
-            truncated = False
-            for eid in valid_ids:
-                rec = snap.records_by_id[eid]
-                for ev in raw_events.get(eid, ()):
-                    if len(events_out) >= MAX_CALENDAR_EVENTS:
+                return self._finalize({"ok": False, "error": f"{domain}_read_failed:{type(err).__name__}"})
+            if not _authorized():
+                return self._finalize(denied)
+            if not isinstance(raw, Mapping) or any(
+                not isinstance(raw.get(eid), (list, tuple))
+                or any(not isinstance(item, Mapping) for item in raw[eid])
+                for eid in target_ids
+            ):
+                return self._finalize({"ok": False, "error": f"{domain}_read_failed:incomplete_response"})
+
+            rows: list[dict[str, Any]] = []
+            cap = MAX_TODO_ITEMS if todo else MAX_CALENDAR_EVENTS
+            for eid in target_ids:
+                name = snap.records_by_id[eid].name
+                for item in raw[eid]:
+                    if len(rows) == cap:
                         truncated = True
                         break
-                    row = {
-                        "entity_id": eid,
-                        "calendar_name": rec.name,
-                        "summary": str(ev.get("summary", "")),
-                        "start": str(ev.get("start", "")),
-                        "end": str(ev.get("end", "")),
-                    }
-                    if ev.get("location"):
-                        row["location"] = str(ev["location"])[:128]
-                    if ev.get("description"):
-                        row["description"] = str(ev["description"])[:256]
-                    events_out.append(row)
-                if truncated:
-                    break
-            payload = {"ok": True, "events": events_out, "truncated": truncated}
+                    row = {"entity_id": eid, "summary": str(item.get("summary", ""))}
+                    if todo:
+                        row.update(list_name=name, status=str(item.get("status", "needs_action")))
+                        if item.get("due"):
+                            row["due"] = str(item["due"])
+                    else:
+                        row.update(calendar_name=name, start=str(item.get("start", "")), end=str(item.get("end", "")))
+                        if item.get("location"):
+                            row["location"] = str(item["location"])[:128]
+                    if item.get("description"):
+                        row["description"] = str(item["description"])[:256]
+                    rows.append(row)
+            payload = {"ok": True, "items" if todo else "events": rows, "truncated": truncated}
             return self._finalize(_stamp_taint(payload) if tainted else payload)
 
         if tool_name == "get_entity_history":
@@ -1034,7 +900,7 @@ class DynamicToolSuite:
             t0 = time.perf_counter()
             entity_ids = _parse_entity_id_args(clean_args.get("entity_ids"), clean_args.get("entity_id"))
 
-            touched = any(_is_priv_id(eid) for eid in entity_ids)
+            touched = any(_id_touches_priv(eid) for eid in entity_ids)
             tainted = False
             hist_scope = ScopeKind.PUBLIC
             hist_visible = is_visible_public

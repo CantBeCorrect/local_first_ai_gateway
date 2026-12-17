@@ -251,12 +251,97 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
         unknown_res = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.does_not_exist"]}, pub_caller)
         priv_res = await pub_suite.call_tool("get_entity_states", {"entity_ids": ["sensor.private_health"]}, pub_caller)
         self.assertEqual(unknown_res, priv_res)
+        private_domain = await pub_suite.call_tool("get_entity_states", {"domain": "sensor"}, pub_caller)
+        self.assertEqual(unknown_res, private_domain)
         self.assertGreater(metrics.cloud_private_blocks, 0)
 
         # Metrics remain content-free
         m_dump = json.dumps(metrics.snapshot())
         for sentinel in SENTINELS:
             self.assertNotIn(sentinel, m_dump)
+
+    async def test_ha_reader_refreshes_permissions_and_detects_stale_membership(self):
+        adapter = sys.modules["local_first_ai_gateway.dynamic_entities.ha_adapter"]
+        user = types.SimpleNamespace(
+            is_active=True, permissions=types.SimpleNamespace(check_entity=lambda *_: True)
+        )
+        state = types.SimpleNamespace(attributes={"entity_id": ["light.public_lamp"]})
+        hass = types.SimpleNamespace(
+            auth=types.SimpleNamespace(async_get_user=lambda _: user),
+            states=types.SimpleNamespace(get=lambda _: state),
+        )
+        reader = adapter.HaStateReader(hass)
+        await reader.async_warm_user("u")
+        self.assertTrue(reader.can_read("u", "light.public_lamp"))
+        user.is_active = False
+        self.assertFalse(reader.can_read("u", "light.public_lamp"))
+        user.is_active = True
+        hass.auth.async_get_user = lambda _: None
+        await reader.async_warm_user("u")
+        self.assertFalse(reader.can_read("u", "light.public_lamp"))
+        self.assertTrue(reader.can_read(None, "light.public_lamp"))
+
+        group = idx_mod.EntityRecord(
+            entity_id="light.group", domain="light", name="Group",
+            is_group=True, group_member_ids=("light.public_lamp",),
+        )
+        self.assertTrue(reader.group_members_current(group))
+        state.attributes["entity_id"].append("light.private")
+        self.assertFalse(reader.group_members_current(group))
+
+    async def test_mixed_groups_are_private_at_every_depth_and_on_every_page(self):
+        for route in ("cloud", "local"):
+            _, index, _, reader, _, _, suite, _, caller, _ = self._build_env(route_mode=route)
+            outer = idx_mod.EntityRecord(
+                entity_id="light.outer", domain="light", name="ZZ Outer", area_id="office",
+                is_group=True, group_member_ids=("light.mixed_group",),
+            )
+            records = [*index.snapshot.sorted_records, outer]
+            suite.index = idx_mod.EntityMetadataIndex(lambda: records)
+            snap = suite.index.rebuild_sync()
+            reader.states[outer.entity_id] = tools_mod.LiveEntityState(outer.entity_id, "on")
+            reader.exposed.add(outer.entity_id)
+            visible = suite._visibility_checker(caller)
+            self.assertFalse(visible(outer))
+            prompt, _ = ctx_mod.build_initial_context(snap, suite.policy.config, suite.scope, is_visible=visible)
+            self.assertNotIn("light.outer", prompt)
+            self.assertNotIn("light.mixed_group", prompt)
+
+            for tool, args, key in (
+                ("search_entities", {"domain": "light"}, "matches"),
+                ("get_area_entities", {"area": "office"}, "entities"),
+                ("get_entity_states", {"domain": "light", "state": "on"}, "entities"),
+            ):
+                with self.subTest(route=route, tool=tool):
+                    result = await suite.call_tool(tool, {**args, "limit": 1}, caller)
+                    self.assertTrue(result["ok"], result)
+                    if route == "cloud":
+                        self.assertEqual([x["entity_id"] for x in result[key]], ["light.public_lamp"])
+                        self.assertFalse(result["has_more"])
+                        self.assertIsNone(result["next_cursor"])
+                        self.assertNotIn(scope_mod.TAINT_KEY, result)
+                    else:
+                        self.assertTrue(result["has_more"])
+                        self.assertEqual(result[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
+            for tool in ("get_entity_history", "get_entity_states"):
+                result = await suite.call_tool(tool, {"entity_id": outer.entity_id}, caller)
+                if route == "cloud":
+                    self.assertEqual(result, {"ok": False, "error": "not_found_or_unauthorized"})
+                else:
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(result[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
+
+            reader.exposed.remove("light.public_lamp")
+            self.assertFalse(suite._visibility_checker_all(caller)(outer))
+
+    def test_group_visibility_rejects_cycles_and_missing_members(self):
+        for member in ("light.loop", "light.missing"):
+            group = idx_mod.EntityRecord(
+                entity_id="light.loop", name="Loop", domain="light",
+                is_group=True, group_member_ids=(member,),
+            )
+            snap = idx_mod.EntityMetadataIndex(lambda: [group]).rebuild_sync()
+            self.assertFalse(snap.all_members_match(group, lambda _: True))
 
     async def test_dynamic_tainting_allows_local_route_stamps_marker_and_preserves_under_truncation(self):
         _, _, _, _, metrics, route_checker, pub_suite, _, pub_caller, _ = self._build_env(route_mode="local")
@@ -294,6 +379,10 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
         trimmed, truncated = tools_mod.enforce_result_byte_budget(big_payload, 1024)
         self.assertTrue(truncated)
         self.assertEqual(trimmed[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
+        big_payload["matches"] = [{"name": "ü" * 1000}]
+        oversized, _ = tools_mod.enforce_result_byte_budget(big_payload, 1024)
+        self.assertFalse(oversized["ok"])
+        self.assertEqual(oversized[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
 
     async def test_route_checker_unknown_or_offline_fails_closed(self):
         for mode in ("unknown", "raise", None):

@@ -45,7 +45,7 @@ STOPWORDS = frozenset({
     "welche", "welcher", "welches", "wie", "wo", "was", "ist", "sind", "war",
     "es", "oder", "und", "auch", "aber", "denn", "the", "a", "an", "is", "are",
     "were", "what", "which", "where", "on", "at", "to", "for", "of", "my", "all",
-    "and", "or",
+    "and", "or", "alle",
 })
 
 _UNASSIGNED_AREA_TOKENS = frozenset({"unassigned", "ohne bereich", "none", "unzugewiesen", "kein bereich"})
@@ -130,6 +130,26 @@ class SearchResult:
     next_cursor: str | None
     total_visible_matched: int
 
+    def page(self, limit: int, cursor: str | None) -> SearchResult:
+        try:
+            size = max(1, min(20, int(limit)))
+        except (TypeError, ValueError):
+            size = 8
+        offset = cursor_offset(cursor)
+        end = offset + size
+        more = end < len(self.matches)
+        return SearchResult(
+            self.matches[offset:end], self.ambiguous, more,
+            str(end) if more else None, self.total_visible_matched,
+        )
+
+
+def cursor_offset(cursor: str | None) -> int:
+    try:
+        return max(0, int(cursor or 0))
+    except (TypeError, ValueError):
+        return 0
+
 
 @dataclass(frozen=True, slots=True)
 class TargetResolution:
@@ -138,6 +158,17 @@ class TargetResolution:
     candidates: tuple[EntityRecord, ...]
     error: str | None
     used_group: bool = False
+
+
+def has_specific_area(area: str | None) -> bool:
+    norm = normalize_text((area or "")[:MAX_FILTER_CHARS])
+    return bool(norm) and norm not in _GLOBAL_AREA_TOKENS
+
+
+def has_specific_domain(domain: str | None) -> bool:
+    """Reject filters that would match every domain."""
+    norm = normalize_text((domain or "")[:MAX_FILTER_CHARS])
+    return bool(norm) and norm not in _GLOBAL_DOMAIN_TOKENS
 
 
 def _matches_domain_filter(rec: EntityRecord, domain_filter: str | None) -> bool:
@@ -302,8 +333,8 @@ def _score_record(
         if allow_partial:
             min_required = 1
         else:
-            # Strict mode for single-target mutations: require all tokens unless >=3 tokens
-            min_required = len(query_tokens) if len(query_tokens) <= 2 else max(2, (len(query_tokens) + 1) // 2)
+            # A room or domain token alone cannot authorize a different named target.
+            min_required = len(query_tokens)
         if matched < min_required:
             return None
 
@@ -347,24 +378,36 @@ def search_entities(
     presence_area_id: str | None = None,
     allow_partial: bool = True,
 ) -> SearchResult:
-    """Filter live-visible entities first, then score, rank, and paginate deterministically."""
-    try:
-        bounded_limit = max(1, min(20, int(limit)))
-    except (TypeError, ValueError):
-        bounded_limit = 8
-    offset = 0
-    if cursor is not None:
-        try:
-            offset = max(0, int(cursor))
-        except (TypeError, ValueError):
-            offset = 0
+    """Rank the visible entities, then return a bounded page."""
+    ranked = rank_entities(
+        snapshot, is_visible=is_visible, query=query, area=area, floor=floor,
+        domain=domain, device_class=device_class, satellite_area_id=satellite_area_id,
+        presence_area_id=presence_area_id, allow_partial=allow_partial,
+    )
+    return ranked.page(limit, cursor)
 
+
+def rank_entities(
+    snapshot: IndexSnapshot,
+    *,
+    is_visible: Callable[[EntityRecord], bool],
+    query: str = "",
+    area: str | None = None,
+    floor: str | None = None,
+    domain: str | None = None,
+    device_class: str | None = None,
+    satellite_area_id: str | None = None,
+    presence_area_id: str | None = None,
+    allow_partial: bool = True,
+    strict_device_class: bool = False,
+) -> SearchResult:
+    """Rank once so callers can apply authorization and live filters before paging."""
     norm_query = normalize_text(query)
     query_tokens = tokenize(query, strip_stopwords=True)
 
     # Ignore ungrounded device_class (e.g. LLM guessing device_class="ping") when query exists.
     effective_dc = device_class
-    if effective_dc and norm_query:
+    if effective_dc and norm_query and not strict_device_class:
         if not any(_matches_device_class_filter(rec, effective_dc) for rec in snapshot.sorted_records if is_visible(rec)):
             effective_dc = None
 
@@ -406,11 +449,6 @@ def search_entities(
 
     scored.sort(key=lambda item: (-item.score, item.record.name.casefold(), item.record.entity_id))
 
-    total = len(scored)
-    page = tuple(scored[offset : offset + bounded_limit])
-    has_more = (offset + bounded_limit) < total
-    next_cursor = str(offset + bounded_limit) if has_more else None
-
     ambiguous = False
     if len(scored) > 1 and norm_query:
         first, second = scored[0], scored[1]
@@ -422,13 +460,7 @@ def search_entities(
             # Same-named devices in different rooms stay ambiguous unless explicit area was given.
             ambiguous = not bool(area or floor)
 
-    return SearchResult(
-        matches=page,
-        ambiguous=ambiguous,
-        has_more=has_more,
-        next_cursor=next_cursor,
-        total_visible_matched=total,
-    )
+    return SearchResult(tuple(scored), ambiguous, False, None, len(scored))
 
 
 _SLUG_STRIP_RE = re.compile(r"[^a-z0-9]+")
@@ -511,47 +543,22 @@ def resolve_action_targets(
     if group_intent:
         if not area and not floor and not (domain and (query or "").strip()):
             return TargetResolution((), False, (), "group_scope_too_broad", used_group=True)
-        res = search_entities(
+        ranked = rank_entities(
             snapshot,
             is_visible=is_visible,
             query=query or "",
             area=area,
             floor=floor,
             domain=domain,
-            limit=max(20, target_limit + 1),
             satellite_area_id=satellite_area_id,
             presence_area_id=presence_area_id,
+            allow_partial=False,
         )
-        # Re-gather all matching visible targets accurately up to target_limit + 1
-        all_visible = search_entities(
-            snapshot,
-            is_visible=is_visible,
-            query=query or "",
-            area=area,
-            floor=floor,
-            domain=domain,
-            limit=20,
-            satellite_area_id=satellite_area_id,
-            presence_area_id=presence_area_id,
-        )
-        matched_records = list(all_visible.matches)
-        offset = 20
-        while len(matched_records) <= target_limit and offset < all_visible.total_visible_matched:
-            more = search_entities(
-                snapshot,
-                is_visible=is_visible,
-                query=query or "",
-                area=area,
-                floor=floor,
-                domain=domain,
-                limit=20,
-                cursor=str(offset),
-                satellite_area_id=satellite_area_id,
-                presence_area_id=presence_area_id,
+        targets = tuple(m.record for m in ranked.matches)
+        if any(m.fuzzy_used for m in ranked.matches):
+            return TargetResolution(
+                (), True, targets[:target_limit], "ambiguous_or_fuzzy_clarification_required", used_group=True
             )
-            matched_records.extend(more.matches)
-            offset += 20
-        targets = tuple(m.record for m in matched_records)
         if not targets:
             return TargetResolution((), False, (), "not_found_or_unauthorized", used_group=True)
         if len(targets) > target_limit:
