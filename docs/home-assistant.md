@@ -55,6 +55,48 @@ Groups require access to their nested members. A private member makes the group 
 
 `aggregation` accepts `count`, `min`, `max`, `average` and `sum`. Calculations cover all authorized matches regardless of page size or cursor. The response includes `value` and the number of matching entities in `count`. Min and max also identify the first matching entity at that value. Count includes exposed groups as entities. An empty numeric calculation returns `no_numeric_matches`, while a count of zero is valid after filtering.
 
+### Device details, room totals and sorted lists
+
+A full `get_entity_states` response includes `last_changed` for the age of the primary state and `last_updated` for the latest update, including attribute changes. Omit `compact` when you need these timestamps. All filters use the same exposure, permission and privacy checks as ordinary reads.
+
+| Question | Arguments for `get_entity_states` |
+| --- | --- |
+| How many individual lights are on? | `{"domain":"light","state":"on","exclude_groups":true,"aggregation":"count"}` |
+| What is the average temperature per room? | `{"domain":"sensor","device_class":"temperature","unit":"°C","group_by":"area","aggregation":"average"}` |
+| Which five devices are drawing the most power? | `{"domain":"sensor","device_class":"power","unit":"W","sort_by":"value","order":"desc","limit":5}` |
+| Which lights are on below 50% brightness? | `{"domain":"light","state":"on","attribute":"brightness_pct","below":50,"compact":true}` |
+| What can the desk light do? | `{"entity_id":"light.desk_lamp","include_capabilities":true}` |
+
+`attribute` selects an allowed scalar value. Numeric filters, sorting by `value` and calculations then use that value. `attribute_value` matches its exact text. `state` still filters the primary state. `brightness_pct` converts Home Assistant brightness from 0–255 to percent. Missing attributes and unavailable readings count as skipped.
+
+`group_by: "area"` returns a page of `groups` with a count and aggregate value per area. It defaults to counting. An unassigned area is null. Use `sort_by` with `area`, `value` or `count` for groups. For individual entities, use `name`, `entity_id`, `area`, `state`, `value`, `last_changed` or `last_updated`. The default direction is `asc`. Sorting happens before paging.
+
+`include_capabilities` adds reported ranges, modes, effects and choices, plus gateway actions and parameter names filtered by permissions and reported features. The device integration determines which details are available. Control requests still go through normal validation and authorization.
+
+## Entity history and long-term statistics
+
+Enable **Dynamic entity history enabled** in the integration options. The default maximum interval is 24 hours. Increase **Dynamic history max hours** for longer periods, for example to 744 hours for a 31-day month. The maximum setting is 8,784 hours. Each comparison window must fit this limit independently. Queries without a period, explicit range or hours use the smaller of 24 hours and the configured maximum.
+
+`get_entity_history` accepts `entity_id` or up to four exact `entity_ids`. Use discovery first if necessary. Choose one time selector per request.
+
+| Question | Arguments for `get_entity_history` |
+| --- | --- |
+| How long was the office window open yesterday? | `{"entity_id":"binary_sensor.window_office","period":"yesterday","aggregation":"duration","state":"on"}` |
+| How many times did the door open today? | `{"entity_id":"binary_sensor.door","period":"today","aggregation":"count","state":"on"}` |
+| When was the lamp last switched on? | `{"entity_id":"light.desk_lamp","hours":24,"aggregation":"last_occurrence","state":"on"}` |
+| Was the garage closed at 10 pm? | `{"entity_id":"cover.garage","aggregation":"state_at","at":"2026-03-10T22:00:00"}` |
+| What was the thermostat’s measured temperature? | `{"entity_id":"climate.office","attribute":"current_temperature","start":"2026-03-10T08:00","end":"2026-03-10T18:00","aggregation":"summary"}` |
+| How did energy consumption change from yesterday to today? | `{"entity_id":"sensor.energy_kwh","aggregation":"delta","period":"today","compare_to":"yesterday"}` |
+| How much solar energy was produced last month? | `{"entity_id":"sensor.solar_total","aggregation":"delta","period":"last_month"}` |
+
+- Calendar periods are `today`, `yesterday`, `this_week`, `last_week`, `this_month` and `last_month`. Weeks start Monday in the Home Assistant time zone. Current periods end at the time of the request. Past periods cover the full local calendar interval.
+- ISO timestamps without an offset use the Home Assistant time zone. Specify an offset for repeated hours when clocks change. The start is inclusive and the end exclusive. The end defaults to now. Returned timestamps use UTC.
+- `duration_seconds` includes time already spent in the target state at the start of the window. Counts, transitions and last occurrence use actual state changes. A starting state does not establish a new entry. Unknown intervals reduce coverage. Transitions retain the newest changes within the response budget.
+- Raw numeric summaries report a time-weighted mean over known readings. Use `delta` for cumulative meters. A reset on a `total_increasing` meter adds the new reading. Incompatible units fail the calculation.
+- Compare summaries, deltas, durations or counts with `compare_to` set to a named period or `previous_period` for the preceding interval of equal elapsed length. Alternatively supply both `compare_start` and `compare_end`. Differences are primary minus comparison. Check the returned intervals, especially when comparing part of today with all of yesterday.
+- With `source: "auto"`, primary-state summaries and deltas use Home Assistant statistics for intervals longer than 168 hours or older than Recorder retention. `source: "statistics"` requests statistics directly. Only compatible entities with stored statistics can answer these requests. Attribute history, exact state changes and point-in-time queries depend on raw Recorder data. `source: "recorder"` limits each raw query to 168 hours.
+- Check `ok`, `partial`, `truncated` and per-entity coverage. A failed or incomplete read cannot establish that an event never happened.
+
 ### Action confirmation
 
 For immediate controls, a successful service call means Home Assistant accepted the command. The gateway compares the reported state and relevant attributes with the requested outcome. It gives delayed reports a shared 750 ms window across the group without repeating the command. A match yields `completed`. A mismatch, a missing report or an action with no observable confirmation yields `accepted_unverified`. This confirms only what Home Assistant reports. Scheduled and running programs keep their own statuses.

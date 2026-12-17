@@ -21,6 +21,7 @@ from .presence import PresenceReading, resolve_presence_hint
 from .scope import CallerInfo, PUBLIC_API_ID, STRICT_PRIVATE_MODELS, ScopeKind, normalize_url_origin
 from .tools import DynamicToolSuite, enforce_result_byte_budget
 from .verification import expected_outcome
+from .state_query import attribute_reading, finite_number
 
 CONF_MODEL = "model"
 CONF_LLM_HASS_API = "llm_hass_api"
@@ -301,6 +302,8 @@ class HaStateReader:
             entity_id=st.entity_id,
             state=st.state,
             last_updated=st.last_updated.isoformat() if st.last_updated else None,
+            last_changed=st.last_changed.isoformat() if st.last_changed else None,
+            temperature_unit=self._hass.config.units.temperature_unit,
             attributes=dict(st.attributes),
         )
 
@@ -538,58 +541,80 @@ class HaHistoryProvider(HistoryProvider):
     def __init__(self, hass: Any) -> None:
         self._hass = hass
 
+    def retention_days(self) -> int | None:
+        try:
+            from homeassistant.components.recorder import get_instance
+            return getattr(get_instance(self._hass), "keep_days", None)
+        except (ImportError, KeyError, RuntimeError):
+            return None
+
     async def fetch_history(
-        self,
-        entity_ids: tuple[str, ...],
-        hours: float,
-        *,
-        include_transitions: bool,
+        self, entity_ids: tuple[str, ...], start: datetime, end: datetime, *, attribute: str | None,
     ) -> dict[str, list[HistorySample]]:
         try:
             from homeassistant.components.recorder import get_instance
             from homeassistant.components.recorder.history import get_significant_states
-        except ImportError as err:  # pragma: no cover
-            raise RecorderUnavailableError("recorder_not_available") from err
-
-        try:
             recorder = get_instance(self._hass)
-        except Exception as err:  # noqa: BLE001
-            raise RecorderUnavailableError("recorder_not_initialized") from err
+        except (ImportError, KeyError, RuntimeError) as err:
+            raise RecorderUnavailableError("recorder_unavailable") from err
 
-        end = datetime.now(timezone.utc)
-        start = end - timedelta(hours=hours)
-
-        def _query() -> dict[str, list[Any]]:
-            return get_significant_states(
-                self._hass,
-                start,
-                end,
-                list(entity_ids),
-                significant_changes_only=not include_transitions,
-                no_attributes=False,
+        def _query() -> dict[str, list[HistorySample]]:
+            rows = get_significant_states(
+                # Recorder's start predicate is exclusive. Include an event at
+                # exactly the requested boundary as well as the preceding state.
+                self._hass, start - timedelta(microseconds=1), end, list(entity_ids), include_start_time_state=True,
+                significant_changes_only=False, no_attributes=False,
             )
+            out = {}
+            for eid in entity_ids:
+                samples = []
+                for st in rows.get(eid, []):
+                    attrs = st.attributes
+                    state = st.state
+                    unit = attrs.get("unit_of_measurement")
+                    state_class = attrs.get("state_class")
+                    if attribute:
+                        value, unit = attribute_reading(attrs, attribute, self._hass.config.units.temperature_unit)
+                        if state not in ("unknown", "unavailable"):
+                            state = str(value) if value is not None else "unknown"
+                        state_class = None
+                    samples.append(HistorySample(
+                        st.last_updated.isoformat(), state, finite_number(state), unit, state_class,
+                    ))
+                out[eid] = samples
+            return out
 
-        rows = await recorder.async_add_executor_job(_query)
-        out: dict[str, list[HistorySample]] = {}
-        for eid in entity_ids:
-            samples: list[HistorySample] = []
-            for st in rows.get(eid, []):
-                val: float | None = None
-                try:
-                    val = float(st.state)
-                except (TypeError, ValueError):
-                    pass
-                samples.append(
-                    HistorySample(
-                        timestamp=st.last_updated.isoformat(),
-                        state=st.state,
-                        value=val,
-                        unit=st.attributes.get("unit_of_measurement"),
-                        state_class=st.attributes.get("state_class"),
-                    )
-                )
-            out[eid] = samples
-        return out
+        return await recorder.async_add_executor_job(_query)
+
+    async def fetch_statistics(
+        self, entity_ids: tuple[str, ...], start: datetime, end: datetime, *, aggregation: str,
+    ) -> dict[str, dict[str, Any]]:
+        try:
+            from homeassistant.components.recorder import get_instance
+            from homeassistant.components.recorder.statistics import statistic_during_period
+            recorder = get_instance(self._hass)
+        except (ImportError, KeyError, RuntimeError) as err:
+            raise RecorderUnavailableError("statistics_unavailable") from err
+        fields = {"change"} if aggregation == "delta" else {"min", "mean", "max"}
+        units = {
+            eid: current.attributes.get("unit_of_measurement")
+            for eid in entity_ids if (current := self._hass.states.get(eid)) is not None
+        }
+
+        def _query() -> dict[str, dict[str, Any]]:
+            out = {}
+            for eid in entity_ids:
+                # HA combines its hourly and short-term tables, including counter resets.
+                stats = statistic_during_period(self._hass, start, end, eid, fields, None)
+                values = {
+                    "delta" if key == "change" else key: number
+                    for key in fields if (number := finite_number(stats.get(key))) is not None
+                }
+                if values:
+                    out[eid] = {**values, "unit": units.get(eid), "coverage": "statistics"}
+            return out
+
+        return await recorder.async_add_executor_job(_query)
 
 
 def inspect_ollama_caller(hass: Any, llm_context: Any) -> CallerInfo:
@@ -950,7 +975,14 @@ if HA_AVAILABLE:
                         "state": (str, False, "Exact live HA state, e.g. on, off, unlocked, unavailable. Applied before paging."),
                         "limit": (int, False, "Page size (1-20)"),
                         "cursor": (str, False, "next_cursor from the previous page"),
-                        "compact": (bool, False, "Return only ID, name, area, state and unit"),
+                        "compact": (bool, False, "Return a short list. Omit for last_changed and last_updated."),
+                        "exclude_groups": (bool, False, "Omit groups before counting or listing individual devices"),
+                        "group_by": (str, False, "area for per-room aggregates. Defaults to count."),
+                        "sort_by": (str, False, "value (numeric), state, area, name, entity_id, last_changed, last_updated or grouped count"),
+                        "order": (str, False, "asc or desc before paging"),
+                        "attribute": (str, False, "Read/filter an allowed scalar attribute, e.g. brightness_pct or current_temperature"),
+                        "attribute_value": (str, False, "Exact attribute filter. above and below also apply to attribute."),
+                        "include_capabilities": (bool, False, "Include device modes, ranges, choices and allowed controls"),
                         "above": (float, False, "Numeric state strictly greater than this value"),
                         "below": (float, False, "Numeric state strictly less than this value"),
                         "unit": (str, False, "Exact unit of measurement, e.g. %, °C or W. No conversion."),
@@ -1049,8 +1081,18 @@ if HA_AVAILABLE:
                         _build_schema({
                             "entity_ids": (list, False, "Up to 4 entity IDs"),
                             "entity_id": (str, False, "Single entity ID"),
-                            "hours": (float, False, "Lookback interval in hours"),
-                            "aggregation": (str, False, "summary, delta, or transitions"),
+                            "hours": (float, False, f"Rolling hours. Max {cfg.history_max_hours} hours per interval, raw history up to 168."),
+                            "period": (str, False, "today, yesterday, this_week, last_week, this_month or last_month in home time zone"),
+                            "start": (str, False, "ISO local or offset start instead of hours or period"),
+                            "end": (str, False, "Exclusive ISO end, defaults to now"),
+                            "at": (str, False, "ISO timestamp for state_at"),
+                            "aggregation": (str, False, "summary, delta (meters), transitions, count, duration, last_occurrence or state_at"),
+                            "state": (str, False, "Target state for duration, count, transitions or last_occurrence, e.g. on"),
+                            "attribute": (str, False, "Allowed scalar attribute, e.g. current_temperature or brightness_pct"),
+                            "compare_to": (str, False, "Another named period or previous_period for an equal-length preceding interval"),
+                            "compare_start": (str, False, "ISO start of custom comparison interval"),
+                            "compare_end": (str, False, "ISO end of custom comparison interval"),
+                            "source": (str, False, "auto (default), recorder or statistics for long-term summary and delta"),
                         }),
                         read_only=True,
                     )

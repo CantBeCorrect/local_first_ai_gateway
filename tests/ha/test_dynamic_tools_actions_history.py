@@ -96,8 +96,8 @@ class FakeHistoryProvider:
         self.delay = delay
         self.calls = []
 
-    async def fetch_history(self, entity_ids, hours, *, include_transitions):
-        self.calls.append((entity_ids, hours, include_transitions))
+    async def fetch_history(self, entity_ids, start, end, *, attribute):
+        self.calls.append((entity_ids, start, end, attribute))
         if self.delay > 0:
             await asyncio.sleep(self.delay)
         if self.fail == "unavailable":
@@ -790,17 +790,22 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied["error"], "history_disabled_for_scope")
 
         # Enabled public history: cumulative counter reset, 4-entity cap, interval cap, 100-transition cap
+        now = datetime(2026, 6, 8, 12, tzinfo=timezone.utc)
+
+        def stamp(i):
+            return (now - timedelta(hours=6) + timedelta(minutes=i)).isoformat()
+
         samples = {
-            "sensor.office_temp": [hist_mod.HistorySample(f"t{i}", str(20.0 + i * 0.5), 20.0 + i * 0.5, "°C") for i in range(5)],
+            "sensor.office_temp": [hist_mod.HistorySample(stamp(i), str(20.0 + i * 0.5), 20.0 + i * 0.5, "°C") for i in range(5)],
             "sensor.energy_kwh": [
-                hist_mod.HistorySample("t0", "10.0", 10.0, "kWh", "total_increasing"),
-                hist_mod.HistorySample("t1", "12.5", 12.5, "kWh", "total_increasing"),
-                hist_mod.HistorySample("t2", "1.0", 1.0, "kWh", "total_increasing"),
+                hist_mod.HistorySample(stamp(0), "10.0", 10.0, "kWh", "total_increasing"),
+                hist_mod.HistorySample(stamp(1), "12.5", 12.5, "kWh", "total_increasing"),
+                hist_mod.HistorySample(stamp(2), "1.0", 1.0, "kWh", "total_increasing"),
             ],
-            "binary_sensor.window_office": [hist_mod.HistorySample(f"w{i}", "open" if i % 2 == 0 else "closed") for i in range(130)],
+            "binary_sensor.window_office": [hist_mod.HistorySample(stamp(i), "open" if i % 2 == 0 else "closed") for i in range(130)],
         }
         hp = FakeHistoryProvider(data=samples)
-        suite_on, _, _, _, _ = make_fixture(options={"dynamic_history_enabled": True, "dynamic_history_max_hours": 24}, history_provider=hp)
+        suite_on, _, _, _, _ = make_fixture(options={"dynamic_history_enabled": True, "dynamic_history_max_hours": 24}, history_provider=hp, now=lambda: now)
         self.assertIn("get_entity_history", suite_on.available_tool_names())
 
         # Cumulative summary refused; delta computes 2.5 + 1.0 = 3.5 cleanly
@@ -813,6 +818,7 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         trans = await suite_on.call_tool("get_entity_history", {"entity_ids": ["binary_sensor.window_office"], "hours": 6, "aggregation": "transitions"}, caller)
         self.assertTrue(trans["truncated"])
         self.assertEqual(len(trans["entities"][0]["transitions"]), 100)
+        self.assertEqual(trans["entities"][0]["transitions"][-1]["at"], stamp(129))
 
         # >24h rejected, >4 entities rejected
         over_hr = await suite_on.call_tool("get_entity_history", {"entity_ids": ["sensor.office_temp"], "hours": 48}, caller)
@@ -1397,6 +1403,239 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("keinen Vorabtext", de_prompt)
         self.assertIn("relative_brightness_pct", en_prompt)
         self.assertIn("without spoken narration or preamble", en_prompt)
+
+
+class EntityAnalyticsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.now = datetime(2026, 4, 6, 12, tzinfo=timezone.utc)
+        self.hp = FakeHistoryProvider()
+        self.suite, self.reader, *_ = make_fixture(
+            {"dynamic_history_enabled": True, "dynamic_history_max_hours": 8784},
+            history_provider=self.hp, now=lambda: self.now,
+        )
+        self.suite.history_service = hist_mod.BoundedHistoryService(
+            self.hp, self.suite.policy.config, timezone_name="Europe/Berlin"
+        )
+        self.caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation")
+        self.eid = "binary_sensor.window_office"
+
+    async def history(self, **args):
+        return await self.suite.call_tool("get_entity_history", {"entity_id": self.eid, **args}, self.caller)
+
+    async def live(self, **args):
+        return await self.suite.call_tool("get_entity_states", args, self.caller)
+
+    async def test_daily_duration_entries_and_state_at(self):
+        self.hp.data[self.eid] = [
+            hist_mod.HistorySample(f"2026-04-0{day}T{hour:02}:00:00+02:00", state)
+            for day, hour, state in (
+                (4, 21, "on"), (5, 1, "on"), (5, 2, "off"), (5, 4, "on"),
+                (5, 5, "on"), (5, 6, "off"), (6, 0, "on"),
+            )
+        ]
+        for agg, field, expected in (("duration", "duration_seconds", 14400), ("count", "count", 1)):
+            res = await self.history(period="yesterday", state="on", aggregation=agg)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["entities"][0][field], expected)
+        last = await self.history(period="yesterday", state="on", aggregation="last_occurrence")
+        self.assertEqual(last["entities"][0]["last_occurrence"]["at"], "2026-04-05T02:00:00+00:00")
+        changes = await self.history(period="yesterday", aggregation="transitions")
+        self.assertEqual([x["state"] for x in changes["entities"][0]["transitions"]], ["off", "on", "off"])
+        point = await self.history(aggregation="state_at", at="2026-04-05T04:00")
+        self.assertEqual(point["entities"][0]["state"], "on")
+        today = await self.history(period="today", aggregation="count", state="on")
+        self.assertEqual(today["entities"][0]["count"], 1)
+
+    def test_calendar_boundaries_dst_week_month_and_absolute_times(self):
+        from zoneinfo import ZoneInfo
+        from local_first_ai_gateway.dynamic_entities.history_time import resolve_windows
+
+        def resolve(now, **args):
+            return resolve_windows(now=now, zone=ZoneInfo("Europe/Berlin"),
+                                   max_hours=8784, aggregation="summary", **args)[0]
+
+        for month, day, expected in ((3, 30, 23), (10, 26, 25)):
+            now = datetime(2026, month, day, 9, tzinfo=timezone.utc)
+            self.assertEqual(resolve(now, period="yesterday").hours, expected)
+        self.assertEqual(resolve(self.now, period="last_month").hours, 743)
+        self.assertEqual(resolve(self.now, period="last_week").hours, 168)
+        self.assertEqual(resolve(self.now, period="this_week").hours, 14)
+        self.assertEqual(resolve(self.now, period="this_month").hours, 134)
+        for invalid in ("2026-03-29T02:30", "2025-10-26T02:30"):
+            with self.assertRaises(ValueError):
+                resolve(self.now, start=invalid)
+        self.assertEqual(resolve(self.now, start="2025-10-26T02:30+02:00", end="2025-10-26T02:30+01:00").hours, 1)
+
+    async def test_weighted_summary_comparison_units_and_errors(self):
+        self.eid = "sensor.office_temp"
+        self.hp.data[self.eid] = [
+            hist_mod.HistorySample(f"2026-04-06T{hour:02}:00:00Z", str(value), value, "°C")
+            for hour, value in ((4, 15), (8, 20), (11, 24))
+        ]
+        res = await self.history(start="2026-04-06T08:00Z", end="2026-04-06T12:00Z", compare_to="previous_period")
+        row = res["entities"][0]
+        self.assertEqual(row["mean"], 21)
+        self.assertEqual(row["comparison"]["difference"]["mean"], 6)
+        self.hp.data[self.eid].append(hist_mod.HistorySample("2026-04-06T11:30Z", "68", 68, "°F"))
+        bad = await self.history(hours=4)
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"], "incompatible_units")
+        self.hp.data[self.eid].clear()
+        self.assertEqual((await self.history(hours=1))["error"], "no_history")
+
+    async def test_unknown_gaps_and_all_missing_reads_are_not_silent_zeroes(self):
+        self.hp.data[self.eid] = [
+            hist_mod.HistorySample("2026-04-06T09:00Z", "on"),
+            hist_mod.HistorySample("2026-04-06T10:00Z", "unavailable"),
+            hist_mod.HistorySample("2026-04-06T11:00Z", "on"),
+        ]
+        duration = await self.history(hours=4, state="on", aggregation="duration")
+        self.assertTrue(duration["partial"])
+        self.assertEqual(duration["entities"][0]["duration_seconds"], 7200)
+        count = await self.history(hours=4, state="on", aggregation="count")
+        self.assertEqual(count["entities"][0]["count"], 0)
+        self.assertTrue(count["partial"])
+        unavailable = await self.history(start="2026-04-06T10:00Z", end="2026-04-06T11:00Z",
+                                         state="on", aggregation="duration")
+        self.assertFalse(unavailable["ok"])
+
+    async def test_history_default_interval_and_response_budget(self):
+        suite, *_ = make_fixture({"dynamic_history_enabled": True, "dynamic_history_max_hours": 6,
+                                  "dynamic_result_bytes": 1024}, history_provider=self.hp, now=lambda: self.now)
+        self.hp.data[self.eid] = [
+            hist_mod.HistorySample((self.now - timedelta(minutes=101-i)).isoformat(), str(i % 2))
+            for i in range(101)
+        ]
+        result = await suite.call_tool("get_entity_history", {
+            "entity_id": self.eid, "aggregation": "transitions",
+        }, self.caller)
+        self.assertEqual(result["interval_hours"], 6)
+        self.assertTrue(result["truncated"])
+        self.assertTrue(result["ok"])
+        self.assertLessEqual(len(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode()), 1024)
+        self.assertEqual(result["entities"][0]["transitions"][-1]["at"], self.hp.data[self.eid][-1].timestamp)
+
+    async def test_invalid_queries_and_privacy_fail_before_recorder(self):
+        for args in (
+            {"hours": float("nan")}, {"period": "today", "hours": 3},
+            {"period": "next_week"}, {"at": "2027-01-01", "aggregation": "state_at"},
+            {"aggregation": "duration"}, {"attribute": "access_token"},
+            {"compare_start": "2026-03-01"}, {"aggregation": "count", "period": "last_month"},
+            {"aggregation": "duration", "source": "statistics", "state": "on"},
+            {"entity_id": "light.priv_member", "period": "today"},
+        ):
+            self.assertFalse((await self.history(**args))["ok"], args)
+        self.assertEqual(self.hp.calls, [])
+
+    async def test_statistics_selection_comparison_and_permission_changes(self):
+        from unittest.mock import AsyncMock
+        self.eid = "sensor.energy_kwh"
+        self.hp.fetch_statistics = AsyncMock(side_effect=[
+            {self.eid: {"unit": "kWh", "delta": 20}},
+            {self.eid: {"unit": "kWh", "delta": 15}},
+        ])
+        result = await self.history(period="last_month", aggregation="delta",
+                                    compare_start="2026-02-01", compare_end="2026-03-01")
+        self.assertEqual(result["source"], "home_assistant_statistics")
+        self.assertEqual(result["entities"][0]["comparison"]["difference"]["delta"], 5)
+        self.assertEqual(self.hp.fetch_statistics.await_count, 2)
+        self.assertFalse(self.hp.calls)
+
+        async def revoke(*args, **kwargs):
+            self.reader.exposed.clear()
+            return {self.eid: {"delta": 42}}
+
+        self.hp.fetch_statistics = AsyncMock(side_effect=revoke)
+        self.hp.retention_days = lambda: 10
+        result = await self.history(start="2026-03-01", end="2026-03-02", aggregation="delta")
+        self.assertEqual(result, {"ok": False, "error": "not_found_or_unauthorized"})
+        self.hp.fetch_statistics.assert_awaited_once()
+
+    async def test_native_recorder_attribute_and_statistics_bridge(self):
+        from unittest.mock import Mock, patch
+        from local_first_ai_gateway.dynamic_entities.ha_adapter import HaHistoryProvider
+
+        async def job(fn):
+            return fn()
+
+        self.eid = "sensor.office_temp"
+        report = types.SimpleNamespace(state="heat", last_updated=self.now - timedelta(hours=4),
+                                       attributes={"current_temperature": 21.5, "secret": "hidden"})
+        raw = Mock(return_value={self.eid: [report]})
+        stats = Mock(return_value={"change": 12, "secret": "hidden"})
+        hass = types.SimpleNamespace(
+            states=types.SimpleNamespace(get=lambda _: report),
+            config=types.SimpleNamespace(units=types.SimpleNamespace(temperature_unit="°C")),
+        )
+        self.suite.history_service = hist_mod.BoundedHistoryService(HaHistoryProvider(hass), self.suite.policy.config)
+        recorder = types.SimpleNamespace(async_add_executor_job=job)
+        with patch.dict(sys.modules, {
+            "homeassistant.components.recorder": types.SimpleNamespace(get_instance=lambda _: recorder),
+            "homeassistant.components.recorder.history": types.SimpleNamespace(get_significant_states=raw),
+            "homeassistant.components.recorder.statistics": types.SimpleNamespace(statistic_during_period=stats),
+        }):
+            result = await self.history(hours=4, attribute="current_temperature")
+            self.assertEqual(result["entities"][0]["mean"], 21.5)
+            self.assertEqual(result["entities"][0]["unit"], "°C")
+            self.assertFalse(raw.call_args.kwargs["significant_changes_only"])
+            delta = await self.history(source="statistics", aggregation="delta")
+            self.assertEqual(delta["entities"][0]["delta"], 12)
+            self.assertEqual(stats.call_args.args[4], {"change"})
+            self.assertNotIn("hidden", str((delta, result)))
+
+    async def test_grouping_sorting_and_attribute_readout(self):
+        lights = ["light.living_1", "light.living_2", "light.desk_lamp", "light.kitchen_ceil"]
+        for eid, value in zip(lights, (10, 40, 100, 150)):
+            self.reader.states[eid] = tools_mod.LiveEntityState(
+                eid, "on", last_updated="2026-01-02T00:00Z", last_changed="2026-01-01T00:00Z",
+                attributes={"brightness": value, "supported_color_modes": ["brightness"], "access_token": "hidden"}
+            )
+        result = await self.live(domain="light", group_by="area", attribute="brightness",
+                                 aggregation="average", sort_by="value", order="desc")
+        self.assertEqual([(g["area"], g["value"]) for g in result["groups"]],
+                         [("Küche", 150), ("Büro", 100), ("Wohnzimmer", 25)])
+        args = dict(domain="light", attribute="brightness_pct", below=50, sort_by="value", order="desc", limit=1)
+        first = await self.live(**args)
+        second = await self.live(**args, cursor=first["next_cursor"])
+        self.assertEqual(first["entities"][0]["entity_id"], "light.desk_lamp")
+        self.assertEqual(second["entities"][0]["entity_id"], "light.living_2")
+        self.assertEqual(first["entities"][0]["unit"], "%")
+        self.assertNotEqual(first["entities"][0]["last_changed"], first["entities"][0]["last_updated"])
+        self.assertFalse((await self.live(domain="light", attribute="access_token"))["ok"])
+        capabilities = await self.live(entity_id=lights[0], include_capabilities=True)
+        actions = capabilities["entities"][0]["capabilities"]["actions"]
+        self.assertIn("turn_on", actions)
+        self.assertNotIn("rainbow", actions)
+        self.assertNotIn("color_name", actions["turn_on"])
+        self.assertNotIn("hidden", str(capabilities))
+        self.reader.controllable = set()
+        denied = await self.live(entity_id=lights[0], include_capabilities=True)
+        self.assertEqual(denied["entities"][0]["capabilities"]["actions"], {})
+
+    async def test_attribute_equality_and_group_pagination(self):
+        lights = ["light.living_1", "light.living_2", "light.desk_lamp"]
+        for i, eid in enumerate(lights):
+            self.reader.states[eid] = tools_mod.LiveEntityState(
+                eid, "on", attributes={"effect": "pulse" if i else "steady"}
+            )
+        selection = await self.live(domain="light", attribute="effect", attribute_value="pulse")
+        self.assertEqual({row["entity_id"] for row in selection["entities"]}, set(lights[1:]))
+        args = dict(domain="light", group_by="area", limit=1, sort_by="count", order="desc")
+        page = await self.live(**args)
+        self.assertEqual(page["groups"], [{"area": "Wohnzimmer", "count": 2, "value": 2}])
+        self.assertTrue(page["has_more"])
+        next_page = await self.live(**args, cursor=page["next_cursor"])
+        self.assertEqual(next_page["groups"][0]["count"], 1)
+        for option in ({"sort_by": "secret"}, {"group_by": "invalid"}, {"order": "invalid"},
+                       {"exclude_groups": "false"}, {"include_capabilities": 1}):
+            self.assertFalse((await self.live(domain="light", **option))["ok"])
+
+    async def test_exclude_groups_before_counting(self):
+        suite, *_ = make_fixture({"dynamic_private_entities": []})
+        args = {"domain": "light", "aggregation": "count"}
+        all_lights = await suite.call_tool("get_entity_states", args, self.caller)
+        individual = await suite.call_tool("get_entity_states", {**args, "exclude_groups": True}, self.caller)
+        self.assertEqual(all_lights["count"], individual["count"] + 1)
 
 
 if __name__ == "__main__":

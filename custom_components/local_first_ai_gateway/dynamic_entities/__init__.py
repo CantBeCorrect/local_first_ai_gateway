@@ -141,7 +141,9 @@ class DynamicEntityRuntime:
         if self._scheduled_actions is None:
             self._scheduled_actions = ScheduledActions(executor, self.hass.async_create_background_task)
         action_ctrl = ActionController(executor, self.replay_guard, self._light_programs, self._scheduled_actions)
-        history_svc = BoundedHistoryService(HaHistoryProvider(self.hass), self.config)
+        history_svc = BoundedHistoryService(
+            HaHistoryProvider(self.hass), self.config, timezone_name=self.hass.config.time_zone
+        )
         hist_enabled = self.config.history_enabled_public or self.config.history_enabled_private
 
         self._public_suite = DynamicToolSuite(

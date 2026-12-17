@@ -157,7 +157,7 @@ class DynamicEntitiesConfig:
 
         hist_pub = bool(raw.get("dynamic_history_enabled", raw.get("dynamic_history_enabled_public", False)))
         hist_priv = bool(raw.get("dynamic_history_enabled_private", hist_pub))
-        hist_hours = _coerce_int(raw.get("dynamic_history_max_hours", 24), 24, 1, 168)
+        hist_hours = _coerce_int(raw.get("dynamic_history_max_hours", 24), 24, 1, 8784)
         idle_reset_seconds = _coerce_int(raw.get("dynamic_conversation_idle_reset_seconds", 60), 60, 0, 300)
 
         private_refs, quarantined, priv_err = _parse_private_entities(raw.get("dynamic_private_entities", ()))

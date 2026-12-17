@@ -254,7 +254,7 @@ OPTION_SETTINGS = [
     OptionSetting("dynamic_area_hints", "Dynamic area hints", CONF_DYNAMIC_AREA_HINTS, "switch", True),
     OptionSetting("dynamic_presence_max_age_seconds", "Dynamic presence max age seconds", CONF_DYNAMIC_PRESENCE_MAX_AGE, "number", 60, 5, 600, "s"),
     OptionSetting("dynamic_history_enabled", "Dynamic entity history enabled", CONF_DYNAMIC_HISTORY_ENABLED, "switch", False),
-    OptionSetting("dynamic_history_max_hours", "Dynamic history max hours", CONF_DYNAMIC_HISTORY_MAX_HOURS, "number", 24, 1, 168, "h"),
+    OptionSetting("dynamic_history_max_hours", "Dynamic history max hours", CONF_DYNAMIC_HISTORY_MAX_HOURS, "number", 24, 1, 8784, "h"),
     OptionSetting("voice_extended_events", "Voice extended run events", "voice_extended_events", "switch", False),
     OptionSetting("arbitration_mode", "Satellite arbitration mode", CONF_ARBITRATION_MODE, "select", DEFAULT_ARBITRATION_MODE, choices=("off", "dry_run", "active")),
     OptionSetting("arbitration_window_ms", "Satellite arbitration window ms", CONF_ARBITRATION_WINDOW_MS, "number", DEFAULT_ARBITRATION_WINDOW_MS, 0, 500, "ms"),

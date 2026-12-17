@@ -219,7 +219,7 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
             pres_key: ENTITY_SINGLE,
             vol.Required(CONF_DYNAMIC_PRESENCE_MAX_AGE, default=current.presence_max_age_seconds): vol.All(vol.Coerce(int), vol.Range(min=5, max=600)),
             vol.Required(CONF_DYNAMIC_HISTORY_ENABLED, default=current.history_enabled_public): bool,
-            vol.Required(CONF_DYNAMIC_HISTORY_MAX_HOURS, default=current.history_max_hours): vol.All(vol.Coerce(int), vol.Range(min=1, max=168)),
+            vol.Required(CONF_DYNAMIC_HISTORY_MAX_HOURS, default=current.history_max_hours): vol.All(vol.Coerce(int), vol.Range(min=1, max=8784)),
             vol.Optional(CONF_DYNAMIC_PRIVATE_ENTITIES, default=priv_default): ENTITY_MULTI,
         })
         return self.async_show_form(step_id="dynamic_entities", data_schema=schema, errors=errors)

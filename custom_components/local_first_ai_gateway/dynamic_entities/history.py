@@ -1,26 +1,33 @@
-"""Opt-in bounded read-only history adapter with concurrency, interval, and cumulative-delta guards."""
+"""Bounded Home Assistant state history and long-term statistics."""
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+import math
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
+from .history_time import Window, resolve_windows
 from .index import EntityRecord, IndexSnapshot
 from .scope import DynamicEntitiesConfig, ScopeKind
+from .state_query import READABLE_ATTRIBUTES
 
-ALLOWED_AGGREGATIONS = frozenset({"summary", "transitions", "delta"})
+ALLOWED_AGGREGATIONS = frozenset({
+    "summary", "transitions", "delta", "duration", "count", "last_occurrence", "state_at",
+})
 CUMULATIVE_STATE_CLASSES = frozenset({"total", "total_increasing"})
+RAW_MAX_HOURS = 168
 
 
 class RecorderUnavailableError(RuntimeError):
-    """Raised when HA recorder/history backend is not available."""
+    """The recorder is not available."""
 
 
 @dataclass(frozen=True, slots=True)
 class HistorySample:
-    """Single historical observation for an authorized entity."""
-
     timestamp: str
     state: str
     value: float | None = None
@@ -29,207 +36,256 @@ class HistorySample:
 
 
 class HistoryProvider(Protocol):
-    """Port for bounded read-only recorder queries."""
-
     async def fetch_history(
-        self,
-        entity_ids: tuple[str, ...],
-        hours: float,
-        *,
-        include_transitions: bool,
-    ) -> dict[str, list[HistorySample]]:
-        ...
+        self, entity_ids: tuple[str, ...], start: datetime, end: datetime, *, attribute: str | None,
+    ) -> dict[str, list[HistorySample]]: ...
+
+    async def fetch_statistics(
+        self, entity_ids: tuple[str, ...], start: datetime, end: datetime, *, aggregation: str,
+    ) -> dict[str, dict[str, Any]]: ...
+
+
+def _timeline(samples: list[HistorySample], window: Window) -> list[tuple[datetime, HistorySample]]:
+    """Keep the last baseline at or before the start and all in-window reports."""
+    rows = sorted(
+        ((datetime.fromisoformat(s.timestamp).astimezone(UTC), s) for s in samples),
+        key=lambda row: row[0],
+    )
+    timeline = []
+    for when, sample in rows:
+        if when >= window.end:
+            break
+        if when < window.start:
+            timeline = [(window.start, sample)]
+        else:
+            timeline.append((when, sample))
+    return timeline
+
+
+def _calculate(
+    samples: list[HistorySample], window: Window, agg: str, state: str | None, budget: int,
+) -> dict[str, Any]:
+    rows = _timeline(samples, window)
+    if not rows:
+        return {"error": "no_history", "coverage": "none", "sample_count": 0}
+    latest_at, latest = rows[-1]
+    result: dict[str, Any] = {"coverage": "complete" if rows[0][0] == window.start else "partial"}
+    if agg == "state_at":
+        return {"at": (window.end - timedelta(microseconds=1)).isoformat(),
+                "state": latest.state, "unit": latest.unit, "coverage": "point"}
+
+    # Keep only the most recent requested transitions, even for noisy sensors.
+    changes = deque(maxlen=budget if agg == "transitions" else 1)
+    entries = 0
+    duration = 0.0
+    observed_seconds = 0.0
+    known_seconds = 0.0
+    numeric = []
+    weighted = []
+    units = set()
+    missing = ("unknown", "unavailable")
+    state_class = next((s.state_class for _, s in rows if s.state_class), None)
+    for i, (when, sample) in enumerate(rows):
+        until = rows[i + 1][0] if i + 1 < len(rows) else window.end
+        seconds = (until - when).total_seconds()
+        if sample.state in missing and state != sample.state:
+            if seconds:
+                result["coverage"] = "partial"
+            continue
+        observed_seconds += seconds
+        if sample.state == state:
+            duration += seconds
+        # A baseline, an attribute-only update or a return from missing data
+        # does not establish an entry into the requested state.
+        if agg in ("count", "transitions", "last_occurrence") and i:
+            previous = rows[i - 1][1].state
+            if previous not in missing and previous != sample.state and state in (None, sample.state):
+                entries += 1
+                if agg != "count":
+                    changes.append({"at": when.isoformat(), "state": sample.state})
+        if agg in ("summary", "delta") and sample.value is not None and math.isfinite(sample.value):
+            units.add(sample.unit)
+            numeric.append(sample.value)
+            known_seconds += seconds
+            weighted.append(sample.value * seconds)
+
+    if not observed_seconds:
+        return {"error": "no_usable_history", "coverage": "none"}
+    if agg == "duration":
+        result.update(state=state, duration_seconds=duration)
+    elif agg == "count":
+        result.update(state=state, count=entries)
+    elif agg == "last_occurrence":
+        result["last_occurrence"] = changes[-1] if changes else None
+    elif agg == "transitions":
+        result["transitions"] = list(changes)
+        if entries > budget:
+            result["coverage"] = "truncated"
+    elif len(units) > 1:
+        return {"error": "incompatible_units"}
+    elif agg == "summary":
+        if state_class in CUMULATIVE_STATE_CLASSES:
+            return {"error": "unsupported_cumulative_summary_use_delta", "state_class": state_class}
+        result.update(latest=latest.state, latest_at=latest_at.isoformat(), sample_count=len(rows))
+        if numeric:
+            result.update(min=min(numeric), max=max(numeric), unit=next(iter(units)))
+            if known_seconds:
+                result["mean"] = round(math.fsum(weighted) / known_seconds, 4)
+            if len(numeric) != len(rows):
+                result["coverage"] = "partial"
+    elif agg == "delta":
+        if len(numeric) < 2:
+            return {"error": "insufficient_numeric_samples"}
+        delta = math.fsum(
+            curr if curr < prev and state_class == "total_increasing" else curr - prev
+            for prev, curr in zip(numeric, numeric[1:])
+        )
+        result.update(delta=round(delta, 4), first_value=numeric[0], latest_value=numeric[-1],
+                      unit=next(iter(units)), state_class=state_class)
+        if len(numeric) != len(rows):
+            result["coverage"] = "partial"
+    return result
+
+
+def _compare(current: dict, previous: dict) -> dict:
+    if "error" in previous or "error" in current:
+        return {"error": "comparison_unavailable", "previous": previous}
+    if current.get("unit") != previous.get("unit"):
+        return {"error": "incompatible_units"}
+    difference = {
+        key: round(current[key] - previous[key], 4)
+        for key in ("mean", "min", "max", "count", "duration_seconds", "delta")
+        if key in current and key in previous
+    }
+    if not difference:
+        return {"error": "no_comparable_values", "previous": previous}
+    return {"previous": previous, "difference": difference}
 
 
 class BoundedHistoryService:
-    """Enforces opt-in per-scope enablement, live auth, concurrency, timeout, and unit semantics."""
-
-    def __init__(
-        self,
-        provider: HistoryProvider,
-        config: DynamicEntitiesConfig,
-        *,
-        timezone_name: str = "UTC",
-    ) -> None:
+    def __init__(self, provider: HistoryProvider, config: DynamicEntitiesConfig, *, timezone_name: str = "UTC"):
         self._provider = provider
         self._config = config
-        self._timezone = timezone_name
+        self._zone = ZoneInfo(timezone_name)
         self._semaphore = asyncio.Semaphore(max(1, config.history_max_concurrent))
 
     async def query(
-        self,
-        snapshot: IndexSnapshot,
-        scope: ScopeKind,
-        *,
-        entity_ids: tuple[str, ...],
-        hours: float = 24.0,
-        aggregation: str = "summary",
-        is_visible: Callable[[EntityRecord], bool],
+        self, snapshot: IndexSnapshot, scope: ScopeKind, *, entity_ids: tuple[str, ...],
+        is_visible: Callable[[EntityRecord], bool], aggregation: str = "summary",
+        state: str | None = None, attribute: str | None = None, source: str = "auto",
+        now: datetime | None = None, **time_args: Any,
     ) -> dict[str, Any]:
-        enabled = (
-            self._config.history_enabled_private
-            if scope is ScopeKind.PRIVATE
-            else self._config.history_enabled_public
-        )
+        cfg = self._config
+        enabled = cfg.history_enabled_private if scope is ScopeKind.PRIVATE else cfg.history_enabled_public
         if not enabled:
             return {"ok": False, "error": "history_disabled_for_scope"}
-
         agg = str(aggregation).strip().lower()
         if agg not in ALLOWED_AGGREGATIONS:
             return {"ok": False, "error": "unsupported_aggregation"}
-
-        clean_ids = tuple(dict.fromkeys(str(e).strip() for e in entity_ids if str(e).strip()))
-        if not clean_ids:
+        if source not in ("auto", "recorder", "statistics"):
+            return {"ok": False, "error": "unsupported_source"}
+        if attribute is not None and attribute not in READABLE_ATTRIBUTES:
+            return {"ok": False, "error": "unsupported_attribute"}
+        if agg == "duration" and not state:
+            return {"ok": False, "error": "missing_state"}
+        if state is not None and agg not in ("duration", "count", "transitions", "last_occurrence"):
+            return {"ok": False, "error": "unsupported_state_filter"}
+        ids = tuple(dict.fromkeys(e.strip() for e in entity_ids if e.strip()))
+        if not ids:
             return {"ok": False, "error": "missing_entity_ids"}
-        if len(clean_ids) > self._config.history_max_entities:
-            return {
-                "ok": False,
-                "error": "entity_limit_exceeded",
-                "max_entities": self._config.history_max_entities,
-            }
-
+        if len(ids) > cfg.history_max_entities:
+            return {"ok": False, "error": "entity_limit_exceeded", "max_entities": cfg.history_max_entities}
+        now = now or datetime.now(UTC)
         try:
-            bounded_hours = float(hours)
-        except (TypeError, ValueError):
+            windows = resolve_windows(now=now, zone=self._zone, max_hours=cfg.history_max_hours,
+                                      aggregation=agg, **time_args)
+        except ValueError as err:
+            return {"ok": False, "error": str(err), "max_hours": cfg.history_max_hours}
+        except OverflowError:
             return {"ok": False, "error": "invalid_interval"}
-        if bounded_hours <= 0 or bounded_hours > float(self._config.history_max_hours):
-            return {
-                "ok": False,
-                "error": "interval_exceeds_limit",
-                "max_hours": self._config.history_max_hours,
-            }
+        if len(windows) > 1 and agg not in ("summary", "delta", "count", "duration"):
+            return {"ok": False, "error": "unsupported_comparison"}
+        stats_supported = agg in ("summary", "delta") and not attribute
+        long_window = any(w.hours > RAW_MAX_HOURS for w in windows)
+        if source == "statistics" and not stats_supported:
+            return {"ok": False, "error": "unsupported_statistics_query"}
+        use_stats = source == "statistics" or (source == "auto" and long_window and stats_supported)
+        if long_window and not use_stats:
+            return {"ok": False, "error": "interval_exceeds_limit", "max_hours": RAW_MAX_HOURS}
 
-        # Enforce live visibility & public private-entity exclusion BEFORE hitting recorder.
-        authorized_records: list[EntityRecord] = []
-        for eid in clean_ids:
-            rec = snapshot.records_by_id.get(eid)
-            if rec is None or not is_visible(rec):
-                return {"ok": False, "error": "not_found_or_unauthorized"}
-            authorized_records.append(rec)
+        records = [snapshot.records_by_id[eid] for eid in ids if eid in snapshot.records_by_id]
 
+        def authorized() -> bool:
+            return len(records) == len(ids) and all(is_visible(rec) for rec in records)
+
+        denied = {"ok": False, "error": "not_found_or_unauthorized"}
+        if not authorized():
+            return denied
+        if source == "auto" and stats_supported and hasattr(self._provider, "retention_days"):
+            retention_days = self._provider.retention_days()
+            if retention_days:
+                cutoff = now - timedelta(days=retention_days)
+                use_stats |= any(w.start < cutoff for w in windows)
         try:
-            async with self._semaphore:
-                async with asyncio.timeout(self._config.history_timeout_seconds):
-                    raw = await self._provider.fetch_history(
-                        clean_ids,
-                        bounded_hours,
-                        include_transitions=(agg == "transitions"),
-                    )
+            async with asyncio.timeout(cfg.history_timeout_seconds), self._semaphore:
+                responses = []
+                for window in windows:
+                    if not authorized():
+                        return denied
+                    if use_stats:
+                        data = await self._provider.fetch_statistics(ids, window.start, window.end, aggregation=agg)
+                    else:
+                        data = await self._provider.fetch_history(ids, window.start, window.end, attribute=attribute)
+                    responses.append(data)
         except TimeoutError:
             return {"ok": False, "error": "history_query_timeout"}
         except RecorderUnavailableError:
             return {"ok": False, "error": "recorder_unavailable"}
         except Exception as err:  # noqa: BLE001
             return {"ok": False, "error": f"history_query_failed:{type(err).__name__}"}
+        if not authorized():
+            return denied
 
-        # Re-check visibility after async await before serializing any data.
-        for rec in authorized_records:
-            if not is_visible(rec):
-                return {"ok": False, "error": "not_found_or_unauthorized"}
-
-        items: list[dict[str, Any]] = []
-        transition_budget = self._config.history_max_transitions
+        budget = cfg.history_max_transitions
         truncated = False
-
-        for rec in authorized_records:
-            samples = raw.get(rec.entity_id, [])
-            if not samples:
-                items.append({
-                    "entity_id": rec.entity_id,
-                    "name": rec.name,
-                    "coverage": "none",
-                    "sample_count": 0,
-                })
-                continue
-
-            unit = next((s.unit for s in samples if s.unit), None)
-            state_class = next((s.state_class for s in samples if s.state_class), None)
-            numeric = [s.value for s in samples if s.value is not None]
-
-            if agg == "summary":
-                if state_class in CUMULATIVE_STATE_CLASSES:
-                    items.append({
-                        "entity_id": rec.entity_id,
-                        "name": rec.name,
-                        "error": "unsupported_cumulative_summary_use_delta",
-                        "state_class": state_class,
-                        "unit": unit,
-                    })
-                    continue
-                entry: dict[str, Any] = {
-                    "entity_id": rec.entity_id,
-                    "name": rec.name,
-                    "latest": samples[-1].state,
-                    "latest_at": samples[-1].timestamp,
-                    "sample_count": len(samples),
-                    "coverage": "complete",
-                }
-                if unit:
-                    entry["unit"] = unit
-                if numeric:
-                    entry["min"] = min(numeric)
-                    entry["max"] = max(numeric)
-                    entry["mean"] = round(sum(numeric) / len(numeric), 4)
-                items.append(entry)
-            elif agg == "delta":
-                if len(numeric) < 2:
-                    items.append({
-                        "entity_id": rec.entity_id,
-                        "name": rec.name,
-                        "error": "insufficient_numeric_samples",
-                        "unit": unit,
-                    })
-                    continue
-                delta = 0.0
-                for prev, curr in zip(numeric, numeric[1:]):
-                    if curr >= prev:
-                        delta += curr - prev
-                    elif state_class == "total_increasing":
-                        # Counter reset: treat new value as post-reset accumulation.
-                        delta += curr
-                    else:
-                        delta += curr - prev
-                items.append({
-                    "entity_id": rec.entity_id,
-                    "name": rec.name,
-                    "delta": round(delta, 4),
-                    "first_value": numeric[0],
-                    "latest_value": numeric[-1],
-                    "unit": unit,
-                    "state_class": state_class,
-                    "coverage": "complete",
-                })
-            else:
-                if transition_budget <= 0:
-                    truncated = True
-                    items.append({
-                        "entity_id": rec.entity_id,
-                        "name": rec.name,
-                        "transitions": [],
-                        "coverage": "truncated",
-                    })
-                    continue
-                take = samples[:transition_budget]
-                is_cut = len(samples) > transition_budget
-                if is_cut:
-                    truncated = True
-                transition_budget -= len(take)
-                items.append({
-                    "entity_id": rec.entity_id,
-                    "name": rec.name,
-                    "transitions": [
-                        {"at": s.timestamp, "state": s.state}
-                        for s in take
-                    ],
-                    "coverage": "truncated" if is_cut else "complete",
-                })
-
-        return {
-            "ok": True,
-            "source": "home_assistant_recorder",
-            "interval_hours": bounded_hours,
-            "timezone": self._timezone,
-            "aggregation": agg,
-            "truncated": truncated,
+        items = []
+        for rec in records:
+            results = []
+            for window, data in zip(windows, responses):
+                if use_stats:
+                    item = data.get(rec.entity_id) or {"error": "no_statistics", "coverage": "none"}
+                else:
+                    try:
+                        item = _calculate(data.get(rec.entity_id, []), window, agg, state, budget)
+                    except (ValueError, OverflowError):
+                        item = {"error": "invalid_history_data"}
+                results.append(item)
+            row = {"entity_id": rec.entity_id, "name": rec.name, **results[0]}
+            if len(results) == 2:
+                row["comparison"] = _compare(*results)
+                if results[1].get("coverage") == "partial":
+                    row["coverage"] = "partial"
+                if "error" in row["comparison"]:
+                    row["error"] = row["comparison"]["error"]
+            budget -= len(row.get("transitions", ()))
+            truncated |= row.get("coverage") == "truncated"
+            items.append(row)
+        errors = [item["error"] for item in items if "error" in item]
+        result = {
+            "ok": len(errors) < len(items), "source": "home_assistant_statistics" if use_stats else "home_assistant_recorder",
+            "timezone": self._zone.key, "aggregation": agg, "truncated": truncated,
             "entities": items,
         }
+        if agg == "state_at":
+            result["at"] = (windows[0].end - timedelta(microseconds=1)).isoformat()
+        else:
+            result.update(windows[0].describe())
+        if not result["ok"]:
+            result["error"] = errors[0]
+        if errors or any(item.get("coverage") == "partial" for item in items):
+            result["partial"] = True
+        if attribute:
+            result["attribute"] = attribute
+        if len(windows) == 2:
+            result["comparison_window"] = windows[1].describe()
+        return result

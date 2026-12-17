@@ -142,7 +142,20 @@ def enforce_result_byte_budget(
         if fits(trimmed):
             return trimmed, True
 
-    for key in ("matches", "entities", "results", "candidates", "items", "events"):
+    if payload.get("aggregation") == "transitions":
+        # Discard oldest changes before removing entire entities.
+        rows = [dict(row) for row in payload["entities"]]
+        trimmed["entities"] = rows
+        while rows:
+            largest = max(rows, key=lambda row: len(row.get("transitions", ())))
+            changes = largest.get("transitions", ())
+            if len(changes) < 2:
+                break
+            largest.update(transitions=changes[1:], coverage="truncated")
+            if fits(trimmed):
+                return trimmed, True
+
+    for key in ("matches", "entities", "groups", "results", "candidates", "items", "events"):
         if not trimmed.get(key) or not isinstance(trimmed[key], list):
             continue
         rows = list(trimmed[key])
@@ -560,8 +573,10 @@ class DynamicToolSuite:
             below = clean_args.get("below")
             aggregation = _opt_str(clean_args.get("aggregation"))
             compact = clean_args.get("compact", False)
-            if not isinstance(compact, bool):
-                return self._finalize({"ok": False, "error": "invalid_type:compact"})
+            attribute = _opt_str(clean_args.get("attribute"))
+            for key in ("compact", "exclude_groups", "include_capabilities"):
+                if not isinstance(clean_args.get(key, False), bool):
+                    return self._finalize({"ok": False, "error": f"invalid_type:{key}"})
             offset = cursor_offset(_opt_str(clean_args.get("cursor")))
             default_limit = MAX_STATE_LOOKUP_ENTITIES if target_ids else self.policy.config.search_limit
             limit = max(1, min(MAX_STATE_LOOKUP_ENTITIES, _opt_limit(clean_args.get("limit"), default_limit)))
@@ -582,7 +597,7 @@ class DynamicToolSuite:
             else:
                 if not (query or has_specific_domain(domain) or has_specific_area(area)
                         or floor or has_specific_domain(device_class) or state_filter
-                        or unit or above is not None or below is not None):
+                        or unit or attribute or above is not None or below is not None):
                     return self._finalize(denied)
                 sat_area_id, pres_area_id = self._contextual_areas(caller)
                 ranked, tainted = await _rank_read(
@@ -595,10 +610,17 @@ class DynamicToolSuite:
                     return self._finalize(denied)
 
             effective_visible = allow_all_visible if tainted else is_visible_public
+            if clean_args.get("exclude_groups"):
+                records = [rec for rec in records if not rec.is_group]
             payload = read_states(
                 records, self.state_reader.get_state, effective_visible,
                 state=state_filter, unit=unit, above=above, below=below,
                 aggregation=aggregation, compact=compact, offset=offset, limit=limit,
+                attribute=attribute, attribute_value=clean_args.get("attribute_value"),
+                group_by=_opt_str(clean_args.get("group_by")), sort_by=_opt_str(clean_args.get("sort_by")),
+                order=_opt_str(clean_args.get("order")) or "asc",
+                include_capabilities=clean_args.get("include_capabilities", False),
+                can_control=self._control_checker(caller),
             )
             if snap.truncated and not target_ids and payload.get("ok"):
                 payload["truncated"] = True
@@ -829,12 +851,18 @@ class DynamicToolSuite:
                 snap,
                 hist_scope,
                 entity_ids=entity_ids,
-                hours=clean_args.get("hours", 24.0),
-                aggregation=clean_args.get("aggregation", "summary"),
+                now=self._now(),
+                hours=clean_args.get("hours"),
+                aggregation=_opt_str(clean_args.get("aggregation")) or "summary",
+                source=_opt_str(clean_args.get("source")) or "auto",
+                **{key: _opt_str(clean_args.get(key)) for key in (
+                    "period", "start", "end", "at", "state", "attribute",
+                    "compare_to", "compare_start", "compare_end",
+                )},
                 is_visible=hist_visible,
             )
             self.metrics.record_history((time.perf_counter() - t0) * 1000.0)
-            if tainted and res.get("ok"):
+            if tainted and (res.get("ok") or res.get("entities")):
                 res = _stamp_taint(res)
             return self._finalize(res)
 

@@ -80,9 +80,9 @@ class _DummyExec:
 
 
 class _DummyHistory:
-    async def fetch_history(self, entity_ids, hours, *, include_transitions):
+    async def fetch_history(self, entity_ids, start, end, *, attribute):
         return {
-            eid: [hist_mod.HistorySample("2026-12-10T00:00:00Z", SENTINELS[4], None, None)]
+            eid: [hist_mod.HistorySample(start.isoformat(), SENTINELS[4], None, None)]
             for eid in entity_ids
         }
 
