@@ -543,7 +543,7 @@ public sealed class HybridRouter
         if (!await cloudSlots.WaitAsync(0, ct)) { await Error(ctx, 429, "Cloud concurrency limit reached."); return; }
         try {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping);
-            timeout.CancelAfter(TimeSpan.FromSeconds(cloudTimeout));
+            timeout.CancelAfter(TimeSpan.FromSeconds(cfg.CloudTimeoutSecondsFor(policy.Name)));
             bool compatible = false, budgetBlocked = false;
             foreach (var (provider,model) in candidates) {
                 timeout.Token.ThrowIfCancellationRequested();

@@ -4,7 +4,7 @@ using LocalFirstAiGateway.Scheduling;
 
 namespace LocalFirstAiGateway.Management;
 
-public sealed record ProfileSettings(string Priority, int LocalWaitSeconds, bool AllowCloud, string[] ModelOrder, string SelectionStrategy = "ordered", int CloudPenaltyPercent = -1, int MaxCloudGraceMilliseconds = -1, int HandoverQueueWaitMilliseconds = -1, int LocalFallbackMilliseconds = -1, bool QueueFirst = false, string LocalPool = "", int EventuallyPassiveSeconds = 0, int EventuallyGraceSeconds = 0, int EventuallyCompletionSeconds = 0, string EventuallyWake = "inherit", string LocalModelOverride = "");
+public sealed record ProfileSettings(string Priority, int LocalWaitSeconds, bool AllowCloud, string[] ModelOrder, string SelectionStrategy = "ordered", int CloudPenaltyPercent = -1, int MaxCloudGraceMilliseconds = -1, int HandoverQueueWaitMilliseconds = -1, int LocalFallbackMilliseconds = -1, bool QueueFirst = false, string LocalPool = "", int EventuallyPassiveSeconds = 0, int EventuallyGraceSeconds = 0, int EventuallyCompletionSeconds = 0, string EventuallyWake = "inherit", string LocalModelOverride = "", int LocalMaximumExecutionSeconds = 0, int CloudTimeoutSeconds = 0);
 public sealed record CloudModel(string Id, string Model, bool Enabled = true, bool SupportsTools = true,
     bool SupportsJson = true, bool SupportsStreaming = true, string? ReasoningEffort = null,
     double? Temperature = null, int? MaxCompletionTokens = null, decimal? InputUsdPerMillion = null, decimal? OutputUsdPerMillion = null,
@@ -122,7 +122,7 @@ public sealed record RuntimeSettings
         ["instant"] = new("instant", 0, true, [], QueueFirst:true), ["interactive"] = new("interactive", 5, true, [], QueueFirst:true),
         ["voice"] = new("instant", 0, true, [], QueueFirst:true), ["voice-private"] = new("instant", 180, false, [], QueueFirst:true),
         ["eventually"] = new("background", 0, true, []),
-        ["background"] = new("background", 120, true, []), ["private"] = new("background", 180, false, []),
+        ["background"] = new("background", 120, true, [], LocalMaximumExecutionSeconds:600, CloudTimeoutSeconds:600), ["private"] = new("background", 180, false, [], LocalMaximumExecutionSeconds:600),
         ["private-interactive"] = new("interactive", 180, false, [])
     };
     public static bool IsPrivateProfile(string name) => name.StartsWith("private", StringComparison.Ordinal) || name == "voice-private";
@@ -205,9 +205,9 @@ public sealed record RuntimeSettings
         Range(s.MetadataCacheSeconds,0,86400,nameof(s.MetadataCacheSeconds)); Range(s.ProbeTimeoutSeconds,1,60,nameof(s.ProbeTimeoutSeconds)); Range(s.MetadataTimeoutSeconds,1,60,nameof(s.MetadataTimeoutSeconds));
         Range(s.WakeTimeoutSeconds,1,1800,nameof(s.WakeTimeoutSeconds)); Range(s.WakeRetrySeconds,1,120,nameof(s.WakeRetrySeconds)); Range(s.WakePollSeconds,1,60,nameof(s.WakePollSeconds));
         Range(s.WarmupContextTokens,0,2097152,nameof(s.WarmupContextTokens)); Range(s.KeepAliveSeconds,1,3600,nameof(s.KeepAliveSeconds)); Range(s.WarmupTimeoutSeconds,1,1800,nameof(s.WarmupTimeoutSeconds)); Range(s.WarmupCooldownSeconds,0,3600,nameof(s.WarmupCooldownSeconds));
-        Range(s.ReadinessPollSeconds,1,60,nameof(s.ReadinessPollSeconds)); Range(s.CloudTimeoutSeconds,1,600,nameof(s.CloudTimeoutSeconds)); Range(s.CloudConcurrency,1,64,nameof(s.CloudConcurrency));
+        Range(s.ReadinessPollSeconds,1,60,nameof(s.ReadinessPollSeconds)); Range(s.CloudTimeoutSeconds,1,3600,nameof(s.CloudTimeoutSeconds)); Range(s.CloudConcurrency,1,64,nameof(s.CloudConcurrency));
         Range(s.CloudPenaltyPercent,0,100,nameof(s.CloudPenaltyPercent)); Range(s.MaxCloudGraceMilliseconds,0,10000,nameof(s.MaxCloudGraceMilliseconds));
-        Range(s.LocalGenerationStallSeconds,1,120,nameof(s.LocalGenerationStallSeconds)); Range(s.LocalMaximumExecutionSeconds,1,1800,nameof(s.LocalMaximumExecutionSeconds));
+        Range(s.LocalGenerationStallSeconds,1,120,nameof(s.LocalGenerationStallSeconds)); Range(s.LocalMaximumExecutionSeconds,1,3600,nameof(s.LocalMaximumExecutionSeconds));
         Range(s.LocalAffinityFailureTolerance,1,10,nameof(s.LocalAffinityFailureTolerance)); Range(s.ReadinessFailureTolerance,1,10,nameof(s.ReadinessFailureTolerance));
         Range(s.AdaptiveFirstContentMaxMilliseconds,0,60000,nameof(s.AdaptiveFirstContentMaxMilliseconds)); Range(s.VoiceResponseTargetWords,0,120,nameof(s.VoiceResponseTargetWords));
         Range(s.VoiceFirstContentMilliseconds,0,10000,nameof(s.VoiceFirstContentMilliseconds));
@@ -271,10 +271,12 @@ public sealed record RuntimeSettings
             Range(p.EventuallyPassiveSeconds,0,604800,"Eventually passive wait (0 inherits)");
             Range(p.EventuallyGraceSeconds,0,3600,"Eventually local grace (0 inherits)");
             Range(p.EventuallyCompletionSeconds,0,3600,"Eventually completion budget (0 inherits)");
+            Range(p.LocalMaximumExecutionSeconds,0,3600,"Profile local maximum execution seconds (0 inherits)");
+            Range(p.CloudTimeoutSeconds,0,3600,"Profile cloud timeout seconds (0 inherits)");
             if(p.EventuallyWake is not ("inherit" or "enabled" or "disabled")) throw new SettingsException("Invalid Eventually wake policy.");
             if(name!="eventually" && (p.EventuallyPassiveSeconds!=0 || p.EventuallyGraceSeconds!=0 || p.EventuallyCompletionSeconds!=0 || p.EventuallyWake!="inherit")) throw new SettingsException("Eventually timing is only valid on the Eventually profile.");
-            if(name=="eventually" && (p.Priority!="background" || p.LocalWaitSeconds!=0 || p.LocalPool.Length!=0 || p.LocalModelOverride.Length!=0 || p.QueueFirst || p.CloudPenaltyPercent!=-1 || p.MaxCloudGraceMilliseconds!=-1 || p.HandoverQueueWaitMilliseconds!=-1 || p.LocalFallbackMilliseconds!=-1)) throw new SettingsException("Eventually uses durable deadline settings and the captured default local model; only its cloud policy and durable timing are configurable here.");
-            if(IsPrivateProfile(name) && (p.AllowCloud || p.LocalWaitSeconds==0)) throw new SettingsException("Private profiles must prohibit cloud and have a positive wait budget.");
+            if(name=="eventually" && (p.Priority!="background" || p.LocalWaitSeconds!=0 || p.LocalPool.Length!=0 || p.LocalModelOverride.Length!=0 || p.QueueFirst || p.CloudPenaltyPercent!=-1 || p.MaxCloudGraceMilliseconds!=-1 || p.HandoverQueueWaitMilliseconds!=-1 || p.LocalFallbackMilliseconds!=-1 || p.LocalMaximumExecutionSeconds!=0)) throw new SettingsException("Eventually uses durable deadline settings and the captured default local model; only its cloud policy and durable timing are configurable here.");
+            if(IsPrivateProfile(name) && (p.AllowCloud || p.LocalWaitSeconds==0 || p.CloudTimeoutSeconds!=0)) throw new SettingsException("Private profiles must prohibit cloud and have a positive wait budget.");
             if(p.ModelOrder is null || p.ModelOrder.Length>4096 || p.ModelOrder.Distinct(StringComparer.Ordinal).Count()!=p.ModelOrder.Length || p.ModelOrder.Any(x=>x is null || !models.Contains(x))) throw new SettingsException("Profile model order contains invalid or duplicate model IDs.");
             if(!p.AllowCloud && p.ModelOrder.Length>0) throw new SettingsException("Local-only profiles cannot specify cloud model order.");
         }
@@ -283,6 +285,16 @@ public sealed record RuntimeSettings
         var canonical=CanonicalProfile(profile);
         if(Profiles.TryGetValue(canonical,out var p) && !string.IsNullOrWhiteSpace(p.LocalModelOverride)) return ModelLibrary.Canonical(p.LocalModelOverride);
         return string.IsNullOrWhiteSpace(LocalModel)?"":ModelLibrary.Canonical(LocalModel);
+    }
+    public int LocalMaximumExecutionSecondsFor(string? profile) {
+        if(string.IsNullOrWhiteSpace(profile)) return LocalMaximumExecutionSeconds;
+        var canonical=CanonicalProfile(profile);
+        return Profiles.TryGetValue(canonical,out var p) && p.LocalMaximumExecutionSeconds>0 ? p.LocalMaximumExecutionSeconds : LocalMaximumExecutionSeconds;
+    }
+    public int CloudTimeoutSecondsFor(string? profile) {
+        if(string.IsNullOrWhiteSpace(profile)) return CloudTimeoutSeconds;
+        var canonical=CanonicalProfile(profile);
+        return Profiles.TryGetValue(canonical,out var p) && p.CloudTimeoutSeconds>0 ? p.CloudTimeoutSeconds : CloudTimeoutSeconds;
     }
     public Routing.HandoverPolicy HandoverPolicyFor(string profile) {
         var canonical=CanonicalProfile(profile);

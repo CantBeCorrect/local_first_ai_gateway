@@ -19,11 +19,12 @@ def defaults():
     signature = re.search(r'record ProfileSettings\((.+)\);', source)[1]
     common = {k[0].lower() + k[1:]: json.loads(v) for k, v in re.findall(r'(\w+) = ([^,]+)', signature)}
     profiles = {}
-    for name, priority, wait, cloud, queue in re.findall(
-        r'\["([\w-]+)"\] = new\("(\w+)", (\d+), (true|false), \[\](, QueueFirst:true)?\)', source
+    for name, priority, wait, cloud, extras in re.findall(
+        r'\["([\w-]+)"\] = new\("(\w+)", (\d+), (true|false), \[\]([^)]*)\)', source
     ):
+        extra_values = {k[0].lower() + k[1:]: json.loads(v) for k, v in re.findall(r'(\w+):([^,]+)', extras)}
         profiles[name] = dict(common, priority=priority, localWaitSeconds=int(wait),
-                              allowCloud=json.loads(cloud), queueFirst=bool(queue))
+                              allowCloud=json.loads(cloud), **extra_values)
     scalars["profiles"] = profiles
     result = {}
     for spec in setting_specs():

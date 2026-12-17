@@ -34,8 +34,10 @@ const PROFILES = [
       [`text.${PFX}voice_local_pool`, 'Local pool (comma-separated)', 'text'],
       [`select.${PFX}voice_priority`, 'Priority'],
       [`number.${PFX}voice_local_wait_seconds`, 'Local wait budget'],
+      [`number.${PFX}voice_local_maximum_execution_seconds`, 'Local max execution (0 inherits)'],
       [`switch.${PFX}voice_allow_cloud`, 'Allow cloud fallback'],
       [`select.${PFX}voice_selection_strategy`, 'Cloud selection strategy'],
+      [`number.${PFX}voice_cloud_timeout_seconds`, 'Cloud timeout (0 inherits)'],
     ],
     advanced: [
       [`number.${PFX}voice_cloud_penalty_percent`, 'Cloud penalty (-1 inherits)'],
@@ -53,6 +55,7 @@ const PROFILES = [
       [`text.${PFX}voice_private_local_pool`, 'Local pool (comma-separated)', 'text'],
       [`select.${PFX}voice_private_priority`, 'Priority'],
       [`number.${PFX}voice_private_local_wait_seconds`, 'Local wait budget'],
+      [`number.${PFX}voice_private_local_maximum_execution_seconds`, 'Local max execution (0 inherits)'],
     ],
     advanced: [
       [`number.${PFX}voice_private_cloud_penalty_percent`, 'Cloud penalty (-1 inherits)'],
@@ -70,8 +73,10 @@ const PROFILES = [
       [`text.${PFX}instant_local_pool`, 'Local pool (comma-separated)', 'text'],
       [`select.${PFX}instant_priority`, 'Priority'],
       [`number.${PFX}instant_local_wait_seconds`, 'Local wait budget'],
+      [`number.${PFX}instant_local_maximum_execution_seconds`, 'Local max execution (0 inherits)'],
       [`switch.${PFX}instant_allow_cloud`, 'Allow cloud fallback'],
       [`select.${PFX}instant_selection_strategy`, 'Cloud selection strategy'],
+      [`number.${PFX}instant_cloud_timeout_seconds`, 'Cloud timeout (0 inherits)'],
     ],
     advanced: [
       [`number.${PFX}instant_cloud_penalty_percent`, 'Cloud penalty (-1 inherits)'],
@@ -89,8 +94,10 @@ const PROFILES = [
       [`text.${PFX}balanced_local_pool`, 'Local pool (comma-separated)', 'text'],
       [`select.${PFX}balanced_priority`, 'Priority'],
       [`number.${PFX}balanced_local_wait_seconds`, 'Local wait budget'],
+      [`number.${PFX}balanced_local_maximum_execution_seconds`, 'Local max execution (0 inherits)'],
       [`switch.${PFX}balanced_allow_cloud`, 'Allow cloud fallback'],
       [`select.${PFX}balanced_selection_strategy`, 'Cloud selection strategy'],
+      [`number.${PFX}balanced_cloud_timeout_seconds`, 'Cloud timeout (0 inherits)'],
     ],
     advanced: [
       [`number.${PFX}balanced_cloud_penalty_percent`, 'Cloud penalty (-1 inherits)'],
@@ -108,8 +115,10 @@ const PROFILES = [
       [`text.${PFX}background_local_pool`, 'Local pool (comma-separated)', 'text'],
       [`select.${PFX}background_priority`, 'Priority'],
       [`number.${PFX}background_local_wait_seconds`, 'Local wait budget'],
+      [`number.${PFX}background_local_maximum_execution_seconds`, 'Local max execution (0 inherits)'],
       [`switch.${PFX}background_allow_cloud`, 'Allow cloud fallback'],
       [`select.${PFX}background_selection_strategy`, 'Cloud selection strategy'],
+      [`number.${PFX}background_cloud_timeout_seconds`, 'Cloud timeout (0 inherits)'],
     ],
     advanced: [],
   },
@@ -119,6 +128,7 @@ const PROFILES = [
     fields: [
       [`switch.${PFX}eventually_allow_cloud`, 'Allow cloud (with job consent)'],
       [`select.${PFX}eventually_selection_strategy`, 'Cloud selection strategy'],
+      [`number.${PFX}eventually_cloud_timeout_seconds`, 'Cloud timeout (0 inherits)'],
       [`select.${PFX}eventually_wake`, 'Wake at passive deadline'],
       [`number.${PFX}eventually_passive_seconds`, 'Passive wait (0 inherits)'],
       [`number.${PFX}eventually_grace_seconds`, 'Local grace (0 inherits)'],
@@ -134,6 +144,7 @@ const PROFILES = [
       [`text.${PFX}private_local_pool`, 'Local pool (comma-separated)', 'text'],
       [`select.${PFX}private_priority`, 'Priority'],
       [`number.${PFX}private_local_wait_seconds`, 'Local wait budget'],
+      [`number.${PFX}private_local_maximum_execution_seconds`, 'Local max execution (0 inherits)'],
     ],
     advanced: [],
   },
@@ -145,6 +156,7 @@ const PROFILES = [
       [`text.${PFX}private_interactive_local_pool`, 'Local pool (comma-separated)', 'text'],
       [`select.${PFX}private_interactive_priority`, 'Priority'],
       [`number.${PFX}private_interactive_local_wait_seconds`, 'Local wait budget'],
+      [`number.${PFX}private_interactive_local_maximum_execution_seconds`, 'Local max execution (0 inherits)'],
     ],
     advanced: [],
   },
@@ -282,6 +294,8 @@ const DEFAULTS = {
   "automatic_pricing_enabled": true,
   "automatic_updates_enabled": true,
   "background_allow_cloud": true,
+  "background_cloud_timeout_seconds": 600,
+  "background_local_maximum_execution_seconds": 600,
   "background_local_model_override": "",
   "background_local_pool": "",
   "background_local_wait_seconds": 120,
@@ -289,8 +303,10 @@ const DEFAULTS = {
   "background_selection_strategy": "ordered",
   "balanced_allow_cloud": true,
   "balanced_cloud_penalty_percent": -1,
+  "balanced_cloud_timeout_seconds": 0,
   "balanced_handover_queue_wait_milliseconds": -1,
   "balanced_local_fallback_milliseconds": -1,
+  "balanced_local_maximum_execution_seconds": 0,
   "balanced_local_model_override": "",
   "balanced_local_pool": "",
   "balanced_local_wait_seconds": 5,
@@ -323,6 +339,7 @@ const DEFAULTS = {
   "desktop_protection_enabled": false,
   "desktop_recovery_seconds": 15,
   "eventually_allow_cloud": true,
+  "eventually_cloud_timeout_seconds": 0,
   "eventually_completion_seconds": 0,
   "eventually_grace_seconds": 0,
   "eventually_passive_seconds": 0,
@@ -337,8 +354,10 @@ const DEFAULTS = {
   "inference_enabled": true,
   "instant_allow_cloud": true,
   "instant_cloud_penalty_percent": -1,
+  "instant_cloud_timeout_seconds": 0,
   "instant_handover_queue_wait_milliseconds": -1,
   "instant_local_fallback_milliseconds": -1,
+  "instant_local_maximum_execution_seconds": 0,
   "instant_local_model_override": "",
   "instant_local_pool": "",
   "instant_local_wait_seconds": 0,
@@ -374,10 +393,12 @@ const DEFAULTS = {
   "pricing_max_age_hours": 168,
   "pricing_refresh_hours": 24,
   "priority_aging_seconds": 30,
+  "private_interactive_local_maximum_execution_seconds": 0,
   "private_interactive_local_model_override": "",
   "private_interactive_local_pool": "",
   "private_interactive_local_wait_seconds": 180,
   "private_interactive_priority": "interactive",
+  "private_local_maximum_execution_seconds": 600,
   "private_local_model_override": "",
   "private_local_pool": "",
   "private_local_wait_seconds": 180,
@@ -395,12 +416,14 @@ const DEFAULTS = {
   "voice_adaptive_first_content_max_milliseconds": 2000,
   "voice_allow_cloud": true,
   "voice_cloud_penalty_percent": -1,
+  "voice_cloud_timeout_seconds": 0,
   "voice_conversation_hold_seconds": 0,
   "voice_delivery_mode": "early_text_with_tools",
   "voice_duplicate_utterance_window_milliseconds": 4000,
   "voice_first_content_milliseconds": 750,
   "voice_handover_queue_wait_milliseconds": -1,
   "voice_local_fallback_milliseconds": -1,
+  "voice_local_maximum_execution_seconds": 0,
   "voice_local_model_override": "",
   "voice_local_pool": "",
   "voice_local_wait_seconds": 0,
@@ -414,6 +437,7 @@ const DEFAULTS = {
   "voice_private_cloud_penalty_percent": -1,
   "voice_private_handover_queue_wait_milliseconds": -1,
   "voice_private_local_fallback_milliseconds": -1,
+  "voice_private_local_maximum_execution_seconds": 0,
   "voice_private_local_model_override": "",
   "voice_private_local_pool": "",
   "voice_private_local_wait_seconds": 180,
@@ -575,8 +599,9 @@ function fieldHelp(eid) {
   const key = eid.split(PFX)[1];
   if (HELP[key]) return HELP[key];
   const suffix = key.replace(/^(voice_private|voice|private_interactive|private|instant|balanced|background|eventually)_/, '');
-  const inherits = ['cloud_penalty_percent', 'max_cloud_grace_milliseconds', 'handover_queue_wait_milliseconds', 'local_fallback_milliseconds'].includes(suffix);
-  return HELP[suffix] ? HELP[suffix] + (inherits ? ' Use -1 for the global value.' : '') : '';
+  const inheritsNeg = ['cloud_penalty_percent', 'max_cloud_grace_milliseconds', 'handover_queue_wait_milliseconds', 'local_fallback_milliseconds'].includes(suffix);
+  const inheritsZero = ['local_maximum_execution_seconds', 'cloud_timeout_seconds'].includes(suffix);
+  return HELP[suffix] ? HELP[suffix] + (inheritsNeg ? ' Use -1 for the global value.' : inheritsZero ? ' Use 0 for the global value.' : '') : '';
 }
 
 const fmtKpi = (obj) => {
@@ -1146,7 +1171,11 @@ class GatewayPipelineCard extends HTMLElement {
       source = suffix[1].startsWith('voice') && suffix[2] === 'local_fallback_milliseconds'
         ? 'voice_first_content_milliseconds' : suffix[2];
     }
-    if (key.startsWith('eventually_') && (Number(value) === 0 || value === 'inherit')) {
+    const zeroSuffix = key.match(/^(voice_private|voice|private_interactive|private|instant|balanced|background|eventually)_(local_maximum_execution_seconds|cloud_timeout_seconds)$/);
+    if (zeroSuffix && Number(value) === 0) {
+      source = zeroSuffix[2];
+    }
+    if (key.startsWith('eventually_') && !zeroSuffix && (Number(value) === 0 || value === 'inherit')) {
       source = { eventually_passive_seconds: 'deferred_default_wait_seconds', eventually_grace_seconds: 'deferred_deadline_grace_seconds',
         eventually_completion_seconds: 'deferred_execution_timeout_seconds', eventually_wake: 'deferred_wake_at_deadline' }[key];
     }

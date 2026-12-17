@@ -14,6 +14,7 @@ EndpointPolicyChecks();
 GamingEvictionChecks();
 CalibrationSafety();
 ProfileModelOverrideValidation();
+ProfileTimeoutOverridesValidation();
 VoiceSessionHoldZeroAndPreparationPolicy();
 VoicePreferredEvictionPolicy();
 await DurableQueueSeat();
@@ -773,6 +774,48 @@ static void ProfileModelOverrideValidation() {
         throw new Exception("invalid prep mode accepted");
     } catch(LocalFirstAiGateway.Management.SettingsException) { }
     Check(new LocalFirstAiGateway.Management.RuntimeSettings().VoicePreparationMode=="off","default voice prep mode is off");
+}
+static void ProfileTimeoutOverridesValidation() {
+    var cfg=new LocalFirstAiGateway.Management.RuntimeSettings { LocalModel="qwen4:latest" };
+    LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg);
+    Check(cfg.Profiles["background"].LocalMaximumExecutionSeconds==600 && cfg.Profiles["background"].CloudTimeoutSeconds==600,"background defaults to 600s timeouts");
+    Check(cfg.Profiles["private"].LocalMaximumExecutionSeconds==600 && cfg.Profiles["private"].CloudTimeoutSeconds==0,"private defaults to 600s local timeout");
+    Check(cfg.LocalMaximumExecutionSecondsFor("background")==600 && cfg.CloudTimeoutSecondsFor("background")==600,"background resolves 600s");
+    Check(cfg.LocalMaximumExecutionSecondsFor("private")==600,"private resolves 600s");
+    Check(cfg.LocalMaximumExecutionSecondsFor("interactive")==180 && cfg.LocalMaximumExecutionSecondsFor("balanced")==180,"interactive/balanced inherit global local max execution");
+    Check(cfg.CloudTimeoutSecondsFor("interactive")==90 && cfg.CloudTimeoutSecondsFor("balanced")==90,"interactive/balanced inherit global cloud timeout");
+    Check(cfg.LocalMaximumExecutionSecondsFor(null)==180 && cfg.CloudTimeoutSecondsFor(null)==90,"null profile falls back to global");
+
+    var custom=cfg with { LocalMaximumExecutionSeconds=240, CloudTimeoutSeconds=120, Profiles=new(cfg.Profiles,StringComparer.Ordinal) };
+    custom.Profiles["interactive"]=custom.Profiles["interactive"] with { LocalMaximumExecutionSeconds=900, CloudTimeoutSeconds=1200 };
+    custom.Profiles["eventually"]=custom.Profiles["eventually"] with { CloudTimeoutSeconds=1800 };
+    custom.Profiles["background"]=custom.Profiles["background"] with { LocalMaximumExecutionSeconds=3600, CloudTimeoutSeconds=3600 };
+    LocalFirstAiGateway.Management.RuntimeSettings.Validate(custom);
+    Check(custom.LocalMaximumExecutionSecondsFor("balanced")==900 && custom.CloudTimeoutSecondsFor("balanced")==1200,"balanced alias uses interactive overrides");
+    Check(custom.LocalMaximumExecutionSecondsFor("instant")==240 && custom.CloudTimeoutSecondsFor("instant")==120,"instant inherits updated globals");
+    Check(custom.CloudTimeoutSecondsFor("eventually")==1800,"eventually cloud timeout override resolves");
+    Check(custom.LocalMaximumExecutionSecondsFor("background")==3600 && custom.CloudTimeoutSecondsFor("background")==3600,"3600s max cap accepted");
+
+    try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with { LocalMaximumExecutionSeconds=3601 }); throw new Exception("global local max > 3600 accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with { CloudTimeoutSeconds=3601 }); throw new Exception("global cloud timeout > 3600 accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try {
+        var bad=cfg with { Profiles=new(cfg.Profiles,StringComparer.Ordinal) };
+        bad.Profiles["eventually"]=bad.Profiles["eventually"] with { LocalMaximumExecutionSeconds=600 };
+        LocalFirstAiGateway.Management.RuntimeSettings.Validate(bad);
+        throw new Exception("eventually local max execution accepted");
+    } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try {
+        var bad=cfg with { Profiles=new(cfg.Profiles,StringComparer.Ordinal) };
+        bad.Profiles["private"]=bad.Profiles["private"] with { CloudTimeoutSeconds=300 };
+        LocalFirstAiGateway.Management.RuntimeSettings.Validate(bad);
+        throw new Exception("private cloud timeout accepted");
+    } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try {
+        var bad=cfg with { Profiles=new(cfg.Profiles,StringComparer.Ordinal) };
+        bad.Profiles["instant"]=bad.Profiles["instant"] with { LocalMaximumExecutionSeconds=-1 };
+        LocalFirstAiGateway.Management.RuntimeSettings.Validate(bad);
+        throw new Exception("negative local max execution accepted");
+    } catch(LocalFirstAiGateway.Management.SettingsException) { }
 }
 static void VoiceSessionHoldZeroAndPreparationPolicy() {
     var clock=new TestClock();

@@ -1208,9 +1208,10 @@ app.MapFallback("{**path}", async ctx => {
             return;
         }
         var replayable=settings.PreemptBufferedForInstant && priority!=InferencePriority.Instant && endpointPolicy.BufferedReplay && CanPreemptBuffered(path,input!);
+        var localMaxExecSeconds=settings.LocalMaximumExecutionSecondsFor(profile.Name);
         var original=System.Diagnostics.Stopwatch.GetTimestamp(); var submitted=DateTimeOffset.UtcNow; int preemptions=0;
         using var requestDeadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        if(replayable) requestDeadline.CancelAfter(TimeSpan.FromSeconds(settings.LocalMaximumExecutionSeconds));
+        if(replayable) requestDeadline.CancelAfter(TimeSpan.FromSeconds(localMaxExecSeconds));
         while(true) {
         using (var budget = CancellationTokenSource.CreateLinkedTokenSource(requestDeadline.Token)) {
             bool held = false;
@@ -1265,7 +1266,16 @@ app.MapFallback("{**path}", async ctx => {
                     lease!.SetStage("forwarding");
                     ctx.Response.Headers["X-Gateway-Route"] = "local";
                     // Do not replay an inference POST in the cloud after dispatch (even on failure).
-                    if(!replayable) { await ForwardLocal(ctx, localBody, ct, effectiveLocalModel, confirmContext:learnContext?requiredContext:null, instant:priority==InferencePriority.Instant, deliveryPolicy:deliveryPolicy); return; }
+                    if(!replayable) {
+                        using var localDeadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        localDeadline.CancelAfter(TimeSpan.FromSeconds(localMaxExecSeconds));
+                        try { await ForwardLocal(ctx, localBody, localDeadline.Token, effectiveLocalModel, confirmContext:learnContext?requiredContext:null, instant:priority==InferencePriority.Instant, deliveryPolicy:deliveryPolicy); return; }
+                        catch(OperationCanceledException) when(localDeadline.IsCancellationRequested && !ct.IsCancellationRequested) {
+                            if(!ctx.Response.HasStarted) await Error(ctx,504,"Local execution deadline exceeded.");
+                            else ctx.Abort();
+                            return;
+                        }
+                    }
                     using var execution=CancellationTokenSource.CreateLinkedTokenSource(requestDeadline.Token,lease!.PreemptionToken);
                     using var buffer=new BoundedResponseBuffer(NativeChatCandidate.MaxBytes);
                     var isolated=new DefaultHttpContext(); isolated.RequestServices=app.Services;
@@ -2008,9 +2018,10 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
     }
     async Task RunLocal(HttpContext isolated,CancellationToken token) {
         bool replayable=cfg.PreemptBufferedForInstant && priority!=InferencePriority.Instant && residentPool is null && CanPreemptBuffered(endpoint,input);
+        var localMaxExecSeconds=cfg.LocalMaximumExecutionSecondsFor(profile.Name);
         var submitted=DateTimeOffset.UtcNow; var original=System.Diagnostics.Stopwatch.GetTimestamp(); int preemptions=0;
         using var overall=CancellationTokenSource.CreateLinkedTokenSource(token);
-        if(replayable) overall.CancelAfter(TimeSpan.FromSeconds(cfg.LocalMaximumExecutionSeconds));
+        if(replayable) overall.CancelAfter(TimeSpan.FromSeconds(localMaxExecSeconds));
         while(true) {
         bool retry=false;
         InferenceScheduler.Lease? lease=null; bool held=false, recover=false;
@@ -2028,7 +2039,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             } else {
                 // Cloud dispatch deadline is not a local cancellation deadline. An internally
                 // queued request stays eligible to win until arbitration cancels it.
-                queueBudget.CancelAfter(residentPool is not null && !cloudPermitted ? TimeSpan.FromSeconds(Math.Max(1,profile.LocalWaitSeconds)) : queueFirst || residentPool is not null || preemptions>0 ? TimeSpan.FromSeconds(cfg.LocalMaximumExecutionSeconds) : TimeSpan.FromMilliseconds(policy.LocalQueueWaitMilliseconds));
+                queueBudget.CancelAfter(residentPool is not null && !cloudPermitted ? TimeSpan.FromSeconds(Math.Max(1,profile.LocalWaitSeconds)) : queueFirst || residentPool is not null || preemptions>0 ? TimeSpan.FromSeconds(localMaxExecSeconds) : TimeSpan.FromMilliseconds(policy.LocalQueueWaitMilliseconds));
                 lease=await scheduler.AcquireAsync(endpoint,priority,queueBudget.Token,profile.Name,profile.AllowCloud,(policy.LocalQueueWaitMilliseconds+999)/1000,id,bufferedPreemptible:replayable,originalTimestamp:original,originalEnqueuedAt:submitted,retryPreempted:preemptions>0);
                 if(lease is null) return;
                 await localGate.WaitAsync(queueBudget.Token);
@@ -2057,7 +2068,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             localAttempt.Observation.Profile=profile.Name;
             using var execution=CancellationTokenSource.CreateLinkedTokenSource(overall.Token,lease.PreemptionToken);
             if(replayable) localAttempt.BeforeEarlyOffer=lease.DisarmPreemption;
-            execution.CancelAfter(TimeSpan.FromSeconds(cfg.LocalMaximumExecutionSeconds));
+            execution.CancelAfter(TimeSpan.FromSeconds(localMaxExecSeconds));
             try {
                 if(replayable) {
                     try { _=await models.Detail(selectedModel??targetModel,execution.Token); }
@@ -2306,7 +2317,7 @@ async Task RunPreemptibleGeneration(HttpContext ctx,byte[] body,JsonObject input
     var cfg=settings; var id=observed?.Id??Guid.NewGuid();
     var original=System.Diagnostics.Stopwatch.GetTimestamp(); var submitted=DateTimeOffset.UtcNow;
     using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
-    deadline.CancelAfter(TimeSpan.FromSeconds(cfg.LocalMaximumExecutionSeconds));
+    deadline.CancelAfter(TimeSpan.FromSeconds(cfg.LocalMaximumExecutionSecondsFor(profile?.Name)));
     int attempts=0, preemptions=0;
     try {
         while(true) {

@@ -97,7 +97,7 @@ SETTINGS = [
     number("adaptive_first_content_max_milliseconds", "Adaptive first content max milliseconds", "adaptiveFirstContentMaxMilliseconds", 0, 60000, "ms"),
     number("voice_response_target_words", "Voice response target words", "voiceResponseTargetWords", 0, 120, None),
     number('local_generation_stall_seconds', 'Local generation stall seconds', 'localGenerationStallSeconds', 1, 120, 's'),
-    number('local_maximum_execution_seconds', 'Local maximum execution seconds', 'localMaximumExecutionSeconds', 1, 1800, 's'),
+    number('local_maximum_execution_seconds', 'Local maximum execution seconds', 'localMaximumExecutionSeconds', 1, 3600, 's'),
     number('local_affinity_failure_tolerance', 'Local affinity failure tolerance', 'localAffinityFailureTolerance', 1, 10, None),
     number('readiness_failure_tolerance', 'Readiness failure tolerance', 'readinessFailureTolerance', 1, 10, None),
     Setting("retain_affinity_on_cloud_win", "Retain affinity on cloud win", ("retainAffinityOnCloudWin",), "switch"),
@@ -137,7 +137,7 @@ SETTINGS = [
     number("warmup_timeout_seconds", "Warmup timeout seconds", "warmupTimeoutSeconds", 1, 1800),
     number("warmup_cooldown_seconds", "Warmup cooldown seconds", "warmupCooldownSeconds", 0, 3600),
     number("readiness_poll_seconds", "Readiness poll seconds", "readinessPollSeconds", 1, 60),
-    number("cloud_timeout_seconds", "Cloud timeout seconds", "cloudTimeoutSeconds", 1, 600),
+    number("cloud_timeout_seconds", "Cloud timeout seconds", "cloudTimeoutSeconds", 1, 3600),
     Setting("currency", "Currency", ("currency",), "select", choices=("USD", "EUR")),
     number("usd_to_eur_rate_micros", "USD to EUR rate micros", "usdToEurRateMicros", 0, 10000000, None),
     number("cloud_daily_budget_cents", "Cloud daily budget cents", "cloudDailyBudgetCents", 0, 10000000, None),
@@ -182,6 +182,7 @@ for profile in PROFILE_NAMES:
             Setting(f"{key}_local_pool", f"{name} local pool", ("profiles", profile, "localPool"), "text"),
             Setting(f"{key}_priority", f"{name} priority", ("profiles", profile, "priority"), "select", choices=("instant",) if profile in ("instant", "voice", "voice-private") else PRIORITIES),
             Setting(f"{key}_local_wait_seconds", f"{name} local wait seconds", ("profiles", profile, "localWaitSeconds"), "number", 1 if is_private else 0, 1800, "s"),
+            Setting(f"{key}_local_maximum_execution_seconds", f"{name} local maximum execution seconds", ("profiles", profile, "localMaximumExecutionSeconds"), "number", 0, 3600, "s"),
         ])
     if profile in ("instant", "interactive", "voice", "voice-private"):
         SETTINGS.extend([
@@ -194,6 +195,7 @@ for profile in PROFILE_NAMES:
     if not is_private:
         SETTINGS.append(Setting(f"{key}_allow_cloud", f"{name} allow cloud", ("profiles", profile, "allowCloud"), "switch"))
         SETTINGS.append(Setting(f"{key}_selection_strategy", f"{name} selection strategy", ("profiles", profile, "selectionStrategy"), "select", choices=("ordered", "cheapest", "fastest")))
+        SETTINGS.append(Setting(f"{key}_cloud_timeout_seconds", f"{name} cloud timeout seconds", ("profiles", profile, "cloudTimeoutSeconds"), "number", 0, 3600, "s"))
 
 
 class GatewayEntity(CoordinatorEntity):
