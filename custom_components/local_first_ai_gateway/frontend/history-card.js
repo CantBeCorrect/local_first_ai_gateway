@@ -319,6 +319,33 @@ function renderInsights(host, records, profile) {
   else host.append(element('p', 'Confidence is moderate with at least 30 comparable requests and 8 matches, otherwise limited. Settings may have changed during this sample. No changes are applied automatically.', 'muted'));
 }
 
+function satelliteLabel(row) {
+  const identity = row.satelliteEntityId || (row.satelliteKey && 'Satellite ' + row.satelliteKey.slice(0,12));
+  if (!identity) return '';
+  return identity + (row.voiceCorrelationQuality === 'inferred_unique' ? ' (inferred)' : '');
+}
+
+function voiceSummary(row) {
+  const parts = [satelliteLabel(row)];
+  if (row.reason === 'duplicate_utterance_suppressed') {
+    parts.push('Duplicate suppressed · empty reply');
+    if (row.duplicateDelayMs != null) parts.push(fmtNum(row.duplicateDelayMs) + ' ms after original');
+  }
+  const p = row.playback;
+  if (p) {
+    parts.push('Run ' + p.phase);
+    if (p.errorStage) parts.push('Error at ' + p.errorStage);
+    if (p.playbackStartObserved) {
+      parts.push(p.playbackDurationMs != null ? 'Playback ' + fmtSec(p.playbackDurationMs/1000) : 'Playback started');
+    } else {
+      parts.push(p.firstAudioObserved ? 'First audio reported' : p.ttsObserved ? 'TTS reported' :
+        p.respondingObserved ? 'Responding reported' : '');
+      parts.push('Playback unconfirmed');
+    }
+  }
+  return parts.filter(Boolean).join(' · ');
+}
+
 function conversationKey(row) {
   // Unassigned requests must never become one fictitious conversation.
   return row.conversationId
@@ -338,7 +365,9 @@ const exportFields = [
   {label:'Tokens and context', keys:['inputTokens','outputTokens','effectiveContext','promptEvalCachedCount']},
   {label:'Estimated cost (USD)', keys:['estimatedApiCostUsd']},
   {label:'Timestamps', keys:['submittedAt','startedAt','completedAt']},
-  {label:'Request and conversation IDs', keys:['id','conversationId','conversationAttribution']},
+  {label:'Request and conversation IDs', keys:['id','conversationId','conversationAttribution','duplicateOf']},
+  {label:'Satellite identity', keys:['satelliteEntityId','satelliteKey','voiceCorrelationQuality']},
+  {label:'Playback and deduplication', keys:['playback','duplicateDelayMs'], selected:true},
   {label:'Source ID', keys:['source']},
   {label:'Dispatch and handover details', keys:['attempts','handover','sharedWarmup']}
 ];
@@ -541,6 +570,15 @@ class GatewayHistoryCard extends HTMLElement {
   renderConversationLog() {
     if(this.loading) return;
     const retained=this.rows.filter(row=>row.hasContent===true);
+    const metadata = this.rows.filter(row=>!row.hasContent && voiceSummary(row));
+    if(metadata.length) {
+      const runs=element('details',null,'request');
+      runs.append(element('summary',`Voice requests without retained text (${metadata.length})`));
+      for(const row of metadata) {
+        runs.append(element('p',fmtTime(row.completedAt)+' · '+voiceSummary(row),'muted voice'));
+      }
+      this.results.append(runs);
+    }
     if(!retained.length) {
       this.results.append(element('p','No retained conversation text on this page. Enable History content to capture future messages.','muted'));
       return;
@@ -571,8 +609,12 @@ class GatewayHistoryCard extends HTMLElement {
       transcript.replaceChildren();
       for(const rows of conversations) {
         const section=element('section',null,'group');
+        let lastVoice;
         for(const row of [...rows].reverse()) {
           const message=content.get(row.id);
+          const voice=voiceSummary(row);
+          if(voice && voice!==lastVoice) section.append(element('div',voice,'muted voice'));
+          lastVoice=voice;
           if(message?.promptText) appendText(section,'You',message.promptText,'message user');
           if(message?.responseText) appendText(section,'Assistant',message.responseText,'message');
         }
@@ -600,6 +642,8 @@ class GatewayHistoryCard extends HTMLElement {
       if(grouped){section.append(element('div',first.conversationId,'muted'));section.append(this.button('Filter this conversation',()=>{this.controls.conversation.value=first.conversationId;this.controls.source.value=first.source||'';this.filters={...this.filters,conversation:first.conversationId};if(first.source)this.filters.source=first.source;else delete this.filters.source;this.offset=0;this.load();}));}
       for(const row of rows) {
         const detail=element('details',null,'request');detail.append(element('summary',`${fmtTime(row.completedAt)} · ${row.route||'Not dispatched'} · ${row.actualModel||row.requestedModel||'Unknown model'} · ${row.outcome||'Unknown'} · ${fmtSec(row.totalSeconds)} · ${this.cost(row.estimatedApiCostUsd)}`));
+        const voice=voiceSummary(row);
+        if(voice) detail.querySelector('summary').append(element('div',voice,'muted voice'));
         detail.append(decision(row));
         detail.addEventListener('toggle', () => {
           if (detail.open && !detail.querySelector('.timeline')) detail.querySelector('.decision').after(requestTimeline(row));
@@ -607,6 +651,18 @@ class GatewayHistoryCard extends HTMLElement {
         const kv=element('div',null,'kv');
         const add=(name,value)=>kv.append(element('span',name),element('span',value===null||value===undefined?'—':String(value)));
         for(const [name,key,format] of fields) add(name,format===fmtCost?this.cost(row[key]):format?format(row[key]):row[key]);
+        if(row.voiceCorrelationQuality) add('Satellite match',row.voiceCorrelationQuality);
+        if(row.duplicateOf) add('Original request',row.duplicateOf);
+        if(row.duplicateDelayMs!=null) add('Duplicate delay (ms)',row.duplicateDelayMs);
+        if(row.playback) {
+          const p=row.playback;
+          add('Voice event quality',p.quality);
+          add('Arbitration',p.arbitrationOutcome);
+          add('Voice event reason',p.reason);
+          add('TTS to first audio (ms)',p.ttsToFirstAudioMs);
+          add('First audio to playback (ms)',p.firstAudioToPlaybackStartMs);
+          add('Playback duration (ms)',p.playbackDurationMs);
+        }
         const warm=row.sharedWarmup;if(warm && typeof warm==='object'){add('Shared warm-up ID',warm.id);add('Stage at completion',warm.stage);add('Shared gate wait',fmtSec(warm.gateWaitSeconds));add('Shared upstream wait',fmtSec(warm.upstreamWaitSeconds));add('Shared model load',fmtSec(warm.loadSeconds));add('Shared elapsed',fmtSec(warm.elapsedSeconds));add('Shared warm-up finished',warm.finished);}
         if(row.totalSeconds>0 && typeof row.outputTokens==='number')add('Effective end-to-end throughput',(row.outputTokens/row.totalSeconds).toFixed(1)+' tok/s');if(row.cloudOutputWindowSeconds>0 && typeof row.outputTokens==='number')add('Cloud observed output rate (estimate)',(row.outputTokens/row.cloudOutputWindowSeconds).toFixed(1)+' tok/s');const handover=row.handover;if(handover && typeof handover==='object'){add('Handover mode',handover.mode);add('Winner selection basis',handover.winnerSelectionBasis);add('Local candidate latency',fmtSec(handover.localSeconds));add('Cloud candidate latency',fmtSec(handover.cloudSeconds));add('Cloud penalty',typeof handover.cloudPenaltyPercent==='number'?handover.cloudPenaltyPercent+'%':null);add('Local affinity before',handover.localAffinityBefore);add('Local affinity after',handover.localAffinityAfter);add('Local dispatched',handover.localAttempted);add('Cloud dispatched',handover.cloudAttempted);add('Cloud attempt cost',this.cost(handover.cloudCostUsd));add('Cloud outcome',handover.cloudOutcome);add('Local background warm-up',handover.localBackgroundWarmup);add('Local outcome',handover.localOutcome);add('Local upstream failure',handover.localFailureDetail);add('Local cancellation reason',handover.localCancellationReason);add('Local prepared before',handover.localPreparedBefore);add('Local prepared after',handover.localPreparedAfter);add('Fallback trigger',handover.fallbackTrigger);add('Affinity decision',handover.affinityDecision);add('Consecutive local failures',handover.consecutiveLocalFailures);add('Local first progress',fmtSec(handover.localFirstProgressSeconds));add('Local prompt processing',fmtSec(handover.localPromptSeconds));add('Local cached prompt tokens',handover.localCachedPromptTokens);add('Local prompt tokens',handover.localInputTokens);add('First-content budget (ms)',handover.firstContentBudgetMilliseconds);add('Adaptive latency samples',handover.firstContentSampleCount);add('Local generation',fmtSec(handover.localGenerationSeconds));add('Local output tokens',handover.localOutputTokens);add('Cloud first progress',fmtSec(handover.cloudFirstProgressSeconds));add('Local queue wait',fmtSec(handover.localQueueSeconds));add('Local model load',fmtSec(handover.localLoadSeconds));add('Local first response byte',fmtSec(handover.localFirstByteSeconds));add('Local upstream HTTP status',handover.localHttpStatus);add('Cloud first response byte',fmtSec(handover.cloudFirstByteSeconds));add('Cloud output tokens',handover.cloudOutputTokens);add('Cloud first content',fmtSec(handover.cloudFirstContentSeconds));add('Cloud observed output window',fmtSec(handover.cloudOutputWindowSeconds));add('Cloud reasoning tokens',handover.cloudReasoningTokens);if(handover.cloudOutputWindowSeconds>0 && typeof handover.cloudOutputTokens==='number')add('Cloud observed output rate (estimate)',(handover.cloudOutputTokens/handover.cloudOutputWindowSeconds).toFixed(1)+' tok/s');if(typeof handover.localGenerationSeconds==='number' && handover.localGenerationSeconds>0 && typeof handover.localOutputTokens==='number')add('Local generation speed',(handover.localOutputTokens/handover.localGenerationSeconds).toFixed(1)+' tok/s');}
         const technical=element('details');
@@ -749,7 +805,7 @@ class GatewayHistoryCard extends HTMLElement {
           // Match RuntimeSettings.IsPrivateProfile, including the voice alias.
           const isPrivate=profiles.some(profile=>/^private/i.test(profile) || profile==='voice-private');
           const label=[isPrivate?'Private':null,fmtTime(first.completedAt),profiles.join(', '),
-            first.source,first.conversationId || first.id,`${rows.length} request${rows.length===1?'':'s'}`,
+            satelliteLabel(first),first.source,first.conversationId || first.id,`${rows.length} request${rows.length===1?'':'s'}`,
             rows.some(r=>r.hasContent)?null:'Metadata only'].filter(Boolean).join(' · ');
           choices.push({rows,check:checkbox(list,label,!isPrivate)});
           if(last) { more.hidden=true; break; }

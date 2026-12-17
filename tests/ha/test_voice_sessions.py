@@ -27,6 +27,21 @@ class VoiceBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.bridge._observe(entity,phase)
         await self.hass.drain()
         return self.api.calls[-1][1]['data']
+    async def test_satellite_label_is_entry_scoped_and_unambiguous(self):
+        event = await self.observe("assist_satellite.a", "processing")
+        registry = types.SimpleNamespace(async_get=lambda entity: types.SimpleNamespace(device_id=entity[-1]))
+        tag = mod.assist_tag("gateway-entry", "my-chat", "a", self.bridge.entities, registry)
+        self.assertIn(event["satellite"], tag)
+        self.assertNotIn("my-chat", tag)
+        self.assertNotIn("assist_satellite", tag)
+        rows = [{"satelliteKey": event["satellite"]}]
+        mod.label_satellites(rows, "other-entry", self.bridge.entities)
+        self.assertNotIn("satelliteEntityId", rows[0])
+        mod.label_satellites(rows, "gateway-entry", self.bridge.entities)
+        self.assertEqual(rows[0]["satelliteEntityId"], "assist_satellite.a")
+        registry.async_get = lambda _: types.SimpleNamespace(device_id="a")
+        self.assertEqual(mod.assist_tag("gateway-entry", None, "a", self.bridge.entities, registry), "")
+
     async def test_real_playback_and_followup(self):
         first=await self.observe('assist_satellite.a','listening')
         for phase in ('processing','responding','idle'):

@@ -191,6 +191,7 @@ app.Use(async (ctx, next) => {
         observation = new RequestObservation(ctx, observed.HistoryEnabled && observed.HistoryContentEnabled);
         observation.SetToolRouteObserver((route, calls) => toolRouteLedger.RecordFromToolCalls(route, calls));
         if (voiceCorrelation is not null) {
+            observation.SatelliteKey = voiceCorrelation.Satellite;
             observation.VoiceRunKey = VoiceRunTelemetryStore.KeyFor(voiceCorrelation.Satellite, voiceCorrelation.Id, voiceCorrelation.RunId);
             observation.VoiceCorrelationQuality = "inferred_unique";
         }
@@ -294,9 +295,10 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
         power.ObserveWork(PowerBusy()); deferredLocalSignal.Pulse();
     }
     // Persist SQLite telemetry outside the global admission lock so disk I/O never stalls inference or heartbeats.
-    voiceRuns.ObserveEvent(report, parsedReqId, prepOutcome, voiceTelemetryRetentionDays, voiceTelemetryMaxRows);
-    if (parsedReqId is Guid reqId && history.Find(reqId, historyRetentionDays, historyMaxRows) is {} histRow) {
-        voiceRuns.CorrelateGatewayRequest(histRow, VoiceRunTelemetryStore.KeyFor(report.Satellite, report.Session, report.RunId), "explicit", histRow.Handover?.Mode is "local_affinity" or "resident_local_first", false, voiceTelemetryRetentionDays, voiceTelemetryMaxRows);
+    var run = voiceRuns.ObserveEvent(report, parsedReqId, prepOutcome, voiceTelemetryRetentionDays, voiceTelemetryMaxRows);
+    if (parsedReqId is Guid reqId && run?.GatewayRequestId == reqId && run.CorrelationQuality == "explicit" &&
+        history.BindVoiceRun(reqId, run, historyRetentionDays, historyMaxRows) is {} histRow) {
+        voiceRuns.CorrelateGatewayRequest(histRow, run.RunKey, "explicit", histRow.Handover?.Mode is "local_affinity" or "resident_local_first", false, voiceTelemetryRetentionDays, voiceTelemetryMaxRows);
     }
     return Results.Json(new {
         accepted = true,
@@ -722,7 +724,12 @@ app.MapPost("/gateway/manage/deployment/release/{id:guid}", (Guid id) => { lock(
 app.MapGet("/gateway/manage/history", (int? limit,int? offset,string? conversation,string? source,string? route,string? outcome) => {
     var cfg=CurrentSettings();
     if(limit is <1 or >200 || offset is <0 or >100000 || new[]{conversation,source,route,outcome}.Any(v=>v is {Length:>128})) return Results.BadRequest(new {error="Invalid history filter."});
-    try { return Results.Json(history.List(limit??50,offset??0,conversation,source,route,outcome,cfg.HistoryRetentionDays,cfg.HistoryMaxRows,exchangeRates.View(cfg))); }
+    try {
+        var page = history.List(limit ?? 50, offset ?? 0, conversation, source, route, outcome,
+            cfg.HistoryRetentionDays, cfg.HistoryMaxRows, exchangeRates.View(cfg));
+        voiceRuns.AttachPlayback(page.Requests, cfg.VoiceTelemetryRetentionDays, cfg.VoiceTelemetryMaxRows);
+        return Results.Json(page);
+    }
     catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException or JsonException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
 });
 app.MapGet("/gateway/manage/history/{id:guid}/content", (Guid id) => {
@@ -847,7 +854,7 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
     await models.RefreshInventory(reachable,ct);
     object powerStatus, deploymentStatus, deferredStatus, desktopProtectionStatus; bool powerPending, workActive, desktopWorkActive; RuntimeSettings observed; HybridRouter observedRouter; QueueSnapshot snapshot;
     lock (admission) { observed=settings; observedRouter=router; snapshot=scheduler.Snapshot(); desktopProtectionStatus=ProtectionStatus(); powerStatus = power.Status(settings,PowerBusy() || operations.Blocked || ProtectionStatus().BlockLocal,operations.DelayForWindowsUpdate(settings,installedVersion)); powerPending = power.Pending; desktopWorkActive=PowerBusy(); workActive=GatewayWorkBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); deferredStatus=deferred.Status(settings); }
-    return Results.Json(new { ollamaReachable = reachable, queue = snapshot.Queue,
+    return Results.Json(new { ollamaReachable = reachable, assistContextV1 = observedRouter.Enabled, queue = snapshot.Queue,
         active = workActive || powerPending, desktopWorkActive,
         localModelReady = observedRouter.LatestReady, warmupStage = observedRouter.WarmupStage, runnerContext=observedRouter.RunnerStatus(),
         cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
@@ -1009,6 +1016,16 @@ app.MapFallback("{**path}", async ctx => {
         bool inputTainted = ConversationPrivacy.HasLocalOnlyTaint(input);
         if (inputTainted) localOnly = true;
         var observation = RequestObservation.Get(ctx);
+        var assist = input is not null && path == "/api/chat" ? AssistContext.Extract(input) : null;
+        if (assist is not null) {
+            body = JsonSerializer.SerializeToUtf8Bytes(input);
+            if (observation is not null) {
+                var session = assist.Satellite is string satellite ? scheduler.VoiceSessionFor(satellite) : null;
+                observation.SatelliteKey = assist.Satellite;
+                observation.VoiceRunKey = session is null ? null : VoiceRunTelemetryStore.KeyFor(session.Satellite, session.Id, session.RunId);
+                observation.VoiceCorrelationQuality = assist.Satellite is null ? null : "ha_device";
+            }
+        }
         var endpointPolicy=EndpointPolicy.For(path);
         int privateFallbackWait = settings.Profiles.TryGetValue(profile?.Name is "instant" or "voice" ? "voice-private" : "private-interactive", out var privProf) ? privProf.LocalWaitSeconds : 180;
         (profile,priority)=endpointPolicy.ResolveAdmission(profile,priority,ctx.Request.Headers.ContainsKey("X-Gateway-Priority"),localOnly,inputTainted ? privateFallbackWait : 0);
@@ -1033,6 +1050,7 @@ app.MapFallback("{**path}", async ctx => {
                 observation.Correlate(conversations,input,$"{ctx.Connection.RemoteIpAddress}|{observation.Source}|{alias}|{target.CanonicalModel}",
                     settings.SpeculativeHandoverEnabled && settings.ConversationAffinityEnabled && profile?.AllowCloud==true,
                     settings.ConversationAffinityMinutes,settings.HistoryInferConversations);
+            if (settings.HistoryInferConversations) observation.LabelAssistConversation(assist?.Conversation);
             bool privacyTainted = inputTainted || observation.InheritedPrivacyTaint;
             if (privacyTainted) {
                 if (!localOnly) {
@@ -1063,10 +1081,13 @@ app.MapFallback("{**path}", async ctx => {
             var dedupConversationKey = observation?.ConversationId
                 ?? (ctx.Request.Headers.TryGetValue("X-Gateway-Conversation-Id", out var explicitConv) && explicitConv.Count == 1 ? explicitConv.ToString() : null)
                 ?? Guid.NewGuid().ToString("N");
-            if (utteranceDeduplicator.TryCheckAndRecord(input, dedupConversationKey, settings.VoiceDuplicateUtteranceWindowMilliseconds, out var dedupMatch)) {
+            if (utteranceDeduplicator.TryCheckAndRecord(input, dedupConversationKey, settings.VoiceDuplicateUtteranceWindowMilliseconds, out var dedupMatch,
+                    observation?.Id, assist?.Satellite, out var originalRequest, out var elapsedMs)) {
                 ctx.Response.Headers["X-Gateway-Deduplicated"] = "duplicate-utterance";
                 ctx.Response.Headers["X-Gateway-Route"] = "deduplicated";
                 if (observation is not null) {
+                    observation.DuplicateOf = originalRequest;
+                    observation.DuplicateDelayMs = elapsedMs;
                     observation.Reason = "duplicate_utterance_suppressed";
                     observation.CommitRoute = "deduplicated";
                     observation.CommitReason = dedupMatch ?? "duplicate";

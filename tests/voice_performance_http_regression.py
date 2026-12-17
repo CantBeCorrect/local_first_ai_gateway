@@ -456,6 +456,11 @@ def main():
                     'pipelinePath': 'llm', 'gatewayRequestId': gw_req_id,
                 }, token=admin)[0] == 200
 
+                code, history, _ = call('/gateway/manage/history', token=admin)
+                bound = next(r for r in history['requests'] if r['id'] == gw_req_id)
+                assert bound['voiceCorrelationQuality'] == 'explicit' and bound['satelliteKey'] == 'sat-a'
+                assert bound['playback']['firstAudioObserved'] and not bound['playback']['playbackStartObserved']
+
                 # Verify correlated VoiceRunRecord in /gateway/manage/voice/runs
                 code, runs_doc, _ = call('/gateway/manage/voice/runs', token=admin)
                 assert code == 200, runs_doc

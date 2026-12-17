@@ -22,11 +22,12 @@ def main():
         page.evaluate('''() => {
           window.calls=[];
           window.records=[
-            {id:'1',hasContent:true,conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
+            {id:'1',hasContent:true,satelliteEntityId:'assist_satellite.study',voiceCorrelationQuality:'ha_device',
+              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
               localTimeline:{start:0.1,queueStart:0.1,queueEnd:0.2,dispatch:0.2,cancel:2.4,end:2.5},
               cloudTimeline:{start:1,dispatch:1.1,offer:1.7,downstream:1.85,end:2},
               localSeconds:1.05,cloudSeconds:1,cloudPenaltyPercent:10,localAffinityAfter:true,fallbackTrigger:"first_content_timeout",firstContentBudgetMilliseconds:750,affinityDecision:"retained_after_cloud_win",localFirstProgressSeconds:0.21,localPreparedAfter:true,localFailureDetail:"context_overflow"},sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
-            {id:'2',conversationId:'conv1',conversationAttribution:'inferred',actualModel:'qwen4',route:'local',outcome:'completed',totalSeconds:0.5,estimatedApiCostUsd:0},
+            {id:'2',satelliteEntityId:'assist_satellite.hall',reason:'duplicate_utterance_suppressed',duplicateDelayMs:64,conversationId:'conv1',conversationAttribution:'inferred',actualModel:'qwen4',route:'local',outcome:'completed',totalSeconds:0.5,estimatedApiCostUsd:0},
             {id:'3',route:'local',outcome:'failed'}, {id:'4',route:'local',outcome:'completed'}];
           window.hassMock={user:{id:'admin',is_admin:true},callWS:async req=>{
             window.calls.push(req); const data=req.service_data;
@@ -40,6 +41,8 @@ def main():
           card.setConfig({title:'History test',page_size:30});card.hass=hassMock;document.querySelector('main').append(card);
         }''')
         page.get_by_text('4 requests on this page').wait_for()
+        assert 'assist_satellite.study' in page.locator('.request > summary').first.inner_text()
+        assert 'Playback 1.2 s' in page.locator('.request > summary').first.inner_text()
         assert '€0.0008' in page.locator('.group').first.inner_text()
         assert page.locator('.group').count() == 3, 'Unassigned rows were incorrectly grouped'
         assert page.locator('img').count() == 0, 'Untrusted model text inserted as HTML'
@@ -107,10 +110,14 @@ def main():
         assert page.get_by_text('retained synthetic response', exact=True).count() == 0
         page.get_by_role('button', name='Conversation log', exact=True).click()
         count = page.evaluate('window.calls.filter(c=>c.service==="get_history_content").length')
+        page.get_by_text('Voice requests without retained text (1)').click()
+        assert 'assist_satellite.hall' in page.locator('.voice').inner_text()
+        assert 'Duplicate suppressed' in page.locator('.voice').inner_text()
         page.get_by_role('button', name='Show conversations').wait_for()
         assert page.evaluate('window.calls.filter(c=>c.service==="get_history_content").length') == count
         page.get_by_role('button', name='Show conversations').click()
         page.get_by_text('retained synthetic response', exact=True).wait_for()
+        assert 'assist_satellite.study' in page.locator('.transcript .voice').inner_text()
         assert page.locator('.message h3').all_text_contents() == ['You', 'Assistant']
         assert page.get_by_text('Tool calls returned', exact=True).count() == 0
         page.get_by_role('button', name='Hide conversations').click()
@@ -134,7 +141,7 @@ def main():
           window.sample=null;
           card.filters={};
           window.records=Array.from({length:23},(_,i)=>({
-            id:String(i),conversationId:'conv'+i,source:'office',hasContent:true,
+            id:String(i),conversationId:'conv'+i,source:'office',hasContent:true,satelliteEntityId:'assist_satellite.study',playback:{phase:'idle'},
             profile:({1:'private',2:'voice-private',21:'private-interactive'})[i] || 'voice',
             totalSeconds:i
           }));
@@ -179,6 +186,7 @@ def main():
         assert len(data) == 18
         turns = data[0]['requests']
         assert [r['totalSeconds'] for r in turns] == [99, 3]
+        assert turns[0]['playback']['phase'] == 'idle' and 'satelliteEntityId' not in turns[0]
         assert turns[0]['toolCalls'][0]['name'] == 'read_test'
         assert 'tool result' in turns[0]['toolResults'][0]['content']
         assert 'promptText' in turns[0] and not {'responseText','id','source'}.intersection(turns[0])
@@ -190,10 +198,11 @@ def main():
         dialog.get_by_text('Options', exact=True).click()
         dialog.get_by_text('Deselect all', exact=True).click()
         dialog.get_by_label('Request and conversation IDs').check()
+        dialog.get_by_label('Satellite identity').check()
         with page.expect_download() as downloaded:
             dialog.get_by_text('Download JSON (18)').click()
         assert json.loads(downloaded.value.path().read_text())['conversations'][0]['requests'] == [
-            {'id':'2','conversationId':'conv2'}]
+            {'id':'2','conversationId':'conv2','satelliteEntityId':'assist_satellite.study'}]
         assert not page.evaluate('calls.some(c=>c.service==="get_history_content")')
         # A failed read must leave the selection available for retry or cancellation.
         page.evaluate('window.failRead=true')

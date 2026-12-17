@@ -171,3 +171,23 @@ As an administrator, open **Request history → Conversation log → Export conv
 Expand **Options** to choose fields. The defaults include user and assistant messages, tool calls with arguments, tool results, profile, model, routing, outcome, errors and timing. IDs, timestamps, token counts, costs and detailed handover diagnostics are optional. **Select all**, **Deselect all** and **Restore default** only change the fields.
 
 **Download JSON** retrieves selected content and saves `gateway-conversations.json` with requests in chronological order within each conversation. History content must have been enabled at the time to include messages and tool data. The gateway may truncate these values and does not retain system prompts or tool schemas. Review the file for personal information, entity names and secrets before sharing it with an LLM. The card does not upload the file. **Technical history → Export displayed JSON** still exports only the current page of metadata.
+
+## Forecasts with Dynamic Home Control
+
+Expose a `weather` entity that supports daily forecasts to the assistant. Dynamic Home Control offers `get_weather_forecast` when a weather entity is visible. The tool calls Home Assistant's `weather.get_forecasts` action for one entity and selects `today`, `tomorrow` or a requested ISO date in the Home Assistant time zone. The response includes available conditions, high and low temperatures, precipitation, wind speed and units. A missing day returns an error. For other locations or unavailable forecasts, the agent can use web search if configured. The prompt asks it to name sources only on request.
+
+## Troubleshooting satellite replies
+
+Update both the gateway and the Home Assistant integration, then restart Home Assistant and refresh the browser. Under **Voice satellites**, select each participating `assist_satellite` entity. Enable extended voice run events for additional timing when available. Voice monitoring does not require exposing a speaker for control.
+
+With routing enabled, the gateway advertises support for opaque Assist labels. Dynamic Home Control adds a hash of the current HA chat ID and the configured satellite key when the caller's device matches a single configured satellite. The gateway strips the labels before forwarding chat requests. With history grouping enabled, the chat label keeps requests and tool follow-ups together even if the earlier message prefix was trimmed. An explicit conversation header takes precedence. Without labels the gateway can infer a conversation from its message prefix and a satellite from a unique active session. Ambiguous matches can remain unassigned. Older unassigned conversations cannot be reconstructed reliably.
+
+* **Technical history** shows the satellite and run summary on each request. Expand a suppressed request for the original request ID, suppression reason and delay. The gateway sends an empty reply for the duplicate. Repeated commands from the same identified satellite are exempt from cross-satellite suppression.
+* **Conversation log → Show conversations** shows the satellite and run summary alongside retained messages. Expand **Voice requests without retained text** to inspect metadata even when message capture is off. An inferred match is labeled. If the satellite is no longer configured, the card can display only an abbreviated key.
+* **Export conversations → Options** includes playback and deduplication diagnostics by default. Enable **Satellite identity** to include the HA entity ID and opaque key. Enable **Request and conversation IDs** to link a suppressed request to its original. Review identifiers before sharing.
+
+Refresh history after the satellite returns to idle. Run-level information can appear on multiple requests in one turn. A responding state, generated speech, and a return to idle cannot prove that sound was audible. First-audio and playback timing depend on the satellite or adapter providing those events. Missing events mean playback is unconfirmed. Voice telemetry has separate retention from request history.
+
+### Speaker volume
+
+For voice commands, expose the satellite's volume-capable `media_player` to Assist, or its dedicated `number` entity if the device provides one. Use an alias specific to that speaker. The integration supports `volume_up`, `volume_down`, `volume_set` (0 to 1) and `volume_mute` on media players, and `set_value` for numbers. The device must support the action. Satellite diagnostics do not grant control or automatically bind “your volume” to a speaker. For scheduled quiet hours, a Home Assistant automation can set volume directly without exposing that control to the model.

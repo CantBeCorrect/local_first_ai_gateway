@@ -182,6 +182,47 @@ def main():
                 settings_doc = json.loads(raw_set)['settings']
                 assert settings_doc['voiceDuplicateUtteranceWindowMilliseconds'] == 4000
 
+                # Two active sessions: resolve the caller, strip HA labels before inference and
+                # preserve history grouping even when the tool continuation has no usable prefix.
+                auth = {'Authorization': 'Bearer ' + admin}
+                def event(satellite, phase, **extra):
+                    payload = dict(satellite=satellite, session='sess-' + satellite[:4], phase=phase, **extra)
+                    code, response, _ = call_raw('/gateway/manage/voice/session', payload, headers=auth)
+                    assert code == 200, response
+
+                def tagged(satellite, chat, role, content):
+                    tag = f'[lfag-v1:{chat}:{satellite}]'
+                    code, response, headers = call_raw('/api/chat', {
+                        'model': 'gateway-instant:latest', 'stream': False,
+                        'messages': [{'role': 'system', 'content': 'Help.\n' + tag + '\n'},
+                                     {'role': role, 'content': content}],
+                    })
+                    assert code == 200, response
+                    return headers['X-Gateway-Request-Id']
+
+                a, b = 'a' * 64, 'b' * 64
+                event(a, 'processing')
+                event(b, 'processing')
+                first = tagged(a, '1' * 32, 'user', 'Wetter morgen in Münster?')
+                duplicate = tagged(b, '2' * 32, 'user', 'Das Wetter morgen in Münster?')
+                retry = tagged(a, '3' * 32, 'user', 'Wetter morgen in Münster?')
+                followup = tagged(a, '1' * 32, 'tool', 'forecast result')
+                assert 'lfag-v1' not in json.dumps(CALLS) and a not in json.dumps(CALLS)
+                event(a, 'responding', ttsStartMonotonic=10, firstAudioMonotonic=10.4, playbackStartMonotonic=11)
+                event(a, 'idle', playbackFinishMonotonic=13)
+                code, payload, _ = call_raw('/gateway/manage/history', headers=auth)
+                assert code == 200
+                rows = {r['id']: r for r in json.loads(payload)['requests']}
+                assert rows[first]['conversationId'] == rows[followup]['conversationId'] == 'ha-' + '1' * 32
+                assert rows[retry]['reason'] != 'duplicate_utterance_suppressed'
+                assert rows[first]['satelliteKey'] == a and rows[duplicate]['satelliteKey'] == b
+                assert rows[first]['voiceCorrelationQuality'] == 'ha_device'
+                assert rows[duplicate]['duplicateOf'] == first and rows[duplicate]['duplicateDelayMs'] >= 0
+                assert rows[duplicate]['reason'] == 'duplicate_utterance_suppressed'
+                assert rows[followup]['playback']['playbackDurationMs'] == 2000, rows[followup]
+                assert rows[followup]['playback']['respondingObserved']
+                assert not rows[duplicate]['playback']['playbackStartObserved']
+
                 print('PASS: voice_dedup_http_regression (exact, containment, distinct, streaming & non-streaming)')
             except Exception:
                 log.flush()

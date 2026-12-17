@@ -238,6 +238,7 @@ public sealed class InferenceScheduler
         }
     }
     public (string Satellite,string Id)? VoiceProcessingSession() { lock(gate) return voiceSessions.UniqueProcessing(); }
+    public ActiveVoiceSession? VoiceSessionFor(string satellite) { lock(gate) return voiceSessions.ActiveForSatellite(satellite); }
     public ActiveVoiceSession? VoiceCorrelationSession() { lock(gate) return voiceSessions.UniqueActiveForCorrelation(); }
     public int ActiveListeningCount() { lock(gate) return voiceSessions.ActiveListeningCount(clock.GetTimestamp()); }
     public void EstimateVoiceSpeech(string satellite,string session,int words) {

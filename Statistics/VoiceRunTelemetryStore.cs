@@ -5,6 +5,12 @@ using LocalFirstAiGateway.Scheduling;
 
 namespace LocalFirstAiGateway.Statistics;
 
+// Observed run signals only. A response or a return to idle does not prove audible speech.
+public sealed record PlaybackDiagnostics(string Phase, string Quality, string? ArbitrationOutcome,
+    string? Reason, string? ErrorStage, bool RespondingObserved, bool TtsObserved, bool FirstAudioObserved,
+    bool PlaybackStartObserved, bool PlaybackFinishObserved, double? TtsToFirstAudioMs,
+    double? FirstAudioToPlaybackStartMs, double? PlaybackDurationMs);
+
 public sealed record VoiceRunEventInput(
     string Satellite,
     string Session,
@@ -45,6 +51,7 @@ public sealed record VoiceRunRecord
     public string SessionId { get; init; } = "";
     public string? RunId { get; init; }
     public string? GroupKey { get; init; }
+    public bool RespondingObserved { get; init; }
     public string Phase { get; init; } = "unknown";
     public string Quality { get; init; } = "unavailable";
     public string? Profile { get; init; }
@@ -306,6 +313,7 @@ public sealed class VoiceRunTelemetryStore
             {
                 GroupKey = ev.GroupKey ?? existing?.GroupKey,
                 Phase = ev.Phase,
+                RespondingObserved = ev.Phase == "responding" || existing?.RespondingObserved == true,
                 Quality = quality,
                 Profile = ev.Profile ?? existing?.Profile,
                 ArbitrationOutcome = ev.ArbitrationOutcome ?? existing?.ArbitrationOutcome,
@@ -409,6 +417,34 @@ public sealed class VoiceRunTelemetryStore
         catch (Exception e) when (StorageError(e) || e is JsonException)
         {
             log.LogWarning("Voice run gateway correlation failed ({Type})", e.GetType().Name);
+        }
+    }
+
+    // Playback often finishes after the request is stored. Read only the runs on this page.
+    public void AttachPlayback(HistoryRow[] page, int days, int maxRows)
+    {
+        if (!page.Any(row => row.VoiceRunKey != null) || !File.Exists(path)) return;
+        lock (gate) try
+        {
+            using var connection = Open();
+            Prune(connection, days, maxRows);
+            foreach (var group in page.Select((row, i) => (row, i)).GroupBy(item => item.row.VoiceRunKey))
+            {
+                if (group.Key is null || ReadRecord(connection, group.Key) is not {} run) continue;
+                var playback = new PlaybackDiagnostics(run.Phase, run.Quality, run.ArbitrationOutcome,
+                    run.Reason, run.ErrorStage, run.RespondingObserved, run.HaTtsStartMonotonic.HasValue, run.HaFirstAudioMonotonic.HasValue,
+                    run.HaPlaybackStartMonotonic.HasValue, run.HaPlaybackFinishMonotonic.HasValue,
+                    run.TtsToFirstAudioMs, run.FirstAudioToPlaybackStartMs, run.PlaybackDurationMs);
+                foreach (var (row, i) in group)
+                {
+                    if (row.SatelliteKey != null && row.SatelliteKey != run.SatelliteKey) continue;
+                    page[i] = row with { SatelliteKey = run.SatelliteKey, Playback = playback };
+                }
+            }
+        }
+        catch (Exception e) when (StorageError(e) || e is JsonException)
+        {
+            log.LogWarning("Playback lookup failed ({Type})", e.GetType().Name);
         }
     }
 

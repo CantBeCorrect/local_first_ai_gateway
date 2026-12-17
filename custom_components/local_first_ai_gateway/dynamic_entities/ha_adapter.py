@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import inspect
 import logging
@@ -9,9 +10,11 @@ from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
 
+from ..voice_sessions import assist_tag
 from ..const import CONF_BRAVE_SEARCH_KEY, CONF_URL, DOMAIN
 from .actions import ALLOWED_ACTIONS, ActionExecutor, ActionInvocationOutcome
 from .context import build_initial_context, is_german_language
+from .forecast import daily_forecast, forecast_day
 from .history import HistoryProvider, HistorySample, RecorderUnavailableError
 from .index import EntityRecord
 from .presence import PresenceReading, resolve_presence_hint
@@ -333,6 +336,22 @@ class HaStateReader:
             confidence=conf_val,
             available=st.state not in ("unavailable", "unknown"),
         )
+
+    async def async_daily_forecast(self, entity_id, day, user_id):
+        from homeassistant.util import dt as dt_util
+
+        now = dt_util.now()
+        target = forecast_day(day, now.date())
+        state = self._hass.states.get(entity_id)
+        if state is None or state.state in ("unknown", "unavailable"):
+            return None
+        async with asyncio.timeout(10):
+            response = await self._hass.services.async_call(
+                "weather", "get_forecasts", {"entity_id": entity_id, "type": "daily"},
+                blocking=True, return_response=True, context=Context(user_id=user_id),
+            )
+        rows = (response or {}).get(entity_id, {}).get("forecast")
+        return daily_forecast(rows, target, now.tzinfo, state.attributes)
 
     async def async_get_todo_items(
         self,
@@ -683,6 +702,20 @@ class ConversationIdleResetManager:
 
 if HA_AVAILABLE:
 
+    def _history_tag(hass: HomeAssistant, caller: CallerInfo) -> str:
+        # Only send to a gateway that advertises support for stripping diagnostic labels.
+        origin = normalize_url_origin(caller.agent_endpoint_url or "")
+        if not origin:
+            return ""
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            if entry.state is not ConfigEntryState.LOADED or normalize_url_origin(entry.data[CONF_URL]) != origin:
+                continue
+            runtime = getattr(entry, "runtime_data", None)
+            if runtime and (runtime.status.data or {}).get("assistContextV1") is True:
+                satellites = runtime.voice_options_snapshot[0] if runtime.voice_options_snapshot else ()
+                return assist_tag(entry.entry_id, caller.conversation_id, caller.device_id, satellites, er.async_get(hass))
+        return ""
+
     def _brave_search_key(hass: HomeAssistant, suite: DynamicToolSuite, caller: CallerInfo) -> str | None:
         model = (caller.agent_model or "").strip().casefold()
         if (
@@ -834,9 +867,10 @@ if HA_AVAILABLE:
             _visible = self._suite._visibility_checker(caller, prompt_scope)
             language = caller.language or self.hass.config.language
             web_search_enabled = bool(_brave_search_key(self.hass, self._suite, caller))
+            tag = _history_tag(self.hass, caller)
             prompt, _ = build_initial_context(
                 snap,
-                cfg,
+                replace(cfg, initial_context_bytes=cfg.initial_context_bytes - len(tag)) if tag else cfg,
                 prompt_scope,
                 is_visible=_visible,
                 language=language,
@@ -844,6 +878,7 @@ if HA_AVAILABLE:
                 presence_hint=presence_hint,
                 web_search_enabled=web_search_enabled,
             )
+            prompt += tag
             self._suite.metrics.last_initial_context_bytes = len(prompt.encode("utf-8"))
 
             tools: list[llm.Tool] = [
@@ -965,6 +1000,16 @@ if HA_AVAILABLE:
                         read_only=True,
                     )
                 )
+            if any(rec.domain == "weather" and _visible(rec) for rec in snap.sorted_records):
+                tools.append(_DynamicTool(
+                    self._suite, "get_weather_forecast",
+                    "Get a daily forecast for an exposed weather entity. Temperature is the high, templow the low.",
+                    _build_schema({
+                        "entity_id": (str, True, "Exact weather entity ID"),
+                        "day": (str, True, "today, tomorrow or local YYYY-MM-DD"),
+                    }),
+                    read_only=True,
+                ))
             if "get_entity_history" in self._suite.available_tool_names():
                 tools.append(
                     _DynamicTool(

@@ -13,6 +13,33 @@ VALID_ARBITRATION = {"accepted", "rejected", "expired", "unknown", "disabled", "
 VALID_PIPELINE_PATH = {"native_fast_path", "llm", "unknown"}
 
 
+def satellite_key(entry_id, entity):
+    return hashlib.sha256(f"{entry_id}:{entity}".encode()).hexdigest()
+
+
+def assist_tag(entry_id, conversation_id, device_id, entities, registry):
+    """Opaque history labels. Keep names and raw device/chat IDs inside HA."""
+    matches = [
+        entity for entity in entities
+        if device_id and (record := registry.async_get(entity)) and record.device_id == device_id
+    ]
+    satellite = satellite_key(entry_id, matches[0]) if len(matches) == 1 else "-"
+    conversation = "-"
+    if conversation_id:
+        conversation = hashlib.sha256(f"{entry_id}:chat:{conversation_id}".encode()).hexdigest()[:32]
+    if satellite == conversation == "-":
+        return ""
+    return f"\n[lfag-v1:{conversation}:{satellite}]\n"
+
+
+def label_satellites(rows, entry_id, entities):
+    labels = {satellite_key(entry_id, entity): entity for entity in entities}
+    for row in rows:
+        key = row.get("satelliteKey")
+        if key in labels:
+            row["satelliteEntityId"] = labels[key]
+
+
 class VoiceSessionBridge:
     def __init__(self, hass, entry, api, entities, estimate_only=(), extended_events=False, profile=None, group_map=None):
         self.hass, self.entry, self.api = hass, entry, api
@@ -159,7 +186,7 @@ class VoiceSessionBridge:
         return True
 
     def _build_payload(self, entity, expected, *, is_heartbeat=False, force_extended=False):
-        satellite = hashlib.sha256(f"{self.entry.entry_id}:{entity}".encode()).hexdigest()
+        satellite = satellite_key(self.entry.entry_id, entity)
         wire_phase = "idle_estimated" if expected[1] == "idle" and entity in self.estimate_only else expected[1]
         payload = {"satellite": satellite, "session": expected[0], "phase": wire_phase}
         if not (self.extended_events or force_extended) or self._legacy_fallback:
