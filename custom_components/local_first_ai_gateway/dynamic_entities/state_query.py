@@ -277,21 +277,39 @@ def read_states(
     can_control: Callable[[EntityRecord], bool] | None = None,
 ) -> dict[str, Any]:
     """Filter and sort the authorized population before paging or aggregating."""
+    if aggregation is not None:
+        aggregation = aggregation.strip().lower()
+        if aggregation in ("avg", "mean"):
+            aggregation = "average"
     if aggregation not in (None, "count", "min", "max", "average", "sum"):
-        return {"ok": False, "error": "unsupported_aggregation"}
+        return {
+            "ok": False,
+            "error": "unsupported_aggregation",
+            "allowed_aggregations": ["count", "min", "max", "average", "sum"],
+        }
     if attribute is not None and attribute not in READABLE_ATTRIBUTES:
         return {"ok": False, "error": "unsupported_attribute"}
     if attribute_value is not None and not attribute:
         return {"ok": False, "error": "missing_attribute"}
+    if group_by is not None:
+        group_by = group_by.strip().lower()
     if group_by not in (None, "area"):
-        return {"ok": False, "error": "unsupported_group_by"}
+        return {"ok": False, "error": "unsupported_group_by", "allowed_group_by": ["area"]}
     if group_by and not aggregation:
         aggregation = "count"
+    if sort_by is not None:
+        sort_by = sort_by.strip().lower()
+    order = order.strip().lower()
     sort_fields = ("area", "count", "value") if group_by else (
         "state", "value", "name", "area", "entity_id", "last_changed", "last_updated"
     )
     if (sort_by and sort_by not in sort_fields) or order not in ("asc", "desc"):
-        return {"ok": False, "error": "invalid_sort"}
+        return {
+            "ok": False,
+            "error": "invalid_sort",
+            "allowed_sort_by": list(sort_fields),
+            "allowed_order": ["asc", "desc"],
+        }
     low, high = finite_number(above), finite_number(below)
     if (above is not None and low is None) or (below is not None and high is None):
         return {"ok": False, "error": "invalid_numeric_filter"}

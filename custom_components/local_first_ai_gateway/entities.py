@@ -29,6 +29,13 @@ from .const import (
     CONF_DYNAMIC_AREA_HINTS,
     CONF_DYNAMIC_HISTORY_ENABLED,
     CONF_DYNAMIC_HISTORY_MAX_HOURS,
+    CONF_DYNAMIC_HISTORY_MAX_ENTITIES,
+    DEFAULT_DYNAMIC_HISTORY_MAX_ENTITIES,
+    CONF_VOICE_PROGRESS_CUE_THRESHOLD_MS,
+    DEFAULT_VOICE_PROGRESS_CUE_THRESHOLD_MS,
+    CONF_VOICE_PROGRESS_CUE_SOUND,
+    DEFAULT_VOICE_PROGRESS_CUE_SOUND,
+    VOICE_PROGRESS_CUE_SOUNDS,
     CONF_DYNAMIC_PRESENCE_MAX_AGE,
     CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS,
     DEFAULT_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS,
@@ -45,6 +52,7 @@ class Setting:
     maximum: int = 0
     unit: str | None = None
     choices: tuple[str, ...] = ()
+    step: int = 1
 
 
 def number(key, name, field, minimum, maximum, unit="s"):
@@ -241,6 +249,7 @@ class OptionSetting:
     maximum: int = 0
     unit: str | None = None
     choices: tuple[str, ...] = ()
+    step: int = 1
 
 
 OPTION_SETTINGS = [
@@ -255,6 +264,9 @@ OPTION_SETTINGS = [
     OptionSetting("dynamic_presence_max_age_seconds", "Dynamic presence max age seconds", CONF_DYNAMIC_PRESENCE_MAX_AGE, "number", 60, 5, 600, "s"),
     OptionSetting("dynamic_history_enabled", "Dynamic entity history enabled", CONF_DYNAMIC_HISTORY_ENABLED, "switch", False),
     OptionSetting("dynamic_history_max_hours", "Dynamic history max hours", CONF_DYNAMIC_HISTORY_MAX_HOURS, "number", 24, 1, 8784, "h"),
+    OptionSetting("dynamic_history_max_entities", "Dynamic history max entities", CONF_DYNAMIC_HISTORY_MAX_ENTITIES, "number", DEFAULT_DYNAMIC_HISTORY_MAX_ENTITIES, 1, 20, None),
+    OptionSetting("voice_progress_cue_threshold_ms", "Voice progress cue threshold", CONF_VOICE_PROGRESS_CUE_THRESHOLD_MS, "number", DEFAULT_VOICE_PROGRESS_CUE_THRESHOLD_MS, 0, 15000, "ms", step=100),
+    OptionSetting("voice_progress_cue_sound", "Voice progress cue sound", CONF_VOICE_PROGRESS_CUE_SOUND, "select", DEFAULT_VOICE_PROGRESS_CUE_SOUND, choices=VOICE_PROGRESS_CUE_SOUNDS),
     OptionSetting("voice_extended_events", "Voice extended run events", "voice_extended_events", "switch", False),
     OptionSetting("arbitration_mode", "Satellite arbitration mode", CONF_ARBITRATION_MODE, "select", DEFAULT_ARBITRATION_MODE, choices=("off", "dry_run", "active")),
     OptionSetting("arbitration_window_ms", "Satellite arbitration window ms", CONF_ARBITRATION_WINDOW_MS, "number", DEFAULT_ARBITRATION_WINDOW_MS, 0, 500, "ms"),

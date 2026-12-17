@@ -831,21 +831,66 @@ class DynamicToolSuite:
             return self._finalize(_stamp_taint(result) if private else result)
 
         if tool_name == "get_entity_history":
-            if self.history_service is None:
+            if self.history_service is None or not (
+                self.policy.config.history_enabled_public or self.policy.config.history_enabled_private
+            ):
                 return self._finalize({"ok": False, "error": "history_disabled_for_scope"})
             t0 = time.perf_counter()
             entity_ids = _parse_entity_id_args(clean_args.get("entity_ids"), clean_args.get("entity_id"))
+            query = _opt_str(clean_args.get("query")) or ""
+            area = _opt_str(clean_args.get("area"))
+            floor = _opt_str(clean_args.get("floor"))
+            domain = _opt_str(clean_args.get("domain"))
+            device_class = _opt_str(clean_args.get("device_class"))
 
-            touched = any(_id_touches_priv(eid) for eid in entity_ids)
             tainted = False
             hist_scope = ScopeKind.PUBLIC
             hist_visible = is_visible_public
-            if touched or self.scope is ScopeKind.PRIVATE:
+            selection_truncated = False
+            matched_entities: int | None = None
+
+            if entity_ids:
+                if len(entity_ids) <= self.policy.config.history_max_entities:
+                    resolved_ids: list[str] = []
+                    for eid in entity_ids:
+                        rec = snap.records_by_id.get(eid) or resolve_entity_id_relaxed(
+                            snap, eid, is_visible=allow_all_visible
+                        )
+                        resolved_ids.append(rec.entity_id if rec is not None else eid)
+                    entity_ids = tuple(dict.fromkeys(resolved_ids))
+                touched = any(_id_touches_priv(eid) for eid in entity_ids)
+                if touched or self.scope is ScopeKind.PRIVATE:
+                    if not await _authorize_private():
+                        return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+                    hist_scope = ScopeKind.PRIVATE
+                    hist_visible = allow_all_visible
+                    tainted = touched
+            elif (
+                query or has_specific_domain(domain) or has_specific_area(area)
+                or floor or has_specific_domain(device_class)
+            ):
+                sat_area_id, pres_area_id = self._contextual_areas(caller)
+                ranked, tainted = await _rank_read(
+                    query=query, area=area, floor=floor, domain=domain,
+                    device_class=device_class, strict_device_class=True,
+                    satellite_area_id=sat_area_id, presence_area_id=pres_area_id,
+                )
+                if not ranked.matches:
+                    return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+                if tainted or self.scope is ScopeKind.PRIVATE:
+                    if not await _authorize_private():
+                        return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
+                    hist_scope = ScopeKind.PRIVATE
+                    hist_visible = allow_all_visible
+                cap = self.policy.config.history_max_entities
+                matched_entities = len(ranked.matches)
+                selection_truncated = matched_entities > cap
+                entity_ids = tuple(m.record.entity_id for m in ranked.matches[:cap])
+            elif self.scope is ScopeKind.PRIVATE:
                 if not await _authorize_private():
                     return self._finalize({"ok": False, "error": "not_found_or_unauthorized"})
                 hist_scope = ScopeKind.PRIVATE
                 hist_visible = allow_all_visible
-                tainted = touched
 
             res = await self.history_service.query(
                 snap,
@@ -862,6 +907,8 @@ class DynamicToolSuite:
                 is_visible=hist_visible,
             )
             self.metrics.record_history((time.perf_counter() - t0) * 1000.0)
+            if selection_truncated and res.get("ok"):
+                res = {**res, "truncated": True, "matched_entities": matched_entities}
             if tainted and (res.get("ok") or res.get("entities")):
                 res = _stamp_taint(res)
             return self._finalize(res)

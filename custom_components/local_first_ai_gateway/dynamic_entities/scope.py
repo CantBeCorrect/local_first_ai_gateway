@@ -83,7 +83,7 @@ class DynamicEntitiesConfig:
     history_enabled_public: bool = False
     history_enabled_private: bool = False
     history_max_hours: int = 24
-    history_max_entities: int = 4
+    history_max_entities: int = 6
     history_max_transitions: int = 100
     history_max_concurrent: int = 2
     history_timeout_seconds: float = 5.0
@@ -158,6 +158,7 @@ class DynamicEntitiesConfig:
         hist_pub = bool(raw.get("dynamic_history_enabled", raw.get("dynamic_history_enabled_public", False)))
         hist_priv = bool(raw.get("dynamic_history_enabled_private", hist_pub))
         hist_hours = _coerce_int(raw.get("dynamic_history_max_hours", 24), 24, 1, 8784)
+        hist_entities = _coerce_int(raw.get("dynamic_history_max_entities", 6), 6, 1, 20)
         idle_reset_seconds = _coerce_int(raw.get("dynamic_conversation_idle_reset_seconds", 60), 60, 0, 300)
 
         private_refs, quarantined, priv_err = _parse_private_entities(raw.get("dynamic_private_entities", ()))
@@ -193,6 +194,7 @@ class DynamicEntitiesConfig:
             history_enabled_public=hist_pub,
             history_enabled_private=hist_priv,
             history_max_hours=hist_hours,
+            history_max_entities=hist_entities,
             conversation_idle_reset_seconds=idle_reset_seconds,
             group_actions_enabled=group_actions,
             private_entities=private_refs,

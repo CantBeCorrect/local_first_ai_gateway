@@ -37,6 +37,7 @@ class GatewayOptionNumber(OptionSettingEntity, NumberEntity):
         super().__init__(entry, spec)
         self._attr_native_min_value = spec.minimum
         self._attr_native_max_value = spec.maximum
+        self._attr_native_step = spec.step
         self._attr_native_unit_of_measurement = spec.unit
 
     @property

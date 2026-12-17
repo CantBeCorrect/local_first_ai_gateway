@@ -1,4 +1,6 @@
 from homeassistant.components.binary_sensor import BinarySensorEntity, BinarySensorDeviceClass
+from homeassistant.helpers.device_registry import DeviceInfo
+from .const import DOMAIN
 from .entities import GatewayEntity
 
 class GatewayBinarySensor(GatewayEntity, BinarySensorEntity):
@@ -22,8 +24,41 @@ class GatewayConnectivity(GatewayBinarySensor):
     def is_on(self):
         return self.coordinator.last_update_success
 
+class VoiceProgressCueBinarySensor(BinarySensorEntity):
+    """Visual indicator active while a voice satellite is waiting on a slow tool/intent turn."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_device_class = BinarySensorDeviceClass.RUNNING
+
+    def __init__(self, entry, manager):
+        self._manager = manager
+        self._attr_unique_id = f"{entry.entry_id}_voice_progress_cue_active"
+        self._attr_name = "Voice progress cue active"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name="Local First AI Gateway",
+            manufacturer="Local First AI Gateway",
+        )
+
+    @property
+    def is_on(self):
+        return bool(self._manager.active_satellites)
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            "active_satellites": sorted(self._manager.active_satellites),
+            "threshold_ms": self._manager.threshold_ms,
+            "sound": self._manager.sound,
+        }
+
+    async def async_added_to_hass(self):
+        self.async_on_remove(self._manager.add_listener(self.async_write_ha_state))
+
+
 async def async_setup_entry(hass, entry, async_add_entities):
-    async_add_entities([
+    entities = [
         GatewayBinarySensor(entry, "status", "deferred_store_healthy", "Deferred store healthy", lambda d: d.get("deferred", {}).get("healthy")),
         GatewayBinarySensor(entry, "status", "maintenance_active", "Maintenance active", lambda d: d.get("deployment", {}).get("maintenanceActive")),
         GatewayBinarySensor(entry, "status", "windows_update_active", "Windows update active", lambda d: d.get("deployment", {}).get("windowsUpdateActive")),
@@ -46,4 +81,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewayBinarySensor(entry, "status", "inference_auth_required", "Inference auth required", lambda d: d.get("inferenceAuthRequired")),
         GatewayBinarySensor(entry, "status", "manual_restore_requested", "Manual restore requested", lambda d: d.get("power", {}).get("manualRestoreRequested")),
         GatewayBinarySensor(entry, "status", "power_transition_pending", "Power transition pending", lambda d: d.get("power", {}).get("transitionPending")),
-    ])
+    ]
+    progress_cue = getattr(entry.runtime_data, "progress_cue", None)
+    if progress_cue is not None:
+        entities.append(VoiceProgressCueBinarySensor(entry, progress_cue))
+    async_add_entities(entities)

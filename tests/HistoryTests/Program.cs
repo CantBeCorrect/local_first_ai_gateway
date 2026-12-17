@@ -47,7 +47,7 @@ try {
     if(latency.Budget(key,3000,7000)!=(7000,3) || latency.Budget(key with {Context=4096},3000,7000).Milliseconds!=3000 || latency.Budget(key,0,7000).Milliseconds!=0) throw new Exception("Adaptive budget bounds or partition failed");
     latency.Clear(); if(latency.Budget(key,3000,10000).Samples!=0) throw new Exception("Latency reset failed");
     var voice=JsonNode.Parse("""{"messages":[{"role":"system","content":"Use tools."},{"role":"user","content":"Question"}],"tools":[{"type":"function"}]}""")!.AsObject();
-    if(!VoiceResponsePolicy.Apply(voice,30) || !voice["messages"]![0]!["content"]!.ToString().Contains("30 words") || voice["tools"]!.AsArray().Count!=1) throw new Exception("Voice guidance failed");
+    if(!VoiceResponsePolicy.Apply(voice,30) || !voice["messages"]![0]!["content"]!.ToString().Contains("30 words") || !voice["messages"]![0]!["content"]!.ToString().Contains("without Markdown") || voice["tools"]!.AsArray().Count!=1) throw new Exception("Voice guidance failed");
     voice["format"]="json"; if(VoiceResponsePolicy.Apply(voice,30)) throw new Exception("Structured request altered by voice guidance");
     Console.WriteLine("History persistence, retention, filtering, deletion and capacity passed.");
     var tracker=new ConversationTracker();

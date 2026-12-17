@@ -343,7 +343,8 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
                     suite.index.snapshot, suite.policy.config, suite.scope,
                     is_visible=suite._visibility_checker(caller), language=language,
                 )
-                self.assertIn("If a lookup fails (ok=false), say you could not check", prompt)
+                self.assertIn("If a lookup fails with invalid arguments, fix the arguments once; otherwise say you could not check", prompt)
+                self.assertIn("plain text (no Markdown)", prompt)
                 self.assertIn("„In/nach“ setzt delay_seconds", prompt)
                 self.assertIn("„Um 10 % dimmen“ setzt relative_brightness_pct=-10", prompt)
                 self.assertIn("„auf 10 % dimmen“ brightness_pct=10", prompt)
@@ -820,11 +821,16 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(trans["entities"][0]["transitions"]), 100)
         self.assertEqual(trans["entities"][0]["transitions"][-1]["at"], stamp(129))
 
-        # >24h rejected, >4 entities rejected
+        # >24h rejected, >6 entities (default) rejected, configurable via dynamic_history_max_entities
         over_hr = await suite_on.call_tool("get_entity_history", {"entity_ids": ["sensor.office_temp"], "hours": 48}, caller)
         self.assertEqual(over_hr["error"], "interval_exceeds_limit")
-        over_ent = await suite_on.call_tool("get_entity_history", {"entity_ids": ["a", "b", "c", "d", "e"], "hours": 4}, caller)
+        over_ent = await suite_on.call_tool("get_entity_history", {"entity_ids": ["a", "b", "c", "d", "e", "f", "g"], "hours": 4}, caller)
         self.assertEqual(over_ent["error"], "entity_limit_exceeded")
+        self.assertEqual(over_ent["max_entities"], 6)
+        suite_cap2, _, _, _, _ = make_fixture(options={"dynamic_history_enabled": True, "dynamic_history_max_entities": 2}, history_provider=hp, now=lambda: now)
+        over_cap2 = await suite_cap2.call_tool("get_entity_history", {"entity_ids": ["a", "b", "c"], "hours": 4}, caller)
+        self.assertEqual(over_cap2["error"], "entity_limit_exceeded")
+        self.assertEqual(over_cap2["max_entities"], 2)
 
         # Recorder unavailable explicit error
         hp_down = FakeHistoryProvider(fail="unavailable")
@@ -1636,6 +1642,52 @@ class EntityAnalyticsTests(unittest.IsolatedAsyncioTestCase):
         all_lights = await suite.call_tool("get_entity_states", args, self.caller)
         individual = await suite.call_tool("get_entity_states", {**args, "exclude_groups": True}, self.caller)
         self.assertEqual(all_lights["count"], individual["count"] + 1)
+
+    async def test_history_aliases_area_filter_and_error_hints(self):
+        self.hp.data["sensor.office_temp"] = [
+            hist_mod.HistorySample((self.now - timedelta(hours=20)).isoformat(), "20.5", 20.5, "°C"),
+            hist_mod.HistorySample((self.now - timedelta(hours=18)).isoformat(), "22.1", 22.1, "°C"),
+        ]
+        # Aggregation aliases (max/min/mean/avg/average) normalize to summary and include area
+        for alias in ("max", "MIN", "mean", "avg", "average"):
+            res = await self.suite.call_tool("get_entity_history", {
+                "entity_id": "sensor.office_temp", "period": "Yesterday", "aggregation": alias,
+            }, self.caller)
+            self.assertTrue(res["ok"], alias)
+            self.assertEqual(res["aggregation"], "summary")
+            self.assertEqual(res["entities"][0]["max"], 22.1)
+            self.assertEqual(res["entities"][0]["area"], "Büro")
+
+        # Filter-based discovery (area + domain + device_class) works on get_entity_history
+        by_area = await self.suite.call_tool("get_entity_history", {
+            "area": "Büro", "domain": "sensor", "device_class": "temperature", "period": "yesterday", "aggregation": "max",
+        }, self.caller)
+        self.assertTrue(by_area["ok"])
+        self.assertEqual(by_area["entities"][0]["entity_id"], "sensor.office_temp")
+        self.assertEqual(by_area["entities"][0]["max"], 22.1)
+
+        # Invalid aggregation and period return allowed values for self-correction
+        bad_agg = await self.history(aggregation="median")
+        self.assertFalse(bad_agg["ok"])
+        self.assertEqual(bad_agg["error"], "unsupported_aggregation")
+        self.assertIn("summary", bad_agg["allowed_aggregations"])
+
+        bad_period = await self.history(period="next_week")
+        self.assertFalse(bad_period["ok"])
+        self.assertEqual(bad_period["error"], "invalid_period")
+        self.assertIn("yesterday", bad_period["allowed_periods"])
+
+        # State query avg/mean aliases and error hints
+        self.reader.states["sensor.office_temp"] = tools_mod.LiveEntityState(
+            "sensor.office_temp", "21.0", attributes={"unit_of_measurement": "°C"}
+        )
+        avg_state = await self.live(entity_id="sensor.office_temp", aggregation="avg")
+        self.assertTrue(avg_state["ok"])
+        self.assertEqual(avg_state["aggregation"], "average")
+        self.assertEqual(avg_state["value"], 21.0)
+        bad_state_agg = await self.live(entity_id="sensor.office_temp", aggregation="median")
+        self.assertFalse(bad_state_agg["ok"])
+        self.assertIn("average", bad_state_agg["allowed_aggregations"])
 
 
 if __name__ == "__main__":

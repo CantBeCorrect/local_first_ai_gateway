@@ -35,7 +35,15 @@ def _parse(value: str, zone: ZoneInfo) -> datetime:
     return dt.astimezone(UTC)
 
 
+ALLOWED_PERIODS = ("today", "yesterday", "this_week", "last_week", "this_month", "last_month")
+
+
+def _normalize_period(period: str) -> str:
+    return period.strip().lower().replace(" ", "_").replace("-", "_")
+
+
 def _calendar(period: str, now: datetime, zone: ZoneInfo) -> Window:
+    period = _normalize_period(period)
     today = now.astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
     week = today - timedelta(days=today.weekday())
     month = today.replace(day=1)
@@ -94,7 +102,7 @@ def resolve_windows(
         if compare_to or not compare_start or not compare_end:
             raise ValueError("invalid_comparison_range")
         windows.append(Window(_parse(compare_start, zone), _parse(compare_end, zone)))
-    elif compare_to == "previous_period":
+    elif compare_to and _normalize_period(compare_to) == "previous_period":
         windows.append(Window(primary.start - (primary.end - primary.start), primary.start))
     elif compare_to:
         windows.append(_calendar(compare_to, now, zone))

@@ -10,7 +10,7 @@ import math
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
-from .history_time import Window, resolve_windows
+from .history_time import ALLOWED_PERIODS, Window, resolve_windows
 from .index import EntityRecord, IndexSnapshot
 from .scope import DynamicEntitiesConfig, ScopeKind
 from .state_query import READABLE_ATTRIBUTES
@@ -18,6 +18,13 @@ from .state_query import READABLE_ATTRIBUTES
 ALLOWED_AGGREGATIONS = frozenset({
     "summary", "transitions", "delta", "duration", "count", "last_occurrence", "state_at",
 })
+_AGGREGATION_ALIASES = {
+    "min": "summary",
+    "max": "summary",
+    "mean": "summary",
+    "avg": "summary",
+    "average": "summary",
+}
 CUMULATIVE_STATE_CLASSES = frozenset({"total", "total_increasing"})
 RAW_MAX_HOURS = 168
 
@@ -179,11 +186,17 @@ class BoundedHistoryService:
         enabled = cfg.history_enabled_private if scope is ScopeKind.PRIVATE else cfg.history_enabled_public
         if not enabled:
             return {"ok": False, "error": "history_disabled_for_scope"}
-        agg = str(aggregation).strip().lower()
+        raw_agg = str(aggregation).strip().lower()
+        agg = _AGGREGATION_ALIASES.get(raw_agg, raw_agg)
         if agg not in ALLOWED_AGGREGATIONS:
-            return {"ok": False, "error": "unsupported_aggregation"}
+            return {
+                "ok": False,
+                "error": "unsupported_aggregation",
+                "allowed_aggregations": sorted(ALLOWED_AGGREGATIONS),
+            }
+        source = str(source).strip().lower()
         if source not in ("auto", "recorder", "statistics"):
-            return {"ok": False, "error": "unsupported_source"}
+            return {"ok": False, "error": "unsupported_source", "allowed_sources": ["auto", "recorder", "statistics"]}
         if attribute is not None and attribute not in READABLE_ATTRIBUTES:
             return {"ok": False, "error": "unsupported_attribute"}
         if agg == "duration" and not state:
@@ -200,7 +213,10 @@ class BoundedHistoryService:
             windows = resolve_windows(now=now, zone=self._zone, max_hours=cfg.history_max_hours,
                                       aggregation=agg, **time_args)
         except ValueError as err:
-            return {"ok": False, "error": str(err), "max_hours": cfg.history_max_hours}
+            err_payload: dict[str, Any] = {"ok": False, "error": str(err), "max_hours": cfg.history_max_hours}
+            if str(err) == "invalid_period":
+                err_payload["allowed_periods"] = list(ALLOWED_PERIODS)
+            return err_payload
         except OverflowError:
             return {"ok": False, "error": "invalid_interval"}
         if len(windows) > 1 and agg not in ("summary", "delta", "count", "duration"):
@@ -261,6 +277,9 @@ class BoundedHistoryService:
                         item = {"error": "invalid_history_data"}
                 results.append(item)
             row = {"entity_id": rec.entity_id, "name": rec.name, **results[0]}
+            area = rec.area_name or rec.area_id
+            if area:
+                row["area"] = area
             if len(results) == 2:
                 row["comparison"] = _compare(*results)
                 if results[1].get("coverage") == "partial":

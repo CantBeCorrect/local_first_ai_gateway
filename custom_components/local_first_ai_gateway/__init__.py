@@ -14,7 +14,9 @@ from .const import (CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INT
                     CONF_ARBITRATION_PRESENCE_ENTITY, CONF_ARBITRATION_PRESENCE_MAX_AGE,
                     DEFAULT_ARBITRATION_MODE, DEFAULT_ARBITRATION_WINDOW_MS,
                     DEFAULT_ARBITRATION_PRESENCE_MODE, DEFAULT_ARBITRATION_PRESENCE_MAX_AGE,
-                    CONF_DYNAMIC_PRESENCE_ENTITY)
+                    CONF_DYNAMIC_PRESENCE_ENTITY,
+                    CONF_VOICE_PROGRESS_CUE_THRESHOLD_MS, DEFAULT_VOICE_PROGRESS_CUE_THRESHOLD_MS,
+                    CONF_VOICE_PROGRESS_CUE_SOUND, DEFAULT_VOICE_PROGRESS_CUE_SOUND)
 from .coordinator import GatewayCoordinator
 
 PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.NUMBER, Platform.SWITCH, Platform.SELECT, Platform.TEXT, Platform.BUTTON]
@@ -27,6 +29,7 @@ class RuntimeData:
     status: GatewayCoordinator
     arbitration: Any = None
     dynamic_entities: Any = None
+    progress_cue: Any = None
     voice_options_snapshot: tuple[Any, ...] = ()
 
 
@@ -71,12 +74,16 @@ async def async_setup(hass, config):
     register_model_library(hass)
     from .frontend import async_register_frontend
     await async_register_frontend(hass)
+    from .voice_progress_cue import register_progress_cue_sounds
+    register_progress_cue_sounds(hass)
     return True
 
 
 async def async_setup_entry(hass, entry):
     from .frontend import async_register_frontend
     await async_register_frontend(hass)
+    from .voice_progress_cue import VoiceProgressCueManager, register_progress_cue_sounds
+    register_progress_cue_sounds(hass)
     api = GatewayApi(async_get_clientsession(hass), entry.data[CONF_URL], entry.data[CONF_TOKEN])
     runtime = RuntimeData(
         GatewayCoordinator(hass, entry, api, "settings", entry.options.get(CONF_SETTINGS_INTERVAL, DEFAULT_SETTINGS_INTERVAL)),
@@ -169,6 +176,15 @@ async def async_setup_entry(hass, entry):
                 presence_max_age_seconds=arb_pres_age,
                 satellite_areas=satellite_areas,
             ).start()
+    progress_cue = VoiceProgressCueManager(
+        hass,
+        threshold_ms=int(entry.options.get(CONF_VOICE_PROGRESS_CUE_THRESHOLD_MS, DEFAULT_VOICE_PROGRESS_CUE_THRESHOLD_MS)),
+        sound=str(entry.options.get(CONF_VOICE_PROGRESS_CUE_SOUND, DEFAULT_VOICE_PROGRESS_CUE_SOUND)),
+        satellites=satellites or None,
+    )
+    progress_cue.start()
+    entry.async_on_unload(progress_cue.close)
+    runtime.progress_cue = progress_cue
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     from .dynamic_entities import DynamicEntityRuntime
     from .dynamic_entities.scope import DynamicEntitiesConfig
@@ -188,6 +204,16 @@ async def async_setup_entry(hass, entry):
         rt.settings.update_interval = timedelta(seconds=int(updated_entry.options.get(CONF_SETTINGS_INTERVAL, DEFAULT_SETTINGS_INTERVAL)))
         rt.queue.update_interval = timedelta(seconds=int(updated_entry.options.get(CONF_QUEUE_INTERVAL, DEFAULT_QUEUE_INTERVAL)))
         rt.status.update_interval = timedelta(seconds=int(updated_entry.options.get(CONF_STATUS_INTERVAL, DEFAULT_STATUS_INTERVAL)))
+        if rt.progress_cue is not None:
+            new_satellites = tuple(
+                s for s in _entity_list_option(updated_entry.options.get("voice_satellites"))
+                if s.startswith("assist_satellite.")
+            )
+            rt.progress_cue.reconfigure(
+                threshold_ms=int(updated_entry.options.get(CONF_VOICE_PROGRESS_CUE_THRESHOLD_MS, DEFAULT_VOICE_PROGRESS_CUE_THRESHOLD_MS)),
+                sound=str(updated_entry.options.get(CONF_VOICE_PROGRESS_CUE_SOUND, DEFAULT_VOICE_PROGRESS_CUE_SOUND)),
+                satellites=new_satellites or None,
+            )
         if rt.dynamic_entities is not None:
             new_dyn_cfg = DynamicEntitiesConfig.from_options(
                 {**updated_entry.options, "dynamic_gateway_local_url": updated_entry.data[CONF_URL]}
