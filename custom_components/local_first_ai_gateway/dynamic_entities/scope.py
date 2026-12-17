@@ -67,7 +67,7 @@ class DynamicEntitiesConfig:
     context_mode: str = "hybrid"
     pinned_entities: tuple[str, ...] = ()
     search_limit: int = 8
-    initial_context_bytes: int = 2048
+    initial_context_bytes: int = 4096
     result_bytes: int = 8192
     action_target_limit: int = 20
     area_hints: bool = True
@@ -123,7 +123,7 @@ class DynamicEntitiesConfig:
         pinned = tuple(dict.fromkeys(e for e in pinned_list if ENTITY_ID_RE.match(e)))[:20]
 
         search_limit = _coerce_int(raw.get("dynamic_search_limit", 8), 8, 1, 20)
-        initial_bytes = _coerce_int(raw.get("dynamic_initial_context_bytes", 2048), 2048, 256, 8192)
+        initial_bytes = _coerce_int(raw.get("dynamic_initial_context_bytes", 4096), 4096, 256, 8192)
         result_bytes = _coerce_int(raw.get("dynamic_result_bytes", 8192), 8192, 1024, 32768)
         target_limit = _coerce_int(raw.get("dynamic_action_target_limit", 20), 20, 1, 100)
         area_hints = bool(raw.get("dynamic_area_hints", True))

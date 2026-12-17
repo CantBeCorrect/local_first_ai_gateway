@@ -259,7 +259,7 @@ OPTION_SETTINGS = [
     OptionSetting("dynamic_context_mode", "Dynamic context mode", CONF_DYNAMIC_CONTEXT_MODE, "select", "hybrid", choices=("hybrid", "lookup_only")),
     OptionSetting("dynamic_conversation_idle_reset_seconds", "Dynamic conversation idle reset seconds", CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS, "number", DEFAULT_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS, 0, 300, "s"),
     OptionSetting("dynamic_search_limit", "Dynamic search limit", CONF_DYNAMIC_SEARCH_LIMIT, "number", 8, 1, 20, None),
-    OptionSetting("dynamic_initial_context_bytes", "Dynamic initial context bytes", CONF_DYNAMIC_INITIAL_CONTEXT_BYTES, "number", 2048, 256, 8192, "B"),
+    OptionSetting("dynamic_initial_context_bytes", "Dynamic initial context bytes", CONF_DYNAMIC_INITIAL_CONTEXT_BYTES, "number", 4096, 256, 8192, "B"),
     OptionSetting("dynamic_result_bytes", "Dynamic result bytes", CONF_DYNAMIC_RESULT_BYTES, "number", 8192, 1024, 32768, "B"),
     OptionSetting("dynamic_action_target_limit", "Dynamic action target limit", CONF_DYNAMIC_ACTION_TARGET_LIMIT, "number", 20, 1, 100, None),
     OptionSetting("dynamic_area_hints", "Dynamic area hints", CONF_DYNAMIC_AREA_HINTS, "switch", True),

@@ -826,7 +826,10 @@ if HA_AVAILABLE:
 
         integration = DOMAIN
         name = "search_web"
-        description = "Search the public web for factual information and return source links and snippets."
+        description = (
+            "Search the public web for current events, recent or uncertain facts, local tips, or public "
+            "information beyond your knowledge. Call immediately when up-to-date info is needed."
+        )
         if hasattr(llm, "ToolAnnotations"):
             annotations = llm.ToolAnnotations(read_only=True, destructive=False, open_world=True)
 

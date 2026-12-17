@@ -1404,6 +1404,8 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("Name sources only if explicitly asked", web_prompt)
         self.assertIn("Never read URLs aloud", web_prompt)
+        self.assertIn("without asking permission", web_prompt)
+        self.assertIn("sofort search_web auf", web_prompt)
         self.assertNotIn("Briefly name the source", web_prompt)
         self.assertIn("relative_brightness_pct=50", de_prompt)
         self.assertIn("keinen Vorabtext", de_prompt)
