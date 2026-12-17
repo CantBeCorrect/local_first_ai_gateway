@@ -38,12 +38,26 @@ The Dynamic Entity API accepts exact IDs or a combination of filters in `get_ent
 | Welche Türen sind nicht abgeschlossen? | `{"domain":"lock","state":"unlocked"}` |
 | Welche Geräte sind nicht erreichbar? | `{"state":"unavailable"}` |
 | What is the status of devices in the living room? | `{"area":"Living Room"}` |
+| Wie viele Lichter sind an? | `{"domain":"light","state":"on","aggregation":"count"}` |
+| Welche Batterien haben weniger als 20 Prozent? | `{"domain":"sensor","device_class":"battery","unit":"%","below":20,"compact":true}` |
+| Which room has the highest temperature? | `{"domain":"sensor","device_class":"temperature","unit":"°C","aggregation":"max"}` |
+| What is the combined power above 100 watts? | `{"domain":"sensor","device_class":"power","unit":"W","above":100,"aggregation":"sum"}` |
 
 Area, floor, domain, device class and name filters select candidates. Exact IDs take precedence over those selectors. The live state filter applies to both modes before pagination. Use `limit` from 1 to 20. When `has_more` is true, repeat the same request with `cursor` set to the returned `next_cursor`. Each page reads current values, so changes between requests can affect the results.
 
 A failed lookup cannot establish a device’s state. A successful empty state filter means no visible candidate matched. Treat `unknown` and `unavailable` as distinct from `off`. If a response is truncated and there is no cursor, narrow the request. A single row larger than the response budget returns `result_too_large`.
 
 Groups require access to their nested members. A private member makes the group private. Approximate name matches can help find devices, but a fuzzy action target requires clarification before any device in the group is controlled.
+
+### Numeric filters and totals
+
+`above` and `below` are exclusive and can be combined. Numeric filters and calculations skip nonnumeric, unknown, unavailable and non-finite readings and report their number as `skipped`. Mixed units produce `incompatible_units`. Specify `unit` to select an exact unit without converting it. Use `compact: true` for lists that only need the entity ID, name, area, state and unit.
+
+`aggregation` accepts `count`, `min`, `max`, `average` and `sum`. Calculations cover all authorized matches regardless of page size or cursor. The response includes `value` and the number of matching entities in `count`. Min and max also identify the first matching entity at that value. Count includes exposed groups as entities. An empty numeric calculation returns `no_numeric_matches`, while a count of zero is valid after filtering.
+
+### Action confirmation
+
+For immediate controls, a successful service call means Home Assistant accepted the command. The gateway compares the reported state and relevant attributes with the requested outcome. It gives delayed reports a shared 750 ms window across the group without repeating the command. A match yields `completed`. A mismatch, a missing report or an action with no observable confirmation yields `accepted_unverified`. This confirms only what Home Assistant reports. Scheduled and running programs keep their own statuses.
 
 ## Install
 

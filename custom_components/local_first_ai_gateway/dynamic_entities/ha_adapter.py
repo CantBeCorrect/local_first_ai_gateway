@@ -20,6 +20,7 @@ from .index import EntityRecord
 from .presence import PresenceReading, resolve_presence_hint
 from .scope import CallerInfo, PUBLIC_API_ID, STRICT_PRIVATE_MODELS, ScopeKind, normalize_url_origin
 from .tools import DynamicToolSuite, enforce_result_byte_budget
+from .verification import expected_outcome
 
 CONF_MODEL = "model"
 CONF_LLM_HASS_API = "llm_hass_api"
@@ -473,6 +474,17 @@ class HaActionExecutor(ActionExecutor):
         *,
         user_id: str | None,
     ) -> ActionInvocationOutcome:
+        relative = action in {
+            "toggle", "increment", "decrement", "volume_up", "volume_down",
+            "increase_speed", "decrease_speed", "media_play_pause",
+        }
+        before = self._hass.states.get(entity_id) if relative else None
+        requested = dict(params)
+        if "color_name" in requested:
+            requested["rgb_color"] = light_color_to_rgb("color_name", requested.pop("color_name"))
+        check = expected_outcome(
+            domain, action, requested, before.state if before else None, before.attributes if before else None
+        )
         service_data = {"entity_id": entity_id, **params}
         ctx = Context(user_id=user_id)
         await self._hass.services.async_call(
@@ -482,11 +494,24 @@ class HaActionExecutor(ActionExecutor):
             blocking=True,
             context=ctx,
         )
-        new_state = self._hass.states.get(entity_id)
+
+        def observe() -> tuple[bool, str | None]:
+            try:
+                current = self._hass.states.get(entity_id)
+                value = current.state if current is not None else None
+                if check is None or value in (None, "unavailable", "unknown"):
+                    return False, value
+                return check(value, current.attributes), value
+            except Exception:  # The service was accepted even if observation fails.
+                _LOGGER.debug("Could not verify Home Assistant state for %s", entity_id)
+                return False, None
+
+        verified, state = observe()
         return ActionInvocationOutcome(
             service_accepted=True,
-            state_verified=new_state is not None and new_state.state not in ("unavailable", "unknown"),
-            resulting_state=new_state.state if new_state is not None else None,
+            state_verified=verified,
+            resulting_state=state,
+            recheck=observe if check is not None and not verified else None,
         )
 
 
@@ -913,7 +938,7 @@ if HA_AVAILABLE:
                 _DynamicTool(
                     self._suite,
                     "get_entity_states",
-                    "Fetch live states by IDs or filters. Use domain=light and state=on for lit lights. Follow next_cursor with the same filters.",
+                    "Read live states. Use compact=true for lists, aggregation=count for totals (e.g. domain=light, state=on).",
                     _build_schema({
                         "entity_ids": (list, False, "List of exact entity IDs"),
                         "entity_id": (str, False, "Single exact entity ID"),
@@ -925,6 +950,11 @@ if HA_AVAILABLE:
                         "state": (str, False, "Exact live HA state, e.g. on, off, unlocked, unavailable. Applied before paging."),
                         "limit": (int, False, "Page size (1-20)"),
                         "cursor": (str, False, "next_cursor from the previous page"),
+                        "compact": (bool, False, "Return only ID, name, area, state and unit"),
+                        "above": (float, False, "Numeric state strictly greater than this value"),
+                        "below": (float, False, "Numeric state strictly less than this value"),
+                        "unit": (str, False, "Exact unit of measurement, e.g. %, °C or W. No conversion."),
+                        "aggregation": (str, False, "count, min, max, average or sum across all matches, independent of paging"),
                     }),
                     read_only=True,
                 ),

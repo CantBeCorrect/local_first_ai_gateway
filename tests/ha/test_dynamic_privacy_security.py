@@ -289,6 +289,19 @@ class DynamicPrivacySecurityTests(unittest.IsolatedAsyncioTestCase):
         state.attributes["entity_id"].append("light.private")
         self.assertFalse(reader.group_members_current(group))
 
+    async def test_aggregate_privacy_is_enforced_before_numeric_filtering(self):
+        for route in ("cloud", "local"):
+            _, _, _, reader, _, _, suite, _, caller, _ = self._build_env(route_mode=route)
+            eid = "sensor.private_health"
+            reader.states[eid] = tools_mod.LiveEntityState(eid, "92", attributes={"unit_of_measurement": "bpm"})
+            args = {"domain": "sensor", "above": 80, "aggregation": "max"}
+            result = await suite.call_tool("get_entity_states", args, caller)
+            if route == "local":
+                self.assertEqual(result["value"], 92)
+                self.assertEqual(result[scope_mod.TAINT_KEY], scope_mod.TAINT_VALUE)
+            else:
+                self.assertEqual(result, {"ok": False, "error": "not_found_or_unauthorized"})
+
     async def test_mixed_groups_are_private_at_every_depth_and_on_every_page(self):
         for route in ("cloud", "local"):
             _, index, _, reader, _, _, suite, _, caller, _ = self._build_env(route_mode=route)

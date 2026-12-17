@@ -105,6 +105,9 @@ class GatewayLightIntent(intent.IntentHandler):
             response.async_set_error(intent.IntentResponseErrorCode.FAILED_TO_HANDLE, speech)
             return response
 
+        if any(row["status"] == "accepted_unverified" for row in results):
+            response.async_set_speech("I sent the command but couldn't confirm every light changed.")
+            return response
         if accepted > 1:
             response.async_set_speech("Scheduled the fade and rainbow cycle.")
             return response

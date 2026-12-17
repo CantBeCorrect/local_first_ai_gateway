@@ -145,7 +145,7 @@ class ScheduledActions:
             self._run_delayed(job, entity_id, domain, action, service_params, delay, follow_up, hold, user_id, authorize),
             f"gateway_scheduled_{entity_id}",
         )
-        return ActionInvocationOutcome(True, True, status="scheduled")
+        return ActionInvocationOutcome(True, False, status="scheduled")
 
     async def _run_delayed(
         self,

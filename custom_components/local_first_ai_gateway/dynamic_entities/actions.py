@@ -231,6 +231,7 @@ class ActionInvocationOutcome:
     resulting_state: str | None = None
     error: str | None = None
     status: str | None = None
+    recheck: Callable[[], tuple[bool, str | None]] | None = None
 
 
 class ActionExecutor(Protocol):
@@ -679,6 +680,7 @@ class ActionController:
             }
 
         results: list[dict[str, Any]] = []
+        pending: list[tuple[EntityRecord, dict[str, Any], Callable[[], tuple[bool, str | None]]]] = []
         disclosed_side_effects = False
         dispatched_any = False
         had_unknown = False
@@ -749,6 +751,8 @@ class ActionController:
                         "state": outcome.resulting_state,
                         **({"error": outcome.error} if outcome.error else {}),
                     })
+                    if status == "accepted_unverified" and outcome.recheck is not None:
+                        pending.append((rec, results[-1], outcome.recheck))
                 except asyncio.CancelledError:
                     had_unknown = True
                     self._guard.finish(
@@ -769,6 +773,24 @@ class ActionController:
                         "state_verified": False,
                         "error": type(err).__name__,
                     })
+
+            # Allow delayed reports one shared window after dispatch. Never
+            # repeat a service call or stall each frame of a timed light program.
+            for delay in (0.05, 0.1, 0.2, 0.4):
+                if not pending:
+                    break
+                await asyncio.sleep(delay)
+                waiting = []
+                for target, row, observe in pending:
+                    if not is_visible(target):
+                        row["state"] = None
+                        continue
+                    verified, row["state"] = observe()
+                    if verified:
+                        row.update(status="completed", state_verified=True)
+                    else:
+                        waiting.append((target, row, observe))
+                pending = waiting
 
             final_summary: dict[str, Any] = {
                 "ok": not had_error and not had_unknown,

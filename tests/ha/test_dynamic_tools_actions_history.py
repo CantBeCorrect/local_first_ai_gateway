@@ -405,6 +405,127 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await lookup(query="Bürofenster", device_class="door"))["ok"])
         self.assertFalse((await lookup(area="*"))["ok"])
 
+    async def test_aggregate_all_authorized_states_before_paging(self):
+        suite, reader, *_ = make_fixture({"dynamic_search_limit": 1})
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation")
+        args = {"domain": "light", "state": "on", "aggregation": "count", "limit": 1, "cursor": "2"}
+        result = await suite.call_tool("get_entity_states", args, caller)
+        self.assertEqual(result["value"], 4)  # No private lamp or mixed group
+        self.assertFalse(result["truncated"])
+        self.assertNotIn("entities", result)
+        reader.readable = {"light.desk_lamp"}
+        result = await suite.call_tool("get_entity_states", args, caller)
+        self.assertEqual(result["count"], 1)
+        result = await suite.call_tool("get_entity_states", {**args, "state": "off"}, caller)
+        self.assertEqual(result["value"], 0)
+
+    async def test_numeric_filters_aggregation_units_and_compact_pages(self):
+        sensors = [
+            idx_mod.EntityRecord(entity_id=f"sensor.batt_{i}", domain="sensor", name=f"Battery {i}",
+                                 device_class="battery", area_name=f"Room {i}")
+            for i in range(7)
+        ]
+        suite, reader, *_ = make_fixture({"dynamic_search_limit": 1}, extra=sensors)
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation")
+        for rec, value in zip(sensors, ("10", "15.5", "18", "20", "unknown", "nan", "unavailable")):
+            reader.states[rec.entity_id] = tools_mod.LiveEntityState(
+                rec.entity_id, value, attributes={"unit_of_measurement": "%", "secret": "excluded"}
+            )
+
+        async def lookup(**kwargs):
+            return await suite.call_tool("get_entity_states", {
+                "domain": "sensor", "device_class": "battery", **kwargs,
+            }, caller)
+
+        first = await lookup(above=10, below=20, compact=True)
+        self.assertEqual(first["entities"], [{
+            "entity_id": "sensor.batt_1", "name": "Battery 1", "area": "Room 1", "state": "15.5", "unit": "%",
+        }])
+        self.assertEqual(first["skipped"], 3)
+        second = await lookup(above=10, below=20, compact=True, cursor=first["next_cursor"])
+        self.assertEqual(second["entities"][0]["entity_id"], "sensor.batt_2")
+        self.assertFalse(second["has_more"])
+        for agg, expected in (("min", 15.5), ("max", 18), ("average", 16.75), ("sum", 33.5), ("count", 2)):
+            result = await lookup(aggregation=agg, above=10, below=20)
+            self.assertEqual(result["value"], expected)
+            self.assertEqual(result["count"], 2)
+            self.assertEqual(result["skipped"], 3)
+            if agg != "count":
+                self.assertEqual(result["unit"], "%")
+            if agg in ("min", "max"):
+                self.assertEqual(result["entity"]["area"], "Room 1" if agg == "min" else "Room 2")
+        self.assertEqual((await lookup(above=100, aggregation="average"))["error"], "no_numeric_matches")
+        for invalid in ({"above": True}, {"below": "NaN"}, {"above": float("inf")}, {"above": 5, "below": 4},
+                        {"aggregation": "median"}, {"compact": "false"}):
+            self.assertFalse((await lookup(**invalid))["ok"])
+        reader.states["sensor.batt_3"] = tools_mod.LiveEntityState(
+            "sensor.batt_3", "100", attributes={"unit_of_measurement": "V"}
+        )
+        self.assertEqual((await lookup(aggregation="sum"))["error"], "incompatible_units")
+        self.assertEqual((await lookup(below=20))["error"], "incompatible_units")
+        self.assertEqual((await lookup(aggregation="sum", unit="%"))["value"], 43.5)
+
+    async def test_ha_verification_waits_for_reports_without_reissuing_commands(self):
+        from unittest.mock import AsyncMock, Mock, patch
+        from local_first_ai_gateway.dynamic_entities import ha_adapter
+
+        service = AsyncMock()
+        hass = types.SimpleNamespace(services=types.SimpleNamespace(async_call=service), states=Mock())
+        suite, *_ = make_fixture(executor=ha_adapter.HaActionExecutor(hass))
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation")
+
+        async def run(action, readings, **params):
+            service.reset_mock()
+            hass.states.get.reset_mock()
+            hass.states.get.side_effect = readings
+            with patch.object(ha_adapter, "Context", types.SimpleNamespace, create=True):
+                result = await suite.call_tool("control_entities", {
+                    "entity_id": "light.desk_lamp", "action": action, "params": params,
+                }, caller)
+            service.assert_awaited_once()
+            self.assertTrue(result["ok"], result)
+            return result["results"][0]
+
+        on = types.SimpleNamespace(state="on", attributes={"brightness": 255})
+        off = types.SimpleNamespace(state="off", attributes={})
+        mismatch = await run("turn_off", [on] * 5)
+        self.assertEqual(mismatch["status"], "accepted_unverified")
+        self.assertTrue(mismatch["service_accepted"])
+        self.assertFalse(mismatch["state_verified"])
+        self.assertEqual(mismatch["state"], "on")
+        delayed = await run("turn_off", [on, None, RuntimeError("read failed"), off])
+        self.assertEqual(delayed["status"], "completed")
+        self.assertTrue(delayed["state_verified"])
+        self.assertEqual(delayed["state"], "off")
+        toggle = await run("toggle", [off, on])
+        self.assertTrue(toggle["state_verified"])
+        dimmed = types.SimpleNamespace(state="on", attributes={"brightness": 127})
+        level = await run("turn_on", [on, dimmed], brightness_pct=50)
+        self.assertTrue(level["state_verified"])
+        self.assertEqual(hass.states.get.call_count, 2)
+
+    def test_verification_requires_requested_state_and_attributes(self):
+        from local_first_ai_gateway.dynamic_entities.verification import expected_outcome
+
+        for domain, action, params, state, matching, wrong in (
+            ("climate", "set_temperature", {"temperature": 22}, "heat", {"temperature": 22}, {"current_temperature": 22}),
+            ("cover", "set_cover_position", {"position": 50}, "open", {"current_position": 50}, {"current_position": 25}),
+            ("media_player", "volume_set", {"volume_level": 0.4}, "playing", {"volume_level": 0.4}, {"volume_level": 0.8}),
+            ("fan", "oscillate", {"oscillating": True}, "on", {"oscillating": True}, {"oscillating": False}),
+        ):
+            check = expected_outcome(domain, action, params, None)
+            self.assertTrue(check(state, matching))
+            self.assertFalse(check(state, wrong))
+        check = expected_outcome("select", "select_option", {"option": "Eco"}, None)
+        self.assertTrue(check("Eco", {}))
+        self.assertFalse(check("Normal", {}))
+        louder = expected_outcome("media_player", "volume_up", {}, "playing", {"volume_level": 0.4})
+        self.assertFalse(louder("playing", {"volume_level": 0.4}))
+        self.assertTrue(louder("playing", {"volume_level": 0.5}))
+        self.assertIsNone(expected_outcome("button", "press", {}, None))
+        self.assertIsNone(expected_outcome("scene", "turn_on", {}, None))
+        self.assertIsNone(expected_outcome("switch", "toggle", {}, "unknown"))
+
     async def test_paged_byte_budget_never_skips_or_claims_empty_success(self):
         suite, reader, *_ = make_fixture({"dynamic_result_bytes": 1024})
         caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation")
@@ -1129,6 +1250,7 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(r2["ok"], r2)
             self.assertEqual(r2["results"][0]["status"], "scheduled")
+            self.assertFalse(r2["results"][0]["state_verified"])
             self.assertEqual(len(executor.calls), calls_before)
             await asyncio.sleep(0.08)
             self.assertEqual(executor.calls[-1][:4], ("switch.coffee", "switch", "turn_on", {}))

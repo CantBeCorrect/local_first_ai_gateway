@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 import json
 import logging
 import time
@@ -19,6 +18,7 @@ from .ranking import (
     SearchResult, cursor_offset, has_specific_area, has_specific_domain, rank_entities,
     resolve_action_targets, resolve_entity_id_relaxed, search_entities,
 )
+from .state_query import MAX_STATE_LOOKUP_ENTITIES, LiveEntityState, read_states
 from .scope import (
     TAINT_KEY,
     TAINT_VALUE,
@@ -29,96 +29,10 @@ from .scope import (
     tool_call_fingerprint,
 )
 
-STATE_ATTRIBUTE_ALLOWLIST = frozenset({
-    "unit_of_measurement",
-    "device_class",
-    "state_class",
-    # light
-    "brightness",
-    "color_mode",
-    "supported_color_modes",
-    "color_temp_kelvin",
-    "min_color_temp_kelvin",
-    "max_color_temp_kelvin",
-    "rgb_color",
-    "hs_color",
-    "xy_color",
-    "effect",
-    "effect_list",
-    # climate
-    "current_temperature",
-    "temperature",
-    "target_temp_high",
-    "target_temp_low",
-    "min_temp",
-    "max_temp",
-    "hvac_mode",
-    "hvac_modes",
-    "preset_mode",
-    "preset_modes",
-    "fan_mode",
-    "fan_modes",
-    "swing_mode",
-    "swing_modes",
-    "humidity",
-    # cover
-    "current_position",
-    "current_tilt_position",
-    # fan
-    "percentage",
-    "oscillating",
-    "direction",
-    # media_player
-    "volume_level",
-    "is_volume_muted",
-    "media_title",
-    "media_artist",
-    "source",
-    "source_list",
-    "sound_mode",
-    "sound_mode_list",
-    "shuffle",
-    "repeat",
-    # select / input_select
-    "options",
-    # number / input_number
-    "min",
-    "max",
-    "step",
-    # vacuum
-    "battery_level",
-    "fan_speed",
-    "fan_speed_list",
-    # timer
-    "duration",
-    "remaining",
-    "finishes_at",
-    # calendar
-    "message",
-    "start_time",
-    "end_time",
-    "all_day",
-    "location",
-    # input_datetime
-    "has_date",
-    "has_time",
-})
-
-MAX_STATE_LOOKUP_ENTITIES = 20
 MAX_TODO_ITEMS = 100
 MAX_CALENDAR_EVENTS = 50
 MAX_CALENDAR_HOURS = 720.0
 _LIGHT_CONTROL_FIELDS = LIGHT_TIMING | {"brightness_pct", "relative_brightness_pct", "color_name"}
-
-
-@dataclass(frozen=True, slots=True)
-class LiveEntityState:
-    """Authorized live HA state snapshot with filtered attributes."""
-
-    entity_id: str
-    state: str
-    last_updated: str | None = None
-    attributes: Mapping[str, Any] = None  # type: ignore[assignment]
 
 
 class StateReader(Protocol):
@@ -641,6 +555,13 @@ class DynamicToolSuite:
             floor = _opt_str(clean_args.get("floor"))
             device_class = _opt_str(clean_args.get("device_class"))
             state_filter = _opt_str(clean_args.get("state"))
+            unit = _opt_str(clean_args.get("unit"))
+            above = clean_args.get("above")
+            below = clean_args.get("below")
+            aggregation = _opt_str(clean_args.get("aggregation"))
+            compact = clean_args.get("compact", False)
+            if not isinstance(compact, bool):
+                return self._finalize({"ok": False, "error": "invalid_type:compact"})
             offset = cursor_offset(_opt_str(clean_args.get("cursor")))
             default_limit = MAX_STATE_LOOKUP_ENTITIES if target_ids else self.policy.config.search_limit
             limit = max(1, min(MAX_STATE_LOOKUP_ENTITIES, _opt_limit(clean_args.get("limit"), default_limit)))
@@ -660,7 +581,8 @@ class DynamicToolSuite:
                     return self._finalize(denied)
             else:
                 if not (query or has_specific_domain(domain) or has_specific_area(area)
-                        or floor or has_specific_domain(device_class) or state_filter):
+                        or floor or has_specific_domain(device_class) or state_filter
+                        or unit or above is not None or below is not None):
                     return self._finalize(denied)
                 sat_area_id, pres_area_id = self._contextual_areas(caller)
                 ranked, tainted = await _rank_read(
@@ -673,46 +595,14 @@ class DynamicToolSuite:
                     return self._finalize(denied)
 
             effective_visible = allow_all_visible if tainted else is_visible_public
-            states_out: list[dict[str, Any]] = []
-            # Without a live filter, skip previous pages without reading them.
-            more = False
-            skip = offset if state_filter is not None else 0
-            if state_filter is None:
-                more = len(records) > offset + limit
-                records = records[offset:offset + limit]
-            for rec in records:
-                if not effective_visible(rec):
-                    return self._finalize(denied)
-                live = self.state_reader.get_state(rec.entity_id)
-                if live is None or not effective_visible(rec):
-                    return self._finalize(denied)
-                if state_filter is not None:
-                    if live.state != state_filter:
-                        continue
-                    if skip:
-                        skip -= 1
-                        continue
-                    if len(states_out) == limit:
-                        more = True
-                        break
-                filtered_attrs = {
-                    k: v
-                    for k, v in dict(live.attributes or {}).items()
-                    if k in STATE_ATTRIBUTE_ALLOWLIST
-                }
-                states_out.append({
-                    "entity_id": rec.entity_id,
-                    "name": rec.name,
-                    "state": live.state,
-                    "available": live.state not in ("unavailable", "unknown"),
-                    "last_updated": live.last_updated,
-                    "attributes": filtered_attrs,
-                })
+            payload = read_states(
+                records, self.state_reader.get_state, effective_visible,
+                state=state_filter, unit=unit, above=above, below=below,
+                aggregation=aggregation, compact=compact, offset=offset, limit=limit,
+            )
+            if snap.truncated and not target_ids and payload.get("ok"):
+                payload["truncated"] = True
             self.metrics.record_state((time.perf_counter() - t0) * 1000.0)
-            payload = {
-                "ok": True, "entities": states_out, "truncated": more,
-                "has_more": more, "next_cursor": str(offset + len(states_out)) if more else None,
-            }
             return self._finalize(_stamp_taint(payload) if tainted else payload, offset=offset)
 
         if tool_name == "control_entities":
