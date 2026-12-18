@@ -107,6 +107,12 @@ class Local(Handler):
         if b:
             b.started.set()
         try:
+            if prompt.endswith('kv1') or prompt.endswith('kv2'):
+                self.start_stream('application/x-ndjson')
+                self.ndjson('Alles klar.')
+                self.ndjson('', done=True, done_reason='stop', prompt_eval_count=8, eval_count=3, load_duration=1000000)
+                return
+
             if prompt == 'voice-adaptive-suppress-narration':
                 self.start_stream('application/x-ndjson')
                 self.ndjson('Ich suche jetzt die passenden Sensoren und Lichter.')
@@ -404,6 +410,26 @@ def main():
                 until(idle)
                 ra = row(rid_aff)
                 assert ra['route'] == 'local' and ra.get('unexecutedPromiseDetected') is True and ra.get('readOnlyNudgeAttempted') is True and ra.get('readOnlyNudgeRecovered') is True and ra.get('preambleSuppressed') is True, ra
+
+                # 1c. KV-cache prefix stabilization: per-second HA system timestamps are relocated onto the
+                #     latest user message so consecutive conversations share byte-identical system prompts.
+                with LOCK:
+                    kv_start_idx = len(LOCAL_CALLS)
+                for ts, utt in (('17:58:54', 'turn on kitchen light kv1'), ('17:59:12', 'check office window kv2')):
+                    msgs_kv = [
+                        {'role': 'system', 'content': f"Current time is {ts}. Today's date is 2026-12-18.\nStatic HA instructions."},
+                        {'role': 'user', 'content': utt},
+                    ]
+                    with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice-private:latest', 'messages': msgs_kv, 'stream': True, 'tools': mixed_tools}), timeout=10) as res:
+                        _ = [json.loads(line) for line in res if line.strip()]
+                    until(idle)
+                with LOCK:
+                    kv_calls = LOCAL_CALLS[kv_start_idx:]
+                assert len(kv_calls) == 2, kv_calls
+                assert kv_calls[0]['messages'][0]['content'] == 'Static HA instructions.', kv_calls[0]
+                assert kv_calls[1]['messages'][0]['content'] == 'Static HA instructions.', kv_calls[1]
+                assert kv_calls[0]['messages'][1]['content'] == "[Current time is 17:58:54. Today's date is 2026-12-18.]\nturn on kitchen light kv1", kv_calls[0]
+                assert kv_calls[1]['messages'][1]['content'] == "[Current time is 17:59:12. Today's date is 2026-12-18.]\ncheck office window kv2", kv_calls[1]
 
                 # Switch explicitly to early_text_with_tools for legacy early-streaming scenarios below.
                 update_settings(voiceDeliveryMode='early_text_with_tools')

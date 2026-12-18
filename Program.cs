@@ -1114,6 +1114,12 @@ app.MapFallback("{**path}", async ctx => {
                 return;
             }
         }
+        // Stabilize the KV-cache prefix after history capture, conversation correlation, and
+        // duplicate utterance suppression so per-second HA timestamps in the system prompt
+        // do not invalidate Ollama/cloud caching of the static instructions and tool schemas.
+        if (input is not null && path == "/api/chat" && PromptCacheNormalizer.StabilizeSystemTimestamp(input)) {
+            body = JsonSerializer.SerializeToUtf8Bytes(input);
+        }
         // Classify before deciding to interrupt a detached local attempt. The
         // current request still has its own admission, consent and deadline.
         ContextSelection? contextSelection=profile is not null && !target.IsPoolBacked && (path is "/api/chat" or "/api/generate")

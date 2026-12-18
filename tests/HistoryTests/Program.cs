@@ -242,6 +242,30 @@ try {
     if(rawEntityScanner.FeedLine(rawEntity) is not null || rawEntityScanner.OutboundLength!=0)
         throw new Exception("Adaptive scanner failed to hold raw entity_id/state narration");
 
+    // PromptCacheNormalizer relocates volatile HA timestamps out of system onto the latest user message.
+    var kvReq1=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Current time is 17:58:54. Today's date is 2026-12-18.\nYou are a Home Assistant voice assistant."},{"role":"user","content":"Mach Hue Go blau."}],"tools":[{"type":"function","function":{"name":"find_entities"}}]}""")!.AsObject();
+    var kvReq2=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Current time is 17:59:12. Today's date is 2026-12-18.\nYou are a Home Assistant voice assistant."},{"role":"user","content":"Schalte das Licht aus."}],"tools":[{"type":"function","function":{"name":"find_entities"}}]}""")!.AsObject();
+    if(!PromptCacheNormalizer.StabilizeSystemTimestamp(kvReq1) || !PromptCacheNormalizer.StabilizeSystemTimestamp(kvReq2))
+        throw new Exception("PromptCacheNormalizer failed to relocate HA system timestamps");
+    if(kvReq1["messages"]![0]!["content"]!.GetValue<string>() != kvReq2["messages"]![0]!["content"]!.GetValue<string>() ||
+       kvReq1["messages"]![0]!["content"]!.GetValue<string>() != "You are a Home Assistant voice assistant.")
+        throw new Exception("PromptCacheNormalizer did not produce identical static system prompts");
+    if(kvReq1["messages"]![1]!["content"]!.GetValue<string>() != "[Current time is 17:58:54. Today's date is 2026-12-18.]\nMach Hue Go blau.")
+        throw new Exception("PromptCacheNormalizer did not preserve timestamp on user message");
+    var kvToolFollow=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"You are a Home Assistant voice assistant.\nCurrent time is 17:58:54.\nToday's date is 2026-12-18.\nUse tools."},{"role":"user","content":"Mach Hue Go blau."},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"find_entities","arguments":{}}}]},{"role":"tool","content":"{}"}]}""")!.AsObject();
+    if(!PromptCacheNormalizer.StabilizeSystemTimestamp(kvToolFollow) ||
+       kvToolFollow["messages"]![0]!["content"]!.GetValue<string>() != "You are a Home Assistant voice assistant.\nUse tools." ||
+       kvToolFollow["messages"]![1]!["content"]!.GetValue<string>() != "[Current time is 17:58:54. Today's date is 2026-12-18.]\nMach Hue Go blau.")
+        throw new Exception("PromptCacheNormalizer failed on multi-line timestamp + tool continuation");
+    var kvMultiTurn=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Current time is 18:01:02. Today's date is 2026-12-18.\nStatic prompt."},{"role":"user","content":"First turn"},{"role":"assistant","content":"Done"},{"role":"user","content":"Second turn"}]}""")!.AsObject();
+    if(!PromptCacheNormalizer.StabilizeSystemTimestamp(kvMultiTurn) ||
+       kvMultiTurn["messages"]![1]!["content"]!.GetValue<string>() != "First turn" ||
+       kvMultiTurn["messages"]![3]!["content"]!.GetValue<string>() != "[Current time is 18:01:02. Today's date is 2026-12-18.]\nSecond turn")
+        throw new Exception("PromptCacheNormalizer must attach timestamp to latest user message");
+    var kvNoTs=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Answer in German. Never mention the current time unless asked."},{"role":"user","content":"Hallo"}]}""")!.AsObject();
+    if(PromptCacheNormalizer.StabilizeSystemTimestamp(kvNoTs))
+        throw new Exception("PromptCacheNormalizer falsely modified non-timestamp system prompt");
+
     // VoiceRunTelemetryStore records HA prep timings and marks unavailable stages explicitly.
     var telemetryDb=Path.Combine(folder,"voice-runs.db");
     var voiceRunsStore=new VoiceRunTelemetryStore(telemetryDb,NullLogger.Instance);
