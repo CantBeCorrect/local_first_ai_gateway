@@ -32,6 +32,7 @@ class RuntimeData:
     arbitration: Any = None
     dynamic_entities: Any = None
     progress_cue: Any = None
+    voice_sessions: Any = None
     voice_options_snapshot: tuple[Any, ...] = ()
 
 
@@ -97,6 +98,10 @@ async def async_setup_entry(hass, entry):
         report_arbitration_degraded(hass, entry.entry_id, False)
     if satellites:
         sat_list = list(satellites)
+        def _is_tool_active(satellite_entity_id: str) -> bool:
+            dyn = getattr(runtime, "dynamic_entities", None)
+            return bool(dyn is not None and dyn.has_active_tool_for_satellite(satellite_entity_id))
+
         voice_bridge = VoiceSessionBridge(
             hass,
             entry,
@@ -104,7 +109,9 @@ async def async_setup_entry(hass, entry):
             sat_list,
             list(estimate_only),
             extended_events=voice_extended,
+            active_tool_check=_is_tool_active,
         )
+        runtime.voice_sessions = voice_bridge
         voice_bridge.start()
         if arb_mode in ("dry_run", "active"):
             from .satellite_arbitration import SatelliteArbitrationCoordinator
@@ -139,6 +146,7 @@ async def async_setup_entry(hass, entry):
                     on_degraded=lambda degraded, reason: report_arbitration_degraded(
                         hass, entry.entry_id, degraded, reason=reason
                     ),
+                    is_tool_active=_is_tool_active,
                 )
             else:
                 adapter = DryRunObserverAdapter()

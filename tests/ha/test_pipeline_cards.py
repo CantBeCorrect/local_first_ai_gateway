@@ -96,7 +96,7 @@ def main():
             ['switch.' + P + 'deferred_enabled']: mk('off'),
             ['select.' + P + 'currency']: mk('EUR', { options: ['USD', 'EUR'] }),
             ['select.' + P + 'voice_priority']: mk('instant', { options: ['background', 'normal', 'interactive', 'instant'] }),
-            ['select.' + P + 'voice_delivery_mode']: mk('early_text_with_tools', { options: ['early_text_with_tools', 'legacy_complete'] }),
+            ['select.' + P + 'voice_delivery_mode']: mk('adaptive', { options: ['adaptive', 'early_text_with_tools', 'legacy_complete'] }),
             ['select.' + P + 'voice_preparation_mode']: mk('off', { options: ['off', 'awake_only', 'wake_and_prepare'] }),
             ['text.' + P + 'local_model']: mk('qwen3:8b'),
             ['text.' + P + 'voice_local_model_override']: mk(''),

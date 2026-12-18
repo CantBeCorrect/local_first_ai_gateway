@@ -6,21 +6,26 @@ namespace LocalFirstAiGateway.Routing;
 
 /// <summary>Strict incremental parser for Ollama native /api/chat NDJSON frames.
 /// Releases non-terminal visible text frames into the outbound buffer while holding
-/// tool-call frames and the terminal frame until full response validation succeeds.</summary>
-public sealed class NativeChatStreamScanner(bool allowTools)
+/// tool-call frames and the terminal frame until full response validation succeeds.
+/// In adaptive mode, briefly holds likely pre-tool narration and discards it if tool calls arrive.</summary>
+public sealed class NativeChatStreamScanner(bool allowTools, bool adaptiveBuffering = false)
 {
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly MemoryStream outbound = new();
+    private readonly MemoryStream adaptiveBuffer = new();
     private readonly MemoryStream held = new();
     private readonly StringBuilder visibleText = new();
     private int toolCallCount;
+    private bool adaptiveReleased = !adaptiveBuffering;
 
     public bool Terminal { get; private set; }
     public bool UsableVisibleText { get; private set; }
     public bool SawParseableFrame { get; private set; }
     public bool SawReasoningOrPendingTool { get; private set; }
+    public bool PreambleSuppressed { get; private set; }
     public bool HasHeldFrames => held.Length > 0;
     public int OutboundLength => checked((int)outbound.Length);
+    public string AccumulatedVisibleText => visibleText.ToString();
 
     public CandidateEventKind? FeedLine(ReadOnlySpan<byte> line)
     {
@@ -89,23 +94,60 @@ public sealed class NativeChatStreamScanner(bool allowTools)
         {
             if (toolCallCount > 0 && node["done_reason"]?.GetValue<string>() == "length")
                 throw new IOException("Tool calls truncated at length limit.");
-            AppendLine(held, line);
-            if (!string.IsNullOrEmpty(contentStr)) visibleText.Append(contentStr);
+            if (toolCallCount > 0 && !adaptiveReleased && adaptiveBuffer.Length > 0)
+            {
+                adaptiveBuffer.SetLength(0);
+                PreambleSuppressed = true;
+            }
+            else if (!adaptiveReleased && adaptiveBuffer.Length > 0)
+            {
+                // Flush held text frames on terminal non-tool completion so TakeOutbound delivers them.
+                adaptiveReleased = true;
+                outbound.Write(adaptiveBuffer.GetBuffer(), 0, checked((int)adaptiveBuffer.Length));
+                adaptiveBuffer.SetLength(0);
+            }
+            if (toolCallCount > 0 && node["message"] is JsonObject doneMsg && doneMsg.ContainsKey("content") && !string.IsNullOrEmpty(contentStr))
+            {
+                var cleanedDone = (JsonObject)node.DeepClone();
+                cleanedDone["message"]!.AsObject()["content"] = "";
+                AppendLine(held, Encoding.UTF8.GetBytes(cleanedDone.ToJsonString()));
+                PreambleSuppressed = true;
+            }
+            else
+            {
+                AppendLine(held, line);
+                if (!string.IsNullOrEmpty(contentStr)) visibleText.Append(contentStr);
+            }
             return CandidateEventKind.ValidatedTerminalOrToolBatch;
         }
 
         if (hasCalls)
         {
             SawReasoningOrPendingTool = true;
+            if (!adaptiveReleased && adaptiveBuffer.Length > 0)
+            {
+                // Suppress buffered pre-tool narration cleanly before anything streams downstream.
+                adaptiveBuffer.SetLength(0);
+                PreambleSuppressed = true;
+            }
             if (!string.IsNullOrEmpty(contentStr) && held.Length == 0)
             {
+                if (!adaptiveReleased)
+                {
+                    // In adaptive mode, strip inline pre-tool narration from the tool frame as well.
+                    var toolFrame = (JsonObject)node.DeepClone();
+                    toolFrame["message"]!.AsObject()["content"] = "";
+                    AppendLine(held, Encoding.UTF8.GetBytes(toolFrame.ToJsonString()));
+                    PreambleSuppressed = true;
+                    return CandidateEventKind.PendingTool;
+                }
                 var textFrame = (JsonObject)node.DeepClone();
                 textFrame["message"]!.AsObject().Remove("tool_calls");
                 AppendLine(outbound, Encoding.UTF8.GetBytes(textFrame.ToJsonString()));
 
-                var toolFrame = (JsonObject)node.DeepClone();
-                toolFrame["message"]!.AsObject()["content"] = "";
-                AppendLine(held, Encoding.UTF8.GetBytes(toolFrame.ToJsonString()));
+                var strippedToolFrame = (JsonObject)node.DeepClone();
+                strippedToolFrame["message"]!.AsObject()["content"] = "";
+                AppendLine(held, Encoding.UTF8.GetBytes(strippedToolFrame.ToJsonString()));
 
                 visibleText.Append(contentStr);
                 if (NativeChatCandidate.IsMeaningfulVisibleText(visibleText.ToString()))
@@ -128,6 +170,33 @@ public sealed class NativeChatStreamScanner(bool allowTools)
             return hasThinking ? CandidateEventKind.ReasoningOrProgress : CandidateEventKind.VisibleText;
         }
 
+        if (!adaptiveReleased)
+        {
+            AppendLine(adaptiveBuffer, line);
+            if (!string.IsNullOrEmpty(contentStr))
+            {
+                visibleText.Append(contentStr);
+                var currentText = visibleText.ToString();
+                if (CanReleaseAdaptive(currentText))
+                {
+                    adaptiveReleased = true;
+                    outbound.Write(adaptiveBuffer.GetBuffer(), 0, checked((int)adaptiveBuffer.Length));
+                    adaptiveBuffer.SetLength(0);
+                    if (NativeChatCandidate.IsMeaningfulVisibleText(currentText))
+                    {
+                        UsableVisibleText = true;
+                        return CandidateEventKind.VisibleText;
+                    }
+                }
+            }
+            if (hasThinking)
+            {
+                SawReasoningOrPendingTool = true;
+                return CandidateEventKind.ReasoningOrProgress;
+            }
+            return null;
+        }
+
         AppendLine(outbound, line);
         if (!string.IsNullOrEmpty(contentStr))
         {
@@ -146,6 +215,15 @@ public sealed class NativeChatStreamScanner(bool allowTools)
         }
 
         return null;
+    }
+
+    private static bool CanReleaseAdaptive(string text)
+    {
+        if (!NativeChatCandidate.IsMeaningfulVisibleText(text)) return false;
+        if (VoiceNarrationClassifier.IsLikelyToolNarration(text)) return false;
+        if (VoiceNarrationClassifier.IsAmbiguousLeadIn(text))
+            return text.Length >= 140;
+        return text.Length >= 72 || (text.Length >= 20 && VoiceNarrationClassifier.HasSentenceBoundary(text));
     }
 
     public ReadOnlyMemory<byte> TakeOutbound(ref int offset)

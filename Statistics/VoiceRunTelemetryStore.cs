@@ -9,7 +9,11 @@ namespace LocalFirstAiGateway.Statistics;
 public sealed record PlaybackDiagnostics(string Phase, string Quality, string? ArbitrationOutcome,
     string? Reason, string? ErrorStage, bool RespondingObserved, bool TtsObserved, bool FirstAudioObserved,
     bool PlaybackStartObserved, bool PlaybackFinishObserved, double? TtsToFirstAudioMs,
-    double? FirstAudioToPlaybackStartMs, double? PlaybackDurationMs);
+    double? FirstAudioToPlaybackStartMs, double? PlaybackDurationMs,
+    double? SpeechDurationMs = null, double? SpeechEndToSttFinalMs = null,
+    double? HaLocalIntentMs = null, double? HaIndexRebuildMs = null,
+    double? HaContextBuildMs = null, double? HaToolSchemaMs = null,
+    IReadOnlyDictionary<string, string>? StageAvailability = null);
 
 public sealed record VoiceRunEventInput(
     string Satellite,
@@ -42,7 +46,11 @@ public sealed record VoiceRunEventInput(
     bool? IsWakeWordStartup = null,
     bool? IsAnnouncement = null,
     bool? ContinuousListening = null,
-    string? ErrorStage = null);
+    string? ErrorStage = null,
+    double? HaLocalIntentMs = null,
+    double? HaIndexRebuildMs = null,
+    double? HaContextBuildMs = null,
+    double? HaToolSchemaMs = null);
 
 public sealed record VoiceRunRecord
 {
@@ -103,6 +111,11 @@ public sealed record VoiceRunRecord
     public double? FirstAudioToPlaybackStartMs => DeltaMs(HaFirstAudioMonotonic, HaPlaybackStartMonotonic);
     public double? PlaybackDurationMs => DeltaMs(HaPlaybackStartMonotonic, HaPlaybackFinishMonotonic);
     public double? EndToEndSpeechEndToAudioMs => DeltaMs(HaSpeechEndMonotonic, HaFirstAudioMonotonic);
+    // HA-side preparation timings (ms). Null when unavailable from HA APIs.
+    public double? HaLocalIntentMs { get; init; }
+    public double? HaIndexRebuildMs { get; init; }
+    public double? HaContextBuildMs { get; init; }
+    public double? HaToolSchemaMs { get; init; }
     // Gateway monotonic metrics (ms). Kept strictly separate from HA clock.
     public double? GatewayPreDispatchMs { get; init; }
     public double? GatewayQueueWaitMs { get; init; }
@@ -198,7 +211,9 @@ public sealed class VoiceRunTelemetryStore
             !ValidMonotonic(ev.SttFinalMonotonic) || !ValidMonotonic(ev.IntentStartMonotonic) ||
             !ValidMonotonic(ev.IntentFirstProgressMonotonic) || !ValidMonotonic(ev.IntentEndMonotonic) ||
             !ValidMonotonic(ev.TtsStartMonotonic) || !ValidMonotonic(ev.FirstAudioMonotonic) ||
-            !ValidMonotonic(ev.PlaybackStartMonotonic) || !ValidMonotonic(ev.PlaybackFinishMonotonic))
+            !ValidMonotonic(ev.PlaybackStartMonotonic) || !ValidMonotonic(ev.PlaybackFinishMonotonic) ||
+            !ValidMonotonic(ev.HaLocalIntentMs) || !ValidMonotonic(ev.HaIndexRebuildMs) ||
+            !ValidMonotonic(ev.HaContextBuildMs) || !ValidMonotonic(ev.HaToolSchemaMs))
         { error = "Monotonic timestamps must be finite and non-negative."; return false; }
         return true;
     }
@@ -338,7 +353,11 @@ public sealed class VoiceRunTelemetryStore
                 HaTtsStartMonotonic = ttsStart,
                 HaFirstAudioMonotonic = firstAudio,
                 HaPlaybackStartMonotonic = playbackStart,
-                HaPlaybackFinishMonotonic = playbackFinish
+                HaPlaybackFinishMonotonic = playbackFinish,
+                HaLocalIntentMs = ev.HaLocalIntentMs ?? existing?.HaLocalIntentMs,
+                HaIndexRebuildMs = ev.HaIndexRebuildMs ?? existing?.HaIndexRebuildMs,
+                HaContextBuildMs = ev.HaContextBuildMs ?? existing?.HaContextBuildMs,
+                HaToolSchemaMs = ev.HaToolSchemaMs ?? existing?.HaToolSchemaMs
             };
             Upsert(connection, record);
             Prune(connection, days, maxRows);
@@ -431,10 +450,24 @@ public sealed class VoiceRunTelemetryStore
             foreach (var group in page.Select((row, i) => (row, i)).GroupBy(item => item.row.VoiceRunKey))
             {
                 if (group.Key is null || ReadRecord(connection, group.Key) is not {} run) continue;
+                var availability = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["speechRecognition"] = run.SpeechDurationMs.HasValue || run.SpeechEndToSttFinalMs.HasValue ? "measured" : "unavailable",
+                    ["haLocalIntent"] = run.HaLocalIntentMs.HasValue ? "measured" : "unavailable",
+                    ["entityIndexRebuild"] = run.HaIndexRebuildMs.HasValue ? "measured" : "unavailable",
+                    ["initialContextBuild"] = run.HaContextBuildMs.HasValue ? "measured" : "unavailable",
+                    ["toolSchemaPrep"] = run.HaToolSchemaMs.HasValue ? "measured" : "unavailable",
+                    ["ttsStreaming"] = run.HaTtsStartMonotonic.HasValue ? "measured" : "unavailable",
+                    ["phononFirstAudio"] = run.HaFirstAudioMonotonic.HasValue ? "measured" : "unavailable",
+                    ["satellitePlayback"] = run.HaPlaybackStartMonotonic.HasValue ? "measured" : "unavailable",
+                };
                 var playback = new PlaybackDiagnostics(run.Phase, run.Quality, run.ArbitrationOutcome,
                     run.Reason, run.ErrorStage, run.RespondingObserved, run.HaTtsStartMonotonic.HasValue, run.HaFirstAudioMonotonic.HasValue,
                     run.HaPlaybackStartMonotonic.HasValue, run.HaPlaybackFinishMonotonic.HasValue,
-                    run.TtsToFirstAudioMs, run.FirstAudioToPlaybackStartMs, run.PlaybackDurationMs);
+                    run.TtsToFirstAudioMs, run.FirstAudioToPlaybackStartMs, run.PlaybackDurationMs,
+                    run.SpeechDurationMs, run.SpeechEndToSttFinalMs,
+                    run.HaLocalIntentMs, run.HaIndexRebuildMs, run.HaContextBuildMs, run.HaToolSchemaMs,
+                    availability);
                 foreach (var (row, i) in group)
                 {
                     if (row.SatelliteKey != null && row.SatelliteKey != run.SatelliteKey) continue;

@@ -107,6 +107,34 @@ class Local(Handler):
         if b:
             b.started.set()
         try:
+            if prompt == 'voice-adaptive-suppress-narration':
+                self.start_stream('application/x-ndjson')
+                self.ndjson('Ich suche jetzt die passenden Sensoren und Lichter.')
+                self.ndjson('', tool_calls=[{'function': {'name': 'find_entities', 'arguments': {'query': 'Hue Go'}}}])
+                self.ndjson('', done=True, done_reason='tool_calls', prompt_eval_count=8, eval_count=6, load_duration=1000000)
+                return
+
+            if prompt == 'voice-adaptive-readonly-nudge':
+                self.start_stream('application/x-ndjson')
+                self.ndjson('Ich suche jetzt die passenden Sensoren und Lichter für deinen Wunsch.')
+                self.ndjson('', done=True, done_reason='stop', prompt_eval_count=8, eval_count=6, load_duration=1000000)
+                return
+
+            if prompt.startswith('Do not announce searching in text.'):
+                tool_names = [t['function']['name'] for t in body.get('tools', [])]
+                assert 'find_entities' in tool_names and 'turn_on' not in tool_names and 'control' not in tool_names, tool_names
+                self.reply({
+                    'model': 'fake:latest',
+                    'message': {
+                        'role': 'assistant',
+                        'content': '',
+                        'tool_calls': [{'function': {'name': 'find_entities', 'arguments': {'query': 'Hue Go'}}}],
+                    },
+                    'done': True,
+                    'done_reason': 'tool_calls',
+                })
+                return
+
             if prompt in ('voice-local-early-tools', 'voice-private-early-tools'):
                 assert body.get('stream') is True, body
                 self.start_stream('application/x-ndjson')
@@ -327,6 +355,40 @@ def main():
                 for alias in ('gateway-voice:latest', 'gateway-voice-private:latest'):
                     code, show, _ = call('/api/show', {'model': alias})
                     assert code == 200 and show['model'] == alias and 'tools' in show['capabilities'], (alias, show)
+
+                # 1b. Default voice delivery mode is 'adaptive': suppresses pre-tool narration and
+                #     runs a bounded single read-only nudge on pure-text search promises (stripping write tools).
+                assert call('/gateway/manage/settings', headers=admin)[1]['settings']['voiceDeliveryMode'] == 'adaptive'
+                mixed_tools = [
+                    {
+                        'type': 'function',
+                        'function': {
+                            'name': 'find_entities',
+                            'parameters': {'type': 'object', 'properties': {'query': {'type': 'string'}}},
+                        },
+                    },
+                    *tools,
+                ]
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': [{'role': 'user', 'content': 'voice-adaptive-suppress-narration'}], 'stream': True, 'tools': mixed_tools}), timeout=10) as res:
+                    frames = [json.loads(line) for line in res if line.strip()]
+                    rid_sup = res.headers['X-Gateway-Request-Id']
+                assert all(f['message'].get('content', '') == '' for f in frames), frames
+                assert any(f['message'].get('tool_calls', [{}])[0].get('function', {}).get('name') == 'find_entities' for f in frames if f['message'].get('tool_calls')), frames
+                until(idle)
+                rs = row(rid_sup)
+                assert rs['deliveryMode'] == 'adaptive' and rs.get('preambleSuppressed') is True, rs
+
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': [{'role': 'user', 'content': 'voice-adaptive-readonly-nudge'}], 'stream': True, 'tools': mixed_tools}), timeout=10) as res:
+                    frames = [json.loads(line) for line in res if line.strip()]
+                    rid_nudge = res.headers['X-Gateway-Request-Id']
+                assert any(f['message'].get('tool_calls', [{}])[0].get('function', {}).get('name') == 'find_entities' for f in frames if f['message'].get('tool_calls')), frames
+                until(idle)
+                rn = row(rid_nudge)
+                assert rn.get('unexecutedPromiseDetected') is True and rn.get('readOnlyNudgeAttempted') is True and rn.get('readOnlyNudgeRecovered') is True, rn
+
+                # Switch explicitly to early_text_with_tools for legacy early-streaming scenarios below.
+                update_settings(voiceDeliveryMode='early_text_with_tools')
+                until(lambda: call('/gateway/queue')[1]['localModelReady'] and idle())
 
                 # 2. First-turn with tools and no affinity: warm local head-start skips cloud
                 #    and streams visible text while tool batch + terminal are blocked.

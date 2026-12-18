@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using LocalFirstAiGateway.Statistics;
@@ -189,8 +190,47 @@ try {
     var voiceCfg=new LocalFirstAiGateway.Management.RuntimeSettings();
     var toolInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"turn on light"}],"tools":[{"type":"function","function":{"name":"turn_on","parameters":{"type":"object","required":["entity_id"],"additionalProperties":false,"properties":{"entity_id":{"type":"string"}}}}}]}""")!.AsObject();
     var voicePolicy=ResolvedDeliveryPolicy.Resolve(voiceCfg,"/api/chat","voice",toolInput);
-    if(!voicePolicy.AllowEarlyVisibleTextWithTools || voicePolicy.FirstContentBudgetMilliseconds!=750 || voicePolicy.WireMode!="early_text_with_tools")
-        throw new Exception("Voice opt-in delivery policy failed");
+    if(!voicePolicy.AllowEarlyVisibleTextWithTools || !voicePolicy.AdaptiveBuffering || !voicePolicy.EnableReadOnlyNudge || voicePolicy.FirstContentBudgetMilliseconds!=750 || voicePolicy.WireMode!="adaptive")
+        throw new Exception("Voice default adaptive delivery policy failed");
+    var earlyPolicy=ResolvedDeliveryPolicy.Resolve(voiceCfg with {VoiceDeliveryMode="early_text_with_tools"},"/api/chat","voice",toolInput);
+    if(!earlyPolicy.AllowEarlyVisibleTextWithTools || earlyPolicy.AdaptiveBuffering || earlyPolicy.WireMode!="early_text_with_tools")
+        throw new Exception("Voice early_text_with_tools delivery policy failed");
+
+    // Adaptive scanner suppresses pre-tool narration and allows direct answers to stream early.
+    var adaptiveScanner=new NativeChatStreamScanner(allowTools:true, adaptiveBuffering:true);
+    var narration1=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"Ich suche jetzt die passenden Sensoren und Lichter."}}""");
+    var narrationTool=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"find_entities","arguments":{"query":"Hue Go"}}}]}}""");
+    var narrationDone=Encoding.UTF8.GetBytes("""{"model":"m","done":true,"done_reason":"tool_calls","message":{"role":"assistant","content":""}}""");
+    if(adaptiveScanner.FeedLine(narration1) is not null || adaptiveScanner.OutboundLength!=0)
+        throw new Exception("Adaptive scanner unexpectedly streamed pre-tool narration");
+    adaptiveScanner.FeedLine(narrationTool);
+    adaptiveScanner.FeedLine(narrationDone);
+    if(!adaptiveScanner.PreambleSuppressed || adaptiveScanner.OutboundLength!=0)
+        throw new Exception("Adaptive scanner failed to suppress pre-tool narration before tool calls");
+
+    var directScanner=new NativeChatStreamScanner(allowTools:true, adaptiveBuffering:true);
+    var direct1=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"Die Temperatur im Home Office beträgt 21 Grad."}}""");
+    if(directScanner.FeedLine(direct1)!=CandidateEventKind.VisibleText || directScanner.OutboundLength==0)
+        throw new Exception("Adaptive scanner failed to stream direct answer early");
+
+    // Bounded read-only nudge strips all mutating tools so duplicate writes are impossible.
+    var mixedToolsInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Mach Hue Go an"}],"tools":[{"type":"function","function":{"name":"find_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control","parameters":{"type":"object"}}}]}""")!.AsObject();
+    if(!VoiceNarrationClassifier.TryBuildReadOnlyNudge(mixedToolsInput,"Ich suche die passenden Lichter für deinen Wunsch.",out var nudgedPayload) || nudgedPayload is null)
+        throw new Exception("Expected read-only nudge to build for unexecuted search promise");
+    var nudgeToolNames=nudgedPayload["tools"]!.AsArray().Select(t=>t?["function"]?["name"]?.GetValue<string>()).ToArray();
+    if(nudgeToolNames.Length!=1 || nudgeToolNames[0]!="find_entities")
+        throw new Exception("Read-only nudge must strip write/control tools");
+
+    // VoiceRunTelemetryStore records HA prep timings and marks unavailable stages explicitly.
+    var telemetryDb=Path.Combine(folder,"voice-runs.db");
+    var voiceRunsStore=new VoiceRunTelemetryStore(telemetryDb,NullLogger.Instance);
+    voiceRunsStore.ObserveEvent(new VoiceRunEventInput("sat-1","sess-1","processing",EventVersion:1,RunId:"run-1",Sequence:1,MonotonicTime:10.0,HaIndexRebuildMs:0.0,HaContextBuildMs:1.25,HaToolSchemaMs:0.42),null,null,14,100);
+    var sampleRow=Row(Guid.NewGuid(),DateTimeOffset.UtcNow,"conv-tel") with {VoiceRunKey="run:run-1",SatelliteKey="sat-1"};
+    var pageArr=new[]{sampleRow};
+    voiceRunsStore.AttachPlayback(pageArr,14,100);
+    var pb=pageArr[0].Playback;
+    if(pb is null || pb.HaIndexRebuildMs!=0.0 || pb.HaContextBuildMs!=1.25 || pb.HaToolSchemaMs!=0.42 || pb.StageAvailability?["haLocalIntent"]!="unavailable" || pb.StageAvailability?["phononFirstAudio"]!="unavailable" || pb.StageAvailability?["initialContextBuild"]!="measured")
+        throw new Exception("VoiceRunTelemetryStore did not expose HA prep timings and unavailable stage markers");
     var bufferedVoiceInput=(JsonObject)toolInput.DeepClone(); bufferedVoiceInput["stream"]=false;
     if(ResolvedDeliveryPolicy.Resolve(voiceCfg,"/api/chat","voice",bufferedVoiceInput).AllowEarlyVisibleTextWithTools)
         throw new Exception("stream:false should stay buffered");
@@ -204,7 +244,7 @@ try {
 
     var mockParent=new Microsoft.AspNetCore.Http.DefaultHttpContext();
     mockParent.Request.Path="/api/chat";
-    using var offeredLoser=new IsolatedChatAttempt(mockParent,toolInput,true,mockParent.RequestServices,voicePolicy);
+    using var offeredLoser=new IsolatedChatAttempt(mockParent,toolInput,true,mockParent.RequestServices,earlyPolicy);
     var loserStarted=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     using var loserCts=new CancellationTokenSource(TimeSpan.FromSeconds(10));
     var loserTask=offeredLoser.StartAsync(async (c,tok)=>{

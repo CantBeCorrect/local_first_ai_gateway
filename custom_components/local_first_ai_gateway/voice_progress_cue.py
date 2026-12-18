@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable, Iterable
 from functools import lru_cache
 import io
@@ -205,6 +206,17 @@ class VoiceProgressCueManager:
         self._listeners: list[Callable[[], None]] = []
         self._unsubscribe: Callable[[], None] | None = None
         self._closed = False
+        self._recent_events: deque[dict[str, Any]] = deque(maxlen=64)
+        self._suppressed_count: int = 0
+
+    def diagnostics_snapshot(self) -> dict[str, Any]:
+        return {
+            "threshold_ms": self.threshold_ms,
+            "sound": self.sound,
+            "active_count": len(self.active_satellites),
+            "suppressed_count": self._suppressed_count,
+            "recent_events": list(self._recent_events),
+        }
 
     def add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
         self._listeners.append(listener)
@@ -291,7 +303,16 @@ class VoiceProgressCueManager:
                 self._timers.pop(satellite_id, None)
         if self._closed or self.threshold_ms <= 0:
             return
+        # Re-check live state immediately before firing audio cue so we never interrupt responding/idle.
+        states = getattr(self.hass, "states", None)
+        if states is not None and hasattr(states, "get"):
+            live = states.get(satellite_id)
+            if live is not None and getattr(live, "state", None) != "processing":
+                self._suppressed_count += 1
+                self._recent_events.append({"state": "suppressed_phase_changed", "phase": getattr(live, "state", None)})
+                return
         self.active_satellites.add(satellite_id)
+        self._recent_events.append({"state": "started", "sound": self.sound})
         self._fire_event("started", satellite_id)
         self._notify()
         if self.sound != "none":

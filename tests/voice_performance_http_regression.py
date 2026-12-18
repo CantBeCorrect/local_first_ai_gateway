@@ -513,7 +513,11 @@ def main():
                 assert c1 == 200 and c2 == 200
                 assert r1['preparationOutcome'] == 'started_wake_and_prepare', r1
                 assert r2['preparationOutcome'] in ('coalesced_inflight', 'already_ready'), r2
-                until(lambda: call('/gateway/status')[1]['voicePreparation']['lastOutcome'] == 'ready')
+                until(lambda: (
+                    (vp := call('/gateway/status')[1]['voicePreparation'])
+                    and not vp['active']
+                    and vp['lastOutcome'] in ('ready', 'already_ready')
+                ))
                 with lock:
                     assert residency_changes.count(('load', 'qwen3.5:9b-mtp-q4_K_M', 16384)) == 1, residency_changes
 

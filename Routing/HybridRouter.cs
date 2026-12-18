@@ -607,10 +607,13 @@ public sealed class HybridRouter
                     }
                     JsonNode? json;
                     bool allowEarlyTools = !openAi && deliveryPolicy?.AllowEarlyVisibleTextWithTools == true;
-                    // Only ordinary native text (or opt-in voice early-text-with-tools) can be
+                    bool adaptiveDirect = !relaySpeculativeStream && !openAi && deliveryPolicy?.AdaptiveBuffering == true;
+                    // Only ordinary native text (or opt-in voice early-text-with-tools / adaptive) can be
                     // translated and exposed early. Tool calls and terminal are withheld until validation.
                     bool relayNative=!openAi && stream && upstreamStream && input["format"] is null && input["response_format"] is null && (allowEarlyTools || input["tools"] is not JsonArray {Count:>0});
                     var relayedText=new StringBuilder();
+                    var adaptiveHeldText=new StringBuilder();
+                    bool adaptiveReleased=!adaptiveDirect;
                     if(upstreamStream) {
                         capture=new CloudStreamCapture();
                         if(relayNative) {
@@ -630,6 +633,34 @@ public sealed class HybridRouter
                             var text=capture.TakeText();
                             if(relayNative) {
                                 if(!allowEarlyTools && capture.HasCalls) throw new IOException("Unexpected tool call in plain cloud stream.");
+                                if(adaptiveDirect && !adaptiveReleased) {
+                                    if(capture.HasCalls) {
+                                        if(adaptiveHeldText.Length>0) {
+                                            adaptiveHeldText.Clear();
+                                            if(observation is not null) observation.PreambleSuppressed=true;
+                                        }
+                                        continue;
+                                    }
+                                    if(text.Length>0) {
+                                        adaptiveHeldText.Append(text);
+                                        var candidateText=adaptiveHeldText.ToString();
+                                        bool canRelease=NativeChatCandidate.IsMeaningfulVisibleText(candidateText)
+                                            && !VoiceNarrationClassifier.IsLikelyToolNarration(candidateText)
+                                            && (!VoiceNarrationClassifier.IsAmbiguousLeadIn(candidateText) || candidateText.Length>=140)
+                                            && (candidateText.Length>=72 || (candidateText.Length>=20 && VoiceNarrationClassifier.HasSentenceBoundary(candidateText)));
+                                        if(canRelease) {
+                                            adaptiveReleased=true;
+                                            relayedText.Append(candidateText);
+                                            adaptiveHeldText.Clear();
+                                            await WriteNativeFrame(ctx,NativeTextFrame(path,alias,candidateText),true,timeout.Token);
+                                            if(!relaySpeculativeStream && observation is not null && deliveryPolicy is not null) {
+                                                observation.FirstVisibleUpstreamTextSeconds??=capture.FirstMeaningfulVisibleSeconds(started)??capture.FirstContentSeconds(started);
+                                                observation.FirstDownstreamTextSeconds??=Stopwatch.GetElapsedTime(started).TotalSeconds;
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
                                 if(text.Length>0) {
                                     relayedText.Append(text);
                                     await WriteNativeFrame(ctx,NativeTextFrame(path,alias,text),true,timeout.Token);
@@ -638,6 +669,22 @@ public sealed class HybridRouter
                                         if(NativeChatCandidate.IsMeaningfulVisibleText(relayedText.ToString()))
                                             observation.FirstDownstreamTextSeconds??=Stopwatch.GetElapsedTime(started).TotalSeconds;
                                     }
+                                }
+                            }
+                        }
+                        if(relayNative && adaptiveDirect && !adaptiveReleased && adaptiveHeldText.Length>0) {
+                            if(capture.HasCalls) {
+                                adaptiveHeldText.Clear();
+                                if(observation is not null) observation.PreambleSuppressed=true;
+                            } else {
+                                var flushText=adaptiveHeldText.ToString();
+                                adaptiveHeldText.Clear();
+                                relayedText.Append(flushText);
+                                await WriteNativeFrame(ctx,NativeTextFrame(path,alias,flushText),true,timeout.Token);
+                                if(!relaySpeculativeStream && observation is not null && deliveryPolicy is not null) {
+                                    observation.FirstVisibleUpstreamTextSeconds??=capture.FirstMeaningfulVisibleSeconds(started)??capture.FirstContentSeconds(started);
+                                    if(NativeChatCandidate.IsMeaningfulVisibleText(relayedText.ToString()))
+                                        observation.FirstDownstreamTextSeconds??=Stopwatch.GetElapsedTime(started).TotalSeconds;
                                 }
                             }
                         }

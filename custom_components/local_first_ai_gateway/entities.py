@@ -91,7 +91,7 @@ SETTINGS = [
     number("voice_first_content_milliseconds", "Voice first content milliseconds", "voiceFirstContentMilliseconds", 0, 10000, "ms"),
     Setting("voice_adaptive_first_content_enabled", "Voice adaptive first content enabled", ("voiceAdaptiveFirstContentEnabled",), "switch"),
     number("voice_adaptive_first_content_max_milliseconds", "Voice adaptive first content max milliseconds", "voiceAdaptiveFirstContentMaxMilliseconds", 0, 10000, "ms"),
-    Setting("voice_delivery_mode", "Voice delivery mode", ("voiceDeliveryMode",), "select", choices=("early_text_with_tools", "legacy_complete")),
+    Setting("voice_delivery_mode", "Voice delivery mode", ("voiceDeliveryMode",), "select", choices=("adaptive", "early_text_with_tools", "legacy_complete")),
     number("voice_duplicate_utterance_window_milliseconds", "Voice duplicate utterance window milliseconds", "voiceDuplicateUtteranceWindowMilliseconds", 0, 10000, "ms"),
     number("instant_model_residency_seconds", "Instant model residency seconds", "instantModelResidencySeconds", 0, 3600),
     Setting("preempt_buffered_for_instant", "Preempt buffered for instant", ("preemptBufferedForInstant",), "switch"),

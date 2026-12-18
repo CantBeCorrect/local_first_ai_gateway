@@ -8,6 +8,12 @@ async def async_get_config_entry_diagnostics(hass, config_entry):
     arbitration = getattr(runtime, "arbitration", None)
     if arbitration is not None:
         result["satellite_arbitration"] = arbitration.diagnostics_snapshot()
+    voice_sessions = getattr(runtime, "voice_sessions", None)
+    if voice_sessions is not None:
+        result["voice_sessions"] = voice_sessions.diagnostics_snapshot()
+    progress_cue = getattr(runtime, "progress_cue", None)
+    if progress_cue is not None:
+        result["voice_progress_cue"] = progress_cue.diagnostics_snapshot()
     dyn = getattr(runtime, "dynamic_entities", None)
     if dyn is not None:
         result["dynamic_entities"] = dyn.diagnostics_snapshot()

@@ -100,6 +100,7 @@ class View:
         self.explicit = set()
         self.area = None
         self.matches = {}
+        self.label_recovery = None
         self.policies = inherited_policies(self.snap, self.cfg.protection_labels)
         self.public = suite._visibility_checker(caller)
         self.visible = suite._visibility_checker_all(caller) if local else self.public
@@ -259,12 +260,16 @@ class View:
         if "area" in args and not excluding:
             self.area = area
 
-        def structural(r):
+        def structural(r, *, check_label=True):
             return (
                 (not area or r.area_id == area)
                 and (not floor or r.floor_id == floor)
                 and all(not a.get(k) or getattr(r, k) == a[k] for k in ("domain", "device_class"))
-                and (not a.get("label") or a["label"] in (r.labels if r.label_ids is None else r.label_ids))
+                and (
+                    not check_label
+                    or not a.get("label")
+                    or a["label"] in (r.labels if r.label_ids is None else r.label_ids)
+                )
                 and (not a.get("exclude_groups") or not r.is_group)
                 and (not a.get("capability") or a["capability"] in self.capabilities(r)["actions"])
             )
@@ -345,10 +350,54 @@ class View:
                 or (area and any(k in a for k in LIVE))
             ):
                 raise Rejected("invalid_exclusion", "ask_user")
+        excluded_ids = set()
         if a.get("exclude"):
             original_explicit = self.explicit.copy()
             excluded = self.resolve(a["exclude"], excluding=True)
             self.explicit = original_explicit
             excluded_ids = {r.entity_id for r in excluded} | self.leaves(excluded).keys()
             rows = [r for r in rows if r.entity_id not in excluded_ids]
+        if (
+            discovery
+            and not write
+            and not excluding
+            and not rows
+            and a.get("label")
+            and not a.get("query")
+            and not ids
+            and not ref
+        ):
+            raw_label = str(a["label"]).strip()
+            candidate_rows = [
+                r
+                for r in self.records.values()
+                if r.entity_id not in excluded_ids and structural(r, check_label=False)
+            ]
+            recovery_pool = {r.entity_id for r in candidate_rows}
+            ranked = rank_entities(
+                self.snap,
+                is_visible=lambda r: r.entity_id in recovery_pool,
+                query=raw_label,
+                satellite_area_id=self.satellite,
+                presence_area_id=self.presence,
+            )
+            suggestions = []
+            for match in ranked.matches[: self.cfg.search_limit]:
+                rec = self.use(match.record)
+                suggestions.append(
+                    dict(describe(rec), match_kind=match.match_kind, is_suggestion=True)
+                )
+            has_visible_label = any(
+                raw_label in (r.labels if r.label_ids is None else r.label_ids)
+                for r in self.records.values()
+            )
+            if suggestions or not has_visible_label:
+                self.label_recovery = {
+                    "hint": (
+                        f"No entities matched registry label '{raw_label}'. "
+                        "Use 'query' instead of 'label' when searching by spoken name or alias."
+                    ),
+                    "suggested_parameter": "query",
+                    "suggestions": suggestions,
+                }
         return list({r.entity_id: self.use(r) for r in rows}.values())

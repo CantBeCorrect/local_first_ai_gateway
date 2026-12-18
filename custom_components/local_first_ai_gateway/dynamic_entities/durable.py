@@ -218,7 +218,7 @@ class Journal:
                 if job["phase"] == "dispatching":
                     job.update(phase="unknown", reason="interrupted_dispatch")
                 if job["phase"] == "waiting_condition":
-                    job.update(since=None, armed=False)
+                    job.update(since=None, armed=bool(job.get("armed", False)))
             for record in self.records.values():
                 for change in record["changes"].values():
                     if change.pop("running", False):

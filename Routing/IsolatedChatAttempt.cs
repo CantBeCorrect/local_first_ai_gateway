@@ -17,11 +17,18 @@ public sealed class IsolatedChatAttempt : IDisposable
     private readonly JsonObject input;
     private readonly bool earlyText;
     private readonly bool allowEarlyTools;
+    private readonly bool adaptiveBuffering;
+    private readonly bool enableReadOnlyNudge;
     private readonly bool stripToolCallPreamble;
     private readonly bool openAi;
     private CandidateBuffer buffer;
     private int discarded;
     public Func<bool>? BeforeEarlyOffer { get; set; }
+    public Func<JsonObject, CancellationToken, Task<NativeChatCandidate?>>? ReadOnlyNudgeAsync { get; set; }
+    public bool PreambleSuppressed { get; private set; }
+    public bool UnexecutedPromiseDetected { get; private set; }
+    public bool ReadOnlyNudgeAttempted { get; private set; }
+    public bool ReadOnlyNudgeRecovered { get; private set; }
 
     public void ResetUnpublishedAttempt()
     {
@@ -122,6 +129,8 @@ public sealed class IsolatedChatAttempt : IDisposable
         openAi = parent.Request.Path == "/v1/chat/completions";
         clientStreams = input["stream"]?.GetValue<bool>() ?? !openAi;
         allowEarlyTools = deliveryPolicy?.AllowEarlyVisibleTextWithTools == true && !openAi && clientStreams;
+        adaptiveBuffering = deliveryPolicy?.AdaptiveBuffering == true && !openAi && clientStreams;
+        enableReadOnlyNudge = deliveryPolicy?.EnableReadOnlyNudge == true && !openAi;
         stripToolCallPreamble = deliveryPolicy?.StripToolCallPreamble == true && !openAi;
         earlyText = allowEarlyText && input["format"] is null &&
             input["response_format"] is null && (allowEarlyTools || input["tools"] is not JsonArray { Count: > 0 });
@@ -175,7 +184,42 @@ public sealed class IsolatedChatAttempt : IDisposable
                 Answer = null;
             }
             if (Answer is not null && !Early && stripToolCallPreamble)
-                Answer = Answer.WithoutToolCallPreamble();
+            {
+                if (Answer.Assistant["tool_calls"] is JsonArray { Count: > 0 } &&
+                    Answer.Assistant["content"] is JsonValue preVal && preVal.TryGetValue<string>(out var preText) && !string.IsNullOrEmpty(preText))
+                {
+                    Answer = Answer.WithoutToolCallPreamble();
+                    PreambleSuppressed = true;
+                }
+            }
+            if (buffer.PreambleSuppressed) PreambleSuppressed = true;
+            if (Answer is not null && input["tools"] is JsonArray { Count: > 0 } &&
+                Answer.Assistant["tool_calls"] is not JsonArray { Count: > 0 } &&
+                Answer.Assistant["content"] is JsonValue txtVal && txtVal.TryGetValue<string>(out var txt) &&
+                VoiceNarrationClassifier.IsUnexecutedActionPromise(txt))
+            {
+                UnexecutedPromiseDetected = true;
+                if (!Early && enableReadOnlyNudge && ReadOnlyNudgeAsync is not null && !ReadOnlyNudgeAttempted &&
+                    VoiceNarrationClassifier.TryBuildReadOnlyNudge(input, txt, out var nudgedInput) && nudgedInput is not null)
+                {
+                    ReadOnlyNudgeAttempted = true;
+                    try
+                    {
+                        var nudged = await ReadOnlyNudgeAsync(nudgedInput, ct);
+                        if (nudged is not null && nudged.ValidFor(nudgedInput) &&
+                            nudged.Assistant["tool_calls"] is JsonArray { Count: > 0 })
+                        {
+                            Answer = stripToolCallPreamble ? nudged.WithoutToolCallPreamble() : nudged;
+                            ReadOnlyNudgeRecovered = true;
+                            PreambleSuppressed = true;
+                        }
+                    }
+                    catch (Exception) when (!ct.IsCancellationRequested)
+                    {
+                        // Nudge is strictly best-effort and bounded to one attempt; preserve original answer on error.
+                    }
+                }
+            }
             if (Answer is not null)
             {
                 if (Answer.Assistant["content"] is JsonValue cv && cv.TryGetValue<string>(out var content) && !string.IsNullOrEmpty(content))
@@ -263,9 +307,10 @@ public sealed class IsolatedChatAttempt : IDisposable
     {
         private int scanned, outboundRelayed, sseRelayed, sseReleasable;
         private readonly OpenAiStreamAccumulator sse = new();
-        private readonly NativeChatStreamScanner nativeScanner = new(owner.allowEarlyTools);
+        private readonly NativeChatStreamScanner nativeScanner = new(owner.allowEarlyTools, owner.adaptiveBuffering);
         private bool usable, discarding;
         private readonly StringBuilder progressVisible = new();
+        public bool PreambleSuppressed => nativeScanner.PreambleSuppressed;
 
         public override Task WriteAsync(byte[] bytes, int offset, int count, CancellationToken ct) => WriteAsync(bytes.AsMemory(offset, count), ct).AsTask();
 

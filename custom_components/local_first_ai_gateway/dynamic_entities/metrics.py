@@ -33,11 +33,16 @@ class MetricsRecorder:
     replay_blocks: int = 0
     last_initial_context_bytes: int = 0
     indexed_entity_count: int = 0
+    index_cache_hits: int = 0
+    schema_cache_hits: int = 0
+    prompt_prefix_cache_hits: int = 0
     search_ms: deque[float] = field(init=False)
     state_ms: deque[float] = field(init=False)
     action_ms: deque[float] = field(init=False)
     history_ms: deque[float] = field(init=False)
     index_build_ms: deque[float] = field(init=False)
+    context_build_ms: deque[float] = field(init=False)
+    tool_schema_ms: deque[float] = field(init=False)
 
     def __post_init__(self) -> None:
         self.search_ms = deque(maxlen=self.max_samples)
@@ -45,6 +50,8 @@ class MetricsRecorder:
         self.action_ms = deque(maxlen=self.max_samples)
         self.history_ms = deque(maxlen=self.max_samples)
         self.index_build_ms = deque(maxlen=self.max_samples)
+        self.context_build_ms = deque(maxlen=self.max_samples)
+        self.tool_schema_ms = deque(maxlen=self.max_samples)
 
     def record_search(self, elapsed_ms: float, *, count: int, ambiguous: bool) -> None:
         self.search_ms.append(round(elapsed_ms, 3))
@@ -68,12 +75,20 @@ class MetricsRecorder:
         self.index_build_ms.append(round(elapsed_ms, 3))
         self.indexed_entity_count = entity_count
 
+    def record_context_build(self, elapsed_ms: float) -> None:
+        self.context_build_ms.append(round(elapsed_ms, 3))
+
+    def record_tool_schema(self, elapsed_ms: float) -> None:
+        self.tool_schema_ms.append(round(elapsed_ms, 3))
+
     def snapshot(self) -> dict[str, object]:
         s_list = list(self.search_ms)
         st_list = list(self.state_ms)
         ac_list = list(self.action_ms)
         hi_list = list(self.history_ms)
         ib_list = list(self.index_build_ms)
+        cb_list = list(self.context_build_ms)
+        ts_list = list(self.tool_schema_ms)
         return {
             "counters": {
                 "tool_invocations": self.tool_invocations,
@@ -91,6 +106,9 @@ class MetricsRecorder:
                 "replay_blocks": self.replay_blocks,
                 "last_initial_context_bytes": self.last_initial_context_bytes,
                 "indexed_entity_count": self.indexed_entity_count,
+                "index_cache_hits": self.index_cache_hits,
+                "schema_cache_hits": self.schema_cache_hits,
+                "prompt_prefix_cache_hits": self.prompt_prefix_cache_hits,
             },
             "latency_ms": {
                 "search_p50": _percentile(s_list, 50),
@@ -101,7 +119,15 @@ class MetricsRecorder:
                 "action_p95": _percentile(ac_list, 95),
                 "history_p50": _percentile(hi_list, 50),
                 "history_p95": _percentile(hi_list, 95),
+                "index_build_p50": _percentile(ib_list, 50),
+                "index_build_p95": _percentile(ib_list, 95),
                 "index_build_last": ib_list[-1] if ib_list else None,
+                "context_build_p50": _percentile(cb_list, 50),
+                "context_build_p95": _percentile(cb_list, 95),
+                "context_build_last": cb_list[-1] if cb_list else None,
+                "tool_schema_p50": _percentile(ts_list, 50),
+                "tool_schema_p95": _percentile(ts_list, 95),
+                "tool_schema_last": ts_list[-1] if ts_list else None,
             },
         }
 
@@ -121,8 +147,13 @@ class MetricsRecorder:
         self.replay_blocks = 0
         self.last_initial_context_bytes = 0
         self.indexed_entity_count = 0
+        self.index_cache_hits = 0
+        self.schema_cache_hits = 0
+        self.prompt_prefix_cache_hits = 0
         self.search_ms.clear()
         self.state_ms.clear()
         self.action_ms.clear()
         self.history_ms.clear()
         self.index_build_ms.clear()
+        self.context_build_ms.clear()
+        self.tool_schema_ms.clear()

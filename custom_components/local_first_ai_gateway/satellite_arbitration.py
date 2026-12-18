@@ -292,6 +292,7 @@ class _CandidateRecord:
     registered_at: float
     cluster_id: str | None = None
     decision: ArbitrationDecision | None = None
+    pending_processing_at: float | None = None
 
 
 @dataclass
@@ -416,6 +417,8 @@ class SatelliteArbitrationCoordinator:
             "post_grant_failures": 0,
             "gate_errors": 0,
             "sink_errors": 0,
+            "deferred_processing_marks": 0,
+            "followup_separations": 0,
         }
         self._winner_reasons: dict[str, int] = {}
         self._last_audio_status_by_group: dict[str, dict[str, Any]] = {}
@@ -919,12 +922,22 @@ class SatelliteArbitrationCoordinator:
         return promoted
 
     async def mark_processing(self, run_id: str) -> bool:
-        """Transition an admitted winner into PROCESSING (intent-start); locks out preemption."""
+        """Transition an admitted winner into PROCESSING (intent-start); locks out preemption.
+
+        If called while the candidate is still in COLLECTING, records the processing onset so
+        admission immediately promotes into PROCESSING and never allows stale preemption.
+        """
         events_to_emit: list[VoiceRunEvent] = []
         async with self._lock:
             now = self._clock()
             rec = self._records.get(run_id)
-            if rec is None or rec.state != CandidateState.ADMISSION_GRANTED:
+            if rec is None:
+                return False
+            if rec.state == CandidateState.COLLECTING:
+                rec.pending_processing_at = now
+                self._counters["deferred_processing_marks"] += 1
+                return True
+            if rec.state != CandidateState.ADMISSION_GRANTED:
                 return False
             rec.state = CandidateState.PROCESSING
             for grant in self._recent_grants:
@@ -1172,8 +1185,12 @@ class SatelliteArbitrationCoordinator:
             if grant.group_key != group_key or now > grant.expires_at:
                 continue
 
-            # Explicit follow-up / barge-in after prior onset starts a new turn.
-            if candidate.trigger_type in ("followup", "barge_in") and (cand_onset - grant.onset_monotonic) > self._config.wake_overlap_window_seconds:
+            # Explicit follow-up / barge-in on the same satellite (or after wake window) starts a new turn.
+            if candidate.trigger_type in ("followup", "barge_in") and (
+                candidate.satellite_key == grant.winner_satellite_key
+                or (cand_onset - grant.onset_monotonic) > self._config.wake_overlap_window_seconds
+            ):
+                self._counters["followup_separations"] += 1
                 return None
 
             onset_delta = abs(cand_onset - grant.onset_monotonic)
@@ -1255,7 +1272,11 @@ class SatelliteArbitrationCoordinator:
         ):
             return None
         winner_rec = self._records.get(grant.winner_run_id)
-        if winner_rec is None or winner_rec.state != CandidateState.ADMISSION_GRANTED:
+        if (
+            winner_rec is None
+            or winner_rec.state != CandidateState.ADMISSION_GRANTED
+            or winner_rec.pending_processing_at is not None
+        ):
             return None
         # Evaluate both satellites with the freshest live presence reading if the late candidate carries one.
         winner_eval_rec = winner_rec
@@ -1446,7 +1467,8 @@ class SatelliteArbitrationCoordinator:
         cluster.granted_run_id = winner_rec.candidate.run_id
         self._counters["admitted_count"] += 1
         self._winner_reasons[ranking.winner_reason] = self._winner_reasons.get(ranking.winner_reason, 0) + 1
-        winner_rec.state = CandidateState.ADMISSION_GRANTED
+        already_processing = winner_rec.pending_processing_at is not None
+        winner_rec.state = CandidateState.PROCESSING if already_processing else CandidateState.ADMISSION_GRANTED
         self._finalize_record_decision_locked(
             winner_rec,
             outcome=ArbitrationOutcome.ADMITTED,
@@ -1459,7 +1481,7 @@ class SatelliteArbitrationCoordinator:
             reason=f"admitted:{ranking.winner_reason}",
             now=now,
             events_out=events_out,
-            phase="admitted",
+            phase="processing" if already_processing else "admitted",
         )
 
         for loser in loser_recs:
@@ -1495,6 +1517,7 @@ class SatelliteArbitrationCoordinator:
                 wake_word_norm=normalize_phrase(w_cand.wake_word_phrase),
                 transcript_digest=w_cand.transcript_digest,
                 transcript_token_digests=w_cand.transcript_token_digests,
+                winner_processing_started_at=winner_rec.pending_processing_at,
             )
         )
         while len(self._recent_grants) > max(1, self._config.max_recent_grants):

@@ -1985,6 +1985,61 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
     var endpoint=ctx.Request.Path.Value!;
     var requiredContext=target?.EffectiveContext ?? contextSelection?.Effective;
     bool learnContext=target?.AuthoritativeContext ?? (contextSelection?.Authoritative==true);
+    if(deliveryPolicy?.EnableReadOnlyNudge==true && endpoint=="/api/chat") {
+        localAttempt.ReadOnlyNudgeAsync=async (nudgedInput,token)=>{
+            var payload=(JsonObject)nudgedInput.DeepClone();
+            payload["model"]=targetModel;
+            payload["stream"]=false;
+            if(requiredContext is int ctxVal && payload["options"] is null or JsonObject) {
+                if(payload["options"] is null) payload["options"]=new JsonObject();
+                if(payload["options"] is JsonObject opts) opts["num_ctx"]=ctxVal;
+            }
+            using var nudgeTimeout=CancellationTokenSource.CreateLinkedTokenSource(token);
+            nudgeTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+            if(!await localGate.WaitAsync(TimeSpan.FromSeconds(3),nudgeTimeout.Token)) return null;
+            try {
+                using var req=new HttpRequestMessage(HttpMethod.Post,new Uri(upstream,"api/chat")){
+                    Content=new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(payload))
+                };
+                req.Content.Headers.ContentType=new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                using var resp=await client.SendAsync(req,nudgeTimeout.Token);
+                if(!resp.IsSuccessStatusCode) return null;
+                var raw=await resp.Content.ReadAsByteArrayAsync(nudgeTimeout.Token);
+                var parsed=NativeChatCandidate.Parse(raw,false);
+                if(parsed is null) return null;
+                if(input["stream"]?.GetValue<bool>()!=false) {
+                    var frame=JsonNode.Parse(parsed.Body.Span)!.AsObject();
+                    frame["done"]=true;
+                    return new NativeChatCandidate(Encoding.UTF8.GetBytes(frame.ToJsonString()+"\n"),parsed.Assistant,true);
+                }
+                return parsed;
+            } finally { localGate.Release(); }
+        };
+        if(cloudPermitted) {
+            cloudAttempt.ReadOnlyNudgeAsync=async (nudgedInput,token)=>{
+                var payload=(JsonObject)nudgedInput.DeepClone();
+                payload["stream"]=false;
+                var nudgeCtx=new DefaultHttpContext{RequestServices=app.Services};
+                nudgeCtx.Request.Method="POST";
+                nudgeCtx.Request.Path=endpoint;
+                nudgeCtx.Request.ContentType="application/json";
+                using var mem=new MemoryStream();
+                nudgeCtx.Response.Body=mem;
+                using var nudgeTimeout=CancellationTokenSource.CreateLinkedTokenSource(token);
+                nudgeTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+                await router.CloudAsync(nudgeCtx,payload,alias,profile,id,"read_only_nudge",nudgeTimeout.Token,relaySpeculativeStream:false,deliveryPolicy:null);
+                if(nudgeCtx.Response.StatusCode is <200 or >=300) return null;
+                var parsed=NativeChatCandidate.Parse(mem.ToArray(),false);
+                if(parsed is null) return null;
+                if(input["stream"]?.GetValue<bool>()!=false) {
+                    var frame=JsonNode.Parse(parsed.Body.Span)!.AsObject();
+                    frame["done"]=true;
+                    return new NativeChatCandidate(Encoding.UTF8.GetBytes(frame.ToJsonString()+"\n"),parsed.Assistant,true);
+                }
+                return parsed;
+            };
+        }
+    }
     var resolvedTarget = target ?? new ResolvedLocalTarget(profile.Name, targetModel, router.DigestFor(targetModel), requiredContext, contextSelection?.Source ?? "unknown", store.Current.Revision, epoch, learnContext);
     var latencyKey=!isVoiceProfile && residentPool is null && endpoint=="/api/chat" && learnContext ? LocalLatencyTracker.For(targetModel,requiredContext,localBody.Length,input,observed?.IsContinuation==true,resolvedTarget.Digest??router.DigestFor(targetModel)??""):null;
     var voiceLatencyKey=isVoiceProfile && residentPool is null && endpoint=="/api/chat" ? VoiceOfferLatencyTracker.For(resolvedTarget.Profile,resolvedTarget.CanonicalModel,resolvedTarget.Digest,resolvedTarget.EffectiveContext,resolvedTarget.ResidencyEpoch,localBody.Length,input,observed?.IsContinuation==true):null;
@@ -2170,6 +2225,10 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
                 observed.FirstDownstreamTextSeconds??=winner.Value.FirstDownstreamTextSeconds;
                 observed.FirstUsableToolOfferSeconds??=winner.Value.FirstUsableToolOfferSeconds;
                 observed.BufferedDelaySeconds??=winner.Value.BufferedDelaySeconds;
+                if(winner.Value.PreambleSuppressed) observed.PreambleSuppressed=true;
+                if(winner.Value.UnexecutedPromiseDetected) observed.UnexecutedPromiseDetected=true;
+                if(winner.Value.ReadOnlyNudgeAttempted) observed.ReadOnlyNudgeAttempted=true;
+                if(winner.Value.ReadOnlyNudgeRecovered) observed.ReadOnlyNudgeRecovered=true;
                 var localWon=winner.Route==HandoverRoute.Local;
                 // Only a completed failed inference counts against affinity. A busy
                 // slot, pending slow response or valid loser is not a failure.
@@ -2484,8 +2543,9 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
     bool validatedVoiceStream=deliveryPolicy?.AllowEarlyVisibleTextWithTools==true && response.IsSuccessStatusCode &&
         string.Equals(response.Content.Headers.ContentType?.MediaType,"application/x-ndjson",StringComparison.OrdinalIgnoreCase);
     if(validatedVoiceStream) {
-        var scanner=new NativeChatStreamScanner(true);
+        var scanner=new NativeChatStreamScanner(true, deliveryPolicy!.AdaptiveBuffering);
         int scanned=0, outboundRelayed=0;
+        bool sentDownstream=false;
         long startedAt=dispatchStarted??System.Diagnostics.Stopwatch.GetTimestamp();
         if(observation is not null) {
             observation.DeliveryMode=deliveryPolicy!.EffectiveDeliveryLabel;
@@ -2516,6 +2576,7 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
                     if(!chunk.IsEmpty) {
                         await ctx.Response.Body.WriteAsync(chunk,ct);
                         await ctx.Response.Body.FlushAsync(ct);
+                        sentDownstream=true;
                         if(observation is not null && scanner.UsableVisibleText)
                             observation.FirstDownstreamTextSeconds??=System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalSeconds;
                     }
@@ -2525,16 +2586,59 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
             var candidate=sample is null?null:NativeChatCandidate.Parse(sample.ToArray(),true);
             if(candidate is null || (requestInput is not null && !candidate.ValidFor(requestInput)))
                 throw new IOException("Invalid voice local stream.");
-            observation?.ObserveToolCalls("local", candidate.Assistant);
-            var tail=scanner.TakeOutbound(ref outboundRelayed);
-            if(!tail.IsEmpty) {
-                await ctx.Response.Body.WriteAsync(tail,ct);
-                if(observation is not null && candidate.Assistant["content"] is JsonValue cv && cv.TryGetValue<string>(out var t) && !string.IsNullOrEmpty(t))
-                    observation.FirstDownstreamTextSeconds??=System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalSeconds;
+            if(scanner.PreambleSuppressed && observation is not null) observation.PreambleSuppressed=true;
+            bool nudgedRecovered=false;
+            if(requestInput is not null && requestInput["tools"] is JsonArray {Count:>0} &&
+               candidate.Assistant["tool_calls"] is not JsonArray {Count:>0} &&
+               candidate.Assistant["content"] is JsonValue promVal && promVal.TryGetValue<string>(out var promText) &&
+               VoiceNarrationClassifier.IsUnexecutedActionPromise(promText)) {
+                if(observation is not null) observation.UnexecutedPromiseDetected=true;
+                if(!sentDownstream && deliveryPolicy.EnableReadOnlyNudge &&
+                   VoiceNarrationClassifier.TryBuildReadOnlyNudge(requestInput,promText,out var nudgedReq) && nudgedReq is not null) {
+                    if(observation is not null) observation.ReadOnlyNudgeAttempted=true;
+                    nudgedReq["stream"]=false;
+                    try {
+                        using var nudgeTimeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        nudgeTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+                        using var req=new HttpRequestMessage(HttpMethod.Post,new Uri(upstream,"api/chat")){
+                            Content=new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(nudgedReq))
+                        };
+                        req.Content.Headers.ContentType=new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                        using var resp=await client.SendAsync(req,nudgeTimeout.Token);
+                        if(resp.IsSuccessStatusCode) {
+                            var rawNudge=await resp.Content.ReadAsByteArrayAsync(nudgeTimeout.Token);
+                            var recovered=NativeChatCandidate.Parse(rawNudge,false);
+                            if(recovered is not null && recovered.ValidFor(nudgedReq) &&
+                               recovered.Assistant["tool_calls"] is JsonArray {Count:>0}) {
+                                candidate=deliveryPolicy.StripToolCallPreamble ? recovered.WithoutToolCallPreamble() : recovered;
+                                nudgedRecovered=true;
+                                if(observation is not null) {
+                                    observation.ReadOnlyNudgeRecovered=true;
+                                    observation.PreambleSuppressed=true;
+                                }
+                            }
+                        }
+                    } catch(Exception) when(!ct.IsCancellationRequested) { }
+                }
             }
-            var held=scanner.HeldBytes();
-            if(!held.IsEmpty) await ctx.Response.Body.WriteAsync(held,ct);
-            await ctx.Response.Body.FlushAsync(ct);
+            observation?.ObserveToolCalls("local", candidate.Assistant);
+            if(nudgedRecovered) {
+                var frame=JsonNode.Parse(candidate.Body.Span)!.AsObject();
+                frame["done"]=true;
+                var lineBytes=Encoding.UTF8.GetBytes(frame.ToJsonString()+"\n");
+                await ctx.Response.Body.WriteAsync(lineBytes,ct);
+                await ctx.Response.Body.FlushAsync(ct);
+            } else {
+                var tail=scanner.TakeOutbound(ref outboundRelayed);
+                if(!tail.IsEmpty) {
+                    await ctx.Response.Body.WriteAsync(tail,ct);
+                    if(observation is not null && candidate.Assistant["content"] is JsonValue cv && cv.TryGetValue<string>(out var t) && !string.IsNullOrEmpty(t))
+                        observation.FirstDownstreamTextSeconds??=System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalSeconds;
+                }
+                var held=scanner.HeldBytes();
+                if(!held.IsEmpty) await ctx.Response.Body.WriteAsync(held,ct);
+                await ctx.Response.Body.FlushAsync(ct);
+            }
             if(observation is not null) {
                 if(candidate.Assistant["content"] is JsonValue cv2 && cv2.TryGetValue<string>(out var t2) && !string.IsNullOrEmpty(t2))
                     observation.FirstVisibleUpstreamTextSeconds??=System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalSeconds;

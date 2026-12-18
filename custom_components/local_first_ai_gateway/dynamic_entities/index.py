@@ -3,10 +3,224 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import re
 import time
+import unicodedata
 
 MAX_INDEX_ENTITIES = 25_000
+MAX_QUERY_CHARS = 256
+MAX_QUERY_TOKENS = 16
+
+SYNONYM_GROUPS: dict[str, tuple[str, ...]] = {
+    "light": ("light", "lights", "lamp", "lamps", "lampe", "lampen", "licht", "lichter", "beleuchtung", "leuchte", "leuchten"),
+    "switch": ("switch", "switches", "plug", "plugs", "outlet", "schalter", "steckdose", "steckdosen"),
+    "climate": ("climate", "thermostat", "thermostate", "heater", "heating", "hvac", "heizung", "temperaturregler", "klimaanlage"),
+    "cover": ("cover", "covers", "blind", "blinds", "shutter", "shutters", "rollladen", "rollo", "rollos", "jalousie", "jalousien", "markise"),
+    "fan": ("fan", "fans", "ventilator", "ventilatoren", "luefter", "lufter"),
+    "sensor": ("sensor", "sensors", "sensoren", "fuehler", "messer"),
+    "binary_sensor": ("binary_sensor", "window", "windows", "fenster", "door", "doors", "tuer", "tuere", "motion", "bewegung", "contact", "kontakt", "open", "offen"),
+    "temperature": ("temperature", "temp", "temperatur", "warm", "kaelte", "grad"),
+    "humidity": ("humidity", "feuchtigkeit", "luftfeuchtigkeit"),
+    "battery": ("battery", "batterie", "batterien", "akku", "akkus"),
+    "media_player": ("media_player", "media", "tv", "television", "speaker", "fernseher", "lautsprecher", "musik"),
+    "scene": ("scene", "scenes", "szene", "szenen"),
+    "script": ("script", "scripts", "skript", "skripte"),
+    "vacuum": ("vacuum", "staubsauger", "saugroboter"),
+}
+
+_TOKEN_TO_CANONICAL: dict[str, str] = {}
+for _canon, _words in SYNONYM_GROUPS.items():
+    for _w in _words:
+        _TOKEN_TO_CANONICAL[_w] = _canon
+
+_NON_WORD_RE = re.compile(r"[^\w]+", re.UNICODE)
+_COMPACT_STRIP_RE = re.compile(r"[^a-z0-9]+")
+_REPEAT_CHAR_RE = re.compile(r"(.)\1+")
+
+_PHONETIC_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("sch", "s"),
+    ("sh", "s"),
+    ("ch", "k"),
+    ("ck", "k"),
+    ("ph", "f"),
+    ("th", "t"),
+    ("qu", "k"),
+    ("gh", ""),
+    ("tz", "s"),
+    ("ts", "s"),
+    ("ae", "e"),
+    ("oe", "o"),
+    ("ue", "u"),
+    ("ou", "u"),
+    ("oo", "u"),
+    ("ew", "u"),
+    ("eu", "o"),
+    ("au", "o"),
+    ("ie", "i"),
+    ("ei", "i"),
+    ("ai", "i"),
+    ("ee", "i"),
+    ("ea", "i"),
+    ("yu", "u"),
+    ("ju", "u"),
+)
+_PHONETIC_CHAR_MAP = str.maketrans({
+    "h": "",
+    "p": "b",
+    "d": "t",
+    "g": "k",
+    "v": "f",
+    "w": "f",
+    "z": "s",
+    "c": "s",
+    "y": "i",
+    "j": "i",
+})
+
+
+def normalize_text(value: str) -> str:
+    """Normalize text deterministically with NFKC, casefold, and German transliteration."""
+    clipped = value[:MAX_QUERY_CHARS]
+    text = unicodedata.normalize("NFKC", clipped).casefold()
+    text = (
+        text.replace("ä", "ae")
+        .replace("ö", "oe")
+        .replace("ü", "ue")
+        .replace("ß", "ss")
+    )
+    return text.strip()
+
+
+def compact_text(norm: str) -> str:
+    """Strip word separators and punctuation from normalized text."""
+    return _COMPACT_STRIP_RE.sub("", norm)
+
+
+def phonetic_key(norm: str) -> str:
+    """Compute a conservative German/English phonetic skeleton for ASR matching."""
+    text = compact_text(norm)
+    if len(text) < 3:
+        return ""
+    for src, dst in _PHONETIC_REPLACEMENTS:
+        if src in text:
+            text = text.replace(src, dst)
+    text = text.translate(_PHONETIC_CHAR_MAP)
+    text = _REPEAT_CHAR_RE.sub(r"\1", text)
+    return text
+
+
+def _tokenize_raw(value: str, max_tokens: int = 32) -> tuple[str, ...]:
+    norm = normalize_text(value)
+    return tuple(tok for tok in _NON_WORD_RE.sub(" ", norm).split() if tok)[:max_tokens]
+
+
+def _entity_id_slug_from_norm(eid_norm: str) -> tuple[str, str] | None:
+    parts = eid_norm.split(".", 1)
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        return None
+    slug = _COMPACT_STRIP_RE.sub("", parts[1])
+    return (parts[0], slug) if slug else None
+
+
+@dataclass(frozen=True, slots=True)
+class RecordSearchMeta:
+    """Precomputed, permission-independent normalized metadata for fast lookup."""
+
+    eid_norm: str
+    domain_norm: str
+    device_class_norm: str
+    name_norm: str
+    name_compact: str
+    name_phonetic: str
+    alias_norms: tuple[str, ...]
+    alias_compacts: frozenset[str]
+    alias_phonetics: tuple[tuple[str, str], ...]
+    area_norms: tuple[str, ...]
+    floor_norms: tuple[str, ...]
+    cand_tokens: tuple[str, ...]
+    cand_token_set: frozenset[str]
+    cand_canons: frozenset[str]
+    name_tokens: frozenset[str]
+    area_tokens: frozenset[str]
+    entity_id_slug: tuple[str, str] | None
+
+
+def build_record_search_meta(rec: EntityRecord) -> RecordSearchMeta:
+    """Precompute normalized tokens and phonetic keys once per immutable EntityRecord."""
+    eid_norm = normalize_text(rec.entity_id)
+    domain_norm = normalize_text(rec.domain)
+    device_class_norm = normalize_text(rec.device_class or "")
+    name_norm = normalize_text(rec.name)
+    name_compact = compact_text(name_norm)
+    name_phonetic = phonetic_key(name_norm)
+    alias_norms = tuple(normalize_text(a) for a in rec.aliases if a)
+    alias_compacts_list = [compact_text(a) for a in alias_norms]
+    alias_compacts = frozenset(c for c in alias_compacts_list if c)
+    alias_phonetics = tuple(
+        (ac, ap)
+        for a, ac in zip(alias_norms, alias_compacts_list)
+        if ac and (ap := phonetic_key(a))
+    )
+    area_norms = tuple(
+        normalize_text(c)
+        for c in (rec.area_id or "", rec.area_name or "", *rec.area_aliases)
+        if c
+    )
+    floor_norms = tuple(
+        normalize_text(c)
+        for c in (rec.floor_id or "", rec.floor_name or "", *rec.floor_aliases)
+        if c
+    )
+    field_texts = (
+        rec.name,
+        rec.device_name or "",
+        *rec.aliases,
+        rec.area_name or "",
+        *rec.area_aliases,
+        rec.floor_name or "",
+        *rec.floor_aliases,
+        rec.domain,
+        rec.device_class or "",
+        (rec.platform or "").replace("_", " "),
+        (rec.translation_key or "").replace("_", " "),
+        *rec.labels,
+        rec.entity_id.replace(".", " ").replace("_", " "),
+    )
+    cand_tokens = tuple(dict.fromkeys(tok for text in field_texts if text for tok in _tokenize_raw(text, 32)))
+    cand_token_set = frozenset(cand_tokens)
+    cand_canons = frozenset(_TOKEN_TO_CANONICAL[ct] for ct in cand_tokens if ct in _TOKEN_TO_CANONICAL)
+    name_tokens = frozenset(
+        tok
+        for text in (rec.name, rec.device_name, *rec.aliases)
+        if text
+        for tok in _tokenize_raw(text, MAX_QUERY_TOKENS)
+    )
+    area_tokens = frozenset(
+        tok
+        for text in (rec.area_name, *rec.area_aliases)
+        if text
+        for tok in _tokenize_raw(text, MAX_QUERY_TOKENS)
+    )
+    return RecordSearchMeta(
+        eid_norm=eid_norm,
+        domain_norm=domain_norm,
+        device_class_norm=device_class_norm,
+        name_norm=name_norm,
+        name_compact=name_compact,
+        name_phonetic=name_phonetic,
+        alias_norms=alias_norms,
+        alias_compacts=alias_compacts,
+        alias_phonetics=alias_phonetics,
+        area_norms=area_norms,
+        floor_norms=floor_norms,
+        cand_tokens=cand_tokens,
+        cand_token_set=cand_token_set,
+        cand_canons=cand_canons,
+        name_tokens=name_tokens,
+        area_tokens=area_tokens,
+        entity_id_slug=_entity_id_slug_from_norm(eid_norm),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +263,8 @@ class IndexSnapshot:
     records_by_id: dict[str, EntityRecord]
     sorted_records: tuple[EntityRecord, ...]
     truncated: bool = False
+    search_meta: dict[str, RecordSearchMeta] = field(default_factory=dict, repr=False, compare=False)
+    slug_index: dict[tuple[str, str], tuple[EntityRecord, ...]] = field(default_factory=dict, repr=False, compare=False)
 
     def all_members_match(self, root: EntityRecord, check: Callable[[EntityRecord], bool]) -> bool:
         """Check the entity and its nested groups. Reject missing members and cycles."""
@@ -129,9 +345,24 @@ class EntityMetadataIndex:
                     truncated = True
                     break
                 deduped[rec.entity_id] = rec
-            ordered: Sequence[EntityRecord] = tuple(
+            ordered: tuple[EntityRecord, ...] = tuple(
                 sorted(deduped.values(), key=lambda r: (r.name.casefold(), r.entity_id))
             )
+            prev_snap = self._snapshot
+            prev_records = prev_snap.records_by_id if prev_snap is not None else {}
+            prev_meta = prev_snap.search_meta if prev_snap is not None else {}
+            search_meta: dict[str, RecordSearchMeta] = {}
+            slug_buckets: dict[tuple[str, str], list[EntityRecord]] = {}
+            for rec in ordered:
+                cached = prev_meta.get(rec.entity_id)
+                if cached is not None and prev_records.get(rec.entity_id) == rec:
+                    meta = cached
+                else:
+                    meta = build_record_search_meta(rec)
+                search_meta[rec.entity_id] = meta
+                if meta.entity_id_slug is not None:
+                    slug_buckets.setdefault(meta.entity_id_slug, []).append(rec)
+            slug_index = {k: tuple(v) for k, v in slug_buckets.items()}
             self._generation += 1
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             snap = IndexSnapshot(
@@ -139,8 +370,10 @@ class EntityMetadataIndex:
                 built_at_monotonic=time.monotonic(),
                 build_ms=elapsed_ms,
                 records_by_id=deduped,
-                sorted_records=tuple(ordered),
+                sorted_records=ordered,
                 truncated=truncated,
+                search_meta=search_meta,
+                slug_index=slug_index,
             )
             self._snapshot = snap
             self._last_error = None

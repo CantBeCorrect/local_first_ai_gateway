@@ -1,5 +1,6 @@
 """Opt-in per-satellite playback leases and optional bounded run telemetry; never inspect or transmit speech content."""
 import asyncio
+from collections import deque
 from datetime import datetime, timezone
 import hashlib
 import re
@@ -41,13 +42,14 @@ def label_satellites(rows, entry_id, entities):
 
 
 class VoiceSessionBridge:
-    def __init__(self, hass, entry, api, entities, estimate_only=(), extended_events=False, profile=None, group_map=None):
+    def __init__(self, hass, entry, api, entities, estimate_only=(), extended_events=False, profile=None, group_map=None, active_tool_check=None):
         self.hass, self.entry, self.api = hass, entry, api
         self.entities = set(entities)
         self.estimate_only = set(estimate_only)
         self.extended_events = bool(extended_events)
         self.default_profile = profile
         self.group_map = dict(group_map or {})
+        self._active_tool_check = active_tool_check
         self.sessions = {}
         self.runs = {}
         self.locks = {entity: asyncio.Lock() for entity in self.entities}
@@ -56,6 +58,19 @@ class VoiceSessionBridge:
         self.task = None
         self._legacy_fallback = False
         self.gateway_capabilities = None
+        self.lifecycle_events = deque(maxlen=256)
+        self.counters = {
+            "transitions": 0,
+            "followup_starts": 0,
+            "overlapping_runs": 0,
+            "interrupted_processing_runs": 0,
+            "incomplete_tool_batches": 0,
+            "cancellations": 0,
+            "arbitration_decisions": 0,
+            "tool_starts": 0,
+            "tool_completions": 0,
+            "tool_cancellations": 0,
+        }
 
     def start(self):
         from homeassistant.helpers.event import async_track_state_change_event
@@ -81,21 +96,120 @@ class VoiceSessionBridge:
     def _safe_id(value):
         return value if isinstance(value, str) and SAFE_ID_RE.match(value) else None
 
+    def _has_active_tool(self, entity):
+        if not callable(self._active_tool_check):
+            return False
+        try:
+            return bool(self._active_tool_check(entity))
+        except Exception:
+            return False
+
+    def record_lifecycle_event(self, entity, event_type, *, session_id=None, run_id=None, previous_phase=None, phase=None, reason=None, arbitration_outcome=None, overlap=False, followup=False, incomplete_tool_batch=False):
+        """Record content-free voice lifecycle diagnostics (never stores speech or prompts)."""
+        entry = {
+            "utc": datetime.now(timezone.utc).isoformat(),
+            "monotonic": round(time.monotonic(), 4),
+            "satellite": satellite_key(self.entry.entry_id, entity) if entity else None,
+            "event": event_type,
+            "session_id": session_id,
+            "run_id": run_id,
+            "previous_phase": previous_phase,
+            "phase": phase,
+            "reason": reason,
+            "arbitration_outcome": arbitration_outcome,
+            "overlap": bool(overlap),
+            "followup": bool(followup),
+            "incomplete_tool_batch": bool(incomplete_tool_batch),
+        }
+        self.lifecycle_events.append(entry)
+
+    def record_tool_lifecycle(self, entity_or_device, stage, *, tool_name=None, reason=None):
+        """Record content-free tool execution start/completion/cancellation."""
+        if stage == "start":
+            self.counters["tool_starts"] += 1
+        elif stage == "complete":
+            self.counters["tool_completions"] += 1
+        elif stage == "cancelled":
+            self.counters["tool_cancellations"] += 1
+            self.counters["incomplete_tool_batches"] += 1
+        run = self.runs.get(entity_or_device)
+        sess = self.sessions.get(entity_or_device)
+        self.record_lifecycle_event(
+            entity_or_device if entity_or_device in self.entities else None,
+            f"tool_{stage}",
+            session_id=sess[0] if sess else None,
+            run_id=run["run_id"] if run else None,
+            phase=sess[1] if sess else None,
+            reason=reason or tool_name,
+            incomplete_tool_batch=(stage == "cancelled"),
+        )
+
+    def diagnostics_snapshot(self):
+        """Return bounded content-free voice lifecycle diagnostics."""
+        return {
+            "extended_events": self.extended_events,
+            "legacy_fallback": self._legacy_fallback,
+            "tracked_satellites": len(self.entities),
+            "active_sessions": {
+                satellite_key(self.entry.entry_id, entity): {
+                    "session_id": sess[0],
+                    "phase": sess[1],
+                    "run_id": (self.runs.get(entity) or {}).get("run_id"),
+                }
+                for entity, sess in self.sessions.items()
+            },
+            "counters": dict(self.counters),
+            "recent_lifecycle_events": list(self.lifecycle_events),
+        }
+
     def _observe(self, entity, phase, attributes=None):
         if self.closed or entity not in self.entities:
             return
         previous = self.sessions.get(entity)
+        prev_phase = previous[1] if previous else None
+        overlap = False
+        followup = False
+        incomplete_tool = False
         if phase in ACTIVE:
-            # A new listening turn after responding/idle is a new bounded session.
-            new = previous is None or previous[1] in ("idle", "idle_estimated", "rejected", "expired", "cancelled", "error") or (phase in ("listening", "wake_detected") and previous[1] == "responding")
+            # A new listening/wake turn after processing, responding, or terminal state starts a new bounded session.
+            overlap = phase in ("listening", "wake_detected") and prev_phase == "processing"
+            followup = phase in ("listening", "wake_detected") and prev_phase == "responding"
+            new = (
+                previous is None
+                or prev_phase in ("idle", "idle_estimated", "rejected", "expired", "cancelled", "error")
+                or overlap
+                or followup
+            )
             current = (uuid.uuid4().hex if new else previous[0], phase)
-        elif phase == "idle" and previous and previous[1] in ACTIVE:
+        elif phase == "idle" and previous and prev_phase in ACTIVE:
             current = (previous[0], "idle")
         else:
             return  # unavailable/unknown: let the bounded gateway lease expire
+        if overlap:
+            self.counters["overlapping_runs"] += 1
+            self.counters["interrupted_processing_runs"] += 1
+            if self._has_active_tool(entity):
+                incomplete_tool = True
+                self.counters["incomplete_tool_batches"] += 1
+        if followup:
+            self.counters["followup_starts"] += 1
+        self.counters["transitions"] += 1
         self.sessions[entity] = current
         if self.extended_events:
             self._update_run_state(entity, current, phase, attributes)
+        run = self.runs.get(entity)
+        self.record_lifecycle_event(
+            entity,
+            "phase_transition",
+            session_id=current[0],
+            run_id=run["run_id"] if run else None,
+            previous_phase=prev_phase,
+            phase=phase,
+            reason="interrupted_processing" if overlap else ("followup_listening" if followup else None),
+            overlap=overlap,
+            followup=followup,
+            incomplete_tool_batch=incomplete_tool,
+        )
         self.hass.async_create_task(self._send(entity, current))
 
     def _update_run_state(self, entity, current, phase, attributes=None, extra=None):
@@ -147,14 +261,36 @@ class VoiceSessionBridge:
         if phase not in ("wake_detected", "listening", "processing", "responding", "idle", "idle_estimated", "release", "rejected", "expired", "cancelled", "error"):
             return False
         previous = self.sessions.get(entity)
+        prev_phase = previous[1] if previous else None
+        overlap = phase in ("listening", "wake_detected") and prev_phase == "processing"
+        followup = phase in ("listening", "wake_detected") and prev_phase == "responding"
         if phase in ACTIVE:
-            new = previous is None or previous[1] in ("idle", "idle_estimated", "rejected", "expired", "cancelled", "error") or (phase in ("listening", "wake_detected") and previous[1] == "responding")
+            new = (
+                previous is None
+                or prev_phase in ("idle", "idle_estimated", "rejected", "expired", "cancelled", "error")
+                or overlap
+                or followup
+            )
             current = (uuid.uuid4().hex if new else previous[0], phase)
         elif previous is not None:
             current = (previous[0], phase)
         else:
             current = (uuid.uuid4().hex, phase)
         self.sessions[entity] = current
+        if arbitration_outcome in VALID_ARBITRATION:
+            self.counters["arbitration_decisions"] += 1
+        if phase in ("cancelled", "rejected", "expired"):
+            self.counters["cancellations"] += 1
+        incomplete_tool = False
+        if overlap:
+            self.counters["overlapping_runs"] += 1
+            self.counters["interrupted_processing_runs"] += 1
+            if self._has_active_tool(entity):
+                incomplete_tool = True
+                self.counters["incomplete_tool_batches"] += 1
+        if followup:
+            self.counters["followup_starts"] += 1
+        self.counters["transitions"] += 1
         extra = {
             "quality": quality if quality in VALID_QUALITY else None,
             "profile": profile if isinstance(profile, str) and len(profile) <= 64 else None,
@@ -172,9 +308,12 @@ class VoiceSessionBridge:
                          "sttFinalMonotonic", "intentStartMonotonic", "intentFirstProgressMonotonic",
                          "intentEndMonotonic", "ttsStartMonotonic", "firstAudioMonotonic",
                          "playbackStartMonotonic", "playbackFinishMonotonic"}
+        allowed_durations = {"haIndexRebuildMs", "haContextBuildMs", "haToolSchemaMs", "haLocalIntentMs"}
         for k, v in stage_marks.items():
             if k in allowed_marks and isinstance(v, (int, float)) and v >= 0:
                 extra[k] = float(v)
+            elif k in allowed_durations and isinstance(v, (int, float)) and v >= 0:
+                extra[k] = round(float(v), 3)
         if self._safe_id(run_id):
             existing = self.runs.get(entity)
             if existing is None or existing["session"] != current[0]:
@@ -182,6 +321,20 @@ class VoiceSessionBridge:
             else:
                 existing["run_id"] = run_id
         self._update_run_state(entity, current, phase, extra=extra)
+        run = self.runs.get(entity)
+        self.record_lifecycle_event(
+            entity,
+            "run_event",
+            session_id=current[0],
+            run_id=run["run_id"] if run else run_id,
+            previous_phase=prev_phase,
+            phase=phase,
+            reason=reason,
+            arbitration_outcome=arbitration_outcome,
+            overlap=overlap,
+            followup=followup,
+            incomplete_tool_batch=incomplete_tool,
+        )
         self.hass.async_create_task(self._send(entity, current, force_extended=True))
         return True
 
@@ -213,7 +366,7 @@ class VoiceSessionBridge:
         group_key = run["meta"].get("groupKey") or self._safe_id(self.group_map.get(entity))
         if group_key:
             payload["groupKey"] = group_key
-        for key in ("arbitrationOutcome", "reason", "pipelinePath", "gatewayRequestId", "isAnnouncement", "continuousListening", "isWakeWordStartup", "errorStage"):
+        for key in ("arbitrationOutcome", "reason", "pipelinePath", "gatewayRequestId", "isAnnouncement", "continuousListening", "isWakeWordStartup", "errorStage", "haIndexRebuildMs", "haContextBuildMs", "haToolSchemaMs", "haLocalIntentMs"):
             if key in run["meta"] and run["meta"][key] is not None:
                 payload[key] = run["meta"][key]
         for key, val in run["marks"].items():

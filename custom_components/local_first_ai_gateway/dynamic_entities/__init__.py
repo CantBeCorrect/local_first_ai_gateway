@@ -291,4 +291,20 @@ class DynamicEntityRuntime:
                 "last_error": self.index.last_error,
             },
             "metrics": self.metrics.snapshot(),
+            "tool_lifecycle": self.v2.tool_lifecycle_diagnostics() if self.v2 else None,
         }
+
+    def has_active_tool_for_satellite(self, satellite_entity_id: str) -> bool:
+        """Return True if a dynamic entity tool call is currently executing for this satellite."""
+        if not self.v2:
+            return False
+        device_id = None
+        if HA_AVAILABLE:
+            try:
+                from homeassistant.helpers import entity_registry as er
+
+                ent = er.async_get(self.hass).async_get(satellite_entity_id)
+                device_id = getattr(ent, "device_id", None) if ent is not None else None
+            except Exception:
+                device_id = None
+        return self.v2.has_active_tool_for_device(device_id)

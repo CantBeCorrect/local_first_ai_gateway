@@ -3,41 +3,24 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
 import re
-import unicodedata
 
-from .index import EntityRecord, IndexSnapshot
+from .index import (
+    EntityRecord,
+    IndexSnapshot,
+    MAX_QUERY_CHARS,
+    MAX_QUERY_TOKENS,
+    RecordSearchMeta,
+    SYNONYM_GROUPS,
+    _NON_WORD_RE,
+    _TOKEN_TO_CANONICAL,
+    build_record_search_meta,
+    compact_text,
+    normalize_text,
+    phonetic_key,
+)
 
-MAX_QUERY_CHARS = 256
-MAX_QUERY_TOKENS = 16
 MAX_FILTER_CHARS = 96
-
-# Multilingual German + English domain / device-class synonyms mapped to canonical tokens.
-# Core Home Assistant domain & device-class multilingual equivalents only (DE/EN).
-SYNONYM_GROUPS: dict[str, tuple[str, ...]] = {
-    "light": ("light", "lights", "lamp", "lamps", "lampe", "lampen", "licht", "lichter", "beleuchtung", "leuchte", "leuchten"),
-    "switch": ("switch", "switches", "plug", "plugs", "outlet", "schalter", "steckdose", "steckdosen"),
-    "climate": ("climate", "thermostat", "thermostate", "heater", "heating", "hvac", "heizung", "temperaturregler", "klimaanlage"),
-    "cover": ("cover", "covers", "blind", "blinds", "shutter", "shutters", "rollladen", "rollo", "rollos", "jalousie", "jalousien", "markise"),
-    "fan": ("fan", "fans", "ventilator", "ventilatoren", "luefter", "lufter"),
-    "sensor": ("sensor", "sensors", "sensoren", "fuehler", "messer"),
-    "binary_sensor": ("binary_sensor", "window", "windows", "fenster", "door", "doors", "tuer", "tuere", "motion", "bewegung", "contact", "kontakt", "open", "offen"),
-    "temperature": ("temperature", "temp", "temperatur", "warm", "kaelte", "grad"),
-    "humidity": ("humidity", "feuchtigkeit", "luftfeuchtigkeit"),
-    "battery": ("battery", "batterie", "batterien", "akku", "akkus"),
-    "media_player": ("media_player", "media", "tv", "television", "speaker", "fernseher", "lautsprecher", "musik"),
-    "scene": ("scene", "scenes", "szene", "szenen"),
-    "script": ("script", "scripts", "skript", "skripte"),
-    "vacuum": ("vacuum", "staubsauger", "saugroboter"),
-}
-
-_TOKEN_TO_CANONICAL: dict[str, str] = {}
-for _canon, _words in SYNONYM_GROUPS.items():
-    for _w in _words:
-        _TOKEN_TO_CANONICAL[_w] = _canon
-
-_NON_WORD_RE = re.compile(r"[^\w]+", re.UNICODE)
 
 # Minimal syntactic stopwords (articles, prepositions, pronouns, conjunctions — never domain nouns).
 STOPWORDS = frozenset({
@@ -52,19 +35,6 @@ STOPWORDS = frozenset({
 _UNASSIGNED_AREA_TOKENS = frozenset({"unassigned", "ohne bereich", "none", "unzugewiesen", "kein bereich"})
 _GLOBAL_AREA_TOKENS = frozenset({"all", "alle", "home", "zuhause", "haus", "house", "*"})
 _GLOBAL_DOMAIN_TOKENS = frozenset({"all", "any", "alle", "*"})
-
-
-def normalize_text(value: str) -> str:
-    """Normalize text deterministically with NFKC, casefold, and German transliteration."""
-    clipped = value[:MAX_QUERY_CHARS]
-    text = unicodedata.normalize("NFKC", clipped).casefold()
-    text = (
-        text.replace("ä", "ae")
-        .replace("ö", "oe")
-        .replace("ü", "ue")
-        .replace("ß", "ss")
-    )
-    return text.strip()
 
 
 def fold_de_ascii(value: str) -> str:
@@ -172,45 +142,119 @@ def has_specific_domain(domain: str | None) -> bool:
     return bool(norm) and norm not in _GLOBAL_DOMAIN_TOKENS
 
 
-def _matches_domain_filter(rec: EntityRecord, domain_filter: str | None) -> bool:
+def _parse_domain_filter(domain_filter: str | None) -> tuple[str, str] | None:
     if not domain_filter:
-        return True
+        return None
     norm = normalize_text(domain_filter[:MAX_FILTER_CHARS])
     if not norm or norm in _GLOBAL_DOMAIN_TOKENS:
-        return True
-    canon = _TOKEN_TO_CANONICAL.get(norm, norm)
-    return normalize_text(rec.domain) == canon or normalize_text(rec.domain) == norm
+        return None
+    return norm, _TOKEN_TO_CANONICAL.get(norm, norm)
 
 
-def _matches_device_class_filter(rec: EntityRecord, dc_filter: str | None) -> bool:
+def _parse_dc_filter(dc_filter: str | None) -> tuple[str, str] | None:
     if not dc_filter:
-        return True
+        return None
     norm = normalize_text(dc_filter[:MAX_FILTER_CHARS])
     if not norm or norm in _GLOBAL_DOMAIN_TOKENS:
+        return None
+    return norm, _TOKEN_TO_CANONICAL.get(norm, norm)
+
+
+def _parse_area_filter(area_filter: str | None) -> tuple[str, bool] | None:
+    if not area_filter:
+        return None
+    norm = normalize_text(area_filter[:MAX_FILTER_CHARS])
+    if not norm or norm in _GLOBAL_AREA_TOKENS:
+        return None
+    return norm, norm in _UNASSIGNED_AREA_TOKENS
+
+
+def _parse_floor_filter(floor_filter: str | None) -> str | None:
+    if not floor_filter:
+        return None
+    norm = normalize_text(floor_filter[:MAX_FILTER_CHARS])
+    return norm or None
+
+
+def _matches_domain_filter(rec: EntityRecord, domain_filter: str | None, meta: RecordSearchMeta | None = None) -> bool:
+    parsed = _parse_domain_filter(domain_filter)
+    if parsed is None:
         return True
-    canon = _TOKEN_TO_CANONICAL.get(norm, norm)
-    dc = normalize_text(rec.device_class or "")
+    norm, canon = parsed
+    rec_dom = meta.domain_norm if meta is not None else normalize_text(rec.domain)
+    return rec_dom == canon or rec_dom == norm
+
+
+def _matches_device_class_filter(rec: EntityRecord, dc_filter: str | None, meta: RecordSearchMeta | None = None) -> bool:
+    parsed = _parse_dc_filter(dc_filter)
+    if parsed is None:
+        return True
+    norm, canon = parsed
+    dc = meta.device_class_norm if meta is not None else normalize_text(rec.device_class or "")
     return bool(dc) and (dc == norm or dc == canon)
 
 
-def _matches_area_filter(rec: EntityRecord, area_filter: str | None) -> bool:
-    if not area_filter:
+def _matches_area_filter(rec: EntityRecord, area_filter: str | None, meta: RecordSearchMeta | None = None) -> bool:
+    parsed = _parse_area_filter(area_filter)
+    if parsed is None:
         return True
-    norm = normalize_text(area_filter[:MAX_FILTER_CHARS])
-    if not norm or norm in _GLOBAL_AREA_TOKENS:
-        return True
-    if norm in _UNASSIGNED_AREA_TOKENS:
+    norm, unassigned = parsed
+    if unassigned:
         return not (rec.area_id or rec.area_name)
-    candidates = [rec.area_id or "", rec.area_name or "", *rec.area_aliases]
-    return any(normalize_text(c) == norm or (norm and norm in normalize_text(c)) for c in candidates if c)
+    candidates = meta.area_norms if meta is not None else tuple(
+        normalize_text(c) for c in (rec.area_id or "", rec.area_name or "", *rec.area_aliases) if c
+    )
+    return any(c == norm or norm in c for c in candidates)
 
 
-def _matches_floor_filter(rec: EntityRecord, floor_filter: str | None) -> bool:
-    if not floor_filter:
+def _matches_floor_filter(rec: EntityRecord, floor_filter: str | None, meta: RecordSearchMeta | None = None) -> bool:
+    norm = _parse_floor_filter(floor_filter)
+    if norm is None:
         return True
-    norm = normalize_text(floor_filter[:MAX_FILTER_CHARS])
-    candidates = [rec.floor_id or "", rec.floor_name or "", *rec.floor_aliases]
-    return any(normalize_text(c) == norm or (norm and norm in normalize_text(c)) for c in candidates if c)
+    candidates = meta.floor_norms if meta is not None else tuple(
+        normalize_text(c) for c in (rec.floor_id or "", rec.floor_name or "", *rec.floor_aliases) if c
+    )
+    return any(c == norm or norm in c for c in candidates)
+
+
+def _phonetic_similarity_score(
+    query_compact: str,
+    query_phonetic: str,
+    meta: RecordSearchMeta,
+) -> float:
+    """Return conservative phonetic similarity score (0.0 when no match)."""
+    if len(query_phonetic) < 3 or len(query_compact) < 4:
+        return 0.0
+
+    best = 0.0
+    candidates: list[tuple[str, str, float]] = []
+    if meta.name_phonetic:
+        candidates.append((meta.name_compact, meta.name_phonetic, 240.0))
+    for ac, ap in meta.alias_phonetics:
+        candidates.append((ac, ap, 230.0))
+
+    for cand_compact, cand_phon, base_score in candidates:
+        if len(cand_phon) < 3 or len(cand_compact) < 4:
+            continue
+        max_len_diff = max(2, min(len(query_compact), len(cand_compact)) // 2)
+        if abs(len(query_compact) - len(cand_compact)) > max_len_diff:
+            continue
+        if query_phonetic == cand_phon:
+            # Guard short 3-char keys with minimum character overlap to prevent unrelated collisions.
+            if len(query_phonetic) == 3 and len(set(query_compact) & set(cand_compact)) < 2:
+                continue
+            if base_score > best:
+                best = base_score
+        elif (
+            len(query_phonetic) >= 5
+            and len(cand_phon) >= 5
+            and abs(len(query_phonetic) - len(cand_phon)) <= 1
+            and _edit_distance_bounded(query_phonetic, cand_phon, 1) == 1
+        ):
+            near_score = base_score - 35.0
+            if near_score > best:
+                best = near_score
+    return best
 
 
 def _trigram_set(text: str) -> set[str]:
@@ -245,18 +289,19 @@ def _trigram_similarity(query_grams: set[str], rec: EntityRecord) -> float:
     return overlap / max(1, min(len(query_grams), len(cand_grams)))
 
 
-def _score_record(
+def _score_record_fast(
     rec: EntityRecord,
+    meta: RecordSearchMeta,
     norm_query: str,
+    query_compact: str,
     query_tokens: tuple[str, ...],
+    query_canons: tuple[str | None, ...],
     *,
-    field_tokens: Callable[[str], tuple[str, ...]],
     satellite_area_id: str | None,
     presence_area_id: str | None,
     allow_partial: bool = True,
 ) -> RankedEntity | None:
     if not norm_query:
-        # Filter-only listing (e.g. "all lights in kitchen")
         score = 10.0
         if satellite_area_id and rec.area_id == satellite_area_id:
             score += 2.0
@@ -264,107 +309,162 @@ def _score_record(
             score += 1.0
         return RankedEntity(rec, score, "filter", False)
 
-    eid_norm = normalize_text(rec.entity_id)
-    name_norm = normalize_text(rec.name)
-    alias_norms = tuple(normalize_text(a) for a in rec.aliases if a)
-
-    # Exact entity ID / exact name / exact alias
-    if norm_query == eid_norm:
+    if norm_query == meta.eid_norm:
         return RankedEntity(rec, 1000.0, "exact_id", False)
-    exact_text = False
-    match_kind = "token"
+
     base = 0.0
-    if norm_query == name_norm:
+    match_kind = "token"
+    exact_text = False
+    if norm_query == meta.name_norm:
         base = 800.0
         exact_text = True
         match_kind = "exact_name"
-    elif norm_query in alias_norms:
+    elif norm_query in meta.alias_norms:
         base = 760.0
         exact_text = True
         match_kind = "exact_alias"
-
-    field_texts = (
-        rec.name,
-        rec.device_name or "",
-        *rec.aliases,
-        rec.area_name or "",
-        *rec.area_aliases,
-        rec.floor_name or "",
-        *rec.floor_aliases,
-        rec.domain,
-        rec.device_class or "",
-        (rec.platform or "").replace("_", " "),
-        (rec.translation_key or "").replace("_", " "),
-        *rec.labels,
-        rec.entity_id.replace(".", " ").replace("_", " "),
-    )
-    cand_tokens = tuple(dict.fromkeys(tok for text in field_texts if text for tok in field_tokens(text)))
-    cand_canons = {_TOKEN_TO_CANONICAL[ct] for ct in cand_tokens if ct in _TOKEN_TO_CANONICAL}
-    name_tokens = {token for text in (rec.name, rec.device_name, *rec.aliases) if text
-                   for token in field_tokens(text)[:MAX_QUERY_TOKENS]}
-    area_tokens = {token for text in (rec.area_name, *rec.area_aliases) if text
-                   for token in field_tokens(text)[:MAX_QUERY_TOKENS]}
+    elif len(query_compact) >= 4 and query_compact == meta.name_compact:
+        base = 720.0
+        exact_text = True
+        match_kind = "normalized_compact"
+    elif len(query_compact) >= 4 and query_compact in meta.alias_compacts:
+        base = 700.0
+        exact_text = True
+        match_kind = "normalized_compact"
 
     if not exact_text:
         matched = 0
-        fuzzy_used = False
         name_hits = 0
         area_hits = 0
-        for qt in query_tokens:
-            q_canon = _TOKEN_TO_CANONICAL.get(qt)
+        name_tokens = meta.name_tokens
+        area_tokens = meta.area_tokens
+        cand_token_set = meta.cand_token_set
+        cand_tokens = meta.cand_tokens
+        cand_canons = meta.cand_canons
+        domain_norm = meta.domain_norm
+        dc_norm = meta.device_class_norm
+        eid_norm = meta.eid_norm
+
+        for qt, q_canon in zip(query_tokens, query_canons):
             if qt in name_tokens or (q_canon and q_canon in name_tokens):
                 matched += 1
                 name_hits += 1
-            elif qt in area_tokens or (q_canon and q_canon == normalize_text(rec.domain)):
+            elif qt in area_tokens or (q_canon and q_canon == domain_norm):
                 matched += 1
                 if qt in area_tokens:
                     area_hits += 1
-            elif qt in cand_tokens or (q_canon and q_canon in cand_canons) or (
-                len(qt) >= 3 and (qt in eid_norm or any(qt in ct or (len(ct) >= 5 and (qt.startswith(ct) or qt.endswith(ct))) for ct in cand_tokens))
+            elif qt in cand_token_set or (q_canon and q_canon in cand_canons) or (
+                len(qt) >= 3
+                and (
+                    qt in eid_norm
+                    or any(
+                        qt in ct or (len(ct) >= 5 and (qt.startswith(ct) or qt.endswith(ct)))
+                        for ct in cand_tokens
+                    )
+                )
             ):
                 matched += 1
-            elif q_canon and (
-                normalize_text(rec.domain) == q_canon
-                or normalize_text(rec.device_class or "") == q_canon
-            ):
+            elif q_canon and (domain_norm == q_canon or dc_norm == q_canon):
                 matched += 1
-            elif _fuzzy_token_match(qt, cand_tokens):
-                matched += 1
-                fuzzy_used = True
 
         if matched == 0:
-            return None
-        if allow_partial:
-            min_required = 1
+            if len(query_compact) >= 5 and (
+                query_compact in meta.name_compact
+                or any(query_compact in ac for ac in meta.alias_compacts)
+            ):
+                base = 340.0
+                match_kind = "normalized_compact"
+            else:
+                return None
         else:
-            # A room or domain token alone cannot authorize a different named target.
-            min_required = len(query_tokens)
-        if matched < min_required:
-            return None
+            min_required = 1 if allow_partial else len(query_tokens)
+            if matched < min_required:
+                return None
+            coverage = matched / max(1, len(query_tokens))
+            base = 300.0 * coverage + 40.0 * name_hits + 25.0 * area_hits
+            if coverage == 1.0:
+                base += 100.0
+            if norm_query in meta.name_norm:
+                base += 60.0
+                match_kind = "partial_name"
 
-        coverage = matched / max(1, len(query_tokens))
-        base = 300.0 * coverage + 40.0 * name_hits + 25.0 * area_hits
-        if coverage == 1.0:
-            base += 100.0
-        if fuzzy_used:
-            base -= 40.0
-            match_kind = "fuzzy"
-        if norm_query in name_norm:
-            base += 60.0
-            match_kind = "partial_name" if not fuzzy_used else match_kind
-    else:
-        fuzzy_used = False
-
-    # Contextual room hints remain strictly secondary to explicit name/area matches.
     if satellite_area_id and rec.area_id == satellite_area_id:
         base += 12.0
     elif presence_area_id and rec.area_id == presence_area_id:
         base += 6.0
-
     if rec.available:
         base += 1.0
+    return RankedEntity(rec, base, match_kind, False)
 
-    return RankedEntity(rec, base, match_kind, fuzzy_used)
+
+def _score_record_fuzzy(
+    rec: EntityRecord,
+    meta: RecordSearchMeta,
+    norm_query: str,
+    query_tokens: tuple[str, ...],
+    query_canons: tuple[str | None, ...],
+    *,
+    satellite_area_id: str | None,
+    presence_area_id: str | None,
+    allow_partial: bool = True,
+) -> RankedEntity | None:
+    matched = 0
+    fuzzy_used = False
+    name_hits = 0
+    area_hits = 0
+    name_tokens = meta.name_tokens
+    area_tokens = meta.area_tokens
+    cand_token_set = meta.cand_token_set
+    cand_tokens = meta.cand_tokens
+    cand_canons = meta.cand_canons
+    domain_norm = meta.domain_norm
+    dc_norm = meta.device_class_norm
+    eid_norm = meta.eid_norm
+
+    for qt, q_canon in zip(query_tokens, query_canons):
+        if qt in name_tokens or (q_canon and q_canon in name_tokens):
+            matched += 1
+            name_hits += 1
+        elif qt in area_tokens or (q_canon and q_canon == domain_norm):
+            matched += 1
+            if qt in area_tokens:
+                area_hits += 1
+        elif qt in cand_token_set or (q_canon and q_canon in cand_canons) or (
+            len(qt) >= 3
+            and (
+                qt in eid_norm
+                or any(
+                    qt in ct or (len(ct) >= 5 and (qt.startswith(ct) or qt.endswith(ct)))
+                    for ct in cand_tokens
+                )
+            )
+        ):
+            matched += 1
+        elif q_canon and (domain_norm == q_canon or dc_norm == q_canon):
+            matched += 1
+        elif _fuzzy_token_match(qt, cand_tokens):
+            matched += 1
+            fuzzy_used = True
+
+    if not fuzzy_used or matched == 0:
+        return None
+    min_required = 1 if allow_partial else len(query_tokens)
+    if matched < min_required:
+        return None
+    coverage = matched / max(1, len(query_tokens))
+    base = 300.0 * coverage + 40.0 * name_hits + 25.0 * area_hits
+    if coverage == 1.0:
+        base += 100.0
+    base -= 40.0
+    if norm_query in meta.name_norm:
+        base += 60.0
+    if satellite_area_id and rec.area_id == satellite_area_id:
+        base += 12.0
+    elif presence_area_id and rec.area_id == presence_area_id:
+        base += 6.0
+    if rec.available:
+        base += 1.0
+    return RankedEntity(rec, base, "fuzzy", True)
 
 
 def search_entities(
@@ -407,53 +507,127 @@ def rank_entities(
 ) -> SearchResult:
     """Rank once so callers can apply authorization and live filters before paging."""
     norm_query = normalize_text(query)
+    query_compact = compact_text(norm_query)
     query_tokens = tokenize(query, strip_stopwords=True)
+    query_canons = tuple(_TOKEN_TO_CANONICAL.get(qt) for qt in query_tokens)
+    meta_map = snapshot.search_meta
+
+    dom_parsed = _parse_domain_filter(domain)
+    dc_parsed = _parse_dc_filter(device_class)
+    area_parsed = _parse_area_filter(area)
+    floor_norm = _parse_floor_filter(floor)
+
+    def get_meta(rec: EntityRecord) -> RecordSearchMeta:
+        m = meta_map.get(rec.entity_id)
+        if m is None:
+            m = build_record_search_meta(rec)
+            meta_map[rec.entity_id] = m
+        return m
 
     # Ignore ungrounded device_class (e.g. LLM guessing device_class="ping") when query exists.
-    effective_dc = device_class
-    if effective_dc and norm_query and not strict_device_class:
-        if not any(_matches_device_class_filter(rec, effective_dc) for rec in snapshot.sorted_records if is_visible(rec)):
-            effective_dc = None
+    if dc_parsed is not None and norm_query and not strict_device_class:
+        dc_norm, dc_canon = dc_parsed
+        if not any(
+            is_visible(rec)
+            and (m_dc := get_meta(rec).device_class_norm)
+            and (m_dc == dc_norm or m_dc == dc_canon)
+            for rec in snapshot.sorted_records
+        ):
+            dc_parsed = None
 
-    # Reuse repeated area, device and domain tokens only within this lookup.
-    @lru_cache(maxsize=256)
-    def field_tokens(value: str) -> tuple[str, ...]:
-        return tokenize(value, max_tokens=32)
+    scored_by_id: dict[str, RankedEntity] = {}
+    filtered: list[tuple[EntityRecord, RecordSearchMeta]] = []
+    max_fast_score = 0.0
 
-    scored: list[RankedEntity] = []
-    filtered: list[EntityRecord] = []
-    # Pre-filter strictly by live visibility and structural constraints before scoring/counting.
+    # Stage 1: Fast pre-filter + exact / normalized / token scoring (no Levenshtein/regex per record).
     for rec in snapshot.sorted_records:
         if not is_visible(rec):
             continue
-        if not _matches_domain_filter(rec, domain):
-            continue
-        if not _matches_device_class_filter(rec, effective_dc):
-            continue
-        if not _matches_area_filter(rec, area):
-            continue
-        if not _matches_floor_filter(rec, floor):
-            continue
-        filtered.append(rec)
-        ranked = _score_record(
+        meta = get_meta(rec)
+        if dom_parsed is not None:
+            d_norm, d_canon = dom_parsed
+            if meta.domain_norm != d_canon and meta.domain_norm != d_norm:
+                continue
+        if dc_parsed is not None:
+            c_norm, c_canon = dc_parsed
+            if not meta.device_class_norm or (meta.device_class_norm != c_norm and meta.device_class_norm != c_canon):
+                continue
+        if area_parsed is not None:
+            a_norm, unassigned = area_parsed
+            if unassigned:
+                if rec.area_id or rec.area_name:
+                    continue
+            elif not any(c == a_norm or a_norm in c for c in meta.area_norms):
+                continue
+        if floor_norm is not None:
+            if not any(c == floor_norm or floor_norm in c for c in meta.floor_norms):
+                continue
+        filtered.append((rec, meta))
+        ranked = _score_record_fast(
             rec,
+            meta,
             norm_query,
+            query_compact,
             query_tokens,
-            field_tokens=field_tokens,
+            query_canons,
             satellite_area_id=satellite_area_id,
             presence_area_id=presence_area_id,
             allow_partial=allow_partial,
         )
         if ranked is not None:
-            scored.append(ranked)
+            scored_by_id[rec.entity_id] = ranked
+            if ranked.score > max_fast_score:
+                max_fast_score = ranked.score
 
-    # Zero-hit morphological fallback via character trigrams on read-only queries.
+    # Stage 2: Apply fuzzy token & conservative phonetic matching only when simpler matching is insufficient.
+    if norm_query and max_fast_score < 260.0:
+        for rec, meta in filtered:
+            if rec.entity_id in scored_by_id and scored_by_id[rec.entity_id].score >= 300.0:
+                continue
+            fuzzy_ranked = _score_record_fuzzy(
+                rec,
+                meta,
+                norm_query,
+                query_tokens,
+                query_canons,
+                satellite_area_id=satellite_area_id,
+                presence_area_id=presence_area_id,
+                allow_partial=allow_partial,
+            )
+            if fuzzy_ranked is not None:
+                prev = scored_by_id.get(rec.entity_id)
+                if prev is None or fuzzy_ranked.score > prev.score:
+                    scored_by_id[rec.entity_id] = fuzzy_ranked
+
+        # Conservative phonetic / ASR stage (remains a fuzzy suggestion requiring clarification before control).
+        query_phon = phonetic_key(norm_query)
+        if len(query_phon) >= 3 and len(query_compact) >= 4:
+            for rec, meta in filtered:
+                pscore = _phonetic_similarity_score(query_compact, query_phon, meta)
+                if pscore <= 0.0:
+                    continue
+                bonus = (
+                    12.0 if (satellite_area_id and rec.area_id == satellite_area_id)
+                    else (6.0 if (presence_area_id and rec.area_id == presence_area_id) else 0.0)
+                )
+                avail_bonus = 1.0 if rec.available else 0.0
+                cand = RankedEntity(rec, pscore + bonus + avail_bonus, "phonetic", True)
+                prev = scored_by_id.get(rec.entity_id)
+                if prev is None or cand.score > prev.score:
+                    scored_by_id[rec.entity_id] = cand
+
+    scored = list(scored_by_id.values())
+
+    # Stage 3: Zero-hit morphological fallback via character trigrams on read-only queries.
     if not scored and allow_partial and norm_query and len(norm_query) >= 4:
         q_grams = _trigram_set(" ".join(query_tokens) or norm_query)
-        for rec in filtered:
+        for rec, _meta in filtered:
             sim = _trigram_similarity(q_grams, rec)
             if sim >= 0.35:
-                bonus = 12.0 if (satellite_area_id and rec.area_id == satellite_area_id) else (6.0 if (presence_area_id and rec.area_id == presence_area_id) else 0.0)
+                bonus = (
+                    12.0 if (satellite_area_id and rec.area_id == satellite_area_id)
+                    else (6.0 if (presence_area_id and rec.area_id == presence_area_id) else 0.0)
+                )
                 avail_bonus = 1.0 if rec.available else 0.0
                 scored.append(RankedEntity(rec, 120.0 * sim + bonus + avail_bonus, "trigram", True))
 
@@ -503,6 +677,9 @@ def resolve_entity_id_relaxed(
     parsed = _entity_id_slug(eid)
     if parsed is None:
         return None
+    if snapshot.slug_index:
+        candidates = [rec for rec in snapshot.slug_index.get(parsed, ()) if is_visible(rec)]
+        return candidates[0] if len(candidates) == 1 else None
     domain, slug = parsed
     matched: EntityRecord | None = None
     for rec in snapshot.sorted_records:

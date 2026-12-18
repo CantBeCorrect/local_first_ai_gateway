@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from copy import deepcopy
 from uuid import uuid4
 
@@ -36,8 +37,29 @@ class EntityAPI:
         self.sessions = {}
         self.policy_generation = None
         self.turn = None
+        self._active_calls_by_device: dict[str, int] = {}
+        self._active_call_count = 0
+        self._tool_lifecycle_counters = {
+            "started": 0,
+            "completed": 0,
+            "cancelled": 0,
+            "incomplete_batches": 0,
+        }
+        self._tool_lifecycle_events: deque[dict[str, object]] = deque(maxlen=128)
         self.journal = Journal(self, storage if hass is None else ha_store(hass, entry_id))
         suite.v2 = self
+
+    def has_active_tool_for_device(self, device_id: str | None) -> bool:
+        if device_id:
+            return self._active_calls_by_device.get(device_id, 0) > 0
+        return self._active_call_count > 0
+
+    def tool_lifecycle_diagnostics(self) -> dict[str, object]:
+        return {
+            "active_call_count": self._active_call_count,
+            "counters": dict(self._tool_lifecycle_counters),
+            "recent_events": list(self._tool_lifecycle_events),
+        }
 
     def now(self):
         return self.suite._now().timestamp()
@@ -97,7 +119,7 @@ class EntityAPI:
 
     async def refresh(self):
         index = self.suite.index
-        if index.snapshot is None or index._dirty or (index.age_seconds() or 0) > 30:
+        if index.snapshot is None or index._dirty or (index.age_seconds() or 0) > 300:
             await index.async_rebuild_now()
 
     async def warm(self, caller):
@@ -226,58 +248,88 @@ class EntityAPI:
         return False
 
     async def call(self, name, args, caller, invocation, *, turn=None, native=False):
-        async with self.lock:
-            view = None
-            memory = {}
-            try:
-                require(not self.closed, "disabled")
-                require(name in self.names(), "tool_unavailable")
-                validate(name, args)
-                local = native or await self.local_route(caller, name, args)
-                await self.refresh()
-                await self.warm(caller)
-                memory = self.session(caller, local)
-                view = View(self.suite, caller, local, deepcopy(memory))
-                self.turn = turn
-                if name in WRITES:
-                    result = await self.write(view, name, args, invocation)
-                else:
-                    result = await query(view, name, args)
-                await self.warm(caller)
-                if self.closed or not view.current():
-                    raise Rejected()
-                if result.get("ok") or result.get("status") == "partial":
-                    if result.get("ok"):
-                        result = page(view, name, args, result)
-                    memory.clear()
-                    memory.update(view.memory, time=self.now())
-            except Rejected as exc:
-                result = exc.result
-                if view and result.get("candidates") and view.current():
-                    memory.update(
-                        choices={
-                            r["entity_id"]: identity(view.records[r["entity_id"]])
-                            for r in result["candidates"]
-                        }
+        dev_key = caller.device_id
+        self._active_call_count += 1
+        if dev_key:
+            self._active_calls_by_device[dev_key] = self._active_calls_by_device.get(dev_key, 0) + 1
+        self._tool_lifecycle_counters["started"] += 1
+        self._tool_lifecycle_events.append({"event": "start", "tool": name, "write": name in WRITES})
+        cancelled = False
+        try:
+            async with self.lock:
+                view = None
+                memory = {}
+                try:
+                    require(not self.closed, "disabled")
+                    require(name in self.names(), "tool_unavailable")
+                    validate(name, args)
+                    local = native or await self.local_route(caller, name, args)
+                    await self.refresh()
+                    await self.warm(caller)
+                    memory = self.session(caller, local)
+                    view = View(self.suite, caller, local, deepcopy(memory))
+                    self.turn = turn
+                    if name in WRITES:
+                        result = await self.write(view, name, args, invocation)
+                    else:
+                        result = await query(view, name, args)
+                    await self.warm(caller)
+                    if self.closed or not view.current():
+                        raise Rejected()
+                    if result.get("ok") or result.get("status") == "partial":
+                        if result.get("ok"):
+                            result = page(view, name, args, result)
+                        memory.clear()
+                        memory.update(view.memory, time=self.now())
+                except Rejected as exc:
+                    result = exc.result
+                    if view and result.get("candidates") and view.current():
+                        memory.update(
+                            choices={
+                                r["entity_id"]: identity(view.records[r["entity_id"]])
+                                for r in result["candidates"]
+                            }
+                        )
+                except (TypeError, KeyError, ValueError, OverflowError):
+                    result = dict(ok=False, error="invalid_arguments", next_action="do_not_retry")
+                except asyncio.CancelledError:
+                    cancelled = True
+                    self._tool_lifecycle_counters["cancelled"] += 1
+                    self._tool_lifecycle_counters["incomplete_batches"] += 1
+                    self._tool_lifecycle_events.append({"event": "cancelled", "tool": name, "write": name in WRITES})
+                    raise
+                except Exception:
+                    # A provider or storage failure after dispatch is never evidence of failure to execute.
+                    result = dict(
+                        ok=False, error="operation_uncertain", status="unknown", next_action="do_not_retry"
                     )
-            except (TypeError, KeyError, ValueError, OverflowError):
-                result = dict(ok=False, error="invalid_arguments", next_action="do_not_retry")
-            except Exception:
-                # A provider or storage failure after dispatch is never evidence of failure to execute.
-                result = dict(
-                    ok=False, error="operation_uncertain", status="unknown", next_action="do_not_retry"
-                )
-            finally:
-                self.turn = None
-            if not result.get("ok"):
-                result.setdefault("next_action", "do_not_retry")
-                if name in WRITES:
-                    result.setdefault("status", "failed")
-            if view and view.private:
-                result[TAINT_KEY] = TAINT_VALUE
-                self.suite.taint_tracker.mark_tainted(caller.conversation_id, self.cfg.policy_generation)
-                self.suite.metrics.private_tainted_responses += 1
-            return self.suite._finalize(result)
+                finally:
+                    self.turn = None
+                if not result.get("ok"):
+                    result.setdefault("next_action", "do_not_retry")
+                    if name in WRITES:
+                        result.setdefault("status", "failed")
+                if view and view.private:
+                    result[TAINT_KEY] = TAINT_VALUE
+                    self.suite.taint_tracker.mark_tainted(caller.conversation_id, self.cfg.policy_generation)
+                    self.suite.metrics.private_tainted_responses += 1
+                self._tool_lifecycle_counters["completed"] += 1
+                self._tool_lifecycle_events.append({"event": "complete", "tool": name, "ok": bool(result.get("ok"))})
+                return self.suite._finalize(result)
+        except asyncio.CancelledError:
+            if not cancelled:
+                self._tool_lifecycle_counters["cancelled"] += 1
+                self._tool_lifecycle_counters["incomplete_batches"] += 1
+                self._tool_lifecycle_events.append({"event": "cancelled_waiting_lock", "tool": name, "write": name in WRITES})
+            raise
+        finally:
+            self._active_call_count = max(0, self._active_call_count - 1)
+            if dev_key:
+                remaining = self._active_calls_by_device.get(dev_key, 0) - 1
+                if remaining <= 0:
+                    self._active_calls_by_device.pop(dev_key, None)
+                else:
+                    self._active_calls_by_device[dev_key] = remaining
 
     async def write(self, view, name, args, invocation):
         j = self.journal

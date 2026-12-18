@@ -83,6 +83,10 @@ public sealed class RequestObservation
     public string? TerminalStatus { get; set; }
     public string? PostCommitFailureReason { get; set; }
     public int? CloudDispatchCount { get; set; }
+    public bool? PreambleSuppressed { get; set; }
+    public bool? UnexecutedPromiseDetected { get; set; }
+    public bool? ReadOnlyNudgeAttempted { get; set; }
+    public bool? ReadOnlyNudgeRecovered { get; set; }
     public void ObserveCloudStream(CloudStreamCapture capture,long started) {
         CloudFirstContentSeconds=capture.FirstContentSeconds(started);
         CloudOutputWindowSeconds=capture.OutputWindowSeconds;
@@ -230,6 +234,8 @@ public sealed class RequestObservation
         FirstUsableToolOfferSeconds??=winner.FirstUsableToolOfferSeconds; ArbitrationWaitSeconds??=winner.ArbitrationWaitSeconds;
         BufferedDelaySeconds??=winner.BufferedDelaySeconds; TerminalStatus??=winner.TerminalStatus;
         PostCommitFailureReason??=winner.PostCommitFailureReason; CloudDispatchCount??=winner.CloudDispatchCount;
+        PreambleSuppressed??=winner.PreambleSuppressed; UnexecutedPromiseDetected??=winner.UnexecutedPromiseDetected;
+        ReadOnlyNudgeAttempted??=winner.ReadOnlyNudgeAttempted; ReadOnlyNudgeRecovered??=winner.ReadOnlyNudgeRecovered;
     }
     public void AccountHandover(HandoverMetrics metrics, RequestObservation local, RequestObservation cloud) {
         Handover=metrics; Attempts=local.Attempts+cloud.Attempts;
@@ -259,7 +265,8 @@ public sealed class RequestObservation
         InputTokens, OutputTokens, EstimatedApiCostUsd, Attempts, status,
         aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null || toolCalls is not null || toolResults is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens,PromptEvalCachedCount,
         DeliveryMode, CommitRoute, CommitReason, FirstVisibleUpstreamTextSeconds, FirstDownstreamTextSeconds, FirstUsableToolOfferSeconds, ArbitrationWaitSeconds, BufferedDelaySeconds, TerminalStatus, PostCommitFailureReason, CloudDispatchCount,
-        ModelDigest, EffectiveContext, ContextSource, ResidencyEpoch, VoiceRunKey, VoiceCorrelationQuality, toolCalls, toolResults, QueueStartSeconds, ReadinessStartSeconds, SatelliteKey, DuplicateOf, DuplicateDelayMs);
+        ModelDigest, EffectiveContext, ContextSource, ResidencyEpoch, VoiceRunKey, VoiceCorrelationQuality, toolCalls, toolResults, QueueStartSeconds, ReadinessStartSeconds, SatelliteKey, DuplicateOf, DuplicateDelayMs,
+        PreambleSuppressed: PreambleSuppressed, UnexecutedPromiseDetected: UnexecutedPromiseDetected, ReadOnlyNudgeAttempted: ReadOnlyNudgeAttempted, ReadOnlyNudgeRecovered: ReadOnlyNudgeRecovered);
 }
 public sealed record HistoryPage(HistoryRow[] Requests, int? NextOffset, string DisplayCurrency,
     decimal? UsdToDisplay, DateOnly? ExchangeRateDate);
@@ -275,7 +282,8 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     string? DeliveryMode = null, string? CommitRoute = null, string? CommitReason = null, double? FirstVisibleUpstreamTextSeconds = null, double? FirstDownstreamTextSeconds = null, double? FirstUsableToolOfferSeconds = null, double? ArbitrationWaitSeconds = null, double? BufferedDelaySeconds = null, string? TerminalStatus = null, string? PostCommitFailureReason = null, int? CloudDispatchCount = null,
     string? ModelDigest=null,int? EffectiveContext=null,string? ContextSource=null,Guid? ResidencyEpoch=null,string? VoiceRunKey=null,string? VoiceCorrelationQuality=null,
     IReadOnlyList<RetainedToolCall>? ToolCalls=null, IReadOnlyList<RetainedToolResult>? ToolResults=null, double? QueueStartSeconds=null, double? ReadinessStartSeconds=null,
-    string? SatelliteKey=null, Guid? DuplicateOf=null, double? DuplicateDelayMs=null, PlaybackDiagnostics? Playback=null) {
+    string? SatelliteKey=null, Guid? DuplicateOf=null, double? DuplicateDelayMs=null, PlaybackDiagnostics? Playback=null,
+    bool? PreambleSuppressed=null, bool? UnexecutedPromiseDetected=null, bool? ReadOnlyNudgeAttempted=null, bool? ReadOnlyNudgeRecovered=null) {
     public double? PromptCacheHitPercent => Route=="local" && InputTokens is >0 && PromptEvalCachedCount is long cached && cached>=0 && cached<=InputTokens ? 100d*cached/InputTokens.Value:null;
     public double? UncachedPromptTokensPerSecond => PromptCacheHitPercent is not null && ReportedPromptEvalSeconds is >0 && InputTokens is long count && PromptEvalCachedCount is long c ? (count-c)/ReportedPromptEvalSeconds.Value:null;
 }

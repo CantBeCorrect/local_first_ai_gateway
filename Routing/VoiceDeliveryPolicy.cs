@@ -6,7 +6,8 @@ namespace LocalFirstAiGateway.Routing;
 public enum VoiceDeliveryMode
 {
     LegacyComplete,
-    EarlyTextWithTools
+    EarlyTextWithTools,
+    Adaptive
 }
 
 /// <summary>Resolved per-request streaming delivery policy shared by local NDJSON and cloud SSE adapters.</summary>
@@ -20,9 +21,16 @@ public sealed record ResolvedDeliveryPolicy(
     int FirstContentBudgetMilliseconds,
     bool AdaptiveFirstContentEnabled,
     int AdaptiveFirstContentMaxMilliseconds,
-    bool StripToolCallPreamble = false)
+    bool StripToolCallPreamble = false,
+    bool AdaptiveBuffering = false,
+    bool EnableReadOnlyNudge = false)
 {
-    public string WireMode => Mode == VoiceDeliveryMode.EarlyTextWithTools ? "early_text_with_tools" : "legacy_complete";
+    public string WireMode => Mode switch
+    {
+        VoiceDeliveryMode.Adaptive => "adaptive",
+        VoiceDeliveryMode.EarlyTextWithTools => "early_text_with_tools",
+        _ => "legacy_complete"
+    };
 
     public string EffectiveDeliveryLabel =>
         StructuredOutputBuffered ? "buffered_structured" :
@@ -37,10 +45,18 @@ public sealed record ResolvedDeliveryPolicy(
         bool openAi = path == "/v1/chat/completions";
         bool clientStreams = input["stream"]?.GetValue<bool>() ?? !openAi;
         bool structured = input["format"] is not null || input["response_format"] is not null;
-        var mode = isVoice && cfg.VoiceDeliveryMode == "early_text_with_tools"
-            ? VoiceDeliveryMode.EarlyTextWithTools
-            : VoiceDeliveryMode.LegacyComplete;
-        bool allowEarlyWithTools = isVoice && path == "/api/chat" && clientStreams && !structured && mode == VoiceDeliveryMode.EarlyTextWithTools;
+        bool hasTools = input["tools"] is JsonArray { Count: > 0 };
+        var mode = isVoice ? cfg.VoiceDeliveryMode switch
+        {
+            "adaptive" => VoiceDeliveryMode.Adaptive,
+            "early_text_with_tools" => VoiceDeliveryMode.EarlyTextWithTools,
+            _ => VoiceDeliveryMode.LegacyComplete
+        } : VoiceDeliveryMode.LegacyComplete;
+        bool allowEarlyWithTools = isVoice && path == "/api/chat" && clientStreams && !structured &&
+            mode is VoiceDeliveryMode.EarlyTextWithTools or VoiceDeliveryMode.Adaptive;
+        bool adaptiveBuffering = allowEarlyWithTools && mode == VoiceDeliveryMode.Adaptive && hasTools;
+        bool enableReadOnlyNudge = isVoice && path == "/api/chat" && !structured && hasTools &&
+            mode is VoiceDeliveryMode.Adaptive or VoiceDeliveryMode.LegacyComplete;
         bool stripToolCallPreamble = NativeChatCandidate.ShouldStripToolCallPreamble(path, profileName);
         int floorMs = isVoice
             ? (cfg.Profiles.TryGetValue(profileName!, out var p) && p.LocalFallbackMilliseconds >= 0
@@ -57,6 +73,8 @@ public sealed record ResolvedDeliveryPolicy(
             FirstContentBudgetMilliseconds: floorMs,
             AdaptiveFirstContentEnabled: isVoice ? cfg.VoiceAdaptiveFirstContentEnabled : cfg.AdaptiveFirstContentEnabled,
             AdaptiveFirstContentMaxMilliseconds: isVoice ? cfg.VoiceAdaptiveFirstContentMaxMilliseconds : cfg.AdaptiveFirstContentMaxMilliseconds,
-            StripToolCallPreamble: stripToolCallPreamble);
+            StripToolCallPreamble: stripToolCallPreamble,
+            AdaptiveBuffering: adaptiveBuffering,
+            EnableReadOnlyNudge: enableReadOnlyNudge);
     }
 }

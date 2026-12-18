@@ -7,37 +7,49 @@ from functools import lru_cache
 from pathlib import Path
 
 DESCRIPTIONS = {
-    "find_entities": "Discover exposed devices by fuzzy name, room or filters. Suggestions are not authorizations.",
-    "get_states": "Read exact live HA states. Raw window state on means open. Include timestamps unless compact.",
-    "summarize_states": "Compute totals over all matches. Use overview for home status.",
+    "find_entities": "Discover exposed devices by spoken name, alias, room, domain, or filters. Call immediately when targets are unknown. Use query (never label) for names or aliases. Suggestions are not authorizations.",
+    "get_states": "Read exact live HA states. Raw binary_sensor window/door state 'on' means open, 'off' means closed. Include timestamps unless compact.",
+    "summarize_states": "Compute totals over all matches. Use aggregation='overview' for home status.",
     "get_history": "Query historical states or compare intervals in home time.",
-    "control": "Act on exact targets or all eligible devices in a room. Ask for protected confirmation, then resubmit the same plan only after user approval.",
-    "manage_schedules": "List, inspect, cancel or move pending one-time actions.",
+    "control": "Act on or schedule one-time commands for exact targets or room devices. For conditional commands, resolve both trigger and action targets first, verify capabilities, then pass condition with trigger='on_crossing' or 'when_true'. Ask for protected confirmation, then resubmit the same plan only after user approval.",
+    "manage_schedules": "List, inspect, cancel or reschedule pending one-time timed or conditional actions.",
     "undo": "Revert actions and linked timers, or capture, list, restore and discard snapshots.",
 }
 WRITES = {"control", "manage_schedules", "undo"}
 HINTS = {
-    "query": "Exact name/alias except in find_entities",
-    "entity_ids": "List of exact IDs",
-    "exclude": "Subtract selector, e.g. {area:Bedroom}",
-    "scope": "current_area or explicit home",
-    "reference": "last_entity, last_selection, last_controlled, last_results, last_area, current_area, remaining_candidates",
-    "actions": "Batch of {target:{...}, action, params?}. Max 10, shared timing",
-    "action": "HA action, e.g. turn_on, turn_off, set_temperature, rainbow, stop_light_effect",
-    "params": "Action fields e.g. temperature, position, volume_level, percentage, option",
-    "condition": "Once: {entity_id,state} or {entity_id,above/below,unit}, or {all/any:[...]}. Optional trigger when_true or on_crossing",
-    "execute_at": "Future ISO timestamp with UTC offset",
-    "delay_seconds": "Wait before starting",
-    "for_seconds": "Continuous condition duration",
-    "off_after_seconds": "Hold before automatic off",
-    "transition": "Fade duration in seconds",
-    "cycle_seconds": "Rainbow cycle in seconds",
-    "relative_brightness_pct": "Signed change by 10/25/50 percent for a little/normal/much",
-    "brightness_pct": "Absolute target percent",
-    "target": "Selector for named snapshot",
-    "at": "ISO timestamp for state_at",
-    "compare_to": "Named period or previous_period",
-    "cursor": "Opaque next_cursor with unchanged filters",
+    "query": "Search by spoken entity name, friendly name, alias or approximate spelling.",
+    "entity_id": "Exact Home Assistant entity ID, e.g. light.hue_go.",
+    "entity_ids": "List of exact Home Assistant entity IDs.",
+    "label": "Exact Home Assistant registry label ID. Never use for entity names or aliases.",
+    "area": "Home Assistant room name, ID or alias.",
+    "floor": "Home Assistant floor name, ID or alias.",
+    "domain": "Entity type, e.g. light or binary_sensor.",
+    "device_class": "Home Assistant device class, e.g. window, door, temperature.",
+    "capability": "Required supported action, e.g. turn_on, set_temperature.",
+    "exclude_groups": "Omit group entities and include only individual devices.",
+    "include_capabilities": "Include supported actions, brightness/color capabilities, and parameter ranges.",
+    "include_related": "Include related entities on the same device, group, area, or floor.",
+    "exclude": "Subtract selector, e.g. {area:'Bedroom'}.",
+    "scope": "current_area or explicit home.",
+    "reference": "last_entity, last_selection, last_controlled, last_results, last_area, current_area, remaining_candidates.",
+    "actions": "Batch of {target:{...}, action, params?}. Max 10, shared schedule or condition.",
+    "action": "HA action, e.g. turn_on, turn_off, set_temperature, rainbow, stop_light_effect.",
+    "params": "Extra action fields, e.g. temperature, position, volume_level, percentage, option.",
+    "condition": "One-time trigger: {entity_id, state, trigger?} or {entity_id, above/below, unit, trigger?}, or {all/any:[...], trigger?}. Window/door open is state='on'. trigger='on_crossing' waits for the next transition even if already true; 'when_true' fires immediately if already true.",
+    "execute_at": "Future ISO 8601 timestamp with UTC offset for one-time execution.",
+    "delay_seconds": "Seconds to wait from now before one-time execution.",
+    "for_seconds": "Continuous seconds condition must hold before firing.",
+    "expires_in_seconds": "Seconds until an unmet conditional schedule expires (default 86400).",
+    "off_after_seconds": "Seconds to hold after execution before automatic off/stop.",
+    "transition": "Fade duration in seconds.",
+    "cycle_seconds": "Rainbow cycle duration in seconds.",
+    "relative_brightness_pct": "Signed change by 10/25/50 percent for a little/normal/much.",
+    "brightness_pct": "Absolute target brightness percent (0-100).",
+    "color_name": "Target light color name (CSS or German, e.g. blue, blau).",
+    "target": "Selector for named snapshot.",
+    "at": "ISO timestamp for state_at.",
+    "compare_to": "Named period or previous_period.",
+    "cursor": "Opaque next_cursor with unchanged filters.",
 }
 
 
@@ -77,6 +89,8 @@ def contract():
             kind = prop.get("type", "string")
             options = prop.get("enum", [])
             hint = HINTS.get(key, ", ".join(options) or key.replace("_", " "))
+            if key == "query" and name != "find_entities":
+                hint = "Exact entity name or alias; call find_entities first when unsure."
             if key == "operation":
                 hint = (
                     "list, get, cancel, reschedule"

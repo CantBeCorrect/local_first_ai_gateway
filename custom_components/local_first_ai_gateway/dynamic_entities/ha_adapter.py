@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import inspect
 import logging
+import time
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -13,7 +14,7 @@ _LOGGER = logging.getLogger(__name__)
 from ..voice_sessions import assist_tag
 from ..const import CONF_BRAVE_SEARCH_KEY, CONF_URL, DOMAIN
 from .actions import ALLOWED_ACTIONS, ActionExecutor, ActionInvocationOutcome
-from .context import build_initial_context, is_german_language
+from .context import build_initial_context, build_static_instructions, is_german_language
 from .forecast import daily_forecast, forecast_day
 from .history import HistoryProvider, HistorySample, RecorderUnavailableError
 from .index import EntityRecord
@@ -103,21 +104,35 @@ def _load_probatio():
         return None
 
 
-def _build_schema(spec: dict[str, tuple[type, bool, str]]):
-    """Build probatio.Schema (>=2026.10) or voluptuous.Schema (<=2026.8)."""
+_SCHEMA_CACHE: dict[tuple[tuple[str, type, bool, str], ...], Any] = {}
+INDEX_REFRESH_TTL_SECONDS = 300.0
+
+
+def _build_schema(spec: dict[str, tuple[type, bool, str]], *, metrics: Any = None):
+    """Build and cache probatio.Schema (>=2026.10) or voluptuous.Schema (<=2026.8)."""
+    cache_key = tuple((name, typ, req, desc) for name, (typ, req, desc) in spec.items())
+    cached = _SCHEMA_CACHE.get(cache_key)
+    if cached is not None:
+        if metrics is not None and hasattr(metrics, "schema_cache_hits"):
+            metrics.schema_cache_hits += 1
+        return cached
     prob = _load_probatio()
     if prob is not None:
         fields: dict[Any, Any] = {}
         for name, (typ, req, desc) in spec.items():
             key = prob.Required(name, description=desc) if req else prob.Optional(name, description=desc)
             fields[key] = prob.Any(str, bool, int, float) if typ is object else prob.Any(int, float) if typ is float else typ
-        return prob.Schema(fields)
+        schema = prob.Schema(fields)
+        _SCHEMA_CACHE[cache_key] = schema
+        return schema
     import voluptuous as vol  # type: ignore[import-not-found]
     fields = {}
     for name, (typ, req, desc) in spec.items():
         key = vol.Required(name, description=desc) if req else vol.Optional(name, description=desc)
         fields[key] = vol.Any(str, bool, int, float) if typ is object else vol.Any(int, float) if typ is float else typ
-    return vol.Schema(fields)
+    schema = vol.Schema(fields)
+    _SCHEMA_CACHE[cache_key] = schema
+    return schema
 
 
 def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
@@ -874,6 +889,45 @@ if HA_AVAILABLE:
             return result
 
 
+    def _report_ha_prep_timings(
+        hass: HomeAssistant,
+        caller: CallerInfo,
+        *,
+        index_rebuild_ms: float,
+        context_build_ms: float,
+        tool_schema_ms: float,
+    ) -> None:
+        """Attach HA preparation timings to the active tracked satellite voice run when extended events are enabled."""
+        if not caller.device_id:
+            return
+        origin = normalize_url_origin(caller.agent_endpoint_url or "")
+        if not origin:
+            return
+        registry = er.async_get(hass)
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            if entry.state is not ConfigEntryState.LOADED or normalize_url_origin(entry.data[CONF_URL]) != origin:
+                continue
+            runtime = getattr(entry, "runtime_data", None)
+            bridge = getattr(runtime, "voice_sessions", None)
+            if bridge is None or not getattr(bridge, "extended_events", False):
+                continue
+            matches = [
+                entity for entity in bridge.entities
+                if (record := registry.async_get(entity)) and record.device_id == caller.device_id
+            ]
+            if len(matches) == 1:
+                sat_entity = matches[0]
+                cur = bridge.sessions.get(sat_entity)
+                phase = cur[1] if cur is not None else "processing"
+                bridge.report_run_event(
+                    sat_entity,
+                    phase,
+                    haIndexRebuildMs=index_rebuild_ms,
+                    haContextBuildMs=context_build_ms,
+                    haToolSchemaMs=tool_schema_ms,
+                )
+                return
+
     class DynamicHomeControlAPI(llm.API):
         """HA LLM API exposing compact search/state/control/history tools for a verified scope."""
 
@@ -889,6 +943,7 @@ if HA_AVAILABLE:
             super().__init__(hass=hass, id=api_id, name=name)
             self._suite = suite
             self._idle_reset = idle_reset
+            self._static_prefix_cache: dict[tuple[Any, ...], tuple[str, bool]] = {}
 
         async def async_get_api_instance(self, llm_context: llm.LLMContext) -> llm.APIInstance:
             caller = inspect_ollama_caller(self.hass, llm_context)
@@ -903,11 +958,18 @@ if HA_AVAILABLE:
             if hasattr(self._suite.state_reader, "async_warm_user"):
                 await self._suite.state_reader.async_warm_user(caller.user_id)
 
+            t_index = time.perf_counter()
             snap = self._suite.index.snapshot
             age = self._suite.index.age_seconds()
-            if snap is None or self._suite.index._dirty or (age is not None and age > 30.0):
+            if snap is None or self._suite.index._dirty or (age is not None and age > INDEX_REFRESH_TTL_SECONDS):
                 snap = await self._suite.index.async_rebuild_now()
+                index_rebuild_ms = (time.perf_counter() - t_index) * 1000.0
+                self._suite.metrics.record_index_build(index_rebuild_ms, len(snap.sorted_records))
+            else:
+                index_rebuild_ms = 0.0
+                self._suite.metrics.index_cache_hits += 1
 
+            t_context = time.perf_counter()
             sat_area_id, sat_area_name = self._suite.state_reader.area_for_device(caller.device_id)
             presence_hint = None
             cfg = self._suite.policy.config
@@ -942,6 +1004,33 @@ if HA_AVAILABLE:
             priority, hint = self._suite.v2.context(
                 caller, sat_area_id, prompt_scope is ScopeKind.PRIVATE, _visible
             ) if self._suite.v2 else (None, "")
+            prefix_key = (
+                snap.generation,
+                cfg.policy_generation,
+                cfg.v2,
+                cfg.history_enabled_public,
+                cfg.history_enabled_private,
+                prompt_scope,
+                language,
+                web_search_enabled,
+                caller.user_id,
+                caller.assistant,
+            )
+            cached_prefix = self._static_prefix_cache.get(prefix_key)
+            if cached_prefix is not None:
+                self._suite.metrics.prompt_prefix_cache_hits += 1
+            else:
+                if len(self._static_prefix_cache) >= 32:
+                    self._static_prefix_cache.clear()
+                cached_prefix = build_static_instructions(
+                    snap,
+                    cfg,
+                    prompt_scope,
+                    is_visible=_visible,
+                    language=language,
+                    web_search_enabled=web_search_enabled,
+                )
+                self._static_prefix_cache[prefix_key] = cached_prefix
             prompt, _ = build_initial_context(
                 snap,
                 replace(cfg, initial_context_bytes=cfg.initial_context_bytes - len(tag)) if tag else cfg,
@@ -949,19 +1038,24 @@ if HA_AVAILABLE:
                 is_visible=_visible,
                 language=language,
                 satellite_area_name=sat_area_name or sat_area_id,
+                satellite_area_id=sat_area_id,
                 presence_hint=presence_hint,
                 web_search_enabled=web_search_enabled,
                 priority=priority,
                 reference_hint=hint,
+                static_prefix=cached_prefix,
             )
             prompt += tag
+            context_build_ms = (time.perf_counter() - t_context) * 1000.0
+            self._suite.metrics.record_context_build(context_build_ms)
             self._suite.metrics.last_initial_context_bytes = len(prompt.encode("utf-8"))
 
+            t_schema = time.perf_counter()
             if engine := self._suite.v2:
                 from .contract import DESCRIPTIONS, WRITES, contract
                 specs = contract()[1]
                 tools = [
-                    _DynamicTool(self._suite, name, DESCRIPTIONS[name], _build_schema(specs[name]),
+                    _DynamicTool(self._suite, name, DESCRIPTIONS[name], _build_schema(specs[name], metrics=self._suite.metrics),
                                  read_only=name not in WRITES)
                     for name in engine.names()
                     if (name != "get_history" or (cfg.history_enabled_private if prompt_scope is ScopeKind.PRIVATE
@@ -1146,6 +1240,16 @@ if HA_AVAILABLE:
 
             if web_search_enabled:
                 tools.append(_WebSearchTool(self._suite))
+
+            tool_schema_ms = (time.perf_counter() - t_schema) * 1000.0
+            self._suite.metrics.record_tool_schema(tool_schema_ms)
+            _report_ha_prep_timings(
+                self.hass,
+                caller,
+                index_rebuild_ms=index_rebuild_ms,
+                context_build_ms=context_build_ms,
+                tool_schema_ms=tool_schema_ms,
+            )
 
             return llm.APIInstance(
                 api=self,

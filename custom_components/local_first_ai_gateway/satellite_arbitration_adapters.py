@@ -6,6 +6,7 @@ are strictly lazy inside runtime helper methods.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -290,10 +291,12 @@ class HaActiveSatelliteAdapter(SatelliteArbitrationAdapter):
         hass: Any,
         *,
         on_degraded: Callable[[bool, str], None] | None = None,
+        is_tool_active: Callable[[str], bool] | None = None,
         max_records: int = 100,
     ) -> None:
         self._hass = hass
         self._on_degraded = on_degraded
+        self._is_tool_active = is_tool_active
         self.actions: deque[dict[str, Any]] = deque(maxlen=max(1, max_records))
         self._capabilities: AdapterCapabilities | None = None
         self._refresh_capabilities()
@@ -404,6 +407,38 @@ class HaActiveSatelliteAdapter(SatelliteArbitrationAdapter):
                 }
             )
             return
+
+        # Never cancel a satellite that is already processing, responding, or executing tools.
+        live_phase = getattr(entity, "state", None)
+        if not isinstance(live_phase, str) and hasattr(self._hass, "states"):
+            st_obj = self._hass.states.get(entity_id)
+            live_phase = getattr(st_obj, "state", None) if st_obj is not None else None
+        if live_phase in ("processing", "responding"):
+            self.actions.append(
+                {
+                    "action": f"cancel_blocked_active_{live_phase}",
+                    "run_id": candidate.run_id,
+                    "satellite_key": candidate.satellite_key,
+                    "group_key": group_key,
+                    "winner_run_id": winner_run_id,
+                }
+            )
+            return
+        if callable(self._is_tool_active):
+            try:
+                if self._is_tool_active(entity_id):
+                    self.actions.append(
+                        {
+                            "action": "cancel_blocked_tool_execution",
+                            "run_id": candidate.run_id,
+                            "satellite_key": candidate.satellite_key,
+                            "group_key": group_key,
+                            "winner_run_id": winner_run_id,
+                        }
+                    )
+                    return
+            except Exception:
+                pass
 
         cancel_method = getattr(entity, "_cancel_running_pipeline", None)
         has_task_attr = hasattr(entity, "_pipeline_task")
@@ -663,6 +698,8 @@ class HaSatelliteArbitrationObserver:
         self._unsubscribe: Any = None
         self._seq_by_entity: dict[str, int] = {}
         self._active_run_by_entity: dict[str, str] = {}
+        self._last_phase_by_entity: dict[str, str] = {}
+        self._entity_locks: dict[str, asyncio.Lock] = {e: asyncio.Lock() for e in self.entities}
         self._closed = False
 
     def start(self) -> None:
@@ -693,46 +730,59 @@ class HaSatelliteArbitrationObserver:
     async def _handle_state(self, entity_id: str, phase: str) -> None:
         if self._closed or entity_id not in self.entities:
             return
-        now = self._clock()
-        if phase == "listening":
-            seq = self._seq_by_entity.get(entity_id, 0) + 1
-            self._seq_by_entity[entity_id] = seq
-            run_id = f"obs-{self.coordinator.generation}-{entity_id}-{seq}"
-            self._active_run_by_entity[entity_id] = run_id
-            presence_signal = self._presence_resolver(
-                self.hass,
-                presence_mode=self._presence_mode,
-                presence_entity_id=self._presence_entity_id,
-                satellite_areas=self._satellite_areas,
-                now_monotonic=now,
-                occupancy_entry_window_seconds=self._occupancy_entry_window_seconds,
-                presence_max_age_seconds=self._presence_max_age_seconds,
-            )
-            candidate = ArbitrationCandidate(
-                run_id=run_id,
-                satellite_key=entity_id,
-                entity_id=entity_id,
-                monotonic_arrival=now,
-                sequence=seq,
-                trigger_type="wake_word",
-                generation=self.coordinator.generation,
-                presence_signal=presence_signal,
-                observation_quality="measured",
-            )
-            await self.coordinator.submit_and_wait(candidate)
-        elif phase == "processing":
-            run_id = self._active_run_by_entity.get(entity_id)
-            if run_id:
-                await self.coordinator.mark_processing(run_id)
-        elif phase == "responding":
-            run_id = self._active_run_by_entity.get(entity_id)
-            if run_id:
-                await self.coordinator.mark_responding(run_id)
-        elif phase == "idle":
-            self.coordinator.observe_satellite_idle(entity_id)
-            run_id = self._active_run_by_entity.pop(entity_id, None)
-            if run_id:
-                await self.coordinator.release_run(run_id, reason="observed_idle")
+        lock = self._entity_locks.setdefault(entity_id, asyncio.Lock())
+        async with lock:
+            if self._closed:
+                return
+            now = self._clock()
+            prev_phase = self._last_phase_by_entity.get(entity_id)
+            self._last_phase_by_entity[entity_id] = phase
+            if phase == "listening":
+                prev_run = self._active_run_by_entity.pop(entity_id, None)
+                if prev_run:
+                    await self.coordinator.release_run(
+                        prev_run,
+                        reason="followup_listening" if prev_phase == "responding" else "superseded_by_new_listening",
+                    )
+                seq = self._seq_by_entity.get(entity_id, 0) + 1
+                self._seq_by_entity[entity_id] = seq
+                run_id = f"obs-{self.coordinator.generation}-{entity_id}-{seq}"
+                self._active_run_by_entity[entity_id] = run_id
+                presence_signal = self._presence_resolver(
+                    self.hass,
+                    presence_mode=self._presence_mode,
+                    presence_entity_id=self._presence_entity_id,
+                    satellite_areas=self._satellite_areas,
+                    now_monotonic=now,
+                    occupancy_entry_window_seconds=self._occupancy_entry_window_seconds,
+                    presence_max_age_seconds=self._presence_max_age_seconds,
+                )
+                trigger_type = "followup" if prev_phase == "responding" else "wake_word"
+                candidate = ArbitrationCandidate(
+                    run_id=run_id,
+                    satellite_key=entity_id,
+                    entity_id=entity_id,
+                    monotonic_arrival=now,
+                    sequence=seq,
+                    trigger_type=trigger_type,
+                    generation=self.coordinator.generation,
+                    presence_signal=presence_signal,
+                    observation_quality="measured",
+                )
+                await self.coordinator.submit_and_wait(candidate)
+            elif phase == "processing":
+                run_id = self._active_run_by_entity.get(entity_id)
+                if run_id:
+                    await self.coordinator.mark_processing(run_id)
+            elif phase == "responding":
+                run_id = self._active_run_by_entity.get(entity_id)
+                if run_id:
+                    await self.coordinator.mark_responding(run_id)
+            elif phase == "idle":
+                self.coordinator.observe_satellite_idle(entity_id)
+                run_id = self._active_run_by_entity.pop(entity_id, None)
+                if run_id:
+                    await self.coordinator.release_run(run_id, reason="observed_idle")
 
     def close(self) -> None:
         self._closed = True
