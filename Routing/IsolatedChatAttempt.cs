@@ -196,11 +196,11 @@ public sealed class IsolatedChatAttempt : IDisposable
             if (Answer is not null && input["tools"] is JsonArray { Count: > 0 } &&
                 Answer.Assistant["tool_calls"] is not JsonArray { Count: > 0 } &&
                 Answer.Assistant["content"] is JsonValue txtVal && txtVal.TryGetValue<string>(out var txt) &&
-                VoiceNarrationClassifier.IsUnexecutedActionPromise(txt))
+                VoiceNarrationClassifier.IsUnexecutedActionPromise(input, txt))
             {
                 UnexecutedPromiseDetected = true;
                 if (!Early && enableReadOnlyNudge && ReadOnlyNudgeAsync is not null && !ReadOnlyNudgeAttempted &&
-                    VoiceNarrationClassifier.TryBuildReadOnlyNudge(input, txt, out var nudgedInput) && nudgedInput is not null)
+                    VoiceNarrationClassifier.TryBuildActionNudge(input, txt, out var nudgedInput) && nudgedInput is not null)
                 {
                     ReadOnlyNudgeAttempted = true;
                     try
@@ -307,7 +307,10 @@ public sealed class IsolatedChatAttempt : IDisposable
     {
         private int scanned, outboundRelayed, sseRelayed, sseReleasable;
         private readonly OpenAiStreamAccumulator sse = new();
-        private readonly NativeChatStreamScanner nativeScanner = new(owner.allowEarlyTools, owner.adaptiveBuffering);
+        private readonly NativeChatStreamScanner nativeScanner = new(
+            owner.allowEarlyTools,
+            owner.adaptiveBuffering,
+            holdTextUntilTerminal: owner.adaptiveBuffering && VoiceNarrationClassifier.HasPostDiscoveryZeroWriteContext(owner.input));
         private bool usable, discarding;
         private readonly StringBuilder progressVisible = new();
         public bool PreambleSuppressed => nativeScanner.PreambleSuppressed;

@@ -88,6 +88,7 @@ SETTINGS = [
     number("voice_preparation_cooldown_seconds", "Voice preparation cooldown seconds", "voicePreparationCooldownSeconds", 0, 600),
     number("voice_telemetry_retention_days", "Voice telemetry retention days", "voiceTelemetryRetentionDays", 1, 365, "d"),
     number("voice_telemetry_max_rows", "Voice telemetry max rows", "voiceTelemetryMaxRows", 100, 100000, None),
+    Setting("voice_routing_mode", "Voice routing mode", ("voiceRoutingMode",), "select", choices=("speculative", "local_when_ready")),
     number("voice_first_content_milliseconds", "Voice first content milliseconds", "voiceFirstContentMilliseconds", 0, 10000, "ms"),
     Setting("voice_adaptive_first_content_enabled", "Voice adaptive first content enabled", ("voiceAdaptiveFirstContentEnabled",), "switch"),
     number("voice_adaptive_first_content_max_milliseconds", "Voice adaptive first content max milliseconds", "voiceAdaptiveFirstContentMaxMilliseconds", 0, 10000, "ms"),

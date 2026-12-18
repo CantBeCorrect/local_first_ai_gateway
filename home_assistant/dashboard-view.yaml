@@ -705,6 +705,7 @@ views:
         - number.local_first_ai_gateway_voice_response_target_words
         - number.local_first_ai_gateway_voice_conversation_hold_seconds
         - number.local_first_ai_gateway_voice_duplicate_utterance_window_milliseconds
+        - select.local_first_ai_gateway_voice_routing_mode
         - number.local_first_ai_gateway_voice_first_content_milliseconds
         - switch.local_first_ai_gateway_voice_adaptive_first_content_enabled
         - number.local_first_ai_gateway_voice_adaptive_first_content_max_milliseconds

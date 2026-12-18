@@ -220,6 +220,7 @@ const ALL_SEARCHABLE_GROUPS = [
       [`number.${PFX}voice_response_target_words`, 'Voice target words (0 off)'],
       [`number.${PFX}voice_conversation_hold_seconds`, 'Voice conversation hold'],
       [`number.${PFX}voice_duplicate_utterance_window_milliseconds`, 'Duplicate utterance window'],
+      [`select.${PFX}voice_routing_mode`, 'Voice routing mode'],
       [`number.${PFX}voice_first_content_milliseconds`, 'Voice first-content floor'],
       [`switch.${PFX}voice_adaptive_first_content_enabled`, 'Voice adaptive first-content'],
       [`number.${PFX}voice_adaptive_first_content_max_milliseconds`, 'Voice adaptive first-content max'],
@@ -492,6 +493,7 @@ const DEFAULTS = {
   "voice_progress_extension_scope": "local_affinity",
   "voice_queue_first": true,
   "voice_response_target_words": 0,
+  "voice_routing_mode": "speculative",
   "voice_selection_strategy": "ordered",
   "voice_session_max_seconds": 180,
   "voice_telemetry_max_rows": 5000,
@@ -691,6 +693,7 @@ const HELP = {
   voice_response_target_words: 'Ask for spoken replies around this length. 0 removes the length guidance.',
   voice_conversation_hold_seconds: 'Keep local resources available between voice turns. 0 disables the hold.',
   voice_duplicate_utterance_window_milliseconds: 'Suppress repeated detections of the same utterance within this window.',
+  voice_routing_mode: 'Choose whether warm voice turns race cloud on first-content budgets (speculative) or stay local whenever ready and only fail over to cloud if local is cold, desktop-protected, or errors (local_when_ready).',
   voice_first_content_milliseconds: 'Minimum time to give local voice generation before cloud fallback.',
   voice_adaptive_first_content_enabled: 'Use recent voice performance to adjust the wait for local speech content.',
   voice_adaptive_first_content_max_milliseconds: 'Upper limit on the adaptive wait for the first local voice content.',
@@ -1998,22 +2001,30 @@ class GatewayPipelineCard extends HTMLElement {
 
     const grid = el('div', null, 'grid2');
     const p1 = el('div', null, 'panel');
+    const routingMode = this._value(`select.${PFX}voice_routing_mode`) || 'speculative';
     p1.append(
       el('div', 'Voice Streaming & Turn Behavior', 'panel-title'),
+      this._renderField(`select.${PFX}voice_routing_mode`, 'Voice routing mode'),
       this._renderField(`select.${PFX}voice_delivery_mode`, 'Voice delivery mode'),
       this._renderField(`number.${PFX}voice_response_target_words`, 'Target words (0 off)'),
       this._renderField(`number.${PFX}voice_conversation_hold_seconds`, 'Conversation hold'),
       this._renderField(`number.${PFX}voice_duplicate_utterance_window_milliseconds`, 'Duplicate utterance suppression'),
-      this._renderField(`number.${PFX}voice_first_content_milliseconds`, 'First-content floor'),
-      this._renderField(`switch.${PFX}voice_adaptive_first_content_enabled`, 'Adaptive first-content budget'),
     );
-    if (this._enabled(`switch.${PFX}voice_adaptive_first_content_enabled`)) {
-      p1.append(this._renderField(`number.${PFX}voice_adaptive_first_content_max_milliseconds`, 'Adaptive first-content max'));
-    }
-    const extScope = this._value(`select.${PFX}voice_progress_extension_scope`) || 'local_affinity';
-    p1.append(this._renderField(`select.${PFX}voice_progress_extension_scope`, 'Active-progress extension scope'));
-    if (extScope !== 'off') {
-      p1.append(this._renderField(`number.${PFX}voice_active_progress_max_milliseconds`, 'Active-progress ceiling'));
+    if (routingMode !== 'local_when_ready') {
+      p1.append(
+        this._renderField(`number.${PFX}voice_first_content_milliseconds`, 'First-content floor'),
+        this._renderField(`switch.${PFX}voice_adaptive_first_content_enabled`, 'Adaptive first-content budget'),
+      );
+      if (this._enabled(`switch.${PFX}voice_adaptive_first_content_enabled`)) {
+        p1.append(this._renderField(`number.${PFX}voice_adaptive_first_content_max_milliseconds`, 'Adaptive first-content max'));
+      }
+      const extScope = this._value(`select.${PFX}voice_progress_extension_scope`) || 'local_affinity';
+      p1.append(this._renderField(`select.${PFX}voice_progress_extension_scope`, 'Active-progress extension scope'));
+      if (extScope !== 'off') {
+        p1.append(this._renderField(`number.${PFX}voice_active_progress_max_milliseconds`, 'Active-progress ceiling'));
+      }
+    } else {
+      p1.append(el('p', 'Local-when-ready mode keeps warm voice turns on local Ollama without racing cloud; cloud runs only if local is cold, desktop-protected, or errors.', 'muted'));
     }
     grid.append(p1);
 

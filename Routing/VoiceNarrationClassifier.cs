@@ -114,9 +114,250 @@ public static class VoiceNarrationClassifier
         "sensor.",
         "climate.",
         "cover.",
+        "media_player.",
+        "fan.",
+        "vacuum.",
         "state='",
         "state=\"",
-        "entity_id"
+        "entity_id",
+        "control(",
+        "control_entities(",
+        "\"action\":",
+        "'action':",
+        "turn_on",
+        "turn_off",
+        "brightness_pct",
+        "relative_brightness_pct",
+        "delay_seconds",
+        "off_after_seconds",
+        "color_name"
+    ];
+
+    private static readonly string[] ControlPromiseLeadIns =
+    [
+        "ich werde ",
+        "ich werd ",
+        "jetzt werde ich ",
+        "nun werde ich ",
+        "ich schalte ",
+        "ich mache ",
+        "ich stelle ",
+        "ich dimme ",
+        "ich ändere ",
+        "ich aendere ",
+        "ich setze ",
+        "ich plane ",
+        "ich aktiviere ",
+        "ich deaktiviere ",
+        "ich öffne ",
+        "ich oeffne ",
+        "ich schließe ",
+        "ich schliesse ",
+        "ich stoppe ",
+        "ich starte ",
+        "jetzt schalte ich",
+        "jetzt mache ich",
+        "jetzt stelle ich",
+        "nun schalte ich",
+        "lass mich ",
+        "i will ",
+        "i'll ",
+        "i am going to ",
+        "i'm going to ",
+        "now i'll ",
+        "now i will ",
+        "let me ",
+        "i am turning ",
+        "i'm turning ",
+        "i am switching ",
+        "i'm switching ",
+        "i am setting ",
+        "i'm setting ",
+        "i am dimming ",
+        "i'm dimming ",
+        "i am scheduling ",
+        "i'm scheduling ",
+        "turning on ",
+        "turning off ",
+        "switching on ",
+        "switching off ",
+        "setting the ",
+        "scheduling "
+    ];
+
+    private static readonly string[] ControlActionVerbs =
+    [
+        "einschalten",
+        "ausschalten",
+        "anschalten",
+        "anmachen",
+        "ausmachen",
+        "schalten",
+        "schalte ",
+        "stelle ",
+        "dimme ",
+        "ändere ",
+        "aendere ",
+        "setze ",
+        "plane ",
+        "aktiviere ",
+        "deaktiviere ",
+        "öffne ",
+        "oeffne ",
+        "schließe ",
+        "schliesse ",
+        "stoppe ",
+        "starte ",
+        " ein",
+        " an",
+        " aus",
+        " um",
+        "dimmen",
+        "heller",
+        "dunkler",
+        "einstellen",
+        "ändern",
+        "aendern",
+        "setzen",
+        "planen",
+        "einplanen",
+        "aktivieren",
+        "deaktivieren",
+        "öffnen",
+        "oeffnen",
+        "schließen",
+        "schliessen",
+        "stoppen",
+        "starten",
+        "umschalten",
+        "steuern",
+        "turn on",
+        "turn off",
+        "switch on",
+        "switch off",
+        "power on",
+        "power off",
+        "set ",
+        "dim ",
+        "brighten",
+        "change ",
+        "adjust ",
+        "schedule ",
+        "control ",
+        "open ",
+        "close ",
+        "activate",
+        "deactivate",
+        "start ",
+        "stop ",
+        "toggle",
+        "brightness",
+        "helligkeit",
+        "farbe",
+        "color",
+        "temperatur",
+        "temperature"
+    ];
+
+    private static readonly string[] FalseCompletionLeadIns =
+    [
+        "ich habe ",
+        "habe ",
+        "ist jetzt ",
+        "sind jetzt ",
+        "wurde ",
+        "wurden ",
+        "fertig",
+        "erledigt",
+        "i have ",
+        "i've ",
+        "done",
+        "is now ",
+        "are now ",
+        "has been ",
+        "have been "
+    ];
+
+    private static readonly string[] ControlPastParticiples =
+    [
+        "eingeschaltet",
+        "ausgeschaltet",
+        "angeschaltet",
+        "angemacht",
+        "ausgemacht",
+        "gedimmt",
+        "eingestellt",
+        "geändert",
+        "geaendert",
+        "gesetzt",
+        "geplant",
+        "eingeplant",
+        "aktiviert",
+        "deaktiviert",
+        "geöffnet",
+        "geoeffnet",
+        "geschlossen",
+        "gestoppt",
+        "gestartet",
+        "umgeschaltet",
+        "wieder an",
+        "wieder aus",
+        "turned on",
+        "turned off",
+        "switched on",
+        "switched off",
+        "powered on",
+        "powered off",
+        "set to",
+        "dimmed",
+        "brightened",
+        "changed",
+        "adjusted",
+        "scheduled",
+        "opened",
+        "closed",
+        "activated",
+        "deactivated",
+        "started",
+        "stopped",
+        "toggled"
+    ];
+
+    private static readonly string[] NonActionBlockingMarkers =
+    [
+        "welches",
+        "welche ",
+        "meinst du",
+        "meinen sie",
+        "which one",
+        "did you mean",
+        "soll ich",
+        "shall i",
+        "should i",
+        "möchtest du",
+        "moechtest du",
+        "willst du",
+        "bestätig",
+        "bestaetig",
+        "confirm",
+        "nicht gefunden",
+        "nicht finden",
+        "keine geräte",
+        "keine geraete",
+        "keine passenden",
+        "kein passendes",
+        "couldn't find",
+        "could not find",
+        "cannot find",
+        "can't find",
+        "no matching",
+        "not found",
+        "nicht verfügbar",
+        "nicht verfuegbar",
+        "unavailable",
+        "kann ich nicht",
+        "cannot ",
+        "can't "
     ];
 
     private static readonly string[] AmbiguousLeadIns =
@@ -156,7 +397,20 @@ public static class VoiceNarrationClassifier
         "search_web"
     };
 
-    public static bool IsLikelyToolNarration(string? text)
+    private static readonly HashSet<string> EntityDiscoveryTools = new(StringComparer.Ordinal)
+    {
+        "find_entities",
+        "search_entities",
+        "get_area_entities"
+    };
+
+    private static readonly HashSet<string> ControlWriteTools = new(StringComparer.Ordinal)
+    {
+        "control",
+        "control_entities"
+    };
+
+    public static bool IsLikelyDiscoveryNarration(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
         var norm = text.Trim().ToLowerInvariant();
@@ -171,6 +425,14 @@ public static class VoiceNarrationClassifier
         return MatchesFutureDiscoveryPromise(norm);
     }
 
+    public static bool IsLikelyToolNarration(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        if (IsLikelyDiscoveryNarration(text)) return true;
+        var norm = text.Trim().ToLowerInvariant();
+        return !ContainsBlockingNonActionCue(norm) && MatchesControlPromise(norm);
+    }
+
     private static bool MatchesFutureDiscoveryPromise(string norm)
     {
         foreach (var lead in FuturePromiseLeadIns)
@@ -182,6 +444,48 @@ public static class VoiceNarrationClassifier
             {
                 if (tail.Contains(verb, StringComparison.Ordinal)) return true;
             }
+        }
+        return false;
+    }
+
+    private static bool MatchesControlPromise(string norm)
+    {
+        foreach (var lead in ControlPromiseLeadIns)
+        {
+            int idx = norm.IndexOf(lead, StringComparison.Ordinal);
+            if (idx < 0) continue;
+            // Include the lead-in itself so phrases like "ich schalte das Licht an" or
+            // "turning on the TV" match their own verb as well as trailing verbs.
+            var slice = norm[idx..];
+            foreach (var verb in ControlActionVerbs)
+            {
+                if (slice.Contains(verb, StringComparison.Ordinal)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool MatchesFalseCompletion(string norm)
+    {
+        foreach (var lead in FalseCompletionLeadIns)
+        {
+            int idx = norm.IndexOf(lead, StringComparison.Ordinal);
+            if (idx < 0) continue;
+            var tail = norm[(idx + lead.Length)..];
+            foreach (var part in ControlPastParticiples)
+            {
+                if (tail.Contains(part, StringComparison.Ordinal)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ContainsBlockingNonActionCue(string norm)
+    {
+        if (norm.EndsWith('?')) return true;
+        foreach (var marker in NonActionBlockingMarkers)
+        {
+            if (norm.Contains(marker, StringComparison.Ordinal)) return true;
         }
         return false;
     }
@@ -213,7 +517,172 @@ public static class VoiceNarrationClassifier
     public static bool IsUnexecutedActionPromise(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
-        return IsLikelyToolNarration(text);
+        return IsLikelyDiscoveryNarration(text);
+    }
+
+    public static bool IsUnexecutedControlPromise(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var norm = text.Trim().ToLowerInvariant();
+        if (ContainsBlockingNonActionCue(norm)) return false;
+        foreach (var tech in TechnicalNarrationMarkers)
+        {
+            if (norm.Contains(tech, StringComparison.Ordinal)) return true;
+        }
+        return MatchesControlPromise(norm) || MatchesFalseCompletion(norm);
+    }
+
+    public static bool IsUnexecutedActionPromise(JsonObject input, string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        if (HasPostDiscoveryZeroWriteContext(input) && IsUnexecutedControlPromise(text)) return true;
+        return IsUnexecutedActionPromise(text);
+    }
+
+    /// <summary>Returns true strictly when the current turn (after the latest user message)
+    /// completed at least one entity-discovery tool with usable results, executed zero write
+    /// or non-read-only tools, and exposes a control tool in the request schema.</summary>
+    public static bool HasPostDiscoveryZeroWriteContext(JsonObject input)
+    {
+        if (input["tools"] is not JsonArray tools || tools.Count == 0) return false;
+        bool hasControlTool = false;
+        foreach (var tool in tools)
+        {
+            var name = tool?["function"]?["name"]?.GetValue<string>();
+            if (name is not null && ControlWriteTools.Contains(name))
+            {
+                hasControlTool = true;
+                break;
+            }
+        }
+        if (!hasControlTool) return false;
+
+        if (input["messages"] is not JsonArray messages || messages.Count == 0) return false;
+        int lastUserIndex = -1;
+        for (int i = messages.Count - 1; i >= 0; i--)
+        {
+            if (messages[i] is JsonObject m && string.Equals(m["role"]?.ToString(), "user", StringComparison.OrdinalIgnoreCase))
+            {
+                lastUserIndex = i;
+                break;
+            }
+        }
+        if (lastUserIndex < 0 || lastUserIndex >= messages.Count - 1) return false;
+
+        bool sawDiscovery = false;
+        bool sawToolResult = false;
+        bool lastDiscoveryUsable = false;
+        string? pendingSingleTool = null;
+
+        for (int i = lastUserIndex + 1; i < messages.Count; i++)
+        {
+            if (messages[i] is not JsonObject msg) continue;
+            var role = msg["role"]?.ToString();
+            if (string.Equals(role, "assistant", StringComparison.OrdinalIgnoreCase))
+            {
+                pendingSingleTool = null;
+                if (msg["tool_calls"] is JsonArray calls && calls.Count > 0)
+                {
+                    foreach (var call in calls)
+                    {
+                        var fnName = (call as JsonObject)?["function"]?["name"]?.GetValue<string>();
+                        if (string.IsNullOrWhiteSpace(fnName) || !ReadOnlyDiscoveryTools.Contains(fnName))
+                            return false;
+                        if (EntityDiscoveryTools.Contains(fnName))
+                            sawDiscovery = true;
+                        if (calls.Count == 1)
+                            pendingSingleTool = fnName;
+                    }
+                }
+            }
+            else if (string.Equals(role, "tool", StringComparison.OrdinalIgnoreCase))
+            {
+                var toolName = msg["tool_name"]?.GetValue<string>() ?? msg["name"]?.GetValue<string>() ?? pendingSingleTool;
+                if (!string.IsNullOrWhiteSpace(toolName))
+                {
+                    if (!ReadOnlyDiscoveryTools.Contains(toolName)) return false;
+                    if (EntityDiscoveryTools.Contains(toolName))
+                    {
+                        sawDiscovery = true;
+                        var content = msg["content"] is JsonValue cv && cv.TryGetValue<string>(out var s) ? s : msg["content"]?.ToJsonString();
+                        lastDiscoveryUsable = !DiscoveryResultIsEmptyOrFailed(content);
+                    }
+                }
+                else if (sawDiscovery)
+                {
+                    var content = msg["content"] is JsonValue cv && cv.TryGetValue<string>(out var s) ? s : msg["content"]?.ToJsonString();
+                    lastDiscoveryUsable = !DiscoveryResultIsEmptyOrFailed(content);
+                }
+                sawToolResult = true;
+            }
+        }
+
+        return sawDiscovery && sawToolResult && lastDiscoveryUsable;
+    }
+
+    private static bool DiscoveryResultIsEmptyOrFailed(string? content)
+    {
+        if (string.IsNullOrWhiteSpace(content)) return false;
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(content) is not JsonObject obj) return false;
+            if (obj["error"] is JsonValue err && err.TryGetValue<bool>(out var isErr) && isErr) return true;
+            var payload = obj["data"] as JsonObject ?? obj;
+            if (payload["ok"] is JsonValue ok && ok.TryGetValue<bool>(out var isOk) && !isOk) return true;
+            if (payload["ambiguous"] is JsonValue amb && amb.TryGetValue<bool>(out var isAmb) && isAmb) return true;
+            if (payload["entities"] is JsonArray entities && entities.Count == 0) return true;
+            return false;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Build a bounded single-attempt post-discovery control nudge when zero write tools
+    /// have executed in the current turn after find_entities/search_entities and the model narrated
+    /// or prematurely confirmed a control action in prose.</summary>
+    public static bool TryBuildPostDiscoveryControlNudge(JsonObject input, string assistantText, out JsonObject? nudgedInput)
+    {
+        nudgedInput = null;
+        if (!HasPostDiscoveryZeroWriteContext(input)) return false;
+        if (!IsUnexecutedControlPromise(assistantText)) return false;
+        if (input["tools"] is not JsonArray tools || tools.Count == 0) return false;
+        if (input["messages"] is not JsonArray messages || messages.Count == 0) return false;
+
+        var controlTools = new JsonArray();
+        foreach (var tool in tools)
+        {
+            var name = tool?["function"]?["name"]?.GetValue<string>();
+            if (name is not null && ControlWriteTools.Contains(name))
+                controlTools.Add(tool!.DeepClone());
+        }
+        if (controlTools.Count == 0) return false;
+
+        var cloned = (JsonObject)input.DeepClone();
+        cloned["tools"] = controlTools;
+        var clonedMessages = cloned["messages"]!.AsArray();
+        clonedMessages.Add(new JsonObject
+        {
+            ["role"] = "assistant",
+            ["content"] = assistantText
+        });
+        clonedMessages.Add(new JsonObject
+        {
+            ["role"] = "user",
+            ["content"] = "Do not narrate, plan, or confirm an unexecuted device action in text. No control tool has been executed yet. Call the control tool now using the exact entity_id from find_entities (or selector) and the requested action. In German always use informal 'du', never formal 'Sie'."
+        });
+        nudgedInput = cloned;
+        return true;
+    }
+
+    /// <summary>Try the safe post-discovery control nudge first (when zero writes have occurred after
+    /// entity discovery), otherwise fall back to the read-only discovery nudge.</summary>
+    public static bool TryBuildActionNudge(JsonObject input, string assistantText, out JsonObject? nudgedInput)
+    {
+        if (TryBuildPostDiscoveryControlNudge(input, assistantText, out nudgedInput))
+            return true;
+        return TryBuildReadOnlyNudge(input, assistantText, out nudgedInput);
     }
 
     /// <summary>Build a bounded single-attempt read-only nudge payload.

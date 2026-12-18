@@ -399,6 +399,9 @@ static void ProfileMigration() {
     var migratedFromSix=(cfg with {Profiles=v155}).MigrateProfiles();
     Check(migratedFromSix.Profiles.Count==8 && migratedFromSix.Profiles["voice-private"].AllowCloud==false,"v1.5.x 6-profile migration adds voice profiles");
     try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceAdaptiveFirstContentEnabled=true,VoiceFirstContentMilliseconds=2500,VoiceAdaptiveFirstContentMaxMilliseconds=2000}); throw new Exception("Invalid voice adaptive bounds accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceRoutingMode="invalid"}); throw new Exception("Invalid voice routing mode accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    foreach(var mode in new[]{"speculative","local_when_ready"})
+        LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceRoutingMode=mode});
     try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceDeliveryMode="invalid"}); throw new Exception("Invalid voice delivery mode accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
     try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceProgressExtensionScope="invalid"}); throw new Exception("Invalid voice progress extension scope accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
     try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceActiveProgressMaxMilliseconds=-1}); throw new Exception("Negative voice active progress max accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }

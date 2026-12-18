@@ -142,6 +142,44 @@ class Local(Handler):
                 self.ndjson('', done=True, done_reason='stop', prompt_eval_count=8, eval_count=20, load_duration=1000000)
                 return
 
+            if prompt == 'voice-local-error-failover':
+                self.reply({'error': 'mock local failure'}, status=500)
+                return
+
+            if prompt == 'voice-local-when-ready-slow':
+                self.start_stream('application/x-ndjson')
+                time.sleep(0.55)
+                self.ndjson('', tool_calls=[{'function': {'name': 'control', 'arguments': {'entity_id': 'light.hue_go', 'action': 'turn_on'}}}])
+                self.ndjson('', done=True, done_reason='tool_calls', prompt_eval_count=8, eval_count=12, load_duration=1000000)
+                return
+
+            if prompt.startswith('{"data":{"ok":true,"entities":[{"entity_id":"light.hue_go"'):
+                self.start_stream('application/x-ndjson')
+                self.ndjson("I'll turn on the Hue Go light now.")
+                self.ndjson('', done=True, done_reason='stop', prompt_eval_count=8, eval_count=10, load_duration=1000000)
+                return
+
+            if prompt.startswith('{"data":{"ok":true,"status":"completed"'):
+                self.start_stream('application/x-ndjson')
+                self.ndjson('Done, the Hue Go light is turned on.')
+                self.ndjson('', done=True, done_reason='stop', prompt_eval_count=8, eval_count=9, load_duration=1000000)
+                return
+
+            if prompt.startswith('Do not narrate, plan, or confirm an unexecuted device action in text.'):
+                tool_names = [t['function']['name'] for t in body.get('tools', [])]
+                assert tool_names == ['control'], tool_names
+                self.reply({
+                    'model': 'fake:latest',
+                    'message': {
+                        'role': 'assistant',
+                        'content': '',
+                        'tool_calls': [{'function': {'name': 'control', 'arguments': {'entity_id': 'light.hue_go', 'action': 'turn_on'}}}],
+                    },
+                    'done': True,
+                    'done_reason': 'tool_calls',
+                })
+                return
+
             if prompt.startswith('Do not announce searching in text.'):
                 tool_names = [t['function']['name'] for t in body.get('tools', [])]
                 assert 'find_entities' in tool_names and 'turn_on' not in tool_names and 'control' not in tool_names, tool_names
@@ -661,7 +699,89 @@ def main():
                 until(idle)
                 assert route_off == 'cloud', (route_off, row(rid_off))
 
-                print('Voice streaming, tool holding, SSE bridge, hard privacy, post-commit abort, adaptive budget and history regression passed.')
+                # 11. Safe post-discovery control nudge recovers narrated control actions after find_entities
+                #     without leaking narrated prose, while never nudging after a control call already ran.
+                v2_tools = [
+                    {'type': 'function', 'function': {'name': 'find_entities', 'parameters': {'type': 'object'}}},
+                    {'type': 'function', 'function': {'name': 'control', 'parameters': {'type': 'object'}}},
+                ]
+                update_settings(
+                    voiceRoutingMode='local_when_ready',
+                    voiceDeliveryMode='adaptive',
+                    voiceFirstContentMilliseconds=300,
+                    voiceAdaptiveFirstContentEnabled=False,
+                    voiceAdaptiveFirstContentMaxMilliseconds=300,
+                    voiceProgressExtensionScope='off',
+                )
+                until(lambda: call('/gateway/queue')[1]['localModelReady'] and idle())
+                cloud_before = len(CLOUD_CALLS)
+                post_disc_msgs = [
+                    {'role': 'user', 'content': 'Turn on the Hue Go'},
+                    {'role': 'assistant', 'content': '', 'tool_calls': [{'function': {'name': 'find_entities', 'arguments': {'query': 'Hue Go'}}}]},
+                    {'role': 'tool', 'tool_name': 'find_entities', 'content': '{"data":{"ok":true,"entities":[{"entity_id":"light.hue_go","name":"Hue Go"}]},"error":false}'},
+                ]
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': post_disc_msgs, 'stream': True, 'tools': v2_tools}), timeout=10) as res:
+                    assert res.headers['X-Gateway-Route'] == 'local'
+                    rid_ctrl = res.headers['X-Gateway-Request-Id']
+                    lines = [json.loads(line) for line in res if line.strip()]
+                    assert len(lines) == 1 and lines[0]['done'] is True, lines
+                    assert lines[0]['message'].get('content', '') == '', lines
+                    assert lines[0]['message']['tool_calls'][0]['function']['name'] == 'control', lines
+                until(idle)
+                r_ctrl = row(rid_ctrl)
+                assert len(CLOUD_CALLS) == cloud_before and r_ctrl['cloudDispatchCount'] == 0, r_ctrl
+                assert r_ctrl['unexecutedPromiseDetected'] is True and r_ctrl['readOnlyNudgeAttempted'] is True and r_ctrl['readOnlyNudgeRecovered'] is True, r_ctrl
+
+                # After control has actually executed in this turn, confirmation text must NOT be nudged.
+                post_ctrl_msgs = post_disc_msgs + [
+                    {'role': 'assistant', 'content': '', 'tool_calls': [{'function': {'name': 'control', 'arguments': {'entity_id': 'light.hue_go', 'action': 'turn_on'}}}]},
+                    {'role': 'tool', 'tool_name': 'control', 'content': '{"data":{"ok":true,"status":"completed"},"error":false}'},
+                ]
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': post_ctrl_msgs, 'stream': True, 'tools': v2_tools}), timeout=10) as res:
+                    assert res.headers['X-Gateway-Route'] == 'local'
+                    rid_done = res.headers['X-Gateway-Request-Id']
+                    lines = [json.loads(line) for line in res if line.strip()]
+                    text_out = ''.join(l.get('message', {}).get('content', '') for l in lines)
+                    assert 'Hue Go' in text_out and not any(l.get('message', {}).get('tool_calls') for l in lines), lines
+                until(idle)
+                r_done = row(rid_done)
+                assert not r_done.get('readOnlyNudgeAttempted') and not r_done.get('readOnlyNudgeRecovered'), r_done
+
+                # 12. local_when_ready voice routing mode:
+                #     (a) Warm local model exceeding 300ms first-content cap stays 100% local with 0 cloud calls;
+                #     (b) Warm local error (HTTP 500) fails over cleanly to cloud;
+                #     (c) Cold/unready local model goes immediately to cloud.
+                cloud_before = len(CLOUD_CALLS)
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': [{'role': 'user', 'content': 'voice-local-when-ready-slow'}], 'stream': True, 'tools': v2_tools}), timeout=10) as res:
+                    assert res.headers['X-Gateway-Route'] == 'local'
+                    rid_lwr = res.headers['X-Gateway-Request-Id']
+                    lines = [json.loads(line) for line in res if line.strip()]
+                    assert any(l.get('message', {}).get('tool_calls') for l in lines), lines
+                until(idle)
+                r_lwr = row(rid_lwr)
+                assert len(CLOUD_CALLS) == cloud_before and r_lwr['cloudDispatchCount'] == 0 and r_lwr['reason'] == 'local_when_ready', r_lwr
+
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': [{'role': 'user', 'content': 'voice-local-error-failover'}], 'stream': True, 'tools': v2_tools}), timeout=10) as res:
+                    assert res.headers['X-Gateway-Route'] == 'cloud'
+                    rid_err = res.headers['X-Gateway-Request-Id']
+                    _ = res.read()
+                until(idle)
+                r_err = row(rid_err)
+                assert r_err['commitRoute'] == 'cloud' and r_err['reason'] == 'local_error', r_err
+
+                READY.clear()
+                until(lambda: not call('/gateway/queue')[1]['localModelReady'] and idle())
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': [{'role': 'user', 'content': 'voice-cold-when-ready'}], 'stream': True, 'tools': v2_tools}), timeout=10) as res:
+                    assert res.headers['X-Gateway-Route'] == 'cloud'
+                    rid_cold = res.headers['X-Gateway-Request-Id']
+                    _ = res.read()
+                until(idle)
+                r_cold = row(rid_cold)
+                assert r_cold['commitRoute'] == 'cloud' and r_cold['arbitrationWaitSeconds'] == 0, r_cold
+                READY.set()
+                until(lambda: call('/gateway/queue')[1]['localModelReady'] and idle())
+
+                print('Voice streaming, tool holding, SSE bridge, hard privacy, post-commit abort, adaptive budget, control nudge and local_when_ready regression passed.')
             except BaseException:
                 log.seek(0)
                 print(log.read(), file=sys.stderr)

@@ -96,6 +96,7 @@ def main():
             ['switch.' + P + 'deferred_enabled']: mk('off'),
             ['select.' + P + 'currency']: mk('EUR', { options: ['USD', 'EUR'] }),
             ['select.' + P + 'voice_priority']: mk('instant', { options: ['background', 'normal', 'interactive', 'instant'] }),
+            ['select.' + P + 'voice_routing_mode']: mk('speculative', { options: ['speculative', 'local_when_ready'] }),
             ['select.' + P + 'voice_delivery_mode']: mk('adaptive', { options: ['adaptive', 'early_text_with_tools', 'legacy_complete'] }),
             ['select.' + P + 'voice_progress_extension_scope']: mk('local_affinity', { options: ['off', 'local_affinity_tools', 'local_affinity', 'all_warm'] }),
             ['number.' + P + 'voice_active_progress_max_milliseconds']: mk('4500', { min: 0, max: 15000, unit_of_measurement: 'ms' }),

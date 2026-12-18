@@ -242,6 +242,43 @@ try {
     if(rawEntityScanner.FeedLine(rawEntity) is not null || rawEntityScanner.OutboundLength!=0)
         throw new Exception("Adaptive scanner failed to hold raw entity_id/state narration");
 
+    // Safe post-discovery control nudge: allowed strictly after usable entity discovery with zero writes in current turn.
+    var postDiscoveryInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Turn on the Hue Go"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"find_entities","arguments":{"query":"Hue Go"}}}]},{"role":"tool","tool_name":"find_entities","content":"{\"data\":{\"ok\":true,\"entities\":[{\"entity_id\":\"light.hue_go\",\"name\":\"Hue Go\"}]},\"error\":false}"}],"tools":[{"type":"function","function":{"name":"find_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control","parameters":{"type":"object"}}}]}""")!.AsObject();
+    if(!VoiceNarrationClassifier.HasPostDiscoveryZeroWriteContext(postDiscoveryInput))
+        throw new Exception("Expected post-discovery zero-write context after usable find_entities result");
+    if(!VoiceNarrationClassifier.TryBuildActionNudge(postDiscoveryInput,"I'll turn on the Hue Go light now.",out var controlNudgeEn) || controlNudgeEn is null)
+        throw new Exception("Expected post-discovery control nudge for English control narration");
+    var controlToolNames=controlNudgeEn["tools"]!.AsArray().Select(t=>t?["function"]?["name"]?.GetValue<string>()).ToArray();
+    if(controlToolNames.Length!=1 || controlToolNames[0]!="control")
+        throw new Exception("Post-discovery control nudge must focus tools strictly on control");
+    if(!VoiceNarrationClassifier.TryBuildActionNudge(postDiscoveryInput,"Ich schalte jetzt das Hue Go Licht ein.",out var controlNudgeDe) || controlNudgeDe is null)
+        throw new Exception("Expected post-discovery control nudge for German control narration");
+    if(!VoiceNarrationClassifier.TryBuildActionNudge(postDiscoveryInput,"Done, the Hue Go light is turned on.",out var falseConfirmNudge) || falseConfirmNudge is null)
+        throw new Exception("Expected post-discovery control nudge for false completion when zero writes ran");
+    if(VoiceNarrationClassifier.TryBuildActionNudge(postDiscoveryInput,"Which Hue Go light did you mean?",out _))
+        throw new Exception("Clarification question must not trigger control nudge");
+    if(VoiceNarrationClassifier.TryBuildActionNudge(postDiscoveryInput,"I couldn't find that device.",out _))
+        throw new Exception("Not-found reply must not trigger control nudge");
+    if(VoiceNarrationClassifier.TryBuildPostDiscoveryControlNudge(mixedToolsInput,"I'll turn on the Hue Go light now.",out _))
+        throw new Exception("Turn without prior discovery must not trigger post-discovery control nudge");
+    var postControlInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Turn on the Hue Go"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"find_entities","arguments":{"query":"Hue Go"}}}]},{"role":"tool","tool_name":"find_entities","content":"{\"ok\":true,\"entities\":[{\"entity_id\":\"light.hue_go\"}]}"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"control","arguments":{"entity_id":"light.hue_go","action":"turn_on"}}}]},{"role":"tool","tool_name":"control","content":"{\"ok\":true,\"status\":\"completed\"}"}],"tools":[{"type":"function","function":{"name":"find_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control","parameters":{"type":"object"}}}]}""")!.AsObject();
+    if(VoiceNarrationClassifier.HasPostDiscoveryZeroWriteContext(postControlInput) ||
+       VoiceNarrationClassifier.TryBuildActionNudge(postControlInput,"Done, the Hue Go light is turned on.",out _))
+        throw new Exception("Post-control turn must NEVER trigger control nudge (zero duplicate-write invariant)");
+    var emptyDiscoveryInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Turn on Foo"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"find_entities","arguments":{"query":"Foo"}}}]},{"role":"tool","tool_name":"find_entities","content":"{\"data\":{\"ok\":true,\"entities\":[]},\"error\":false}"}],"tools":[{"type":"function","function":{"name":"find_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control","parameters":{"type":"object"}}}]}""")!.AsObject();
+    if(VoiceNarrationClassifier.HasPostDiscoveryZeroWriteContext(emptyDiscoveryInput))
+        throw new Exception("Empty find_entities result must not enable post-discovery control nudge");
+    var priorTurnControlInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Turn off TV"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"control","arguments":{"entity_id":"media_player.tv","action":"turn_off"}}}]},{"role":"tool","tool_name":"control","content":"{\"ok\":true}"},{"role":"assistant","content":"Done."},{"role":"user","content":"Turn on Hue Go"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"find_entities","arguments":{"query":"Hue Go"}}}]},{"role":"tool","tool_name":"find_entities","content":"{\"ok\":true,\"entities\":[{\"entity_id\":\"light.hue_go\"}]}"}],"tools":[{"type":"function","function":{"name":"find_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control","parameters":{"type":"object"}}}]}""")!.AsObject();
+    if(!VoiceNarrationClassifier.HasPostDiscoveryZeroWriteContext(priorTurnControlInput))
+        throw new Exception("Control call in an earlier user turn must not block control nudge on a new discovery turn");
+    var holdScanner=new NativeChatStreamScanner(allowTools:true, adaptiveBuffering:true, holdTextUntilTerminal:true);
+    var holdLine=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"I'll turn on the Hue Go light now."}}""");
+    if(holdScanner.FeedLine(holdLine) is not null || holdScanner.OutboundLength!=0)
+        throw new Exception("holdTextUntilTerminal scanner flushed post-discovery text before done:true");
+    var holdDone=Encoding.UTF8.GetBytes("""{"model":"m","done":true,"message":{"role":"assistant","content":""}}""");
+    if(holdScanner.FeedLine(holdDone)!=CandidateEventKind.ValidatedTerminalOrToolBatch || holdScanner.OutboundLength==0)
+        throw new Exception("holdTextUntilTerminal scanner did not flush valid text on terminal frame");
+
     // PromptCacheNormalizer relocates volatile HA timestamps out of system onto the latest user message.
     var kvReq1=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Current time is 17:58:54. Today's date is 2026-12-18.\nYou are a Home Assistant voice assistant."},{"role":"user","content":"Mach Hue Go blau."}],"tools":[{"type":"function","function":{"name":"find_entities"}}]}""")!.AsObject();
     var kvReq2=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Current time is 17:59:12. Today's date is 2026-12-18.\nYou are a Home Assistant voice assistant."},{"role":"user","content":"Schalte das Licht aus."}],"tools":[{"type":"function","function":{"name":"find_entities"}}]}""")!.AsObject();

@@ -65,6 +65,7 @@ public sealed record RuntimeSettings
     public int LocalFallbackMilliseconds { get; init; } = 3000;
     public bool AdaptiveFirstContentEnabled { get; init; } = false;
     public int AdaptiveFirstContentMaxMilliseconds { get; init; } = 10000;
+    public string VoiceRoutingMode { get; init; } = "speculative";
     public int VoiceFirstContentMilliseconds { get; init; } = 750;
     public bool VoiceAdaptiveFirstContentEnabled { get; init; } = true;
     public int VoiceAdaptiveFirstContentMaxMilliseconds { get; init; } = 2000;
@@ -180,7 +181,7 @@ public sealed record RuntimeSettings
             MetadataCacheSeconds = g.GetValue("MetadataCacheSeconds",60), ProbeTimeoutSeconds = g.GetValue("ProbeTimeoutSeconds",2), MetadataTimeoutSeconds = g.GetValue("MetadataTimeoutSeconds",3),
             LocalModel = (r["LocalModel"] ?? "").Trim(), CloudEnabled = r.GetValue("CloudEnabled",false), KeepAliveSeconds = r.GetValue("KeepAliveSeconds",60), WarmupContextTokens=r.GetValue("WarmupContextTokens",0),
             WarmupTimeoutSeconds = r.GetValue("WarmupTimeoutSeconds",180), WarmupCooldownSeconds = r.GetValue("WarmupCooldownSeconds",10), ReadinessPollSeconds = r.GetValue("ReadinessPollSeconds",2), CloudTimeoutSeconds = r.GetValue("CloudTimeoutSeconds",90), CloudConcurrency = r.GetValue("CloudConcurrency",4), SpeculativeHandoverEnabled = r.GetValue("SpeculativeHandoverEnabled",true),
-            VoiceFirstContentMilliseconds = r.GetValue("VoiceFirstContentMilliseconds",750), VoiceAdaptiveFirstContentEnabled = r.GetValue("VoiceAdaptiveFirstContentEnabled",true), VoiceAdaptiveFirstContentMaxMilliseconds = r.GetValue("VoiceAdaptiveFirstContentMaxMilliseconds",2000), VoiceProgressExtensionScope = (r["VoiceProgressExtensionScope"] ?? "local_affinity").Trim(), VoiceActiveProgressMaxMilliseconds = r.GetValue("VoiceActiveProgressMaxMilliseconds",4500), VoiceDeliveryMode = (r["VoiceDeliveryMode"] ?? "adaptive").Trim(), VoiceDuplicateUtteranceWindowMilliseconds = r.GetValue("VoiceDuplicateUtteranceWindowMilliseconds",4000),
+            VoiceRoutingMode = (r["VoiceRoutingMode"] ?? "speculative").Trim(), VoiceFirstContentMilliseconds = r.GetValue("VoiceFirstContentMilliseconds",750), VoiceAdaptiveFirstContentEnabled = r.GetValue("VoiceAdaptiveFirstContentEnabled",true), VoiceAdaptiveFirstContentMaxMilliseconds = r.GetValue("VoiceAdaptiveFirstContentMaxMilliseconds",2000), VoiceProgressExtensionScope = (r["VoiceProgressExtensionScope"] ?? "local_affinity").Trim(), VoiceActiveProgressMaxMilliseconds = r.GetValue("VoiceActiveProgressMaxMilliseconds",4500), VoiceDeliveryMode = (r["VoiceDeliveryMode"] ?? "adaptive").Trim(), VoiceDuplicateUtteranceWindowMilliseconds = r.GetValue("VoiceDuplicateUtteranceWindowMilliseconds",4000),
             Profiles = profiles, Providers = providers };
     }
     public static InferencePriority Priority(string s) => s switch { "background" => InferencePriority.Background, "normal" => InferencePriority.Normal, "interactive" => InferencePriority.Interactive, "instant" => InferencePriority.Instant, _ => throw new SettingsException("Invalid priority.") };
@@ -212,6 +213,7 @@ public sealed record RuntimeSettings
         Range(s.LocalGenerationStallSeconds,1,120,nameof(s.LocalGenerationStallSeconds)); Range(s.LocalMaximumExecutionSeconds,1,3600,nameof(s.LocalMaximumExecutionSeconds));
         Range(s.LocalAffinityFailureTolerance,1,10,nameof(s.LocalAffinityFailureTolerance)); Range(s.ReadinessFailureTolerance,1,10,nameof(s.ReadinessFailureTolerance));
         Range(s.AdaptiveFirstContentMaxMilliseconds,0,60000,nameof(s.AdaptiveFirstContentMaxMilliseconds)); Range(s.VoiceResponseTargetWords,0,120,nameof(s.VoiceResponseTargetWords));
+        if(s.VoiceRoutingMode is not ("speculative" or "local_when_ready")) throw new SettingsException("Voice routing mode must be speculative or local_when_ready.");
         Range(s.VoiceFirstContentMilliseconds,0,10000,nameof(s.VoiceFirstContentMilliseconds));
         Range(s.VoiceAdaptiveFirstContentMaxMilliseconds,0,10000,nameof(s.VoiceAdaptiveFirstContentMaxMilliseconds));
         if(s.VoiceAdaptiveFirstContentEnabled && s.VoiceAdaptiveFirstContentMaxMilliseconds<s.VoiceFirstContentMilliseconds) throw new SettingsException("Voice adaptive max first-content wait must be at least the floor.");

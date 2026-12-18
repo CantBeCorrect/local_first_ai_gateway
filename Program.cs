@@ -64,9 +64,9 @@ var inferenceAdmitted = 0;
 // Guarded by admission. A bounded detached attempt may survive a compatible
 // continuation; unrelated, higher-priority or local-only work can preempt it.
 BackgroundPreparation? losingLocalWarmup = null;
-void ReconcileBackground(string path,string? conversation,int? context,InferencePriority priority,bool cloudPermitted,Guid epoch) {
+void ReconcileBackground(string path,string? conversation,int? context,InferencePriority priority,bool cloudPermitted,Guid epoch,bool allowShare=true) {
     lock(admission) {
-        if(losingLocalWarmup is not {} work || work.CanShare(path,conversation,context,priority,cloudPermitted,epoch)) return;
+        if(losingLocalWarmup is not {} work || (allowShare && work.CanShare(path,conversation,context,priority,cloudPermitted,epoch))) return;
         work.Cancel("new_inference"); losingLocalWarmup=null;
     }
 }
@@ -1135,7 +1135,7 @@ app.MapFallback("{**path}", async ctx => {
             : null;
         var targetEpoch = target.ResidencyEpoch ?? router.ResidencyEpochFor(target.CanonicalModel);
         ReconcileBackground(path,observation?.PreparationConversation,target.EffectiveContext,priority,
-            profile?.AllowCloud==true && router.CloudEnabled,targetEpoch);
+            profile?.AllowCloud==true && router.CloudEnabled,targetEpoch,allowShare:!ResolvedDeliveryPolicy.IsVoiceProfileName(profile?.Name));
         // Buffered inference has no tool execution and no published stream. Only
         // this explicitly opted-in path can be transparently replayed on preemption.
         if(settings.PreemptBufferedForInstant && priority!=InferencePriority.Instant && input is not null && body is not null && CanPreemptBuffered(path,input) &&
@@ -2068,10 +2068,11 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
     };
     int activeProgressMaxMs=voiceProgressExtensionEligible ? Math.Max(adaptive.Item1,cfg.VoiceActiveProgressMaxMilliseconds) : 0;
     policy=policy with {LocalFallbackMilliseconds=adaptive.Item1, HardFirstOfferDeadline=isVoiceProfile, ActiveProgressMaxMilliseconds=activeProgressMaxMs};
+    bool voiceLocalWhenReady=isVoiceProfile && string.Equals(cfg.VoiceRoutingMode,"local_when_ready",StringComparison.Ordinal);
     bool localHeadStart=isVoiceProfile
         ? voiceWarmHeadStart || (policy.LocalFallbackMilliseconds>0 && (affinity || prepared || residentContinuation || queueFirst)) || residentPool is not null
         : affinity || prepared || residentContinuation || queueFirst || residentPool is not null;
-    string handoverMode=affinity?"local_affinity":prepared?"prepared_local_first":residentContinuation?"resident_local_first":voiceWarmHeadStart?"voice_warm_head_start":"speculative";
+    string handoverMode=voiceLocalWhenReady?"local_when_ready":affinity?"local_affinity":prepared?"prepared_local_first":residentContinuation?"resident_local_first":voiceWarmHeadStart?"voice_warm_head_start":"speculative";
     var commitment=new StreamCommitment();
     double? selectedAtSeconds=null;
     var raceStartedAt=System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2186,10 +2187,15 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
         catch(Exception e) { log.LogWarning("Speculative transport cleanup: {Type}",e.GetType().Name); }
     }
     try {
-        Task<HandoverCandidate<IsolatedChatAttempt>?> StartCloud()=>cloudReady=race.AttemptAsync(HandoverRoute.Cloud,t=>cloudAttempt.StartAsync((isolated,token)=>router.CloudAsync(isolated,input,alias,profile,id,fallbackTrigger??(affinity?"local_affinity_timeout":residentContinuation||prepared?"local_preference_timeout":voiceWarmHeadStart?"voice_head_start_timeout":"speculative_handover"),token,relaySpeculativeStream:true,deliveryPolicy:deliveryPolicy),t),cloudCancellation.Token,a=>a.ReadyAt);
+        Task<HandoverCandidate<IsolatedChatAttempt>?> StartCloud()=>cloudReady=race.AttemptAsync(HandoverRoute.Cloud,t=>cloudAttempt.StartAsync((isolated,token)=>{ cloudAttempt.MarkDispatchStarted(); return router.CloudAsync(isolated,input,alias,profile,id,fallbackTrigger??(voiceLocalWhenReady?"local_when_ready_fallback":affinity?"local_affinity_timeout":residentContinuation||prepared?"local_preference_timeout":voiceWarmHeadStart?"voice_head_start_timeout":"speculative_handover"),token,relaySpeculativeStream:true,deliveryPolicy:deliveryPolicy); },t),cloudCancellation.Token,a=>a.ReadyAt);
         if(!cloudPermitted) winner=await localReady.WaitAsync(ct);
-        else if(!cfg.SpeculativeHandoverEnabled && !isVoiceProfile) winner=await localReady.WaitAsync(ct) ?? await StartCloud().WaitAsync(ct);
-        else if(!cfg.SpeculativeHandoverEnabled && isVoiceProfile) winner=await localReady.WaitAsync(ct) ?? await StartCloud().WaitAsync(ct);
+        else if(voiceLocalWhenReady || !cfg.SpeculativeHandoverEnabled) {
+            winner=await localReady.WaitAsync(ct);
+            if(winner is null) {
+                fallbackTrigger??=localAttempt.Status==504?"local_execution_deadline":localAttempt.Status>=500?"local_error":localAttempt.Observation.Attempts==0?"local_admission_or_readiness":"local_candidate_unavailable";
+                winner=await StartCloud().WaitAsync(ct);
+            }
+        }
         else winner=await race.SelectAsync(localReady,StartCloud,localHeadStart,policy,ct,()=>localAttempt.LastProgress,why=>fallbackTrigger??=localAttempt.Status==504?"local_execution_deadline":why=="local_candidate_unavailable" && localAttempt.Observation.Attempts==0?"local_admission_or_readiness":why,()=>localAttempt.DispatchStarted);
         var arbitrationWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(raceStartedAt).TotalSeconds;
         ct.ThrowIfCancellationRequested();
@@ -2233,7 +2239,14 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
         await winner.Value.DeliverAsync(ctx,ct,answer=>{
             // Commit the fully validated selected response before its terminal frame
             // is exposed. Subsequent requests must contain this exact accepted prefix.
-            observed?.AdoptWinner(winner.Value.Observation,winner.Route==HandoverRoute.Cloud && (fallbackTrigger?.StartsWith("desktop_",StringComparison.Ordinal)==true || fallbackTrigger=="resident_pool_unavailable")?fallbackTrigger:affinity?(winner.Route==HandoverRoute.Local?"local_affinity":"local_affinity_fallback"):"speculative_handover",localAttempt.Observation.Attempts+cloudAttempt.Observation.Attempts);
+            string winnerReason=winner.Route==HandoverRoute.Cloud && (fallbackTrigger?.StartsWith("desktop_",StringComparison.Ordinal)==true || fallbackTrigger=="resident_pool_unavailable")
+                ? fallbackTrigger
+                : voiceLocalWhenReady
+                    ? (winner.Route==HandoverRoute.Local ? (affinity ? "local_affinity" : "local_when_ready") : (fallbackTrigger ?? "local_when_ready_fallback"))
+                    : affinity
+                        ? (winner.Route==HandoverRoute.Local ? "local_affinity" : "local_affinity_fallback")
+                        : "speculative_handover";
+            observed?.AdoptWinner(winner.Value.Observation,winnerReason,localAttempt.Observation.Attempts+cloudAttempt.Observation.Attempts);
             if(observed is not null) {
                 observed.DeliveryMode=winner.Value.Observation.DeliveryMode??deliveryPolicy?.EffectiveDeliveryLabel;
                 observed.FirstVisibleUpstreamTextSeconds??=winner.Value.FirstVisibleUpstreamTextSeconds;
@@ -2558,7 +2571,9 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
     bool validatedVoiceStream=deliveryPolicy?.AllowEarlyVisibleTextWithTools==true && response.IsSuccessStatusCode &&
         string.Equals(response.Content.Headers.ContentType?.MediaType,"application/x-ndjson",StringComparison.OrdinalIgnoreCase);
     if(validatedVoiceStream) {
-        var scanner=new NativeChatStreamScanner(true, deliveryPolicy!.AdaptiveBuffering);
+        var requestInput=body is null?null:JsonNode.Parse(body) as JsonObject;
+        bool holdTextUntilTerminal=deliveryPolicy!.AdaptiveBuffering && requestInput is not null && VoiceNarrationClassifier.HasPostDiscoveryZeroWriteContext(requestInput);
+        var scanner=new NativeChatStreamScanner(true, deliveryPolicy!.AdaptiveBuffering, holdTextUntilTerminal);
         int scanned=0, outboundRelayed=0;
         bool sentDownstream=false;
         long startedAt=dispatchStarted??System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2599,7 +2614,6 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
                     }
                 }
             }
-            var requestInput=body is null?null:JsonNode.Parse(body) as JsonObject;
             var candidate=sample is null?null:NativeChatCandidate.Parse(sample.ToArray(),true);
             if(candidate is null || (requestInput is not null && !candidate.ValidFor(requestInput)))
                 throw new IOException("Invalid voice local stream.");
@@ -2608,10 +2622,10 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
             if(requestInput is not null && requestInput["tools"] is JsonArray {Count:>0} &&
                candidate.Assistant["tool_calls"] is not JsonArray {Count:>0} &&
                candidate.Assistant["content"] is JsonValue promVal && promVal.TryGetValue<string>(out var promText) &&
-               VoiceNarrationClassifier.IsUnexecutedActionPromise(promText)) {
+               VoiceNarrationClassifier.IsUnexecutedActionPromise(requestInput,promText)) {
                 if(observation is not null) observation.UnexecutedPromiseDetected=true;
                 if(!sentDownstream && deliveryPolicy.EnableReadOnlyNudge &&
-                   VoiceNarrationClassifier.TryBuildReadOnlyNudge(requestInput,promText,out var nudgedReq) && nudgedReq is not null) {
+                   VoiceNarrationClassifier.TryBuildActionNudge(requestInput,promText,out var nudgedReq) && nudgedReq is not null) {
                     if(observation is not null) observation.ReadOnlyNudgeAttempted=true;
                     nudgedReq["stream"]=false;
                     try {
