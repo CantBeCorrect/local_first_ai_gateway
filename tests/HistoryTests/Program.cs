@@ -232,6 +232,16 @@ try {
     if(!VoiceNarrationClassifier.TryBuildReadOnlyNudge(mixedToolsInput,longNarrationScanner.AccumulatedVisibleText,out var nudgedLong) || nudgedLong is null)
         throw new Exception("Expected read-only nudge for long future/formal discovery narration");
 
+    // Pre-tool narration with "Ich finde zunächst..." or raw HA entity IDs / state='off' stays held.
+    var techNarrationScanner=new NativeChatStreamScanner(allowTools:true, adaptiveBuffering:true);
+    var tech1=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"Ich finde zunächst den Switch oder Sensor für das Home Office-Fenster, um festzustellen, wann es zugeht. Danach kann ich YouGo auf Blau mit 80 % einstellen."}}""");
+    if(techNarrationScanner.FeedLine(tech1) is not null || techNarrationScanner.OutboundLength!=0)
+        throw new Exception("Adaptive scanner failed to hold 'Ich finde zunächst...' pre-tool narration");
+    var rawEntityScanner=new NativeChatStreamScanner(allowTools:true, adaptiveBuffering:true);
+    var rawEntity=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"Gut, das Fenster ist binary_sensor.window_home_office_contact. Wenn es zugeht (state='off'), werde ich YouGo auf Blau einstellen."}}""");
+    if(rawEntityScanner.FeedLine(rawEntity) is not null || rawEntityScanner.OutboundLength!=0)
+        throw new Exception("Adaptive scanner failed to hold raw entity_id/state narration");
+
     // VoiceRunTelemetryStore records HA prep timings and marks unavailable stages explicitly.
     var telemetryDb=Path.Combine(folder,"voice-runs.db");
     var voiceRunsStore=new VoiceRunTelemetryStore(telemetryDb,NullLogger.Instance);

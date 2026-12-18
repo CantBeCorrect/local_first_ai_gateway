@@ -11,6 +11,12 @@ public static class VoiceNarrationClassifier
         "suche jetzt",
         "suche die",
         "suche nach",
+        "ich finde zunächst",
+        "ich finde zunaechst",
+        "ich finde zuerst",
+        "ich finde erst",
+        "danach kann ich",
+        "um festzustellen",
         "lass mich suchen",
         "lass mich nach",
         "lass mich kurz",
@@ -100,9 +106,22 @@ public static class VoiceNarrationClassifier
         "verify"
     ];
 
+    private static readonly string[] TechnicalNarrationMarkers =
+    [
+        "binary_sensor.",
+        "light.",
+        "switch.",
+        "sensor.",
+        "climate.",
+        "cover.",
+        "state='",
+        "state=\"",
+        "entity_id"
+    ];
+
     private static readonly string[] AmbiguousLeadIns =
     [
-        "gut, ich",
+        "gut, ",
         "okay, ich",
         "ok, ich",
         "klar, ich",
@@ -144,6 +163,10 @@ public static class VoiceNarrationClassifier
         foreach (var marker in NarrationMarkers)
         {
             if (norm.Contains(marker, StringComparison.Ordinal)) return true;
+        }
+        foreach (var tech in TechnicalNarrationMarkers)
+        {
+            if (norm.Contains(tech, StringComparison.Ordinal)) return true;
         }
         return MatchesFutureDiscoveryPromise(norm);
     }
