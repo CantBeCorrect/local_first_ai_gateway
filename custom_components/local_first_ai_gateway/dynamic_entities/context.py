@@ -183,8 +183,8 @@ def build_static_instructions(
             "Use control with domain=light for room lights, scope=home only for whole-house commands; everything off omits domain. "
             "A little/etwas, normal, much/viel = relative ±10/25/50%. "
             "reference: last_entity (it), last_controlled/last_results (those), remaining_candidates (the other). "
-            "Conditional commands ('when/wenn X, do Y'): resolve trigger and action targets first, "
-            "then call control with condition (window open: state='on', closed: state='off', trigger='on_crossing'); confirm only after control succeeds. "
+            "Conditional commands ('when/wenn X, do Y'): resolve targets first, "
+            "then call control with condition (window/door open='on', closed='off', trigger='on_crossing', occurrence=N for Nth/übernächstes Mal, after=ISO time for 'after/nach X'); confirm only after control succeeds. "
             "Recurring schedules need HA automations. Correct entity_id once only if dispatched=false. "
             "For pending_confirmation ask about the exact plan and wait for approval. Mention observations after execution."
         )

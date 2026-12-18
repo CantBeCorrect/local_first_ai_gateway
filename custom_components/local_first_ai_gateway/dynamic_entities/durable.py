@@ -43,21 +43,36 @@ def iso(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat()
 
 
-def schedule_start(args, now):
-    if "execute_at" not in args:
-        return now + args.get("delay_seconds", 0)
+def parse_future_timestamp(value, now):
     try:
-        dt = datetime.fromisoformat(args["execute_at"])
+        dt = datetime.fromisoformat(value)
         require(dt.tzinfo is not None)
         due = dt.timestamp()
-    except (ValueError, OverflowError):
+    except (ValueError, OverflowError, TypeError):
         raise Rejected("invalid_timestamp", "correct_parameters") from None
     require(now < due <= now + 30 * DAY, "invalid_timestamp")
     return due
 
 
+def schedule_start(args, now):
+    if "execute_at" in args:
+        return parse_future_timestamp(args["execute_at"], now)
+    cond = args.get("condition")
+    if isinstance(cond, dict) and cond.get("after") is not None:
+        return parse_future_timestamp(cond["after"], now)
+    return now + args.get("delay_seconds", 0)
+
+
 def predicates(condition):
     return condition.get("all") or condition.get("any") or [condition]
+
+
+def condition_occurrence(condition):
+    return int(condition.get("occurrence", 1))
+
+
+def condition_crossing(condition):
+    return condition.get("trigger") == "on_crossing" or condition_occurrence(condition) > 1
 
 
 def truth(view, condition):
@@ -87,14 +102,27 @@ def due_now(job, view, now):
         job.update(phase="expired", updated=now)
         return False
     value = truth(view, job["condition"])
+    not_before = job.get("not_before")
+    if not_before is not None and now < not_before:
+        job.update(since=None, armed=value is False)
+        return False
     if value is not True:
         job.update(since=None, armed=value is False)
         return False
-    if job["condition"].get("trigger") == "on_crossing" and not job.get("armed"):
+    if condition_crossing(job["condition"]) and not job.get("armed"):
         return False
     if job.get("since") is None:
         job["since"] = now
-    return now >= job["since"] + job["sustain"]
+    if now < job["since"] + job["sustain"]:
+        return False
+    target_occurrence = condition_occurrence(job["condition"])
+    if target_occurrence > 1:
+        seen = int(job.get("seen", 0)) + 1
+        job["seen"] = seen
+        if seen < target_occurrence:
+            job.update(since=None, armed=False)
+            return False
+    return True
 
 
 def binding(view, rec):
@@ -131,6 +159,11 @@ def job_info(job):
     )
     if job.get("counts"):
         row["counts"] = job["counts"]
+    if job.get("not_before") is not None:
+        row["active_after"] = iso(job["not_before"])
+    if job.get("condition") and condition_occurrence(job["condition"]) > 1:
+        row["occurrence"] = condition_occurrence(job["condition"])
+        row["seen"] = int(job.get("seen", 0))
     if job.get("expires"):
         row["expires_at"] = iso(job["expires"])
     if job.get("due"):
@@ -187,6 +220,10 @@ def validate_store(raw):
         if job["phase"] == "waiting_condition":
             require(finite_number(job["expires"]) is not None and 0 <= job["sustain"] < 7 * DAY)
             require(all(t["entity_id"] in job["dependencies"] for t in predicates(job["condition"])))
+            if job.get("not_before") is not None:
+                require(finite_number(job["not_before"]) is not None and job["not_before"] < job["expires"])
+            if "seen" in job:
+                require(isinstance(job["seen"], int) and not isinstance(job["seen"], bool) and job["seen"] >= 0)
         elif job["phase"] in WAITING:
             require(finite_number(job["due"]) is not None)
 
@@ -290,9 +327,12 @@ class Journal:
             return
         deadlines = []
         self.watching.clear()
+        now = self.engine.now()
         for job in self.jobs.values():
             if job["phase"] == "waiting_condition":
                 deadlines.append(job["expires"])
+                if job.get("not_before") is not None and job["not_before"] > now:
+                    deadlines.append(job["not_before"])
                 if job.get("since") is not None:
                     deadlines.append(job["since"] + job["sustain"])
                 self.watching.update(t["entity_id"] for t in predicates(job["condition"]))
@@ -300,7 +340,7 @@ class Journal:
                 deadlines.append(job["due"])
         if deadlines:
             self.timer = asyncio.get_running_loop().call_later(
-                max(0, min(deadlines) - self.engine.now()), self.wake
+                max(0, min(deadlines) - now), self.wake
             )
 
     def wake(self):
@@ -331,11 +371,11 @@ class Journal:
                     view = View(self.engine.suite, caller, job["private"], {})
                     access(job, view)
                     require(job["generation"] == view.cfg.policy_generation)
-                    previous = (job.get("since"), job.get("armed"), job["phase"])
+                    previous = (job.get("since"), job.get("armed"), job.get("seen"), job["phase"])
                     if due_now(job, view, now):
                         await self.fire(view, job)
                         dirty = True
-                    dirty |= previous != (job.get("since"), job.get("armed"), job["phase"])
+                    dirty |= previous != (job.get("since"), job.get("armed"), job.get("seen"), job["phase"])
                 except Exception:
                     if self.failed:
                         return
@@ -404,7 +444,11 @@ class Journal:
         require(sum(j["phase"] in WAITING for j in self.jobs.values()) < 100, "schedule_limit")
         now = self.engine.now()
         condition = args.get("condition")
+        not_before = None
         if condition:
+            after_raw = condition.get("after") or args.get("execute_at")
+            if after_raw is not None:
+                not_before = parse_future_timestamp(after_raw, now)
             require(args.get("for_seconds", 0) < args.get("expires_in_seconds", DAY))
             for test in predicates(condition):
                 view.lookup(test["entity_id"])
@@ -412,6 +456,7 @@ class Journal:
         caller = view.caller
         require(caller.user_id or caller.device_id and caller.conversation_id, "owner_required")
         key = uuid4().hex
+        active_from = not_before if not_before is not None else now
         job = dict(
             id=key,
             operation=operation,
@@ -429,7 +474,9 @@ class Journal:
             condition=condition,
             phase="waiting_condition" if condition else "waiting_time",
             sustain=args.get("for_seconds", 0),
-            expires=now + args.get("expires_in_seconds", DAY) if condition else None,
+            not_before=not_before,
+            seen=0,
+            expires=active_from + args.get("expires_in_seconds", DAY) if condition else None,
             due=None if condition else schedule_start(args, now),
         )
         self.jobs[key] = job
@@ -502,6 +549,7 @@ class Journal:
                     due=self.engine.now() + job["hold"],
                     phase="waiting_follow_up",
                     expires=None,
+                    not_before=None,
                     condition=None,
                 )
                 result["follow_up_at"] = iso(job["due"])

@@ -35,8 +35,8 @@ HINTS = {
     "actions": "Multi-target batch only: [{target:{...}, action, params?}]. Omit for single target.",
     "action": "HA action, e.g. turn_on, turn_off, set_temperature, rainbow, stop_light_effect.",
     "params": "Extra action fields (not delay_seconds/off_after_seconds): temperature, position, volume_level, percentage, option.",
-    "condition": "One-time trigger: {entity_id, state, trigger?} or {entity_id, above/below, unit, trigger?} or {all/any:[...], trigger?}. Window open='on', closed='off'. trigger='on_crossing' waits for next change; 'when_true' fires if already true.",
-    "execute_at": "Future ISO 8601 timestamp with UTC offset.",
+    "condition": "One-time trigger: {entity_id, state, trigger?, occurrence?, after?} or {entity_id, above/below, unit, trigger?, occurrence?, after?} or {all/any:[...], trigger?, occurrence?, after?}. Window/door open='on', closed='off'. trigger='on_crossing' waits for next change (occurrence=N for Nth crossing, e.g. 2='second next time'/'übernächstes Mal'); after=ISO timestamp to start watching after a time; 'when_true' fires if already true.",
+    "execute_at": "Future ISO 8601 timestamp with UTC offset (or earliest watch time with condition).",
     "delay_seconds": "Top-level wait seconds before execution (not fade duration).",
     "for_seconds": "Seconds condition must hold continuously.",
     "expires_in_seconds": "Seconds until unmet conditional schedule expires (default 86400).",
@@ -147,6 +147,15 @@ def _diagnose_argument_error(name: str, args: dict) -> tuple[str | None, str | N
         return selectors[0], "Pass only one of entity_id, entity_ids, query, or reference."
     if "execute_at" in args and "delay_seconds" in args:
         return "delay_seconds", "Pass either execute_at or delay_seconds, not both."
+    if "delay_seconds" in args and "condition" in args:
+        return "delay_seconds", "Do not combine delay_seconds with condition; pass after (ISO timestamp) inside condition to start watching after a time."
+    cond = args.get("condition")
+    if isinstance(cond, dict):
+        if "execute_at" in args and "after" in cond:
+            return "execute_at", "Pass either condition.after or execute_at, not both."
+        occ = cond.get("occurrence")
+        if isinstance(occ, int) and not isinstance(occ, bool) and occ > 1 and cond.get("trigger") == "when_true":
+            return "condition.occurrence", "occurrence > 1 requires trigger='on_crossing'."
     return None, None
 
 

@@ -50,6 +50,11 @@ VALID = [
     ("control", {**TARGET, "condition": {**SENSOR, "trigger": "when_true"},
                  "for_seconds": 604799, "expires_in_seconds": 604800}),
     ("control", {**TARGET, "condition": {**SENSOR, "trigger": "on_crossing"}}),
+    ("control", {**TARGET, "condition": {**SENSOR, "trigger": "on_crossing", "occurrence": 2}}),
+    ("control", {**TARGET, "condition": {**SENSOR, "occurrence": 2}}),
+    ("control", {**TARGET, "condition": {**SENSOR, "trigger": "on_crossing", "after": AT}}),
+    ("control", {**TARGET, "condition": {**SENSOR, "trigger": "on_crossing", "occurrence": 2, "after": AT}}),
+    ("control", {**TARGET, "execute_at": AT, "condition": {**SENSOR, "trigger": "on_crossing"}}),
     ("control", {"entity_ids": [f"light.l{i}" for i in range(100)], "action": "turn_off"}),
     ("manage_schedules", {"operation": "reschedule", "job_id": "a", "execute_at": AT}),
 ]
@@ -62,7 +67,10 @@ INVALID.extend([
     ("control", {**TARGET, "condition": {**SENSOR, "trigger": "always"}}),
     ("control", {**TARGET, "condition": {"any": [SENSOR] * 9}}),
     ("control", {**TARGET, "execute_at": AT, "delay_seconds": 1}),
-    ("control", {**TARGET, "execute_at": AT, "condition": SENSOR}),
+    ("control", {**TARGET, "execute_at": AT, "condition": {**SENSOR, "after": AT}}),
+    ("control", {**TARGET, "condition": {**SENSOR, "trigger": "when_true", "occurrence": 2}}),
+    ("control", {**TARGET, "condition": {**SENSOR, "trigger": "on_crossing", "occurrence": 0}}),
+    ("control", {**TARGET, "condition": {**SENSOR, "trigger": "on_crossing", "occurrence": 21}}),
     ("control", {**TARGET, "execute_at": "2026-12-24T23:00:00"}),
     ("control", {"entity_ids": [f"light.l{i}" for i in range(101)], "action": "turn_off"}),
     ("control", {"actions": [{"target": {"entity_id": f"light.l{i}"}, "action": "turn_off"}

@@ -316,6 +316,12 @@
     },
     "condition": {
       "type": "object",
+      "allOf": [
+        {
+          "if": {"required": ["occurrence"], "properties": {"occurrence": {"minimum": 2}}},
+          "then": {"not": {"required": ["trigger"], "properties": {"trigger": {"const": "when_true"}}}}
+        }
+      ],
       "oneOf": [
         {
           "type": "object",
@@ -325,7 +331,9 @@
             "above": {"type": "number"},
             "below": {"type": "number"},
             "unit": {"$ref": "#/$defs/text"},
-            "trigger": {"enum": ["when_true", "on_crossing"]}
+            "trigger": {"enum": ["when_true", "on_crossing"]},
+            "occurrence": {"type": "integer", "minimum": 1, "maximum": 20},
+            "after": {"$ref": "#/$defs/instant"}
           },
           "required": ["entity_id"],
           "additionalProperties": false,
@@ -345,7 +353,9 @@
           "type": "object",
           "properties": {
             "all": {"type": "array", "items": {"$ref": "#/$defs/predicate"}, "minItems": 1, "maxItems": 8},
-            "trigger": {"enum": ["when_true", "on_crossing"]}
+            "trigger": {"enum": ["when_true", "on_crossing"]},
+            "occurrence": {"type": "integer", "minimum": 1, "maximum": 20},
+            "after": {"$ref": "#/$defs/instant"}
           },
           "required": ["all"],
           "additionalProperties": false
@@ -354,7 +364,9 @@
           "type": "object",
           "properties": {
             "any": {"type": "array", "items": {"$ref": "#/$defs/predicate"}, "minItems": 1, "maxItems": 8},
-            "trigger": {"enum": ["when_true", "on_crossing"]}
+            "trigger": {"enum": ["when_true", "on_crossing"]},
+            "occurrence": {"type": "integer", "minimum": 1, "maximum": 20},
+            "after": {"$ref": "#/$defs/instant"}
           },
           "required": ["any"],
           "additionalProperties": false
@@ -372,14 +384,14 @@
         "expires_in_seconds": {"$ref": "#/$defs/week"}
       },
       "dependentRequired": {"for_seconds": ["condition"], "expires_in_seconds": ["condition"]},
-      "oneOf": [
-        {"required": ["delay_seconds"]},
-        {"required": ["execute_at"]},
-        {"required": ["condition"]},
+      "allOf": [
         {
-          "not": {
-            "anyOf": [{"required": ["delay_seconds"]}, {"required": ["execute_at"]}, {"required": ["condition"]}]
-          }
+          "if": {"required": ["delay_seconds"]},
+          "then": {"not": {"anyOf": [{"required": ["execute_at"]}, {"required": ["condition"]}]}}
+        },
+        {
+          "if": {"required": ["execute_at", "condition"]},
+          "then": {"properties": {"condition": {"not": {"required": ["after"]}}}}
         }
       ]
     },

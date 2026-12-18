@@ -444,6 +444,287 @@ class VoiceReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bad_timing["field"], "params")
         self.assertIn("transition", bad_timing.get("hint", ""))
 
+    async def test_phase3_condition_occurrence_and_after_time(self):
+        # 1. occurrence=2 ("übernächstes Mal") starting closed, with unavailable blip + HA restart.
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        sched = await self.call(
+            "control",
+            entity_id="light.hue_go",
+            action="turn_on",
+            brightness_pct=100,
+            color_name="hellblau",
+            condition={
+                "entity_id": "binary_sensor.window_home_office",
+                "state": "on",
+                "trigger": "on_crossing",
+                "occurrence": 2,
+            },
+        )
+        self.assertTrue(sched["ok"], sched)
+        self.assertEqual(sched["status"], "scheduled")
+        self.assertEqual(sched["occurrence"], 2)
+        self.assertEqual(sched["seen"], 0)
+        self.assertEqual(self.calls, [])
+
+        # 1st opening -> seen increments to 1, does NOT fire.
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(1)
+        self.assertEqual(self.calls, [])
+        listed = await self.call("manage_schedules", operation="list")
+        self.assertEqual(listed["jobs"][0]["seen"], 1)
+        self.assertEqual(listed["jobs"][0]["occurrence"], 2)
+
+        # Staying open or brief unavailable -> on must NOT count as a 2nd opening.
+        await self.advance(5)
+        self.set_state("binary_sensor.window_home_office", "unavailable", device_class="window")
+        await self.advance(1)
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(1)
+        self.assertEqual(self.calls, [])
+
+        # HA restart between 1st and 2nd opening preserves seen=1.
+        await self._restart()
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        await self.advance(1)
+        self.assertEqual(self.calls, [])
+
+        # 2nd opening -> fires ONCE with lightblue!
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], "light.hue_go")
+        self.assertEqual(self.calls[0][2]["color_name"], "lightblue")
+
+        # 3rd opening must NOT re-fire (one-time semantics).
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        await self.advance(1)
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(1)
+        self.assertEqual(len(self.calls), 1)
+
+        # 2. occurrence=2 starting ALREADY open + omitted trigger (defaults to on_crossing) + for_seconds=10.
+        self.calls.clear()
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        sched2 = await self.call(
+            "control",
+            entity_id="light.hue_go",
+            action="turn_on",
+            color_name="blue",
+            for_seconds=10,
+            condition={
+                "entity_id": "binary_sensor.window_home_office",
+                "state": "on",
+                "occurrence": 2,
+            },
+        )
+        self.assertTrue(sched2["ok"], sched2)
+        await self.advance(15)
+        self.assertEqual(self.calls, [])  # initial open never counts
+        # Close, then brief 4s open -> should NOT increment seen.
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        await self.advance(0)
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(0)  # state-change event starts sustain timer
+        await self.advance(4)
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        await self.advance(0)
+        # Sustained 10s open #1 -> seen=1, no fire.
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(0)  # state-change event starts sustain timer
+        await self.advance(10)
+        self.assertEqual(self.calls, [])
+        # Staying open past another 10s must NOT double-count!
+        await self.advance(15)
+        self.assertEqual(self.calls, [])
+        # Close, then sustained 10s open #2 -> fires!
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        await self.advance(0)
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(0)  # state-change event starts sustain timer
+        await self.advance(5)
+        self.assertEqual(self.calls, [])
+        await self.advance(5)
+        self.assertEqual(len(self.calls), 1)
+
+        # 3. condition.after ("after a point in time") with on_crossing.
+        self.calls.clear()
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        after_ts = (self.now + timedelta(minutes=10)).isoformat()
+        sched3 = await self.call(
+            "control",
+            entity_id="light.hue_go",
+            action="turn_on",
+            color_name="hellblau",
+            condition={
+                "entity_id": "binary_sensor.window_home_office",
+                "state": "on",
+                "trigger": "on_crossing",
+                "after": after_ts,
+            },
+        )
+        self.assertTrue(sched3["ok"], sched3)
+        self.assertIn("active_after", sched3)
+        # Opening + closing BEFORE after_ts is ignored.
+        await self.advance(120)
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(0)
+        await self.advance(60)
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        await self.advance(0)
+        await self.advance(60)
+        self.assertEqual(self.calls, [])
+        # Opening BEFORE after_ts and STAYING open past after_ts must NOT fire at after_ts!
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(0)  # state-change event fires while still before after_ts
+        await self.advance(420)  # now > after_ts
+        self.assertEqual(self.calls, [])
+        # Close and open AFTER after_ts -> fires!
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        await self.advance(5)
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(1)
+        self.assertEqual(len(self.calls), 1)
+
+        # 4. Top-level execute_at + condition compatibility (door stays closed across execute_at, then opens).
+        self.calls.clear()
+        self.set_state("light.hallway_lamp", "off", supported_color_modes=["xy", "color_temp"])
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        exec_ts = (self.now + timedelta(minutes=10)).isoformat()
+        sched4 = await self.call(
+            "control",
+            entity_ids=["light.hue_go", "light.hallway_lamp"],
+            action="turn_on",
+            color_name="hellblau",
+            brightness_pct=100,
+            execute_at=exec_ts,
+            expires_in_seconds=1800,
+            condition={
+                "entity_id": "binary_sensor.window_home_office",
+                "state": "on",
+                "trigger": "on_crossing",
+            },
+        )
+        self.assertTrue(sched4["ok"], sched4)
+        self.assertIn("active_after", sched4)
+        await self.advance(601)  # 1s past execute_at, door stayed closed the whole time
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(1)
+        self.assertEqual(len(self.calls), 2)
+
+        # 5. condition.after + when_true fires right at after_ts if already true.
+        self.calls.clear()
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        after_ts2 = (self.now + timedelta(minutes=5)).isoformat()
+        sched5 = await self.call(
+            "control",
+            entity_id="light.hue_go",
+            action="turn_on",
+            condition={
+                "entity_id": "binary_sensor.window_home_office",
+                "state": "on",
+                "trigger": "when_true",
+                "after": after_ts2,
+            },
+        )
+        self.assertTrue(sched5["ok"], sched5)
+        await self.advance(180)
+        self.assertEqual(self.calls, [])
+        await self.advance(125)
+        self.assertEqual(len(self.calls), 1)
+
+        # 6. Combined condition.after + occurrence=2 + expiry measured from active_after.
+        self.calls.clear()
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        after_ts3 = (self.now + timedelta(seconds=3600)).isoformat()
+        sched6 = await self.call(
+            "control",
+            entity_id="light.hue_go",
+            action="turn_on",
+            expires_in_seconds=1800,
+            condition={
+                "entity_id": "binary_sensor.window_home_office",
+                "state": "on",
+                "trigger": "on_crossing",
+                "occurrence": 2,
+                "after": after_ts3,
+            },
+        )
+        self.assertTrue(sched6["ok"], sched6)
+        # Advance 2000s (> expires_in_seconds from creation, but < after_ts3) -> must NOT expire!
+        await self.advance(2000)
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(0)
+        await self.advance(10)
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        await self.advance(0)
+        # Advance past after_ts3 (total 3700s) -> still active!
+        await self.advance(1700)
+        # 1st opening after after_ts3 -> seen=1, no fire.
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(1)
+        self.assertEqual(self.calls, [])
+        # 2nd opening after after_ts3 -> fires!
+        self.set_state("binary_sensor.window_home_office", "off", device_class="window")
+        await self.advance(1)
+        self.set_state("binary_sensor.window_home_office", "on", device_class="window")
+        await self.advance(1)
+        self.assertEqual(len(self.calls), 1)
+
+        # 7. Validation & diagnostic hints for invalid combinations.
+        bad_occ = await self.call(
+            "control",
+            entity_id="light.hue_go",
+            action="turn_on",
+            condition={
+                "entity_id": "binary_sensor.window_home_office",
+                "state": "on",
+                "trigger": "when_true",
+                "occurrence": 2,
+            },
+        )
+        self.assertFalse(bad_occ["ok"])
+        self.assertEqual(bad_occ["field"], "condition.occurrence")
+        self.assertIn("on_crossing", bad_occ.get("hint", ""))
+
+        bad_delay = await self.call(
+            "control",
+            entity_id="light.hue_go",
+            action="turn_on",
+            delay_seconds=60,
+            condition={"entity_id": "binary_sensor.window_home_office", "state": "on"},
+        )
+        self.assertFalse(bad_delay["ok"])
+        self.assertEqual(bad_delay["field"], "delay_seconds")
+        self.assertIn("after", bad_delay.get("hint", ""))
+
+        bad_dup_after = await self.call(
+            "control",
+            entity_id="light.hue_go",
+            action="turn_on",
+            execute_at=(self.now + timedelta(minutes=10)).isoformat(),
+            condition={
+                "entity_id": "binary_sensor.window_home_office",
+                "state": "on",
+                "after": (self.now + timedelta(minutes=10)).isoformat(),
+            },
+        )
+        self.assertFalse(bad_dup_after["ok"])
+        self.assertEqual(bad_dup_after["field"], "execute_at")
+        self.assertIn("not both", bad_dup_after.get("hint", ""))
+
+        past_after = await self.call(
+            "control",
+            entity_id="light.hue_go",
+            action="turn_on",
+            condition={
+                "entity_id": "binary_sensor.window_home_office",
+                "state": "on",
+                "after": (self.now - timedelta(minutes=5)).isoformat(),
+            },
+        )
+        self.assertFalse(past_after["ok"])
+        self.assertEqual(past_after["error"], "invalid_timestamp")
+
     async def test_phase4_interrupted_tool_execution_and_active_processing_cancel_guard(self):
         # 1. Interrupted tool call records incomplete batch without auto-replaying writes.
         started = asyncio.Event()

@@ -94,11 +94,11 @@ Run contextual observations after authorized execution using already available s
 |---|---:|---|
 | `delay_seconds` or `execute_at` | 30 days | One future start. Specify an RFC 3339 timestamp with offset or Z. Convert the requested local time in the HA zone, clarify ambiguous or nonexistent times, validate the horizon against UTC now |
 | `off_after_seconds` | 7 days | Measured from the accepted start |
-| `expires_in_seconds` for conditions | 7 days | Default 24 hours. Count from creation, including downtime |
+| `expires_in_seconds` for conditions | 7 days | Default 24 hours. Count from creation (or from `condition.after` / `execute_at` when set), including downtime |
 | `for_seconds` | Shorter than expiry | Continuous truth required |
 | `transition` and `cycle_seconds` | 24 hours each | Per fade or cycle |
 
-Durations are positive seconds. Start selectors `delay_seconds`, `execute_at` and `condition` are mutually exclusive. Validate these limits in the scheduler and domain validators as well as the request schema. Replace the v1 one-day non-light cap for eligible extended delays and holds.
+Durations are positive seconds. `delay_seconds` is mutually exclusive with `execute_at` and `condition`. A `condition` may specify `after` (or top-level `execute_at`, not both) to defer watching until a future RFC 3339 instant within 30 days, and `occurrence` (1–20, default 1) to fire on the Nth qualifying crossing (`occurrence > 1` uses `on_crossing` semantics and rejects `trigger: "when_true"`). Validate these limits in the scheduler and domain validators as well as the request schema. Replace the v1 one-day non-light cap for eligible extended delays and holds.
 
 - `delay_seconds` starts a job after the delay. `off_after_seconds` schedules the approved inverse from each accepted start, for example turn off, pause or stop. Keep the existing domain/action mapping. A delay and hold may coexist. Persist the follow-up before acknowledging it. Never install a follow-up for a failed start.
 - `transition` is the duration of a light change. `cycle_seconds` is one rainbow cycle. Retain the [light program semantics](../../custom_components/local_first_ai_gateway/dynamic_entities/lights.py) for relative brightness measured at start, concurrent brightness/color channels, takeover and explicit stop. Future programs survive reload. For an interrupted active fade reconcile the target against remaining time and current ownership. Mark an uncertain effect interrupted instead of restarting it blindly.
