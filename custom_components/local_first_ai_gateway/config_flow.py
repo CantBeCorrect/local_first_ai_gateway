@@ -178,14 +178,26 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
             pinned = _parse_entity_selection(user_input.get(CONF_DYNAMIC_PINNED_ENTITIES))
             priv_raw = _parse_entity_selection(user_input.get(CONF_DYNAMIC_PRIVATE_ENTITIES))
             pres_ent = str(user_input.get(CONF_DYNAMIC_PRESENCE_ENTITY) or "").strip()
+            label_values = {}
+            valid_labels = True
+            for key, label in labels.items():
+                raw_label = str(user_input.get("dynamic_label_" + key, label) or "").strip()
+                try:
+                    slug_label = cv.slug(raw_label) if raw_label else ""
+                except vol.Invalid:
+                    slug_label = ""
+                if not slug_label:
+                    valid_labels = False
+                    errors["dynamic_label_" + key] = "invalid_value"
+                else:
+                    label_values["dynamic_label_" + key] = slug_label
             valid_pins = len(pinned) <= 20 and all(ENTITY_ID_RE.match(x) for x in pinned)
             valid_priv = all(ENTITY_ID_RE.match(x) for x in priv_raw)
             valid_pres = (not pres_ent) or bool(ENTITY_ID_RE.match(pres_ent))
-            if valid_pins and valid_priv and valid_pres:
+            if valid_pins and valid_priv and valid_pres and valid_labels:
                 updated = {
                     **self.config_entry.options,
-                    **{"dynamic_label_" + key: user_input.get("dynamic_label_" + key, label).strip()
-                       for key, label in labels.items()},
+                    **label_values,
                     "dynamic_api_v2": bool(user_input.get("dynamic_api_v2", current.v2)),
                     "dynamic_reference_minutes": int(user_input.get("dynamic_reference_minutes", current.reference_minutes)),
                     "dynamic_broad_off": list(user_input.get("dynamic_broad_off", current.broad_off)),
@@ -205,7 +217,8 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
                     CONF_DYNAMIC_PRIVATE_ENTITIES: priv_raw,
                 }
                 return self.async_create_entry(title="", data=updated)
-            errors["base"] = "invalid_value"
+            if not (valid_pins and valid_priv and valid_pres):
+                errors["base"] = "invalid_value"
         priv_default = [ref.entity_id for ref in current.private_entities]
         pins_default = list(current.pinned_entities)
         pres_key = (
@@ -215,7 +228,7 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
         )
         schema = vol.Schema({
             vol.Required(CONF_DYNAMIC_ENTITY_API_ENABLED, default=current.enabled): bool,
-            **{vol.Required("dynamic_label_" + key, default=label): cv.slug for key, label in labels.items()},
+            **{vol.Required("dynamic_label_" + key, default=label): str for key, label in labels.items()},
             vol.Required("dynamic_api_v2", default=current.v2): bool,
             vol.Required("dynamic_reference_minutes", default=current.reference_minutes): vol.All(vol.Coerce(int), vol.Range(min=15, max=30)),
             vol.Optional("dynamic_broad_off", default=list(current.broad_off)): cv.multi_select(

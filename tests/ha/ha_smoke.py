@@ -397,15 +397,25 @@ async def validate_web_lookup():
                     parsed = _parse_tool_args({"entity_id": rec.entity_id, "action":"turn_off",
                                                "condition":json.dumps(condition), "for_seconds":30})
                     assert control.parameters(parsed)["condition"] == condition
+                    from homeassistant.helpers import config_validation as cv
                     flow = importlib.import_module(PREFIX + ".config_flow")
                     fake_flow = SimpleNamespace(config_entry=SimpleNamespace(options={}),
                                                 async_show_form=lambda **kw: kw, async_create_entry=lambda **kw: kw)
                     step = flow.GatewayOptionsFlow.async_step_dynamic_entities
                     form = await step(fake_flow)
+                    prob = adapter._load_probatio()
+                    if prob is not None:
+                        fields = prob.to_field_list(form["data_schema"], custom_serializer=cv.custom_serializer)
+                    else:
+                        import voluptuous_serialize
+                        fields = voluptuous_serialize.convert(form["data_schema"], custom_serializer=cv.custom_serializer)
+                    assert any(f["name"] == "dynamic_label_protected" for f in fields)
                     values = form["data_schema"]({"dynamic_api_v2":True,"dynamic_label_protected":"sensitive"})
                     updated = await step(fake_flow, values)
                     assert updated["data"]["dynamic_label_protected"] == "sensitive"
                     assert updated["data"]["dynamic_api_v2"]
+                    invalid_form = await step(fake_flow, {**values, "dynamic_label_protected": "Not A Slug!"})
+                    assert invalid_form["errors"]["dynamic_label_protected"] == "invalid_value"
                     pending = await api_v2.async_call_tool(llm.ToolInput(tool_name="control", tool_args=arguments))
                     assert pending.data["status"] == "pending_confirmation", pending
                     execute.assert_not_awaited()
