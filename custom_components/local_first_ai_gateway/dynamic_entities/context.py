@@ -179,10 +179,9 @@ def build_static_instructions(
             "Never retry actions automatically.", "Never retry dispatched actions.")
                         for part in static_parts]
         v2_line = (
-            "Use find_entities for discovery, get_states for readings, summarize_states for totals. "
-            "After find_entities resolves a target for a requested action, immediately call control in the next step—"
-            "never describe, promise, or confirm an action in text without calling control first. "
-            "Use control with domain=light for room lights, scope=home only for whole-house commands; everything off omits domain. "
+            "find_entities=discover, get_states=read, summarize_states=totals. "
+            "After find_entities, call control immediately—never narrate/confirm actions without it. "
+            "control: domain=light for room lights, scope=home for whole-house; everything off omits domain. "
             "A little/etwas, normal, much/viel = relative ±10/25/50%. "
             "reference: last_entity (it), last_controlled/last_results (those), remaining_candidates (the other). "
             "Conditional commands ('when/wenn X, do Y'): resolve targets first, "
