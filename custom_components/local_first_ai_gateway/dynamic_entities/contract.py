@@ -7,49 +7,65 @@ from functools import lru_cache
 from pathlib import Path
 
 DESCRIPTIONS = {
-    "find_entities": "Discover exposed devices by spoken name, alias, room, domain, or filters. Call immediately when targets are unknown. Use query (never label) for names or aliases. Suggestions are not authorizations.",
-    "get_states": "Read exact live HA states. Raw binary_sensor window/door state 'on' means open, 'off' means closed. Include timestamps unless compact.",
-    "summarize_states": "Compute totals over all matches. Use aggregation='overview' for home status.",
-    "get_history": "Query historical states or compare intervals in home time.",
-    "control": "Act on or schedule one-time commands for exact targets or room devices. For conditional commands, resolve both trigger and action targets first, verify capabilities, then pass condition with trigger='on_crossing' or 'when_true'. Ask for protected confirmation, then resubmit the same plan only after user approval.",
-    "manage_schedules": "List, inspect, cancel or reschedule pending one-time timed or conditional actions.",
-    "undo": "Revert actions and linked timers, or capture, list, restore and discard snapshots.",
+    "find_entities": "Discover exposed devices by spoken name, alias, room, or domain. Call immediately when targets are unknown. Use query (never label) for names/aliases. Suggestions are not authorizations.",
+    "get_states": "Read live states (window/door 'on'=open, 'off'=closed).",
+    "summarize_states": "Compute totals over matching entities (aggregation='overview' for home status).",
+    "get_history": "Query past states or compare intervals in home time.",
+    "control": "Execute or schedule one-time commands. For single target pass entity_id, action, and light params at top level (omit actions[]). For conditional commands pass condition with trigger='on_crossing' or 'when_true'.",
+    "manage_schedules": "List, inspect, cancel, or reschedule pending one-time schedules.",
+    "undo": "Revert actions/timers, or capture, list, restore, and discard snapshots.",
 }
 WRITES = {"control", "manage_schedules", "undo"}
 HINTS = {
     "query": "Search by spoken entity name, friendly name, alias or approximate spelling.",
     "entity_id": "Exact Home Assistant entity ID, e.g. light.hue_go.",
-    "entity_ids": "List of exact Home Assistant entity IDs.",
+    "entity_ids": "List of exact entity IDs.",
     "label": "Exact Home Assistant registry label ID. Never use for entity names or aliases.",
-    "area": "Home Assistant room name, ID or alias.",
-    "floor": "Home Assistant floor name, ID or alias.",
+    "area": "Home Assistant room name, ID or alias (omit if scope is set).",
+    "floor": "Floor name, ID or alias (omit if scope is set).",
     "domain": "Entity type, e.g. light or binary_sensor.",
-    "device_class": "Home Assistant device class, e.g. window, door, temperature.",
-    "capability": "Required supported action, e.g. turn_on, set_temperature.",
-    "exclude_groups": "Omit group entities and include only individual devices.",
-    "include_capabilities": "Include supported actions, brightness/color capabilities, and parameter ranges.",
-    "include_related": "Include related entities on the same device, group, area, or floor.",
+    "device_class": "Device class, e.g. window, door, temperature.",
+    "capability": "Required action, e.g. turn_on, set_temperature.",
+    "exclude_groups": "Individual devices only (omit groups).",
+    "include_capabilities": "Include supported actions and parameter ranges.",
+    "include_related": "Include related device/area/group entities.",
     "exclude": "Subtract selector, e.g. {area:'Bedroom'}.",
-    "scope": "current_area or explicit home.",
+    "scope": "current_area or home (do not combine with area/floor).",
     "reference": "last_entity, last_selection, last_controlled, last_results, last_area, current_area, remaining_candidates.",
-    "actions": "Batch of {target:{...}, action, params?}. Max 10, shared schedule or condition.",
+    "actions": "Multi-target batch only: [{target:{...}, action, params?}]. Omit for single target.",
     "action": "HA action, e.g. turn_on, turn_off, set_temperature, rainbow, stop_light_effect.",
-    "params": "Extra action fields, e.g. temperature, position, volume_level, percentage, option.",
-    "condition": "One-time trigger: {entity_id, state, trigger?} or {entity_id, above/below, unit, trigger?}, or {all/any:[...], trigger?}. Window/door open is state='on'. trigger='on_crossing' waits for the next transition even if already true; 'when_true' fires immediately if already true.",
-    "execute_at": "Future ISO 8601 timestamp with UTC offset for one-time execution.",
-    "delay_seconds": "Seconds to wait from now before one-time execution.",
-    "for_seconds": "Continuous seconds condition must hold before firing.",
-    "expires_in_seconds": "Seconds until an unmet conditional schedule expires (default 86400).",
-    "off_after_seconds": "Seconds to hold after execution before automatic off/stop.",
-    "transition": "Fade duration in seconds.",
+    "params": "Extra action fields (not delay_seconds/off_after_seconds): temperature, position, volume_level, percentage, option.",
+    "condition": "One-time trigger: {entity_id, state, trigger?} or {entity_id, above/below, unit, trigger?} or {all/any:[...], trigger?}. Window open='on', closed='off'. trigger='on_crossing' waits for next change; 'when_true' fires if already true.",
+    "execute_at": "Future ISO 8601 timestamp with UTC offset.",
+    "delay_seconds": "Top-level wait seconds before execution (not fade duration).",
+    "for_seconds": "Seconds condition must hold continuously.",
+    "expires_in_seconds": "Seconds until unmet conditional schedule expires (default 86400).",
+    "off_after_seconds": "Top-level seconds to hold before automatic off/stop.",
+    "transition": "Fade duration in seconds ('over/innerhalb X s').",
     "cycle_seconds": "Rainbow cycle duration in seconds.",
-    "relative_brightness_pct": "Signed change by 10/25/50 percent for a little/normal/much.",
-    "brightness_pct": "Absolute target brightness percent (0-100).",
-    "color_name": "Target light color name (CSS or German, e.g. blue, blau).",
+    "relative_brightness_pct": "Signed change (+/-10, 25, 50).",
+    "brightness_pct": "Target brightness percent (0-100).",
+    "color_name": "Light color name (CSS or German, e.g. blue, blau).",
     "target": "Selector for named snapshot.",
     "at": "ISO timestamp for state_at.",
     "compare_to": "Named period or previous_period.",
-    "cursor": "Opaque next_cursor with unchanged filters.",
+    "cursor": "next_cursor with unchanged filters.",
+}
+_COMPACT_SHARED_HINTS = {
+    "query": "Entity name/alias.",
+    "entity_id": "Exact entity ID.",
+    "entity_ids": "Exact entity IDs.",
+    "label": "Registry label ID (never name).",
+    "area": "Room (not with scope).",
+    "floor": "Floor (not with scope).",
+    "domain": "Domain, e.g. light.",
+    "device_class": "Device class.",
+    "capability": "Supported action.",
+    "exclude_groups": "Omit groups.",
+    "exclude": "Subtract selector.",
+    "scope": "current_area or home.",
+    "reference": "Session reference.",
+    "cursor": "next_cursor.",
 }
 
 
@@ -84,12 +100,16 @@ def contract():
     specs = {}
     for name in DESCRIPTIONS:
         spec = {}
+        compact = name not in ("find_entities", "control")
         for key, raw in fields(definitions[name]):
             prop = resolve(raw)
             kind = prop.get("type", "string")
             options = prop.get("enum", [])
-            hint = HINTS.get(key, ", ".join(options) or key.replace("_", " "))
-            if key == "query" and name != "find_entities":
+            if compact and key in _COMPACT_SHARED_HINTS:
+                hint = _COMPACT_SHARED_HINTS[key]
+            else:
+                hint = HINTS.get(key, ", ".join(options) or key.replace("_", " "))
+            if key == "query" and name == "control":
                 hint = "Exact entity name or alias; call find_entities first when unsure."
             if key == "operation":
                 hint = (
@@ -106,6 +126,30 @@ def contract():
     return Draft202012Validator(schema, format_checker=FormatChecker()), specs
 
 
+def _diagnose_argument_error(name: str, args: dict) -> tuple[str | None, str | None]:
+    """Return a concise field + corrective hint for common schema combination mistakes."""
+    if not isinstance(args, dict):
+        return None, None
+    if "scope" in args and ("area" in args or "floor" in args):
+        return "scope", "Do not combine scope with area or floor; pass either scope or area/floor."
+    if name == "control" and "actions" in args:
+        clashing = args.keys() & {
+            "entity_id", "entity_ids", "query", "reference", "action",
+            "area", "floor", "scope", "domain", "device_class", "label", "params",
+        }
+        if clashing:
+            return (
+                "actions",
+                "Do not combine top-level target/reference/action with actions[]; for a single target pass entity_id, action, and light params at top level without actions[].",
+            )
+    selectors = [k for k in ("entity_id", "entity_ids", "query", "reference") if k in args]
+    if len(selectors) > 1:
+        return selectors[0], "Pass only one of entity_id, entity_ids, query, or reference."
+    if "execute_at" in args and "delay_seconds" in args:
+        return "delay_seconds", "Pass either execute_at or delay_seconds, not both."
+    return None, None
+
+
 def validate(name, args):
     try:
         # Reject NaN and infinity even inside untyped native service parameters.
@@ -115,11 +159,19 @@ def validate(name, args):
     except (ValueError, TypeError, RecursionError, OverflowError):
         raise Rejected("invalid_arguments", "correct_parameters") from None
     if error:
+        diag_field, diag_hint = _diagnose_argument_error(name, args)
         while error.context:
-            error = max(error.context, key=lambda e: len(e.absolute_path))
-        raise Rejected(
-            "invalid_arguments", "correct_parameters", field=".".join(map(str, error.absolute_path))
-        )
+            arg_errors = [e for e in error.context if list(e.absolute_path)[:1] == ["arguments"]]
+            pool = arg_errors or error.context
+            error = max(pool, key=lambda e: len(e.absolute_path))
+        path_parts = [str(p) for p in error.absolute_path]
+        if path_parts[:1] == ["arguments"] and len(path_parts) > 1:
+            path_parts = path_parts[1:]
+        field = diag_field or (".".join(path_parts) if path_parts and path_parts != ["name"] else "arguments")
+        details = {"field": field}
+        if diag_hint:
+            details["hint"] = diag_hint
+        raise Rejected("invalid_arguments", "correct_parameters", **details)
 
     def ranges(node):
         if isinstance(node, dict):

@@ -146,6 +146,8 @@ class View:
                 and action != "stop_light_effect"
             ):
                 del actions[action]
+            else:
+                actions[action] = [p for p in actions[action] if p not in ("delay_seconds", "off_after_seconds")]
         required = {}
         for action in actions:
             _, err = validate_action_params(rec.domain, action, {})

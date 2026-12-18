@@ -84,14 +84,24 @@ def plan(view, args):
         target = item.get("target", args)
         action = item["action"]
         params = dict(item.get("params", {}))
-        require(not params.keys() & {"delay_seconds", "off_after_seconds"}, "invalid_timing")
+        require(
+            not params.keys() & {"delay_seconds", "off_after_seconds"},
+            "invalid_timing",
+            field="params",
+            hint="Put delay_seconds/off_after_seconds at top level (not inside params). For fade duration ('in/over/innerhalb X s'), use transition instead of delay_seconds.",
+        )
         for key in LIGHT:
             if key in item:
                 require(key not in params, "duplicate_action_parameters")
                 params[key] = item[key]
         for key in ("transition", "cycle_seconds"):
             if key in params:
-                require(isinstance(params[key], (float, int)) and 0 < params[key] <= 86400, "invalid_timing")
+                require(
+                    isinstance(params[key], (float, int)) and 0 < params[key] <= 86400,
+                    "invalid_timing",
+                    field=key,
+                    hint=f"{key} must be a positive number of seconds (<= 86400).",
+                )
         view.explicit.clear()
         targets = view.resolve({**target, "action": action}, write=True)
         require(targets, "no_eligible_targets")

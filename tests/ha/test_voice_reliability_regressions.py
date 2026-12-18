@@ -412,6 +412,38 @@ class VoiceReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         await self.advance(1)
         self.assertEqual(len(self.calls), 1)
 
+        # 3. Actionable validation hints & capability hygiene (qwen3.8 trace regressions).
+        caps_res = await self.call("find_entities", query="Hue Go", area="Home Office", include_capabilities=True)
+        self.assertTrue(caps_res["ok"])
+        turn_on_params = caps_res["entities"][0]["capabilities"]["actions"]["turn_on"]
+        self.assertIn("transition", turn_on_params)
+        self.assertNotIn("delay_seconds", turn_on_params)
+        self.assertNotIn("off_after_seconds", turn_on_params)
+
+        bad_scope = await self.call("find_entities", query="Hugo", scope="current_area", area="Home Office")
+        self.assertFalse(bad_scope["ok"])
+        self.assertEqual(bad_scope["field"], "scope")
+        self.assertIn("scope", bad_scope.get("hint", "").lower())
+
+        bad_actions = await self.call(
+            "control",
+            reference="last_selection",
+            actions=[{"target": {"entity_id": "light.hue_go"}, "action": "turn_on", "params": {"color_name": "green"}}],
+        )
+        self.assertFalse(bad_actions["ok"])
+        self.assertEqual(bad_actions["field"], "actions")
+        self.assertIn("actions[]", bad_actions.get("hint", ""))
+
+        bad_timing = await self.call(
+            "control",
+            condition={"entity_id": "binary_sensor.window_home_office", "state": "on", "trigger": "on_crossing"},
+            actions=[{"target": {"entity_id": "light.hue_go"}, "action": "turn_on", "params": {"color_name": "green", "delay_seconds": 2}}],
+        )
+        self.assertFalse(bad_timing["ok"])
+        self.assertEqual(bad_timing["error"], "invalid_timing")
+        self.assertEqual(bad_timing["field"], "params")
+        self.assertIn("transition", bad_timing.get("hint", ""))
+
     async def test_phase4_interrupted_tool_execution_and_active_processing_cancel_guard(self):
         # 1. Interrupted tool call records incomplete batch without auto-replaying writes.
         started = asyncio.Event()
