@@ -440,8 +440,9 @@ async def validate_web_lookup():
                     api_v2 = await get_api()
                     names = {t.name for t in api_v2.tools}
                     assert names == {"control", "manage_schedules", "undo", "get_states", "find_entities", "summarize_states"}, names
-                    for tool in api_v2.tools:
-                        _format_tool(tool, api_v2.custom_serializer)
+                    formatted = {tool.name: _format_tool(tool, api_v2.custom_serializer) for tool in api_v2.tools}
+                    cond_schema = formatted["control"]["function"]["parameters"]["properties"]["condition"]
+                    assert "properties" in cond_schema and {"occurrence", "after", "trigger", "entity_id", "state"} <= set(cond_schema["properties"]), cond_schema
                     arguments = _parse_tool_args({"actions": json.dumps([
                         {"target": {"entity_id": rec.entity_id}, "action": "turn_off"}])})
                     control = next(tool for tool in api_v2.tools if tool.name == "control")

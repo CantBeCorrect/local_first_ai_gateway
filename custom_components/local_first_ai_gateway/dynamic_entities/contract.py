@@ -35,7 +35,7 @@ HINTS = {
     "actions": "Multi-target batch only: [{target:{...}, action, params?}]. Omit for single target.",
     "action": "HA action, e.g. turn_on, turn_off, set_temperature, rainbow, stop_light_effect.",
     "params": "Extra action fields (not delay_seconds/off_after_seconds): temperature, position, volume_level, percentage, option.",
-    "condition": "One-time trigger: {entity_id, state, trigger?, occurrence?, after?} or {entity_id, above/below, unit, trigger?, occurrence?, after?} or {all/any:[...], trigger?, occurrence?, after?}. Window/door open='on', closed='off'. trigger='on_crossing' waits for next change (occurrence=N for Nth crossing, e.g. 2='second next time'/'übernächstes Mal'); after=ISO timestamp to start watching after a time; 'when_true' fires if already true.",
+    "condition": "One-time trigger object (window/door open='on', closed='off'; trigger='on_crossing' or 'when_true'; occurrence=N for Nth crossing e.g. 2='übernächstes Mal'; after=ISO timestamp).",
     "execute_at": "Future ISO 8601 timestamp with UTC offset (or earliest watch time with condition).",
     "delay_seconds": "Top-level wait seconds before execution (not fade duration).",
     "for_seconds": "Seconds condition must hold continuously.",
@@ -66,6 +66,18 @@ _COMPACT_SHARED_HINTS = {
     "scope": "current_area or home.",
     "reference": "Session reference.",
     "cursor": "next_cursor.",
+}
+CONDITION_FIELDS = {
+    "entity_id": (str, False, "Trigger sensor entity ID, e.g. binary_sensor.door_entrance_contact."),
+    "state": (str, False, "Target state (window/door open='on', closed='off')."),
+    "above": (float, False, "Numeric lower bound (requires unit)."),
+    "below": (float, False, "Numeric upper bound (requires unit)."),
+    "unit": (str, False, "Exact unit_of_measurement for above/below."),
+    "all": (list, False, "All predicates must hold."),
+    "any": (list, False, "Any predicate must hold."),
+    "trigger": (str, False, "'on_crossing' (wait for next change) or 'when_true' (fire if already true)."),
+    "occurrence": (int, False, "Fire on Nth crossing (1-20; 2='second next time'/'übernächstes Mal')."),
+    "after": (str, False, "Future ISO 8601 timestamp with UTC offset; ignore crossings before this time."),
 }
 
 
@@ -118,7 +130,9 @@ def contract():
                     else "revert, capture, restore, discard, list"
                 )
             spec[key] = (
-                types.get(kind, str) if isinstance(kind, str) else object,
+                CONDITION_FIELDS
+                if (name == "control" and key == "condition")
+                else (types.get(kind, str) if isinstance(kind, str) else object),
                 key == "operation" or (name == "summarize_states" and key == "aggregation"),
                 hint,
             )

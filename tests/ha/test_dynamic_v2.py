@@ -109,10 +109,15 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         if find_spec("homeassistant"):
             from local_first_ai_gateway.dynamic_entities.ha_adapter import _build_schema, _load_probatio
 
-            for spec in contract()[1].values():
+            for tool_name, spec in contract()[1].items():
                 schema = _build_schema(spec)
                 if prob := _load_probatio():
-                    self.assertEqual(prob.to_openapi(schema, openapi_version="3.1.0")["type"], "object")
+                    doc = prob.to_openapi(schema, openapi_version="3.1.0")
+                    self.assertEqual(doc["type"], "object")
+                    if tool_name == "control":
+                        cond_props = doc["properties"]["condition"]["properties"]
+                        for key in ("entity_id", "state", "trigger", "occurrence", "after"):
+                            self.assertIn(key, cond_props)
 
     async def test_resolution_and_counts(self):
         self.assertEqual(

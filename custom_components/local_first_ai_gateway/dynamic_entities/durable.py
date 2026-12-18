@@ -150,7 +150,7 @@ def access(record, view):
     view.private |= record["private"]
 
 
-def job_info(job):
+def job_info(job, *, include_details=False):
     row = dict(
         job_id=job["id"],
         status=job["phase"],
@@ -170,6 +170,28 @@ def job_info(job):
         row["due_at"] = iso(job["due"])
     if job.get("reason"):
         row["reason"] = job["reason"]
+    if include_details:
+        commands = job.get("commands") or []
+        targets = []
+        for cmd in commands[:10]:
+            item = dict(entity_id=cmd["eid"], action=cmd["action"])
+            if cmd.get("params"):
+                item["params"] = dict(cmd["params"])
+            targets.append(item)
+        row["targets"] = targets
+        if len(commands) > 10:
+            row["targets_truncated"] = True
+        if job.get("condition"):
+            cond = dict(job["condition"])
+            if "all" in cond:
+                cond["all"] = [dict(p) for p in cond["all"]]
+            if "any" in cond:
+                cond["any"] = [dict(p) for p in cond["any"]]
+            row["condition"] = cond
+        if job.get("sustain"):
+            row["for_seconds"] = job["sustain"]
+        if job.get("hold"):
+            row["off_after_seconds"] = job["hold"]
     return row
 
 
@@ -563,19 +585,19 @@ class Journal:
             for job in self.jobs.values():
                 if job["phase"] in WAITING and allowed(job, view):
                     access(job, view)
-                    rows.append(job_info(job))
+                    rows.append(job_info(job, include_details=True))
             return dict(ok=True, status="completed", jobs=rows)
         job = self.jobs.get(args["job_id"])
         access(job, view)
         if op == "get":
-            return dict(ok=True, status="completed", job=job_info(job))
+            return dict(ok=True, status="completed", job=job_info(job, include_details=True))
         if op == "cancel":
             require(job["phase"] in WAITING | {"cancelled"}, "too_late")
             job.update(phase="cancelled", updated=self.engine.now())
-            return dict(ok=True, status="cancelled", job=job_info(job))
+            return dict(ok=True, status="cancelled", job=job_info(job, include_details=True))
         require(job["phase"] == "waiting_time", "cannot_reschedule")
         job.update(due=schedule_start(args, self.engine.now()), updated=self.engine.now())
-        return dict(ok=True, status="scheduled", job=job_info(job))
+        return dict(ok=True, status="scheduled", job=job_info(job, include_details=True))
 
     async def undo(self, view, args, operation):
         op = args["operation"]

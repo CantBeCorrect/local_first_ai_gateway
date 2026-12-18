@@ -202,6 +202,13 @@ class VoiceReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("room name", specs["find_entities"]["area"][2].lower())
         self.assertIn("light or binary_sensor", specs["find_entities"]["domain"][2].lower())
         self.assertIn("on_crossing", specs["control"]["condition"][2])
+        cond_fields = specs["control"]["condition"][0]
+        self.assertIsInstance(cond_fields, dict)
+        for key in ("entity_id", "state", "above", "below", "unit", "all", "any", "trigger", "occurrence", "after"):
+            self.assertIn(key, cond_fields)
+        self.assertEqual(cond_fields["occurrence"][0], int)
+        self.assertIn("übernächstes", cond_fields["occurrence"][2])
+        self.assertEqual(cond_fields["after"][0], str)
         self.assertIn("query (never label)", DESCRIPTIONS["find_entities"])
         self.assertIn("Never use for entity names or aliases", HINTS["label"])
 
@@ -473,6 +480,19 @@ class VoiceReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         listed = await self.call("manage_schedules", operation="list")
         self.assertEqual(listed["jobs"][0]["seen"], 1)
         self.assertEqual(listed["jobs"][0]["occurrence"], 2)
+        self.assertEqual(listed["jobs"][0]["targets"][0]["entity_id"], "light.hue_go")
+        self.assertEqual(listed["jobs"][0]["targets"][0]["action"], "turn_on")
+        self.assertEqual(listed["jobs"][0]["targets"][0]["params"]["color_name"], "lightblue")
+        self.assertEqual(listed["jobs"][0]["condition"]["entity_id"], "binary_sensor.window_home_office")
+        self.assertEqual(listed["jobs"][0]["condition"]["occurrence"], 2)
+        fetched = await self.call("manage_schedules", operation="get", job_id=sched["job_id"])
+        self.assertTrue(fetched["ok"], fetched)
+        self.assertEqual(fetched["job"]["targets"], listed["jobs"][0]["targets"])
+        self.assertEqual(fetched["job"]["condition"], listed["jobs"][0]["condition"])
+        # Dashboard stays compact without leaking raw targets/condition details.
+        dash_row = next(j for j in self.engine.dashboard() if j["job_id"] == sched["job_id"])
+        self.assertNotIn("targets", dash_row)
+        self.assertNotIn("condition", dash_row)
 
         # Staying open or brief unavailable -> on must NOT count as a 2nd opening.
         await self.advance(5)

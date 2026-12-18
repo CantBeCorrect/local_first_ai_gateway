@@ -104,13 +104,35 @@ def _load_probatio():
         return None
 
 
-_SCHEMA_CACHE: dict[tuple[tuple[str, type, bool, str], ...], Any] = {}
+_SCHEMA_CACHE: dict[tuple[Any, ...], Any] = {}
 INDEX_REFRESH_TTL_SECONDS = 300.0
 
 
-def _build_schema(spec: dict[str, tuple[type, bool, str]], *, metrics: Any = None):
+def _spec_cache_key(spec: dict[str, tuple[Any, bool, str]]) -> tuple[Any, ...]:
+    return tuple(
+        (name, _spec_cache_key(typ) if isinstance(typ, dict) else typ, req, desc)
+        for name, (typ, req, desc) in spec.items()
+    )
+
+
+def _build_fields(lib: Any, spec: dict[str, tuple[Any, bool, str]]) -> Any:
+    fields: dict[Any, Any] = {}
+    for name, (typ, req, desc) in spec.items():
+        key = lib.Required(name, description=desc) if req else lib.Optional(name, description=desc)
+        if isinstance(typ, dict):
+            fields[key] = _build_fields(lib, typ)
+        elif typ is object:
+            fields[key] = lib.Any(str, bool, int, float)
+        elif typ is float:
+            fields[key] = lib.Any(int, float)
+        else:
+            fields[key] = typ
+    return lib.Schema(fields)
+
+
+def _build_schema(spec: dict[str, tuple[Any, bool, str]], *, metrics: Any = None):
     """Build and cache probatio.Schema (>=2026.10) or voluptuous.Schema (<=2026.8)."""
-    cache_key = tuple((name, typ, req, desc) for name, (typ, req, desc) in spec.items())
+    cache_key = _spec_cache_key(spec)
     cached = _SCHEMA_CACHE.get(cache_key)
     if cached is not None:
         if metrics is not None and hasattr(metrics, "schema_cache_hits"):
@@ -118,19 +140,11 @@ def _build_schema(spec: dict[str, tuple[type, bool, str]], *, metrics: Any = Non
         return cached
     prob = _load_probatio()
     if prob is not None:
-        fields: dict[Any, Any] = {}
-        for name, (typ, req, desc) in spec.items():
-            key = prob.Required(name, description=desc) if req else prob.Optional(name, description=desc)
-            fields[key] = prob.Any(str, bool, int, float) if typ is object else prob.Any(int, float) if typ is float else typ
-        schema = prob.Schema(fields)
+        schema = _build_fields(prob, spec)
         _SCHEMA_CACHE[cache_key] = schema
         return schema
     import voluptuous as vol  # type: ignore[import-not-found]
-    fields = {}
-    for name, (typ, req, desc) in spec.items():
-        key = vol.Required(name, description=desc) if req else vol.Optional(name, description=desc)
-        fields[key] = vol.Any(str, bool, int, float) if typ is object else vol.Any(int, float) if typ is float else typ
-    schema = vol.Schema(fields)
+    schema = _build_fields(vol, spec)
     _SCHEMA_CACHE[cache_key] = schema
     return schema
 
