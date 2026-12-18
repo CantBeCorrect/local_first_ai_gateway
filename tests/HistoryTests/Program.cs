@@ -221,6 +221,17 @@ try {
     if(nudgeToolNames.Length!=1 || nudgeToolNames[0]!="find_entities")
         throw new Exception("Read-only nudge must strip write/control tools");
 
+    // Long (>140-char) future-tense & formal-German discovery narration stays held and triggers read-only nudge.
+    var longNarrationScanner=new NativeChatStreamScanner(allowTools:true, adaptiveBuffering:true);
+    var longPart1=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"Ich werde ein Fenster finden, das sich im selben Raum befindet wie UGO (Hue Go), um sicherzustellen, dass ich die richtige Steuerung verwende. "}}""");
+    var longPart2=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"Lassen Sie mich prüfen, in welchem Bereich sich \"Hue Go\" befindet und dann einen passenden Fenstersensor suchen."}}""");
+    if(longNarrationScanner.FeedLine(longPart1) is not null || longNarrationScanner.OutboundLength!=0)
+        throw new Exception("Adaptive scanner flushed >140-char future discovery promise early");
+    if(longNarrationScanner.FeedLine(longPart2) is not null || longNarrationScanner.OutboundLength!=0)
+        throw new Exception("Adaptive scanner flushed formal German discovery narration early");
+    if(!VoiceNarrationClassifier.TryBuildReadOnlyNudge(mixedToolsInput,longNarrationScanner.AccumulatedVisibleText,out var nudgedLong) || nudgedLong is null)
+        throw new Exception("Expected read-only nudge for long future/formal discovery narration");
+
     // VoiceRunTelemetryStore records HA prep timings and marks unavailable stages explicitly.
     var telemetryDb=Path.Combine(folder,"voice-runs.db");
     var voiceRunsStore=new VoiceRunTelemetryStore(telemetryDb,NullLogger.Instance);

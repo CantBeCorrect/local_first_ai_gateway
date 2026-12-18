@@ -273,13 +273,37 @@ class VoiceReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r2.matches[0].record.entity_id, "light.hue_go")
         self.assertEqual(r2.matches[0].match_kind, "normalized_compact")
 
-        # ASR/phonetic variations ("You Go", "YouGo") -> suggestion only (fuzzy_used=True)
-        for spoken in ("You Go", "YouGo"):
+        # ASR/phonetic variations ("You Go", "YouGo", "UGO") -> suggestion only (fuzzy_used=True)
+        for spoken in ("You Go", "YouGo", "UGO"):
             r = search_entities(snap, is_visible=vis, query=spoken, area="Home Office", satellite_area_id="home_office")
             self.assertGreater(len(r.matches), 0, f"Expected suggestion for {spoken!r}")
             self.assertEqual(r.matches[0].record.entity_id, "light.hue_go")
             self.assertEqual(r.matches[0].match_kind, "phonetic")
             self.assertTrue(r.matches[0].fuzzy_used)
+
+        # query="Fenster" must NOT flood results with unrelated binary_sensors (doors, sleep, presence).
+        idx_mixed = idx_mod.EntityMetadataIndex(
+            lambda: [
+                make_record("binary_sensor.window_home_office_contact", "Window Home Office", area_id=None, area_name=None, device_class="opening"),
+                make_record("binary_sensor.door_attic_contact", "Door Attic", area_id="bedroom", area_name="Bedroom", device_class="door"),
+                make_record("binary_sensor.personal_sleep_detected", "Personal sleep detected", area_id=None, area_name=None),
+                make_record("binary_sensor.presence_main_bath_presence", "Presence Main Bath Occupancy", area_id="main_bath", area_name="Main Bath", device_class="occupancy"),
+            ]
+        )
+        idx_mixed.rebuild_sync()
+        r_fenster = search_entities(idx_mixed.snapshot, is_visible=lambda _rec: True, query="Fenster")
+        self.assertEqual([m.record.entity_id for m in r_fenster.matches], ["binary_sensor.window_home_office_contact"])
+
+        # Informal German "du" only (never formal "Sie") in both German and non-German prompts.
+        de_prompt, _ = ctx_mod.build_static_instructions(
+            snap, self.suite.policy.config, scope_mod.ScopeKind.PUBLIC, is_visible=vis, language="de"
+        )
+        self.assertIn("du", de_prompt.lower())
+        self.assertIn("niemals „Sie“", de_prompt)
+        en_prompt, _ = ctx_mod.build_static_instructions(
+            snap, self.suite.policy.config, scope_mod.ScopeKind.PUBLIC, is_visible=vis, language="en"
+        )
+        self.assertIn("never formal 'Sie'", en_prompt)
 
         # Phonetic match must NOT authorize direct control without explicit confirmation / ID.
         ctrl_phonetic = await self.call("control", query="YouGo", area="Home Office", action="turn_on")

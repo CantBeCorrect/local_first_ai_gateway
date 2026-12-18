@@ -17,15 +17,35 @@ public static class VoiceNarrationClassifier
         "lass mich schauen",
         "lass mich prüfen",
         "lass mich pruefen",
+        "lass mich nachsehen",
+        "lass mich überprüfen",
+        "lass mich ueberpruefen",
         "lass mich stattdessen",
+        "lassen sie mich",
         "ich prüfe",
         "ich pruefe",
+        "ich überprüfe",
+        "ich ueberpruefe",
         "ich schaue",
         "ich sehe nach",
+        "ich muss zuerst",
+        "ich muss erst",
         "ich benötige den sensor",
         "ich benoetige den sensor",
         "ich benötige die entität",
         "ich benoetige die entitaet",
+        "fenstersensor suchen",
+        "sensor suchen",
+        "entität suchen",
+        "entitaet suchen",
+        "gerät suchen",
+        "geraet suchen",
+        "passenden sensor",
+        "passenden fenstersensor",
+        "passende entität",
+        "passende entitaet",
+        "in welchem bereich sich",
+        "in welchem raum sich",
         "finde sie im bereich",
         "einen moment",
         "moment, ich",
@@ -33,8 +53,12 @@ public static class VoiceNarrationClassifier
         "let me look",
         "let me check",
         "let me find",
+        "let me verify",
+        "let me locate",
         "i'll search",
         "i will search",
+        "i'll find",
+        "i will find",
         "i'm searching",
         "i am searching",
         "i'm looking",
@@ -47,6 +71,33 @@ public static class VoiceNarrationClassifier
         "one moment",
         "just a moment",
         "hold on"
+    ];
+
+    private static readonly string[] FuturePromiseLeadIns =
+    [
+        "ich werde ",
+        "ich werd ",
+        "i will ",
+        "i'll "
+    ];
+
+    private static readonly string[] DiscoveryVerbs =
+    [
+        "finden",
+        "suchen",
+        "prüfen",
+        "pruefen",
+        "überprüfen",
+        "ueberpruefen",
+        "nachsehen",
+        "nachschauen",
+        "herausfinden",
+        "find",
+        "search",
+        "check",
+        "look up",
+        "locate",
+        "verify"
     ];
 
     private static readonly string[] AmbiguousLeadIns =
@@ -62,6 +113,7 @@ public static class VoiceNarrationClassifier
         "ich verstehe",
         "ich ",
         "lass mich",
+        "lassen sie ",
         "sure, ",
         "okay, ",
         "ok, ",
@@ -92,6 +144,21 @@ public static class VoiceNarrationClassifier
         foreach (var marker in NarrationMarkers)
         {
             if (norm.Contains(marker, StringComparison.Ordinal)) return true;
+        }
+        return MatchesFutureDiscoveryPromise(norm);
+    }
+
+    private static bool MatchesFutureDiscoveryPromise(string norm)
+    {
+        foreach (var lead in FuturePromiseLeadIns)
+        {
+            int idx = norm.IndexOf(lead, StringComparison.Ordinal);
+            if (idx < 0) continue;
+            var tail = norm[(idx + lead.Length)..];
+            foreach (var verb in DiscoveryVerbs)
+            {
+                if (tail.Contains(verb, StringComparison.Ordinal)) return true;
+            }
         }
         return false;
     }
@@ -155,7 +222,7 @@ public static class VoiceNarrationClassifier
         clonedMessages.Add(new JsonObject
         {
             ["role"] = "user",
-            ["content"] = "Do not announce searching in text. Execute the read-only discovery tool call now (e.g. find_entities with query, area, or domain)."
+            ["content"] = "Do not announce searching in text. Execute the read-only discovery tool call now (e.g. find_entities with query, area, or domain). In German always use informal 'du', never formal 'Sie'."
         });
         nudgedInput = cloned;
         return true;

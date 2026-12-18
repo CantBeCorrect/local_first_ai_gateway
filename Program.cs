@@ -2572,13 +2572,15 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
                         observation.FirstVisibleUpstreamTextSeconds??=System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalSeconds;
                 }
                 if(!scanner.Terminal) {
-                    var chunk=scanner.TakeOutbound(ref outboundRelayed);
-                    if(!chunk.IsEmpty) {
-                        await ctx.Response.Body.WriteAsync(chunk,ct);
-                        await ctx.Response.Body.FlushAsync(ct);
-                        sentDownstream=true;
-                        if(observation is not null && scanner.UsableVisibleText)
-                            observation.FirstDownstreamTextSeconds??=System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalSeconds;
+                    if(!scanner.Terminal) {
+                        var chunk=scanner.TakeOutbound(ref outboundRelayed);
+                        if(!chunk.IsEmpty) {
+                            await ctx.Response.Body.WriteAsync(chunk,ct);
+                            await ctx.Response.Body.FlushAsync(ct);
+                            sentDownstream=true;
+                            if(observation is not null && scanner.UsableVisibleText)
+                                observation.FirstDownstreamTextSeconds??=System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalSeconds;
+                        }
                     }
                 }
             }

@@ -120,6 +120,13 @@ class Local(Handler):
                 self.ndjson('', done=True, done_reason='stop', prompt_eval_count=8, eval_count=6, load_duration=1000000)
                 return
 
+            if prompt == 'voice-adaptive-affinity-long-nudge':
+                self.start_stream('application/x-ndjson')
+                self.ndjson('Ich werde ein Fenster finden, das sich im selben Raum befindet wie UGO (Hue Go), um sicherzustellen, dass ich die richtige Steuerung verwende. ')
+                self.ndjson('Lassen Sie mich prüfen, in welchem Bereich sich "Hue Go" befindet und dann einen passenden Fenstersensor suchen.')
+                self.ndjson('', done=True, done_reason='stop', prompt_eval_count=8, eval_count=20, load_duration=1000000)
+                return
+
             if prompt.startswith('Do not announce searching in text.'):
                 tool_names = [t['function']['name'] for t in body.get('tools', [])]
                 assert 'find_entities' in tool_names and 'turn_on' not in tool_names and 'control' not in tool_names, tool_names
@@ -378,13 +385,25 @@ def main():
                 rs = row(rid_sup)
                 assert rs['deliveryMode'] == 'adaptive' and rs.get('preambleSuppressed') is True, rs
 
-                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': [{'role': 'user', 'content': 'voice-adaptive-readonly-nudge'}], 'stream': True, 'tools': mixed_tools}), timeout=10) as res:
+                conv_adapt = 'conv-adaptive-affinity-nudge'
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': [{'role': 'user', 'content': 'voice-adaptive-readonly-nudge'}], 'stream': True, 'tools': mixed_tools}, {'X-Gateway-Conversation-Id': conv_adapt}), timeout=10) as res:
                     frames = [json.loads(line) for line in res if line.strip()]
                     rid_nudge = res.headers['X-Gateway-Request-Id']
                 assert any(f['message'].get('tool_calls', [{}])[0].get('function', {}).get('name') == 'find_entities' for f in frames if f['message'].get('tool_calls')), frames
                 until(idle)
                 rn = row(rid_nudge)
                 assert rn.get('unexecutedPromiseDetected') is True and rn.get('readOnlyNudgeAttempted') is True and rn.get('readOnlyNudgeRecovered') is True, rn
+
+                # Direct local Forward path (voice-private, no handover wrapper):
+                # >140-char future/formal German narration stays held through done:true and triggers read-only nudge.
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice-private:latest', 'messages': [{'role': 'user', 'content': 'voice-adaptive-affinity-long-nudge'}], 'stream': True, 'tools': mixed_tools}), timeout=10) as res:
+                    frames_aff = [json.loads(line) for line in res if line.strip()]
+                    rid_aff = res.headers['X-Gateway-Request-Id']
+                assert all(f['message'].get('content', '') == '' for f in frames_aff), frames_aff
+                assert any(f['message'].get('tool_calls', [{}])[0].get('function', {}).get('name') == 'find_entities' for f in frames_aff if f['message'].get('tool_calls')), frames_aff
+                until(idle)
+                ra = row(rid_aff)
+                assert ra['route'] == 'local' and ra.get('unexecutedPromiseDetected') is True and ra.get('readOnlyNudgeAttempted') is True and ra.get('readOnlyNudgeRecovered') is True and ra.get('preambleSuppressed') is True, ra
 
                 # Switch explicitly to early_text_with_tools for legacy early-streaming scenarios below.
                 update_settings(voiceDeliveryMode='early_text_with_tools')

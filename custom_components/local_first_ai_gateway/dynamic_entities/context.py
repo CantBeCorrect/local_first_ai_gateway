@@ -144,7 +144,8 @@ def build_static_instructions(
     german = is_german_language(language)
     if german:
         de_line = (
-            "Antworte auf Deutsch in natürlicher Sprache ohne Markdown, Sternchen oder Aufzählungszeichen. "
+            "Antworte auf Deutsch in natürlicher Sprache und duze den Nutzer immer (nur „du“, niemals „Sie“), "
+            "ohne Markdown, Sternchen oder Aufzählungszeichen. "
             f"Gib bei Tool-Aufrufen keinen Vorabtext aus; rufe bei unbekannten Geräten sofort {search_tool} mit query (nie label) auf, "
             "prüfe zuerst den aktuellen Bereich und bestätige Aktionen erst nach Tool-Erfolg."
         )
@@ -154,6 +155,8 @@ def build_static_instructions(
                 "ohne erst zu fragen, mangelnde Aktualität zu melden oder auf Webseiten zu verweisen."
             )
         static_parts.append(de_line)
+    else:
+        static_parts.append("When replying in German, always use informal 'du' (never formal 'Sie').")
     has_entities = visible_has_entities(snapshot, is_visible)
     if not has_entities:
         return "\n".join(static_parts) + "\nNo entities are currently available in this scope.", False

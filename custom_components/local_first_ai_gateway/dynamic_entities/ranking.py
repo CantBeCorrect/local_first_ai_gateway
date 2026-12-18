@@ -223,7 +223,7 @@ def _phonetic_similarity_score(
     meta: RecordSearchMeta,
 ) -> float:
     """Return conservative phonetic similarity score (0.0 when no match)."""
-    if len(query_phonetic) < 3 or len(query_compact) < 4:
+    if len(query_phonetic) < 3 or len(query_compact) < 3:
         return 0.0
 
     best = 0.0
@@ -601,7 +601,7 @@ def rank_entities(
 
         # Conservative phonetic / ASR stage (remains a fuzzy suggestion requiring clarification before control).
         query_phon = phonetic_key(norm_query)
-        if len(query_phon) >= 3 and len(query_compact) >= 4:
+        if len(query_phon) >= 3 and len(query_compact) >= 3:
             for rec, meta in filtered:
                 pscore = _phonetic_similarity_score(query_compact, query_phon, meta)
                 if pscore <= 0.0:
