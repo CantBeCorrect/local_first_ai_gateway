@@ -7,7 +7,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 from merge_dashboard import merge, added_views, GATEWAY_PATHS
-from entity_inventory import inventory, setting_specs
+from entity_inventory import inventory, option_id, option_specs, setting_specs
 
 VIEW = (ROOT / 'home_assistant/dashboard-view.yaml').read_text()
 ENTITY_PATTERN = r'\b(?:sensor|binary_sensor|button|switch|number|select|text)\.local_first_ai_gateway_[a-z0-9_]+'
@@ -74,7 +74,14 @@ other_top_level: keep
         self.assertFalse(views[0].get('subview', False))
         self.assertTrue(all(v.get('subview') for v in views[1:]))
         ids = set(inventory())
-        self.assertEqual(len(ids), 300)
+        self.assertEqual(len(ids), 337)
+        options = option_specs()
+        self.assertEqual(len(options), 37)
+        self.assertEqual(len({s.key for s in options}), len(options))
+        self.assertEqual(len({(s.option_key, s.member) for s in options}), len(options))
+        rows = re.findall(ENTITY_PATTERN, VIEW)
+        for spec in options:
+            self.assertEqual(rows.count(option_id(spec)), 1, spec.key)
         self.assertEqual(len(setting_specs()), 176)
         self.assertEqual(set(re.findall(ENTITY_PATTERN, VIEW)), ids)
         docs = (ROOT / 'docs/home-assistant-entities.md').read_text().split('## Complete default native entity ID index (v1.1)', 1)[1]

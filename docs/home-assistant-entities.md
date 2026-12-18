@@ -1,6 +1,6 @@
 # v1.1.1 Home Assistant entity inventory (cumulative)
 
-These are default entity IDs for one device named `Local First AI Gateway`. Home Assistant may append a suffix or honor existing renames; verify actual IDs in the device entity registry. Unique IDs are entry ID plus stable field key. All settings are broker-owned and persisted through the management API.
+These are default entity IDs for one device named `Local First AI Gateway`. Home Assistant may append a suffix or honor existing renames; verify actual IDs in the device entity registry. Unique IDs are entry ID plus stable field key. Gateway settings use the management API. The integration stores Home Assistant settings in the config entry and preserves their existing unique IDs.
 
 ## Native configuration controls
 
@@ -60,7 +60,7 @@ Queue attributes: `active_request`, `waiting`, `cloud_requests`, `queue_limit`, 
 
 ## Configuration forms
 
-All provider/model fields (ID at creation, enabled, HTTPS endpoint, concurrency, credential replacement/clear, model name, capabilities, optional reasoning effort/temperature/token limit), profile ordered model selection, and HA polling intervals are editable through **Settings → Devices & services → Local First AI Gateway → Configure**. Private cloud permission is not editable. No unsupported queue mutation or power/update entities are created.
+All provider/model fields (ID at creation, enabled, HTTPS endpoint, concurrency, credential replacement/clear, model name, capabilities, optional reasoning effort/temperature/token limit), profile model order and multi-entity lists are editable through **Settings → Devices & services → Local First AI Gateway → Configure**. Private cloud permission is not editable. No unsupported queue mutation or power/update entities are created.
 
 ## v0.6.0 additions
 
@@ -194,7 +194,7 @@ Native actions (all in `local_first_ai_gateway`):
 
 ## Complete default native entity ID index (v1.1)
 
-All 185 IDs below are represented across the six gateway views. Verify the live entity registry if you renamed any entities.
+All 337 IDs below are represented across the six gateway views. Verify the live entity registry if you renamed any entities.
 
 ### binary_sensor (22)
 
@@ -536,3 +536,46 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `number.local_first_ai_gateway_voice_private_handover_queue_wait_milliseconds`
 - `number.local_first_ai_gateway_voice_private_local_fallback_milliseconds`
 - `switch.local_first_ai_gateway_voice_private_queue_first`
+
+
+### Home Assistant configuration entities
+
+Open the gateway device or the **AI Gateway → Configuration** dashboard. Changes apply immediately. Existing entity names and saved options are retained. The seven “turn everything off” switches edit individual members of the saved domain list.
+
+- `switch.local_first_ai_gateway_dynamic_entity_discovery_enabled`
+- `switch.local_first_ai_gateway_dynamic_api_v2`
+- `number.local_first_ai_gateway_dynamic_reference_minutes`
+- `text.local_first_ai_gateway_dynamic_presence_entity`
+- `text.local_first_ai_gateway_dynamic_label_explicit_only`
+- `text.local_first_ai_gateway_dynamic_label_protected`
+- `text.local_first_ai_gateway_dynamic_label_read_only`
+- `text.local_first_ai_gateway_dynamic_label_hidden`
+- `switch.local_first_ai_gateway_dynamic_broad_off_light`
+- `switch.local_first_ai_gateway_dynamic_broad_off_fan`
+- `switch.local_first_ai_gateway_dynamic_broad_off_media_player`
+- `switch.local_first_ai_gateway_dynamic_broad_off_switch`
+- `switch.local_first_ai_gateway_dynamic_broad_off_input_boolean`
+- `switch.local_first_ai_gateway_dynamic_broad_off_climate`
+- `switch.local_first_ai_gateway_dynamic_broad_off_remote`
+- `select.local_first_ai_gateway_dynamic_context_mode`
+- `number.local_first_ai_gateway_dynamic_conversation_idle_reset_seconds`
+- `number.local_first_ai_gateway_dynamic_search_limit`
+- `number.local_first_ai_gateway_dynamic_initial_context_bytes`
+- `number.local_first_ai_gateway_dynamic_result_bytes`
+- `number.local_first_ai_gateway_dynamic_action_target_limit`
+- `switch.local_first_ai_gateway_dynamic_area_hints`
+- `number.local_first_ai_gateway_dynamic_presence_max_age_seconds`
+- `switch.local_first_ai_gateway_dynamic_entity_history_enabled`
+- `number.local_first_ai_gateway_dynamic_history_max_hours`
+- `number.local_first_ai_gateway_dynamic_history_max_entities`
+- `number.local_first_ai_gateway_voice_progress_cue_threshold`
+- `select.local_first_ai_gateway_voice_progress_cue_sound`
+- `switch.local_first_ai_gateway_voice_extended_run_events`
+- `select.local_first_ai_gateway_satellite_arbitration_mode`
+- `number.local_first_ai_gateway_satellite_arbitration_window_ms`
+- `select.local_first_ai_gateway_satellite_arbitration_presence_mode`
+- `text.local_first_ai_gateway_satellite_arbitration_presence_entity`
+- `number.local_first_ai_gateway_satellite_arbitration_presence_max_age_seconds`
+- `number.local_first_ai_gateway_queue_polling_interval`
+- `number.local_first_ai_gateway_settings_polling_interval`
+- `number.local_first_ai_gateway_status_polling_interval`

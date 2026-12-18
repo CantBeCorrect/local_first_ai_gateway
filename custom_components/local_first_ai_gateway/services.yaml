@@ -429,6 +429,12 @@ set_dynamic_entity_lists:
         entity:
           domain: assist_satellite
           multiple: true
+    arbitration_preferred_satellites:
+      description: Prefer these participating satellites when multiple devices hear the wake word.
+      selector:
+        entity:
+          domain: assist_satellite
+          multiple: true
     voice_estimate_only:
       description: Subset of voice satellites with unreliable playback completion.
       selector:

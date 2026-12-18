@@ -7,6 +7,7 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from typing import Any
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +35,25 @@ def setting_specs():
     return scope['SETTINGS']
 
 
+def option_specs():
+    scope = {'__name__': __name__, 'dataclass': dataclass, 'Any': Any}
+    run_nodes(nodes('const.py'), scope)
+    for node in nodes('dynamic_entities/scope.py'):
+        if isinstance(node, ast.Assign) and node.targets[0].id in ('PROTECTION_LABELS', 'BROAD_OFF_DOMAINS'):
+            scope[node.targets[0].id] = ast.literal_eval(node.value)
+    run_nodes([node for node in nodes('entities.py')
+               if (isinstance(node, ast.ClassDef) and node.name == 'OptionSetting')
+               or (isinstance(node, ast.Assign) and node.targets[0].id == 'OPTION_SETTINGS')], scope)
+    return scope['OPTION_SETTINGS']
+
+
+def option_id(spec):
+    # The existing _opt_ unique IDs use stable keys. HA generates the
+    # default entity IDs from the device and display names instead.
+    slug = re.sub(r'[^a-z0-9]+', '_', spec.name.lower()).strip('_')
+    return f'{spec.kind}.local_first_ai_gateway_{slug}'
+
+
 def inventory():
     result = []
     def add(kind, key, name):
@@ -44,6 +64,7 @@ def inventory():
         result.append(f'{kind}.local_first_ai_gateway_{key}')
     for spec in setting_specs():
         add(spec.kind, spec.key, spec.name)
+    result.extend(option_id(spec) for spec in option_specs())
     for domain in ('sensor', 'binary_sensor', 'button'):
         def sensor_factory(entry, source, key, name, *_args, **_kwargs):
             add(domain, key, name)

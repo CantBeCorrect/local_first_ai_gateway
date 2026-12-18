@@ -9,15 +9,16 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .api import GatewayApi
 from .const import (CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INTERVAL,
                     CONF_STATUS_INTERVAL, DEFAULT_QUEUE_INTERVAL, DEFAULT_SETTINGS_INTERVAL, DEFAULT_STATUS_INTERVAL,
-                    CONF_ARBITRATION_DRY_RUN, CONF_ARBITRATION_MODE, CONF_ARBITRATION_WINDOW_MS,
+                    CONF_ARBITRATION_WINDOW_MS,
                     CONF_ARBITRATION_PREFERRED_SATELLITES, CONF_ARBITRATION_PRESENCE_MODE,
                     CONF_ARBITRATION_PRESENCE_ENTITY, CONF_ARBITRATION_PRESENCE_MAX_AGE,
-                    DEFAULT_ARBITRATION_MODE, DEFAULT_ARBITRATION_WINDOW_MS,
+                    DEFAULT_ARBITRATION_WINDOW_MS,
                     DEFAULT_ARBITRATION_PRESENCE_MODE, DEFAULT_ARBITRATION_PRESENCE_MAX_AGE,
                     CONF_DYNAMIC_PRESENCE_ENTITY,
                     CONF_VOICE_PROGRESS_CUE_THRESHOLD_MS, DEFAULT_VOICE_PROGRESS_CUE_THRESHOLD_MS,
                     CONF_VOICE_PROGRESS_CUE_SOUND, DEFAULT_VOICE_PROGRESS_CUE_SOUND)
 from .coordinator import GatewayCoordinator
+from .entities import effective_arbitration_mode
 
 PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.NUMBER, Platform.SWITCH, Platform.SELECT, Platform.TEXT, Platform.BUTTON]
 
@@ -45,24 +46,17 @@ def _entity_list_option(raw: Any) -> list[str]:
     return list(dict.fromkeys(items))
 
 
-def _effective_arbitration_mode(options: Any) -> str:
-    raw = options.get(CONF_ARBITRATION_MODE)
-    if raw in ("off", "dry_run", "active"):
-        return raw
-    if options.get(CONF_ARBITRATION_DRY_RUN):
-        return "dry_run"
-    return DEFAULT_ARBITRATION_MODE
-
-
 def _voice_options_snapshot(options: Any) -> tuple[Any, ...]:
     satellites = tuple(s for s in _entity_list_option(options.get("voice_satellites")) if s.startswith("assist_satellite."))
     estimate_only = tuple(s for s in _entity_list_option(options.get("voice_estimate_only")) if s.startswith("assist_satellite."))
     voice_extended = bool(options.get("voice_extended_events", False))
-    arb_mode = _effective_arbitration_mode(options)
+    arb_mode = effective_arbitration_mode(options)
     arb_window = int(options.get(CONF_ARBITRATION_WINDOW_MS, DEFAULT_ARBITRATION_WINDOW_MS))
     arb_preferred = tuple(s for s in _entity_list_option(options.get(CONF_ARBITRATION_PREFERRED_SATELLITES)) if s in satellites)
     arb_pres_mode = str(options.get(CONF_ARBITRATION_PRESENCE_MODE, DEFAULT_ARBITRATION_PRESENCE_MODE))
     arb_pres_entity = str(options.get(CONF_ARBITRATION_PRESENCE_ENTITY) or "").strip()
+    if satellites and arb_mode != "off" and arb_pres_mode != "off" and not arb_pres_entity:
+        arb_pres_entity = str(options.get(CONF_DYNAMIC_PRESENCE_ENTITY) or "").strip()
     arb_pres_age = int(options.get(CONF_ARBITRATION_PRESENCE_MAX_AGE, DEFAULT_ARBITRATION_PRESENCE_MAX_AGE))
     return (satellites, estimate_only, voice_extended, arb_mode, arb_window, arb_preferred, arb_pres_mode, arb_pres_entity, arb_pres_age)
 
@@ -165,14 +159,13 @@ async def async_setup_entry(hass, entry):
                 event_sink=event_sink,
             )
             runtime.arbitration = arb_coordinator
-            effective_presence_entity = arb_pres_entity or str(entry.options.get(CONF_DYNAMIC_PRESENCE_ENTITY) or "").strip() or None
             HaSatelliteArbitrationObserver(
                 hass,
                 entry,
                 arb_coordinator,
                 sat_list,
                 presence_mode=arb_pres_mode,
-                presence_entity_id=effective_presence_entity,
+                presence_entity_id=arb_pres_entity or None,
                 presence_max_age_seconds=arb_pres_age,
                 satellite_areas=satellite_areas,
             ).start()

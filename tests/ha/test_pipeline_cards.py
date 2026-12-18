@@ -147,13 +147,17 @@ def main():
                 return {response:{}};
               }
               if (req.service === 'get_dynamic_entity_lists') {
-                return { response: { private_entities: ['sensor.secret'], pinned_entities: ['light.desk'], presence_entity: '', voice_satellites: [], private_label: 'ai_gateway_private', pinned_label: 'ai_gateway_pinned', labeled_private_entities: [], labeled_pinned_entities: [], entity_jobs: [
+                return { response: { private_entities: ['sensor.secret'], pinned_entities: ['light.desk'], presence_entity: '', voice_satellites: ['assist_satellite.one'], private_label: 'ai_gateway_private', pinned_label: 'ai_gateway_pinned', labeled_private_entities: [], labeled_pinned_entities: [], entity_jobs: [
                   {job_id:'job-7', actions:['turn_off'], status:'waiting_time', target_count:3}
                 ] } };
               }
               if (req.service === 'set_dynamic_entity_lists' && req.service_data.cancel_entity_job) {
                 window.cancelledJob = req.service_data.cancel_entity_job;
                 return { response: { ...dynCard.stateDoc, entity_jobs: [] } };
+              }
+              if (req.service === 'set_dynamic_entity_lists') {
+                window.listChange = req.service_data;
+                return { response: { ...dynCard.stateDoc, ...req.service_data } };
               }
               throw Error('Unexpected WS: ' + req.service);
             },
@@ -189,6 +193,13 @@ def main():
         page.locator("local-first-ai-gateway-dynamic-entities").get_by_role("button", name="Cancel", exact=True).click()
         page.get_by_text("No pending or missed actions.", exact=True).wait_for()
         assert page.evaluate("window.cancelledJob") == "job-7"
+
+        preferred = page.get_by_label("Preferred for arbitration assist_satellite.one")
+        preferred.check()
+        assert page.evaluate("listChange") == {"arbitration_preferred_satellites": ["assist_satellite.one"]}
+        page.get_by_label("Estimate playback completion assist_satellite.one").check()
+        assert page.evaluate("listChange") == {"voice_estimate_only": ["assist_satellite.one"]}
+        assert preferred.is_checked()
 
         # Verify Nav bar active tab, grid options, rounded cost formatting, and one-tap model unload
         assert page.evaluate("navCard.getGridOptions().columns === 'full' && overviewCard.getGridOptions().columns === 'full' && queueCard.getGridOptions().columns === 'full' && pipelineCard.getGridOptions().columns === 'full' && dynCard.getGridOptions().columns === 'full'")

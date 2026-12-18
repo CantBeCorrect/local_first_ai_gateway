@@ -1,6 +1,7 @@
 """One declarative list for all editable fields supported by broker v1.1."""
 from dataclasses import dataclass
 from typing import Any
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity, EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -14,7 +15,12 @@ from .const import (
     DEFAULT_QUEUE_INTERVAL,
     DEFAULT_SETTINGS_INTERVAL,
     DEFAULT_STATUS_INTERVAL,
+    CONF_ARBITRATION_DRY_RUN,
     CONF_ARBITRATION_MODE,
+    CONF_ARBITRATION_PRESENCE_MAX_AGE,
+    DEFAULT_ARBITRATION_PRESENCE_MAX_AGE,
+    CONF_ARBITRATION_PRESENCE_ENTITY,
+    CONF_DYNAMIC_PRESENCE_ENTITY,
     CONF_ARBITRATION_WINDOW_MS,
     CONF_ARBITRATION_PRESENCE_MODE,
     DEFAULT_ARBITRATION_MODE,
@@ -40,6 +46,7 @@ from .const import (
     CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS,
     DEFAULT_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS,
 )
+from .dynamic_entities.scope import BROAD_OFF_DOMAINS, PROTECTION_LABELS
 
 
 @dataclass(frozen=True)
@@ -252,10 +259,31 @@ class OptionSetting:
     unit: str | None = None
     choices: tuple[str, ...] = ()
     step: int = 1
+    member: str | None = None
+
+
+def effective_arbitration_mode(options):
+    mode = options.get(CONF_ARBITRATION_MODE)
+    if mode in ("off", "dry_run", "active"):
+        return mode
+    return "dry_run" if options.get(CONF_ARBITRATION_DRY_RUN) else DEFAULT_ARBITRATION_MODE
 
 
 OPTION_SETTINGS = [
     OptionSetting("dynamic_entity_api_enabled", "Dynamic entity discovery enabled", CONF_DYNAMIC_ENTITY_API_ENABLED, "switch", False),
+    OptionSetting("dynamic_api_v2", "Dynamic API v2", "dynamic_api_v2", "switch", False),
+    OptionSetting("dynamic_reference_minutes", "Dynamic reference minutes", "dynamic_reference_minutes", "number", 20, 15, 30, "min"),
+    OptionSetting("dynamic_presence_entity", "Dynamic presence entity", CONF_DYNAMIC_PRESENCE_ENTITY, "text", "", 0, 255),
+    *[
+        OptionSetting(f"dynamic_label_{label}", "Dynamic label " + label.replace("_", " "),
+                      f"dynamic_label_{label}", "text", "ai_gateway_" + label, 1, 255)
+        for label in PROTECTION_LABELS
+    ],
+    *[
+        OptionSetting(f"dynamic_broad_off_{domain}", "Dynamic broad off " + domain.replace("_", " "),
+                      "dynamic_broad_off", "switch", domain in BROAD_OFF_DOMAINS[:3], member=domain)
+        for domain in BROAD_OFF_DOMAINS
+    ],
     OptionSetting("dynamic_context_mode", "Dynamic context mode", CONF_DYNAMIC_CONTEXT_MODE, "select", "hybrid", choices=("hybrid", "lookup_only")),
     OptionSetting("dynamic_conversation_idle_reset_seconds", "Dynamic conversation idle reset seconds", CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS, "number", DEFAULT_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS, 0, 300, "s"),
     OptionSetting("dynamic_search_limit", "Dynamic search limit", CONF_DYNAMIC_SEARCH_LIMIT, "number", 8, 1, 20, None),
@@ -273,6 +301,8 @@ OPTION_SETTINGS = [
     OptionSetting("arbitration_mode", "Satellite arbitration mode", CONF_ARBITRATION_MODE, "select", DEFAULT_ARBITRATION_MODE, choices=("off", "dry_run", "active")),
     OptionSetting("arbitration_window_ms", "Satellite arbitration window ms", CONF_ARBITRATION_WINDOW_MS, "number", DEFAULT_ARBITRATION_WINDOW_MS, 0, 500, "ms"),
     OptionSetting("arbitration_presence_mode", "Satellite arbitration presence mode", CONF_ARBITRATION_PRESENCE_MODE, "select", DEFAULT_ARBITRATION_PRESENCE_MODE, choices=("off", "occupancy_then_presence", "presence_only")),
+    OptionSetting("arbitration_presence_entity", "Satellite arbitration presence entity", CONF_ARBITRATION_PRESENCE_ENTITY, "text", "", 0, 255),
+    OptionSetting("arbitration_presence_max_age_seconds", "Satellite arbitration presence max age seconds", CONF_ARBITRATION_PRESENCE_MAX_AGE, "number", DEFAULT_ARBITRATION_PRESENCE_MAX_AGE, 5, 600, "s"),
     OptionSetting("queue_polling_interval", "Queue polling interval", CONF_QUEUE_INTERVAL, "number", DEFAULT_QUEUE_INTERVAL, 2, 300, "s"),
     OptionSetting("settings_polling_interval", "Settings polling interval", CONF_SETTINGS_INTERVAL, "number", DEFAULT_SETTINGS_INTERVAL, 5, 300, "s"),
     OptionSetting("status_polling_interval", "Status polling interval", CONF_STATUS_INTERVAL, "number", DEFAULT_STATUS_INTERVAL, 5, 300, "s"),
@@ -299,7 +329,15 @@ class OptionSettingEntity(Entity):
 
     @property
     def value(self):
-        return self._entry.options.get(self.spec.option_key, self.spec.default)
+        options = self._entry.options
+        key = self.spec.option_key
+        if key == CONF_ARBITRATION_MODE:
+            return effective_arbitration_mode(options)
+        if self.spec.member is not None:
+            return self.spec.member in options.get(key, BROAD_OFF_DOMAINS[:3])
+        if key == CONF_DYNAMIC_HISTORY_ENABLED and key not in options:
+            return options.get("dynamic_history_enabled_public", self.spec.default)
+        return options.get(key, self.spec.default)
 
     async def async_added_to_hass(self):
         async def _updated(_hass, _entry):
@@ -308,6 +346,25 @@ class OptionSettingEntity(Entity):
         self.async_on_remove(self._entry.add_update_listener(_updated))
 
     async def set_value(self, value):
-        updated = {**self._entry.options, self.spec.option_key: value}
+        key = self.spec.option_key
+        # These controls can weaken Assist protections. Keep the former
+        # administrator check for edits made by signed-in users.
+        if key in ("dynamic_api_v2", "dynamic_broad_off") or key.startswith("dynamic_label_"):
+            if self._context and self._context.user_id:
+                user = await self.hass.auth.async_get_user(self._context.user_id)
+                if user is None or not user.is_admin:
+                    raise HomeAssistantError("Changing Assist protection requires an administrator.")
+        updated = dict(self._entry.options)
+        if self.spec.member is not None:
+            # Merge into the latest selection, including an explicitly empty list.
+            members = set(updated.get(key, BROAD_OFF_DOMAINS[:3]))
+            if value:
+                members.add(self.spec.member)
+            else:
+                members.discard(self.spec.member)
+            value = [domain for domain in BROAD_OFF_DOMAINS if domain in members]
+        if key == CONF_ARBITRATION_MODE:
+            updated[CONF_ARBITRATION_DRY_RUN] = value == "dry_run"
+        updated[key] = value
         self.hass.config_entries.async_update_entry(self._entry, options=updated)
         self.async_write_ha_state()

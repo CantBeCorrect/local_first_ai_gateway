@@ -76,7 +76,6 @@
       "init": {
         "title": "Manage the gateway",
         "menu_options": {
-          "polling": "Home Assistant polling intervals",
           "add_provider": "Add provider",
           "edit_provider": "Edit provider / credential",
           "delete_provider": "Remove provider",
@@ -86,10 +85,11 @@
           "profile_order": "Edit profile cloud model order",
           "queue_control": "Cancel or reprioritize a waiting request",
           "clear_queue": "Clear waiting requests",
-          "voice_satellites": "Voice satellites",
-          "dynamic_entities": "Dynamic entity discovery",
+          "voice_satellites": "Voice satellite lists",
+          "dynamic_entities": "Pinned and private entity lists",
           "web_lookup": "Web lookup"
-        }
+        },
+        "description": "Open the gateway device to adjust polling, satellite arbitration and Dynamic Home Control settings."
       },
       "web_lookup": {
         "title": "Web lookup",
@@ -97,14 +97,6 @@
         "data": {
           "key_action": "Credential operation",
           "brave_search_key": "Brave Search API key"
-        }
-      },
-      "polling": {
-        "title": "Polling intervals",
-        "data": {
-          "queue_interval": "Queue polling (seconds)",
-          "settings_interval": "Settings polling (seconds)",
-          "status_interval": "Ollama reachability polling (seconds)"
         }
       },
       "choose_provider": {
@@ -190,44 +182,19 @@
         }
       },
       "voice_satellites": {
-        "title": "Voice satellites & multi-satellite arbitration",
-        "description": "Select the assist_satellite entities that use this gateway. Leave empty to disable session tracking. Active arbitration cancels overlapping loser pipelines during STT before intent execution.",
+        "title": "Voice satellite lists",
+        "description": "Preferred and estimated playback satellites must be selected in the first list. Set Satellite arbitration mode on the gateway device.",
         "data": {
           "voice_satellites": "Voice satellites",
           "voice_estimate_only": "Satellites with unreliable playback completion (optional subset)",
-          "voice_extended_events": "Emit extended privacy-safe voice run events (additive telemetry)",
-          "arbitration_mode": "Multi-satellite arbitration mode (off / dry_run / active)",
-          "arbitration_window_ms": "Overlap collection window (ms, 0-500)",
-          "arbitration_preferred_satellites": "Preferred satellites (optional subset, e.g., continuous-speech Voice PEs)",
-          "arbitration_presence_mode": "Room presence ranking mode (off / occupancy_then_presence / presence_only)",
-          "arbitration_presence_entity": "Optional room presence sensor entity (e.g., Bermuda area sensor; defaults to Dynamic presence entity if blank)",
-          "arbitration_presence_max_age_seconds": "Presence freshness max age (seconds)"
+          "arbitration_preferred_satellites": "Preferred satellites (optional subset, e.g., continuous-speech Voice PEs)"
         }
       },
       "dynamic_entities": {
-        "title": "Dynamic entity discovery",
-        "description": "HA-local dynamic discovery API settings. Enabling registers one unified compact API so official Ollama can use it instead of eager Assist. Private-only entities are blocked on cloud routes and taint the conversation local-only once accessed.",
+        "title": "Pinned and private entity lists",
+        "description": "Choose entities to pin or keep private. Manage discovery, presence and protection settings on the gateway device.",
         "data": {
-          "dynamic_label_explicit_only": "Label ID for explicit targeting only (v2)",
-          "dynamic_label_protected": "Label ID for conversational confirmation (v2)",
-          "dynamic_label_read_only": "Label ID for read-only access (v2)",
-          "dynamic_label_hidden": "Label ID for hidden entities (v2)",
-          "dynamic_api_v2": "Use Dynamic Entity API v2 (preview, replaces the v1 tools)",
-          "dynamic_reference_minutes": "Remember entity references for this many minutes (v2)",
-          "dynamic_broad_off": "Device types for turn everything off (v2)",
-          "dynamic_entity_api_enabled": "Enable dynamic home control LLM API",
-          "dynamic_context_mode": "Context mode",
-          "dynamic_conversation_idle_reset_seconds": "Conversation idle reset timeout (seconds; 0 = HA default 5 min)",
           "dynamic_pinned_entities": "Pinned entities (max 20)",
-          "dynamic_search_limit": "Default search match limit",
-          "dynamic_initial_context_bytes": "Initial context budget (UTF-8 bytes)",
-          "dynamic_result_bytes": "Tool response budget (UTF-8 bytes)",
-          "dynamic_action_target_limit": "Max targets per group command",
-          "dynamic_area_hints": "Include satellite area hint",
-          "dynamic_presence_entity": "Optional presence sensor entity",
-          "dynamic_presence_max_age_seconds": "Presence freshness max age (seconds)",
-          "dynamic_history_enabled": "Enable bounded read-only history tool (opt-in)",
-          "dynamic_history_max_hours": "Max history interval (hours)",
           "dynamic_private_entities": "Private-only entities (local-only tainting)"
         }
       }

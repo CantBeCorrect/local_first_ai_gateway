@@ -5,7 +5,7 @@
 V1 remains the default. To try the [seven core tools](dynamic-entity-api-v2/README.md), first let any v1 timers and effects finish. They cannot migrate across the change. Back up your HA configuration before installing the preview.
 
 1. Copy the ZIP's `custom_components/local_first_ai_gateway` directory into HA's `/config/custom_components` and restart Home Assistant.
-2. Open **Local First AI Gateway → Configure → Dynamic entity discovery**. Enable dynamic entity discovery and **Use Dynamic Entity API v2**. Review the existing target limit. New configurations default to 100 and existing lower limits are preserved.
+2. Open **AI Gateway → Configuration**. Under **Dynamic Home Control**, turn on **Enable discovery**. Under **Dynamic Entity API v2**, turn on **Enable v2 preview**. Review the existing target limit. New configurations default to 100 and existing lower limits are preserved.
 3. Review the four label IDs before exposing devices to Assist. The defaults are `ai_gateway_explicit_only`, `ai_gateway_protected`, `ai_gateway_read_only` and `ai_gateway_hidden`. Unlabeled exposed entities have normal access. A device or group label can restrict its members. Protected operations need a separate user reply such as “yes” or “ja” within 60 seconds in the same HA chat.
 4. Select **Local First AI Gateway — Dynamic Home Control** for the Ollama agent, update any custom prompts naming old tools and start a fresh chat. Try “Which lights are on?” first.
 
@@ -129,9 +129,13 @@ Reconfigure or reauthenticate from the integration menu if the token or endpoint
 
 ## Settings and monitoring
 
-The gateway is the source of truth. No YAML-defined settings helpers are needed at this stage. In v0.5, 32 native control entities and 12 telemetry entities were created automatically; the v1.0 integration has 132 native entities, including 62 editable settings; see [the entity inventory](home-assistant-entities.md). Every scalar field in the v0.4 `RuntimeSettings` contract and every mutable profile priority/wait/cloud field is covered. Private profile cloud permissions are not editable, and positive waits are enforced. Infrastructure settings (listener, upstream, WOL MAC/broadcast, ACL, token, state/cache paths) remain installation configuration; local concurrency remains fixed at one. HA polling defaults to 5 seconds for the queue and 15 seconds each for settings and reachability, separately editable via Configure. Reachability is Ollama reachability, not verified desktop power state.
+Open **AI Gateway → Configuration** or the gateway device under **Settings → Devices & services**. The integration exposes polling, voice, arbitration, discovery, history and v2 protection settings as native configuration entities. See the [entity inventory](home-assistant-entities.md) for default IDs. Polling defaults to 5 seconds for the queue and 15 seconds each for settings and Ollama reachability.
 
-Writes fetch a fresh revision, preserve existing credentials via `apiKey: null`, and send the full validated settings document. A change rejected by the broker (including busy or revision conflicts) is surfaced as an error; no optimistic success or silent retries. Wait until local/cloud inference and warm-up finish, then retry. An external edit made while a provider/model form is open causes a revision conflict: reopen that form. Polls do not wake the desktop; the reachability poll can briefly cause a busy conflict in v0.4. Cloud routing may need to be disabled first when removing or disabling the last enabled cloud model. The current broker supports a configured local Ollama model and OpenAI-compatible cloud endpoints, not native vendor APIs or automatic discovery.
+Existing options carry over, including disabled arbitration. Changes apply immediately. Voice configuration changes can reload the integration, so make them between requests. The integration keeps these settings in Home Assistant. Gateway pipeline snapshots cover broker settings only.
+
+After upgrading, restart Home Assistant. If you imported an earlier dashboard, update its gateway views from `home_assistant/dashboard-view.yaml` using [the merge utility](../tools/merge_dashboard.py) with `--replace-gateway`. Updating the integration alone leaves imported views unchanged.
+
+Broker settings writes fetch a fresh revision, preserve existing credentials via `apiKey: null`, and send the full validated settings document. A change rejected by the broker (including busy or revision conflicts) is surfaced as an error; no optimistic success or silent retries. Wait until local/cloud inference and warm-up finish, then retry. An external edit made while a provider/model form is open causes a revision conflict: reopen that form. Polls do not wake the desktop; the reachability poll can briefly cause a busy conflict in v0.4. Cloud routing may need to be disabled first when removing or disabling the last enabled cloud model. The current broker supports a configured local Ollama model and OpenAI-compatible cloud endpoints, not native vendor APIs or automatic discovery.
 
 Queue metadata includes active local, waiting local and active cloud requests, IDs, original/effective priorities, captured privacy policy and remaining budget where available. Prompts, histories, credentials and client addresses are not included. The integration filters queue fields and excludes request arrays from recorder attributes. The queue is a monitoring view; cancel/reprioritize/pause and manual wake/preload actions need future authenticated broker endpoints.
 
@@ -142,7 +146,8 @@ Open Settings → Devices & services → Local First AI Gateway → Configure. T
 - Add, edit or remove a provider: immutable identifier, endpoint, enabled state, concurrency and write-only key replacement/clear. When changing a provider's endpoint, the broker requires explicitly replacing or clearing its old key; do not silently reuse credentials at a new destination. A provider ID can be changed by adding a new provider and migrating model references, then deleting the old one.
 - Add, edit or remove models under each provider: immutable identifier, exact provider API model name, enabled state, capabilities (tools, structured JSON, streaming), optional reasoning effort, temperature and output-token limit. `provider_default` / blank leaves a parameter unset. Only declare capabilities the provider really supports.
 - Edit profile model order: choose a cloud-enabled profile, then enter existing `providerId/modelId` values, one per line in order. **An empty order means every eligible enabled model**, not no cloud. To prohibit cloud use, turn off that profile's cloud permission (private profiles are always prohibited). Disabling a non-private profile's cloud permission clears its model order because the broker requires local-only profiles to have an empty order; explicitly re-establish the order if you later re-enable cloud. Removing a model/provider referenced in a nonempty order is blocked until the references are explicitly removed; this avoids accidentally turning a restricted order into an unrestricted one.
-- Change the HA polling intervals.
+- Select participating, preferred and estimated-playback satellites under **Voice satellite lists**. Manage private and pinned lists under **Pinned and private entity lists**. These multi-entity pickers also appear in the dashboard.
+- Replace or clear the Brave search key under **Web lookup**.
 
 The migrated v0.3 provider typically has ID `legacy` and model `default`. Keep the original credentials by choosing **keep**. To add another provider without disturbing that one, create it disabled, add a model, set its credential and enable it; then update the desired profile's model order. The gateway rejects invalid dependent configurations.
 
@@ -170,7 +175,7 @@ For a fixed headline briefing, Home Assistant's Feedreader integration already c
 
 ## Dashboard preview
 
-`home_assistant/dashboard-view.yaml` is a **single view**, not a full dashboard. It uses standard entities, markdown and button cards, no extra frontend dependency. For testing, add it as a new view under your existing dashboard's `views:` list in the raw editor (preserve the existing views). Alternatively create a separate temporary dashboard with a `views:` list containing this one view. Verify the default entity IDs against your registry; existing names or a second entry can create suffixes. The provider-management button opens the integrations page; use Configure on the gateway entry for the forms. The preview intentionally omits unsupported power/update/cost/queue mutation controls.
+The dashboard file contains six views and uses cards bundled with the integration. Verify the default entity IDs against your registry. Existing names or a second entry can create suffixes.
 
 Remove any old temporary REST queue sensor only after verifying the native integration. If HA packages are in use, do not add a YAML helper for each setting: doing so duplicates native entities. The final consolidated package and complete merge of the user's existing dashboard are still mandatory later; see [the delivery checklist](home-assistant-delivery-checklist.md). We will need the then-current dashboard YAML to preserve unrelated cards and templates.
 
@@ -233,7 +238,7 @@ See [the v1.0 acceptance guide](home-assistant-acceptance.md) for the installabl
 
 ## v1.1 current workflow
 
-Use the five gateway views in `home_assistant/dashboard-view.yaml` and the merge utility with `--replace-gateway` for an existing dashboard. The history card has metadata-only defaults, explicit content retrieval, filters and page export. Provider/model enablement and order can be changed directly on its card; creation, keys, prices and budgets remain Configure forms. Queue actions and safeguarded desktop actions are direct dashboard controls. The native `test_ai_task` and `test_conversation` actions replace the optional package. See [upgrade guide](v1.1-upgrade.md) and [inventory](home-assistant-entities.md). Inferred conversation IDs are not authoritative HA conversation IDs.
+Use the six gateway views in `home_assistant/dashboard-view.yaml` and the merge utility with `--replace-gateway` for an existing dashboard. The history card has metadata-only defaults, explicit content retrieval, filters and page export. Provider/model enablement and order can be changed directly on its card; creation, keys, prices and budgets remain Configure forms. Queue actions and safeguarded desktop actions are direct dashboard controls. The native `test_ai_task` and `test_conversation` actions replace the optional package. See [upgrade guide](v1.1-upgrade.md) and [inventory](home-assistant-entities.md). Inferred conversation IDs are not authoritative HA conversation IDs.
 
 ## Export conversations for LLM troubleshooting
 
@@ -249,7 +254,18 @@ Expose a `weather` entity that supports daily forecasts to the assistant. Dynami
 
 ## Troubleshooting satellite replies
 
-Update both the gateway and the Home Assistant integration, then restart Home Assistant and refresh the browser. Under **Voice satellites**, select each participating `assist_satellite` entity. Enable extended voice run events for additional timing when available. Voice monitoring does not require exposing a speaker for control.
+Update both the gateway and the Home Assistant integration, then restart Home Assistant and refresh the browser. Under **AI Gateway → Configuration → Private, Pinned & Voice Lists → Voice satellites**, select each participating `assist_satellite` entity. Enable extended voice run events for additional timing when available. Voice monitoring does not require exposing a speaker for control.
+
+### When two satellites answer one question
+
+1. Under **AI Gateway → Configuration → Private, Pinned & Voice Lists → Voice satellites**, select the satellites that can hear the same wake word. The integration treats the selection as one group. Two people speaking at once in separate rooms can interfere if both rooms are in that group.
+2. Under **Satellite arbitration**, set **Arbitration mode** to `active` (`select.local_first_ai_gateway_satellite_arbitration_mode`). The default `off` skips arbitration. The `dry_run` mode records which satellite would win and lets both continue. Start with the **250 ms** collection window. Optionally select a preferred satellite if both hear you equally well.
+3. Ask a harmless question once where both microphones can hear it. Listen for one spoken answer. A wake chime can still sound on both devices. Wait for both to return to idle and repeat from the other room.
+4. If both answer, check **Settings → System → Repairs** and download the integration diagnostics. In `satellite_arbitration`, check `active_enforcement_enabled`, `counters.gate_errors` and `recent_decisions`. A suppression decision alone cannot confirm the device stopped. Compare the Assist debug runs for that time with the gateway's **Technical history**. Redact entity names and private text before sharing.
+
+Active mode tries to cancel the other pipeline during speech recognition. It depends on Home Assistant's internal satellite cancellation hook and on observing the listening state in time. A client that bypasses the satellite entity can escape arbitration. The gateway's separate **Voice duplicate utterance window** (default 4000 ms) covers matching voice chat requests that reach it. It cannot stop commands handled locally by Assist.
+
+### Reading satellite history
 
 With routing enabled, the gateway advertises support for opaque Assist labels. Dynamic Home Control adds a hash of the current HA chat ID and the configured satellite key when the caller's device matches a single configured satellite. The gateway strips the labels before forwarding chat requests. With history grouping enabled, the chat label keeps requests and tool follow-ups together even if the earlier message prefix was trimmed. An explicit conversation header takes precedence. Without labels the gateway can infer a conversation from its message prefix and a satellite from a unique active session. Ambiguous matches can remain unassigned. Older unassigned conversations cannot be reconstructed reliably.
 

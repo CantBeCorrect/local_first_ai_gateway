@@ -108,6 +108,8 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
       section{border:1px solid var(--divider-color);border-radius:12px;padding:12px 14px;margin:10px 0;background:color-mix(in srgb,var(--secondary-background-color) 28%,var(--ha-card-background,var(--card-background-color,#fff)))}
       .chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
       .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:16px;font-size:.84rem;background:var(--secondary-background-color);border:1px solid var(--divider-color);max-width:100%}
+      .satellite{display:flex;flex-direction:column;align-items:flex-start;gap:4px;max-width:100%}
+      .satellite label{font-size:.83rem;cursor:pointer}
       .chip.labeled{border-style:dashed;opacity:.9}
       .chip-id{color:var(--secondary-text-color);font-size:.76rem;overflow-wrap:anywhere}
       .chip button{border:none;background:transparent;color:var(--primary-text-color);cursor:pointer;padding:0 2px;font-weight:bold;font-size:.95rem;line-height:1}
@@ -388,12 +390,31 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
       const selected = doc.voice_satellites || [];
       const selectedSet = new Set(selected);
       for (const eid of selected) {
-        chips.append(
-          this.buildChip(eid, {
-            removable: true,
-            onRemove: () => this.savePatch({ voice_satellites: selected.filter((x) => x !== eid) }, seq),
-          })
-        );
+        const row = el('div', undefined, 'satellite');
+        row.append(this.buildChip(eid, {
+          onRemove: () => this.savePatch({ voice_satellites: selected.filter((x) => x !== eid) }, seq),
+        }));
+        for (const [key, title] of [
+          ['arbitration_preferred_satellites', 'Preferred for arbitration'],
+          ['voice_estimate_only', 'Estimate playback completion'],
+        ]) {
+          const members = doc[key] || [];
+          const label = el('label');
+          const input = el('input');
+          input.type = 'checkbox';
+          input.checked = members.includes(eid);
+          input.setAttribute('aria-label', title + ' ' + eid);
+          input.addEventListener('change', async () => {
+            const next = input.checked ? [...members, eid] : members.filter(x => x !== eid);
+            input.disabled = true;
+            await this.savePatch({ [key]: next }, seq);
+            input.checked = (this.stateDoc[key] || []).includes(eid);
+            input.disabled = false;
+          });
+          label.append(input, title);
+          row.append(label);
+        }
+        chips.append(row);
       }
       if (!chips.childElementCount) chips.append(el('span', 'No voice satellites configured.', 'muted'));
       sec.append(chips);

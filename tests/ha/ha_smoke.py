@@ -103,6 +103,24 @@ async def validate_dashboard_services():
     data = {"revision": 3, "changes": {"cloud_timeout_seconds": 90}, "confirm": True}
     await invoke("apply_pipeline_changes", data)
     assert document["settings"]["cloudTimeoutSeconds"] == 90
+    entry = hass.config_entries.async_entries.return_value[0]
+    entry.options = {"arbitration_mode": "active"}
+    hass.config_entries.async_update_entry.side_effect = lambda entry, options: setattr(entry, "options", options)
+    one, two = "assist_satellite.one", "assist_satellite.two"
+    preferred = "arbitration_preferred_satellites"
+    doc = await invoke("set_dynamic_entity_lists", {
+        "voice_satellites": [one, two], preferred: [two], "voice_estimate_only": [one, two],
+    })
+    assert doc[preferred] == [two]
+    doc = await invoke("set_dynamic_entity_lists", {"voice_satellites": [one]})
+    assert doc[preferred] == [] and doc["voice_estimate_only"] == [one]
+    assert entry.options["arbitration_mode"] == "active"
+    try:
+        await invoke("set_dynamic_entity_lists", {preferred: [two]})
+    except HomeAssistantError:
+        pass
+    else:
+        raise AssertionError("Preferred satellite outside participation list accepted")
     hass.auth.async_get_user.return_value = Mock(is_admin=False)
     for service, payload in (("apply_pipeline_changes", data), ("run_health_check", {}), ("pipeline_snapshots", {"operation": "list"})):
         try:
@@ -397,25 +415,6 @@ async def validate_web_lookup():
                     parsed = _parse_tool_args({"entity_id": rec.entity_id, "action":"turn_off",
                                                "condition":json.dumps(condition), "for_seconds":30})
                     assert control.parameters(parsed)["condition"] == condition
-                    from homeassistant.helpers import config_validation as cv
-                    flow = importlib.import_module(PREFIX + ".config_flow")
-                    fake_flow = SimpleNamespace(config_entry=SimpleNamespace(options={}),
-                                                async_show_form=lambda **kw: kw, async_create_entry=lambda **kw: kw)
-                    step = flow.GatewayOptionsFlow.async_step_dynamic_entities
-                    form = await step(fake_flow)
-                    prob = adapter._load_probatio()
-                    if prob is not None:
-                        fields = prob.to_field_list(form["data_schema"], custom_serializer=cv.custom_serializer)
-                    else:
-                        import voluptuous_serialize
-                        fields = voluptuous_serialize.convert(form["data_schema"], custom_serializer=cv.custom_serializer)
-                    assert any(f["name"] == "dynamic_label_protected" for f in fields)
-                    values = form["data_schema"]({"dynamic_api_v2":True,"dynamic_label_protected":"sensitive"})
-                    updated = await step(fake_flow, values)
-                    assert updated["data"]["dynamic_label_protected"] == "sensitive"
-                    assert updated["data"]["dynamic_api_v2"]
-                    invalid_form = await step(fake_flow, {**values, "dynamic_label_protected": "Not A Slug!"})
-                    assert invalid_form["errors"]["dynamic_label_protected"] == "invalid_value"
                     pending = await api_v2.async_call_tool(llm.ToolInput(tool_name="control", tool_args=arguments))
                     assert pending.data["status"] == "pending_confirmation", pending
                     execute.assert_not_awaited()
@@ -431,4 +430,135 @@ async def validate_web_lookup():
 
 asyncio.run(validate_web_lookup())
 
-print("Home Assistant class imports, script schema, dashboard coverage, light sentences and web lookup passed.")
+
+async def validate_option_entities():
+    from types import SimpleNamespace
+    from homeassistant.core import Context
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers import config_validation as cv
+    from homeassistant.util import slugify
+    from entity_inventory import option_id
+
+    entry = SimpleNamespace(entry_id="gateway", runtime_data=Mock(), options={
+        "arbitration_dry_run_enabled": True, "arbitration_window_ms": 400,
+        "queue_interval": 14, "dynamic_label_protected": "sensitive",
+        "dynamic_broad_off": [], "voice_satellites": ["assist_satellite.one"],
+        "arbitration_presence_mode": "presence_only", "brave_search_key": "preserve",
+    })
+    hass = Mock()
+    hass.config_entries.async_update_entry.side_effect = lambda entry, options: setattr(entry, "options", options)
+    entities = {}
+    for domain in ("select", "number", "switch", "text"):
+        platform = importlib.import_module(PREFIX + "." + domain)
+        items = []
+        await platform.async_setup_entry(hass, entry, items.extend)
+        for entity in items:
+            if not entity.unique_id.startswith("gateway_opt_"):
+                continue
+            spec = entity.spec
+            assert spec.kind == domain and spec.key not in entities
+            assert entity.unique_id == "gateway_opt_" + spec.key
+            assert domain + ".local_first_ai_gateway_" + slugify(entity.name) == option_id(spec)
+            entity.hass = hass
+            entity.async_write_ha_state = Mock()
+            entities[spec.key] = entity
+    specs = importlib.import_module(PREFIX + ".entities").OPTION_SETTINGS
+    assert len(entities) == len(specs) == len({(s.option_key, s.member) for s in specs})
+    assert entities["queue_polling_interval"].native_value == 14
+    assert entities["arbitration_window_ms"].native_value == 400
+    assert entities["arbitration_mode"].current_option == "dry_run"
+    await entities["arbitration_mode"].async_select_option("active")
+    assert entry.options["arbitration_mode"] == "active" and not entry.options["arbitration_dry_run_enabled"]
+    await entities["arbitration_presence_max_age_seconds"].async_set_native_value(30)
+    assert entry.options["arbitration_presence_max_age_seconds"] == 30
+    await entities["dynamic_presence_entity"].async_set_value("sensor.room")
+    assert integration._voice_options_snapshot(entry.options)[7] == "sensor.room"
+    await entities["arbitration_presence_entity"].async_set_value("sensor.other")
+    assert integration._voice_options_snapshot(entry.options)[7] == "sensor.other"
+    await entities["arbitration_presence_entity"].async_set_value("")
+    assert integration._voice_options_snapshot(entry.options)[7] == "sensor.room"
+    assert not entities["dynamic_broad_off_light"].is_on
+    await entities["dynamic_broad_off_light"].async_turn_on()
+    await entities["dynamic_broad_off_remote"].async_turn_on()
+    await entities["dynamic_broad_off_light"].async_turn_off()
+    assert entry.options["dynamic_broad_off"] == ["remote"]
+    assert entities["dynamic_label_protected"].native_value == "sensitive"
+    await entities["dynamic_label_protected"].async_set_value("protected_zone")
+    await entities["dynamic_reference_minutes"].async_set_native_value(23)
+    await entities["dynamic_api_v2"].async_turn_on()
+    cfg = flow.DynamicEntitiesConfig.from_options(entry.options)
+    assert cfg.v2 and cfg.reference_minutes == 23 and cfg.protection_labels[1] == "protected_zone"
+    assert cfg.broad_off == ("remote",)
+    entities["dynamic_api_v2"].async_set_context(Context(user_id="viewer"))
+    hass.auth.async_get_user = AsyncMock(return_value=SimpleNamespace(is_admin=False))
+    for key, method, args in (
+        ("dynamic_api_v2", "async_turn_off", ()),
+        ("dynamic_label_protected", "async_set_value", ("Not A Slug!",)),
+        ("dynamic_label_hidden", "async_set_value", ("",)),
+        ("arbitration_presence_entity", "async_set_value", ("bad id",)),
+        ("dynamic_reference_minutes", "async_set_native_value", (31,)),
+        ("arbitration_presence_max_age_seconds", "async_set_native_value", (4,)),
+    ):
+        before = dict(entry.options)
+        try:
+            await getattr(entities[key], method)(*args)
+        except HomeAssistantError:
+            assert entry.options == before
+        else:
+            raise AssertionError(f"Unexpectedly accepted {key}")
+    assert entry.options["brave_search_key"] == "preserve"
+
+    fake = SimpleNamespace(config_entry=entry, async_show_menu=lambda **kw: kw,
+                           async_show_form=lambda **kw: kw, async_create_entry=lambda **kw: kw)
+    menu = await flow.GatewayOptionsFlow.async_step_init(fake)
+    assert "polling" not in menu["menu_options"]
+    for step, expected in (
+        (flow.GatewayOptionsFlow.async_step_dynamic_entities, {"dynamic_pinned_entities", "dynamic_private_entities"}),
+        (flow.GatewayOptionsFlow.async_step_voice_satellites, {"voice_satellites", "voice_estimate_only", "arbitration_preferred_satellites"}),
+    ):
+        form = await step(fake)
+        schema = form["data_schema"]
+        prob = adapter._load_probatio()
+        if prob is not None:
+            fields = prob.to_field_list(schema, custom_serializer=cv.custom_serializer)
+        else:
+            import voluptuous_serialize
+            fields = voluptuous_serialize.convert(schema, custom_serializer=cv.custom_serializer)
+        assert {field["name"] for field in fields} == expected
+        assert not expected.intersection(s.option_key for s in specs)
+        updated = await step(fake, schema({}))
+        assert entry.options.items() <= updated["data"].items()
+
+
+asyncio.run(validate_option_entities())
+
+
+async def validate_core_satellite_cancel():
+    from types import SimpleNamespace
+    from homeassistant.components.assist_satellite import AssistSatelliteEntity
+    from homeassistant.components.assist_pipeline import PipelineEventType
+
+    adapters = importlib.import_module(PREFIX + ".satellite_arbitration_adapters")
+    events = []
+    task = asyncio.create_task(asyncio.Event().wait())
+
+    class Satellite:
+        _pipeline_task = task
+        _cancel_running_pipeline = AssistSatelliteEntity._cancel_running_pipeline
+        on_pipeline_event = staticmethod(events.append)
+
+    satellite = Satellite()
+    hass = SimpleNamespace(data={})
+    adapter = adapters.HaActiveSatelliteAdapter(hass)
+    assert not adapter.capabilities.supported_active_arbitration
+    hass.data["assist_satellite"] = SimpleNamespace(get_entity=lambda _: satellite)
+    assert adapter.capabilities.supported_active_arbitration
+    candidate = adapters.ArbitrationCandidate("run", "assist_satellite.other", 1.0, 1)
+    await adapter.cancel_run(candidate, "default", winner_run_id="winner")
+    assert task.cancelled() and satellite._pipeline_task is None
+    assert len(events) == 1 and events[0].type is PipelineEventType.ERROR
+    assert events[0].data["code"] == "duplicate_wake_up_detected"
+
+
+asyncio.run(validate_core_satellite_cancel())
+print("Home Assistant imports, schema, dashboard, light sentences, web lookup, option entities and satellite cancellation passed.")

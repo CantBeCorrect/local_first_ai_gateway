@@ -8,6 +8,7 @@ from homeassistant.helpers import config_validation as cv
 from .api import DESKTOP_POWER_OPERATIONS, GatewayError
 from .const import (
     DOMAIN,
+    CONF_ARBITRATION_PREFERRED_SATELLITES,
     CONF_DYNAMIC_PINNED_ENTITIES,
     CONF_DYNAMIC_PRIVATE_ENTITIES,
     CONF_DYNAMIC_PRESENCE_ENTITY,
@@ -57,6 +58,9 @@ def _dynamic_lists_snapshot(entry, runtime):
         "presence_entity": cfg.presence_entity,
         "voice_satellites": satellites,
         "voice_estimate_only": estimate_only,
+        CONF_ARBITRATION_PREFERRED_SATELLITES: [
+            s for s in _as_entity_list(entry.options.get(CONF_ARBITRATION_PREFERRED_SATELLITES)) if s in satellites
+        ],
         "private_label": cfg.private_label,
         "pinned_label": cfg.pinned_label,
         "labeled_private_entities": labeled_private,
@@ -141,14 +145,17 @@ def register_services(hass):
                     if pres and not ENTITY_ID_RE.match(pres):
                         raise HomeAssistantError("Invalid presence_entity ID.")
                     updated[CONF_DYNAMIC_PRESENCE_ENTITY] = pres
-                if "voice_satellites" in call.data or "voice_estimate_only" in call.data:
+                subsets = ("voice_estimate_only", CONF_ARBITRATION_PREFERRED_SATELLITES)
+                if "voice_satellites" in call.data or any(k in call.data for k in subsets):
                     sats = _as_entity_list(call.data.get("voice_satellites", updated.get("voice_satellites")))
-                    est = _as_entity_list(call.data.get("voice_estimate_only", updated.get("voice_estimate_only")))
                     if len(sats) > 64 or not all(s.startswith("assist_satellite.") and ENTITY_ID_RE.match(s) for s in sats):
                         raise HomeAssistantError("voice_satellites must contain at most 64 assist_satellite entity IDs.")
-                    est = [s for s in est if s in sats]
                     updated["voice_satellites"] = sats
-                    updated["voice_estimate_only"] = est
+                    for key in subsets:
+                        selected = _as_entity_list(call.data.get(key, updated.get(key)))
+                        if key in call.data and not set(selected).issubset(sats):
+                            raise HomeAssistantError("Choose only participating voice satellites.")
+                        updated[key] = [s for s in selected if s in sats]
                 if "private_label" in call.data:
                     updated[CONF_DYNAMIC_PRIVATE_LABEL] = str(call.data["private_label"] or "").strip()[:64]
                 if "pinned_label" in call.data:
@@ -322,6 +329,7 @@ def register_services(hass):
             vol.Optional("presence_entity"): cv.string,
             vol.Optional("voice_satellites"): [cv.string],
             vol.Optional("voice_estimate_only"): [cv.string],
+            vol.Optional(CONF_ARBITRATION_PREFERRED_SATELLITES): [cv.string],
             vol.Optional("private_label"): cv.string,
             vol.Optional("pinned_label"): cv.string,
         }),
