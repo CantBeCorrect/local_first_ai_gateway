@@ -134,17 +134,28 @@ class GatewayApi:
                   "preDispatchSeconds", "executionSeconds", "totalSeconds", "inputTokens", "outputTokens", "estimatedApiCostUsd",
                   "attempts", "httpStatus", "outcome", "conversationAttribution", "queueWaitSeconds", "localReadyWaitSeconds", "upstreamWaitSeconds", "firstByteSeconds", "reportedLoadSeconds", "reportedPromptEvalSeconds", "reportedEvalSeconds", "promptEvalCachedCount", "promptCacheHitPercent", "uncachedPromptTokensPerSecond", "cloudFirstContentSeconds", "cloudOutputWindowSeconds", "cloudReasoningTokens", "hasContent", "failureDetail", "upstreamStatus",
                   "deliveryMode", "commitRoute", "commitReason", "firstVisibleUpstreamTextSeconds", "firstDownstreamTextSeconds", "firstUsableToolOfferSeconds", "arbitrationWaitSeconds", "bufferedDelaySeconds", "terminalStatus", "postCommitFailureReason", "cloudDispatchCount",
+                  "preambleSuppressed", "unexecutedPromiseDetected", "readOnlyNudgeAttempted", "readOnlyNudgeRecovered",
                   "modelDigest", "effectiveContext", "contextSource", "residencyEpoch", "voiceRunKey", "voiceCorrelationQuality",
                   "satelliteKey", "duplicateOf", "duplicateDelayMs")
+        stage_keys = ("speechRecognition", "haLocalIntent", "entityIndexRebuild", "initialContextBuild",
+                      "toolSchemaPrep", "ttsStreaming", "phononFirstAudio", "satellitePlayback")
         def safe_row(row):
             value = {k: row[k] for k in fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
             playback = row.get("playback")
             if isinstance(playback, dict):
-                value["playback"] = {k: playback[k] for k in (
+                safe_playback = {k: playback[k] for k in (
                     "phase", "quality", "arbitrationOutcome", "reason", "errorStage",
                     "respondingObserved", "ttsObserved", "firstAudioObserved", "playbackStartObserved", "playbackFinishObserved",
-                    "ttsToFirstAudioMs", "firstAudioToPlaybackStartMs", "playbackDurationMs"
+                    "ttsToFirstAudioMs", "firstAudioToPlaybackStartMs", "playbackDurationMs",
+                    "speechDurationMs", "speechEndToSttFinalMs",
+                    "haLocalIntentMs", "haIndexRebuildMs", "haContextBuildMs", "haToolSchemaMs",
                 ) if isinstance(playback.get(k), (str, bool, int, float))}
+                avail = playback.get("stageAvailability")
+                if isinstance(avail, dict):
+                    safe_avail = {k: avail[k] for k in stage_keys if avail.get(k) in ("measured", "unavailable")}
+                    if safe_avail:
+                        safe_playback["stageAvailability"] = safe_avail
+                value["playback"] = safe_playback
             trace = row.get("sharedWarmup")
             if isinstance(trace, dict):
                 value["sharedWarmup"] = {k: trace[k] for k in ("id", "stage", "gateWaitSeconds", "upstreamWaitSeconds", "loadSeconds", "elapsedSeconds", "finished")
@@ -249,6 +260,7 @@ class GatewayApi:
                       "preparationOutcome", "wakeToListeningMs", "listeningToSpeechStartMs", "speechDurationMs",
                       "speechEndToSttFinalMs", "sttFinalToIntentStartMs", "intentFirstProgressMs", "intentDurationMs",
                       "intentEndToTtsStartMs", "ttsToFirstAudioMs", "firstAudioToPlaybackStartMs", "playbackDurationMs",
+                      "haLocalIntentMs", "haIndexRebuildMs", "haContextBuildMs", "haToolSchemaMs",
                       "endToEndSpeechEndToAudioMs", "gatewayPreDispatchMs", "gatewayQueueWaitMs", "gatewayReadyWaitMs",
                       "gatewayLoadMs", "gatewayPromptEvalMs", "gatewayEvalMs", "gatewayFirstByteMs",
                       "gatewayFirstContentMs", "gatewayTotalMs", "inputTokens", "outputTokens", "promptCachedTokens",
