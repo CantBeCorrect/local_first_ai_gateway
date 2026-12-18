@@ -63,27 +63,36 @@ class GatewayLightIntent(intent.IntentHandler):
         visible = suite._visibility_checker_all(caller)
         accepted = 0
         for action, params in commands:
-            result = await suite.action_controller.execute_control(
-                snapshot,
-                suite.policy.config,
-                scope_label="assist",
-                conversation_id=None,
-                invocation_id=None,
-                action=action,
-                params=params,
-                query=name,
-                area=area,
-                domain="light",
-                group_intent=not name and bool(area),
-                satellite_area_id=slots.get("preferred_area_id"),
-                is_visible=visible,
-                can_control=suite._control_checker(caller),
-                is_private_or_unauthorized_id=lambda entity_id: (
-                    (record := snapshot.records_by_id.get(entity_id)) is None or not visible(record)
-                ),
-                user_id=caller.user_id,
-                authorize_light=_authorize,
-            )
+            if suite.v2:
+                target = {"domain": "light", "action": action, **params}
+                if name:
+                    target["query"] = name
+                if area:
+                    target["area"] = area
+                result = await suite.v2.call("control", target, caller,
+                                             f"{intent_obj.context.id}:{accepted}", native=True)
+            else:
+                result = await suite.action_controller.execute_control(
+                    snapshot,
+                    suite.policy.config,
+                    scope_label="assist",
+                    conversation_id=None,
+                    invocation_id=None,
+                    action=action,
+                    params=params,
+                    query=name,
+                    area=area,
+                    domain="light",
+                    group_intent=not name and bool(area),
+                    satellite_area_id=slots.get("preferred_area_id"),
+                    is_visible=visible,
+                    can_control=suite._control_checker(caller),
+                    is_private_or_unauthorized_id=lambda entity_id: (
+                        (record := snapshot.records_by_id.get(entity_id)) is None or not visible(record)
+                    ),
+                    user_id=caller.user_id,
+                    authorize_light=_authorize,
+                )
             if not result["ok"]:
                 break
             accepted += 1
@@ -115,5 +124,5 @@ class GatewayLightIntent(intent.IntentHandler):
             "scheduled": "Light change scheduled.",
             "running": "The light change is running.",
             "cancelled": "Stopped the timed light change.",
-        }.get(results[0]["status"], "Done."))
+        }.get(result.get("status") or results[0]["status"], "Done."))
         return response

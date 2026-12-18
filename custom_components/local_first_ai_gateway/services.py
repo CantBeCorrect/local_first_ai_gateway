@@ -61,6 +61,8 @@ def _dynamic_lists_snapshot(entry, runtime):
         "pinned_label": cfg.pinned_label,
         "labeled_private_entities": labeled_private,
         "labeled_pinned_entities": labeled_pinned,
+        "entity_storage_error": bool(getattr(dyn, "v2", None) and dyn.entry_id == entry.entry_id and dyn.v2.journal.failed),
+        "entity_jobs": dyn.v2.dashboard() if getattr(dyn, "v2", None) and dyn.entry_id == entry.entry_id else None,
     }
 
 
@@ -117,6 +119,12 @@ def register_services(hass):
             if call.service == "get_dynamic_entity_lists":
                 return _dynamic_lists_snapshot(entry, runtime)
             if call.service == "set_dynamic_entity_lists":
+                if "cancel_entity_job" in call.data:
+                    dyn = getattr(runtime, "dynamic_entities", None)
+                    if (not call.context.user_id or not getattr(dyn, "v2", None)
+                            or dyn.entry_id != entry.entry_id or not await dyn.v2.cancel(call.data["cancel_entity_job"])):
+                        raise HomeAssistantError("Job unavailable or already executed.")
+                    return _dynamic_lists_snapshot(entry, runtime)
                 updated = dict(entry.options)
                 if "private_entities" in call.data:
                     priv = _as_entity_list(call.data["private_entities"])
@@ -308,6 +316,7 @@ def register_services(hass):
         "cancel_deferred": by_id, "delete_deferred": by_id,
         "get_dynamic_entity_lists": vol.Schema(base),
         "set_dynamic_entity_lists": vol.Schema(base | {
+            vol.Optional("cancel_entity_job"): cv.string,
             vol.Optional("private_entities"): [cv.string],
             vol.Optional("pinned_entities"): [cv.string],
             vol.Optional("presence_entity"): cv.string,

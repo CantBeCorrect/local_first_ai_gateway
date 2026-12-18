@@ -4,6 +4,7 @@ import math
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     EntitySelector,
@@ -25,7 +26,7 @@ from .const import (DOMAIN, CONF_URL, CONF_TOKEN, CONF_BRAVE_SEARCH_KEY, CONF_QU
                     CONF_DYNAMIC_ACTION_TARGET_LIMIT, CONF_DYNAMIC_AREA_HINTS, CONF_DYNAMIC_HISTORY_ENABLED,
                     CONF_DYNAMIC_HISTORY_MAX_HOURS, CONF_DYNAMIC_PRIVATE_ENTITIES, CONF_DYNAMIC_PRESENCE_ENTITY,
                     CONF_DYNAMIC_PRESENCE_MAX_AGE, CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS)
-from .dynamic_entities.scope import ENTITY_ID_RE, DynamicEntitiesConfig
+from .dynamic_entities.scope import BROAD_OFF_DOMAINS, ENTITY_ID_RE, PROTECTION_LABELS, DynamicEntitiesConfig
 from .settings_ops import provider_by_id, model_by_id, remove_provider, remove_model, set_model_order
 
 PASSWORD = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
@@ -172,6 +173,7 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
     async def async_step_dynamic_entities(self, user_input=None):
         errors = {}
         current = DynamicEntitiesConfig.from_options(self.config_entry.options)
+        labels = dict(zip(PROTECTION_LABELS, current.protection_labels, strict=True))
         if user_input is not None:
             pinned = _parse_entity_selection(user_input.get(CONF_DYNAMIC_PINNED_ENTITIES))
             priv_raw = _parse_entity_selection(user_input.get(CONF_DYNAMIC_PRIVATE_ENTITIES))
@@ -182,6 +184,11 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
             if valid_pins and valid_priv and valid_pres:
                 updated = {
                     **self.config_entry.options,
+                    **{"dynamic_label_" + key: user_input.get("dynamic_label_" + key, label).strip()
+                       for key, label in labels.items()},
+                    "dynamic_api_v2": bool(user_input.get("dynamic_api_v2", current.v2)),
+                    "dynamic_reference_minutes": int(user_input.get("dynamic_reference_minutes", current.reference_minutes)),
+                    "dynamic_broad_off": list(user_input.get("dynamic_broad_off", current.broad_off)),
                     CONF_DYNAMIC_ENTITY_API_ENABLED: bool(user_input[CONF_DYNAMIC_ENTITY_API_ENABLED]),
                     CONF_DYNAMIC_CONTEXT_MODE: user_input[CONF_DYNAMIC_CONTEXT_MODE],
                     CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS: int(user_input[CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS]),
@@ -208,6 +215,12 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
         )
         schema = vol.Schema({
             vol.Required(CONF_DYNAMIC_ENTITY_API_ENABLED, default=current.enabled): bool,
+            **{vol.Required("dynamic_label_" + key, default=label): cv.slug for key, label in labels.items()},
+            vol.Required("dynamic_api_v2", default=current.v2): bool,
+            vol.Required("dynamic_reference_minutes", default=current.reference_minutes): vol.All(vol.Coerce(int), vol.Range(min=15, max=30)),
+            vol.Optional("dynamic_broad_off", default=list(current.broad_off)): cv.multi_select(
+                {d: d for d in BROAD_OFF_DOMAINS}
+            ),
             vol.Required(CONF_DYNAMIC_CONTEXT_MODE, default=current.context_mode): vol.In(["hybrid", "lookup_only"]),
             vol.Required(CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS, default=current.conversation_idle_reset_seconds): vol.All(vol.Coerce(int), vol.Range(min=0, max=300)),
             vol.Optional(CONF_DYNAMIC_PINNED_ENTITIES, default=pins_default): ENTITY_MULTI,

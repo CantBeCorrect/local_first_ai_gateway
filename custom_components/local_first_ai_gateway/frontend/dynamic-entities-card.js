@@ -263,6 +263,29 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
       ? this.config.sections
       : ALL_SECTIONS;
 
+    if (Array.isArray(doc.entity_jobs)) {
+      const section = el('section');
+      section.append(el('h3', 'Scheduled device actions'));
+      if (doc.entity_storage_error) {
+        section.append(el('p', 'Device control paused. Check the Home Assistant log and restore the job store before reloading.', 'error'));
+      } else if (!doc.entity_jobs.length) section.append(el('p', 'No pending or missed actions.', 'muted'));
+      for (const job of doc.entity_jobs) {
+        const row = el('div', undefined, 'row');
+        const when = job.due_at || job.expires_at;
+        row.append(el('span', [job.actions.join(', '), job.target_count + ' targets',
+          job.status.replaceAll('_', ' '), when && new Date(when).toLocaleString(),
+          job.reason].filter(Boolean).join(' · ')));
+        if (job.status.startsWith('waiting_')) {
+          const cancel = el('button', 'Cancel', 'btn');
+          cancel.type = 'button';
+          cancel.addEventListener('click', () => this.savePatch({cancel_entity_job: job.job_id}, seq));
+          row.append(cancel);
+        }
+        section.append(row);
+      }
+      this.contentEl.append(section);
+    }
+
     if (wanted.includes('private')) {
       const sec = el('section');
       sec.append(el('h3', 'Private-only entities'));

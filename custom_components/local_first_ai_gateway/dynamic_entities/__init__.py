@@ -45,6 +45,9 @@ class DynamicEntityRuntime:
         self.api = api
         self._route_checker = HaToolRouteChecker(api) if api is not None else None
         self.owner_entry_ids: set[str] = set()
+        self.entries = {}
+        self.entry_id = None
+        self.v2 = None
         self.metrics = MetricsRecorder()
         self.policy = ScopePolicy(config)
         self.replay_guard = ActionReplayGuard()
@@ -76,21 +79,40 @@ class DynamicEntityRuntime:
         if runtime is None:
             runtime = cls(hass, config, api=api)
             hass.data[DATA_DYNAMIC_RUNTIME] = runtime
-        else:
-            await runtime.async_reconfigure(config, api=api)
         runtime.owner_entry_ids.add(entry_id)
-        await runtime.async_sync_registration()
+        runtime.entries[entry_id] = (config, api)
+        if runtime.entry_id is None or not runtime.config.v2:
+            runtime.entry_id = entry_id
+            await runtime.async_reconfigure(config, api=api, entry_id=entry_id)
         return runtime
 
     async def async_detach(self, entry_id: str) -> None:
         """Detach config entry ownership and unregister all APIs when the last owner unloads."""
         self.owner_entry_ids.discard(entry_id)
+        self.entries.pop(entry_id, None)
+        if entry_id == self.entry_id and self.v2:
+            await self.v2.close()
+            self.v2 = None
+            self._close_light_programs()
+        if self.entries and entry_id == self.entry_id:
+            self.entry_id = next(iter(self.entries))
+            config, api = self.entries[self.entry_id]
+            await self.async_reconfigure(config, api=api, entry_id=self.entry_id)
         if not self.owner_entry_ids:
             self.shutdown()
             if isinstance(self.hass.data, dict):
                 self.hass.data.pop(DATA_DYNAMIC_RUNTIME, None)
 
-    async def async_reconfigure(self, config: DynamicEntitiesConfig, *, api: Any = None) -> None:
+    async def async_reconfigure(self, config: DynamicEntitiesConfig, *, api: Any = None, entry_id=None) -> None:
+        if entry_id:
+            self.entries[entry_id] = (config, api)
+            if self.entry_id != entry_id:
+                return
+        if self.v2:
+            await self.v2.close(disable=not (config.v2 and config.enabled and config.config_valid))
+            self.v2 = None
+        if config.v2 != self.config.v2:
+            self._close_light_programs()
         self.config = config
         self.policy = ScopePolicy(config)
         if api is not None:
@@ -157,6 +179,11 @@ class DynamicEntityRuntime:
             route_checker=self._route_checker,
             taint_tracker=self.taint_tracker,
         )
+        if self.config.v2:
+            from .v2 import EntityAPI
+            self.v2 = EntityAPI(self._public_suite, self.hass, self.entry_id)
+            await self.v2.open()
+        self.idle_reset.on_expire = self.v2.expire if self.v2 else None
         intent.async_register(self.hass, GatewayLightIntent(self._public_suite))
         self._unregisters.append(lambda: intent.async_remove(self.hass, GatewayLightIntent.intent_type))
         pub_api = DynamicHomeControlAPI(
@@ -202,6 +229,8 @@ class DynamicEntityRuntime:
             pass
 
     def _unregister_apis(self) -> None:
+        if self._public_suite:
+            self._public_suite.active = False
         for unreg in self._unregisters:
             try:
                 unreg()
@@ -241,6 +270,8 @@ class DynamicEntityRuntime:
         snap = self.index.snapshot
         return {
             "enabled": self.config.enabled,
+            "contract_version": 2 if self.config.v2 else 1,
+            "storage_error": bool(self.v2 and self.v2.journal.failed),
             "dynamic_taint_enabled": self._route_checker is not None,
             "context_mode": self.config.context_mode,
             "public_state": self.public_state.value,

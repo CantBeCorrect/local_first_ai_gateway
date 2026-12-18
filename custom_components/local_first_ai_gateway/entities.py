@@ -261,7 +261,7 @@ OPTION_SETTINGS = [
     OptionSetting("dynamic_search_limit", "Dynamic search limit", CONF_DYNAMIC_SEARCH_LIMIT, "number", 8, 1, 20, None),
     OptionSetting("dynamic_initial_context_bytes", "Dynamic initial context bytes", CONF_DYNAMIC_INITIAL_CONTEXT_BYTES, "number", 4096, 256, 8192, "B"),
     OptionSetting("dynamic_result_bytes", "Dynamic result bytes", CONF_DYNAMIC_RESULT_BYTES, "number", 8192, 1024, 32768, "B"),
-    OptionSetting("dynamic_action_target_limit", "Dynamic action target limit", CONF_DYNAMIC_ACTION_TARGET_LIMIT, "number", 20, 1, 100, None),
+    OptionSetting("dynamic_action_target_limit", "Dynamic action target limit", CONF_DYNAMIC_ACTION_TARGET_LIMIT, "number", 100, 1, 100, None),
     OptionSetting("dynamic_area_hints", "Dynamic area hints", CONF_DYNAMIC_AREA_HINTS, "switch", True),
     OptionSetting("dynamic_presence_max_age_seconds", "Dynamic presence max age seconds", CONF_DYNAMIC_PRESENCE_MAX_AGE, "number", 60, 5, 600, "s"),
     OptionSetting("dynamic_history_enabled", "Dynamic entity history enabled", CONF_DYNAMIC_HISTORY_ENABLED, "switch", False),

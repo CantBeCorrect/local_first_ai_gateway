@@ -10,7 +10,7 @@
   ],
   "integration_type": "hub",
   "iot_class": "local_polling",
-  "requirements": [],
+  "requirements": ["jsonschema==4.26.0"],
   "dependencies": [
     "frontend",
     "websocket_api"

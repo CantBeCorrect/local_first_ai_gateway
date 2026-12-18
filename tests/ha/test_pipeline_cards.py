@@ -147,7 +147,13 @@ def main():
                 return {response:{}};
               }
               if (req.service === 'get_dynamic_entity_lists') {
-                return { response: { private_entities: ['sensor.secret'], pinned_entities: ['light.desk'], presence_entity: '', voice_satellites: [], private_label: 'ai_gateway_private', pinned_label: 'ai_gateway_pinned', labeled_private_entities: [], labeled_pinned_entities: [] } };
+                return { response: { private_entities: ['sensor.secret'], pinned_entities: ['light.desk'], presence_entity: '', voice_satellites: [], private_label: 'ai_gateway_private', pinned_label: 'ai_gateway_pinned', labeled_private_entities: [], labeled_pinned_entities: [], entity_jobs: [
+                  {job_id:'job-7', actions:['turn_off'], status:'waiting_time', target_count:3}
+                ] } };
+              }
+              if (req.service === 'set_dynamic_entity_lists' && req.service_data.cancel_entity_job) {
+                window.cancelledJob = req.service_data.cancel_entity_job;
+                return { response: { ...dynCard.stateDoc, entity_jobs: [] } };
               }
               throw Error('Unexpected WS: ' + req.service);
             },
@@ -178,6 +184,11 @@ def main():
           dynCard.hass = hassMock;
           main.append(dynCard);
         }""")
+
+        page.get_by_text("turn_off · 3 targets · waiting time").wait_for()
+        page.locator("local-first-ai-gateway-dynamic-entities").get_by_role("button", name="Cancel", exact=True).click()
+        page.get_by_text("No pending or missed actions.", exact=True).wait_for()
+        assert page.evaluate("window.cancelledJob") == "job-7"
 
         # Verify Nav bar active tab, grid options, rounded cost formatting, and one-tap model unload
         assert page.evaluate("navCard.getGridOptions().columns === 'full' && overviewCard.getGridOptions().columns === 'full' && queueCard.getGridOptions().columns === 'full' && pipelineCard.getGridOptions().columns === 'full' && dynCard.getGridOptions().columns === 'full'")

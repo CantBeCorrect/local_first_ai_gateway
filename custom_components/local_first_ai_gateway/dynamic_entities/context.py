@@ -61,6 +61,8 @@ def build_initial_context(
     satellite_area_name: str | None = None,
     presence_hint: PresenceHint | None = None,
     web_search_enabled: bool = False,
+    priority: Callable[[EntityRecord], tuple] | None = None,
+    reference_hint: str = "",
 ) -> tuple[str, bool]:
     """Construct compact prompt with static prefix first and dynamic hints last."""
     history_enabled = (
@@ -94,7 +96,8 @@ def build_initial_context(
             + ", ".join(weather[:4])
         )
     if history_enabled:
-        static_parts.append("Use get_entity_history for past states; report partial coverage.")
+        history_tool = "get_history" if config.v2 else "get_entity_history"
+        static_parts.append(f"Use {history_tool} for past states; report partial coverage.")
     german = is_german_language(language)
     if german:
         de_line = (
@@ -124,10 +127,23 @@ def build_initial_context(
                 "relative_brightness_pct for relative changes (+50/-10), brightness_pct for absolute levels. Report scheduled actions as scheduled."
             )
 
+    if config.v2:
+        static_parts = [part.replace("control_entities", "control").replace(
+            "Never retry actions automatically.", "Never retry dispatched actions.")
+                        for part in static_parts]
+        static_parts.append(
+            "Use find_entities for discovery, get_states for readings, summarize_states for totals. "
+            "Use control with domain=light for all room lights, scope=home only for explicit whole-house commands. "
+            "Everything off omits domain. For a little/etwas, normal, much/viel use relative ±10, 25, 50%. "
+            "Use reference=last_entity for it, last_controlled or last_results for those, remaining_candidates for the other. "
+            "Use condition for one-time triggers. Recurring schedules require HA automations. For entity_id_correction only, "
+            "correct the ID once if dispatched=false. For pending_confirmation ask about the exact plan and "
+            "wait for user approval before repeating it. Mention relevant observations after execution."
+        )
     sections = ["\n".join(static_parts)]
 
     # Late changing context placed at the end to protect static prefix caching.
-    late_lines: list[str] = []
+    late_lines: list[str] = [reference_hint] if reference_hint else []
     if config.area_hints and satellite_area_name:
         late_lines.append(f"Satellite area: {satellite_area_name}")
     if presence_hint is not None and presence_hint.fresh and presence_hint.expose_text_in_prompt:
@@ -162,7 +178,11 @@ def build_initial_context(
 
         # Fill remaining static budget with compact public-only entity catalog (no live states).
         late_block = "\n".join(late_lines)
-        overhead = len(late_block.encode("utf-8")) + (4 if late_block else 0) + 40
+        if priority:
+            visible_records.sort(key=priority)
+        search = "find_entities" if config.v2 else "search_entities"
+        partial_header = f"Entities (partial; use {search} for more):"
+        overhead = len(late_block.encode("utf-8")) + (2 if late_block else 0) + 2 + len(partial_header.encode())
         current_bytes = len("\n\n".join(sections).encode("utf-8")) + overhead
         if current_bytes < max_bytes:
             catalog_lines: list[str] = []
@@ -180,7 +200,7 @@ def build_initial_context(
                 current_bytes += line_bytes
             if catalog_lines:
                 header = (
-                    "Entities (partial; use search_entities for more):"
+                    partial_header
                     if truncated_catalog
                     else "Entities (complete static directory):"
                 )

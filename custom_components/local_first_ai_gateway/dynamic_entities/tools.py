@@ -127,6 +127,16 @@ def enforce_result_byte_budget(
         return payload, False
 
     trimmed = {**payload, "truncated": True}
+    if "operation_id" in payload and "counts" in payload:
+        # Keep uncertainty and failures visible even for a 100-leaf batch.
+        trimmed.pop("observations", None)
+        rows = sorted(payload.get("results", ()), key=lambda r: (
+            r.get("status") in ("completed", "running"), r.get("status") == "completed"))
+        trimmed["results"] = rows
+        while rows and not fits(trimmed):
+            rows.pop()
+        if fits(trimmed):
+            return trimmed, True
     if "public_browse_hint" in trimmed:
         hint = dict(trimmed["public_browse_hint"])
         trimmed["public_browse_hint"] = hint
@@ -196,6 +206,8 @@ class DynamicToolSuite:
         taint_tracker: ConversationTaintTracker | None = None,
         now_provider: Callable[[], Any] | None = None,
     ) -> None:
+        self.active = True
+        self.v2 = None
         self.scope = scope
         self.policy = policy
         self.index = index
@@ -212,6 +224,8 @@ class DynamicToolSuite:
             self._now = now_provider
 
     def available_tool_names(self) -> tuple[str, ...]:
+        if self.v2:
+            return self.v2.names() + ("get_todo_items", "get_calendar_events", "get_weather_forecast")
         names = ["search_entities", "get_area_entities", "get_entity_states", "control_entities", "get_todo_items", "get_calendar_events"]
         names.append("get_weather_forecast")
         history_on = (
@@ -230,6 +244,8 @@ class DynamicToolSuite:
         members_current = getattr(self.state_reader, "group_members_current", None)
 
         def _single_visible(rec: EntityRecord) -> bool:
+            if self.v2 and self.v2.hidden(rec):
+                return False
             exposed = self.state_reader.is_exposed(caller.assistant, rec.entity_id)
             can_read = self.state_reader.can_read(caller.user_id, rec.entity_id)
             visible = self.policy.is_entity_visible(
@@ -368,7 +384,10 @@ class DynamicToolSuite:
         caller: CallerInfo,
         *,
         invocation_id: str | None = None,
+        turn=None,
     ) -> dict[str, Any]:
+        if not self.active:
+            return {"ok": False, "error": "stale_api_session"}
         self.metrics.tool_invocations += 1
         verification = self.policy.verify_caller(self.scope, caller)
         if not verification.allowed:
@@ -379,7 +398,24 @@ class DynamicToolSuite:
         if snap is None:
             return self._finalize({"ok": False, "error": "index_not_ready"})
 
+        if self.v2 and args is not None and not isinstance(args, Mapping):
+            return self._finalize({"ok": False, "error": "invalid_arguments", "next_action": "correct_parameters"})
         clean_args = dict(args or {})
+        if self.v2 and tool_name not in ("get_todo_items", "get_calendar_events", "get_weather_forecast"):
+            start = time.perf_counter()
+            result = await self.v2.call(tool_name, clean_args, caller, invocation_id, turn=turn)
+            elapsed = (time.perf_counter() - start) * 1000
+            if tool_name == "find_entities":
+                self.metrics.record_search(elapsed, count=len(result.get("entities", [])),
+                                           ambiguous=result.get("ambiguous", False))
+            elif tool_name == "get_history":
+                self.metrics.record_history(elapsed)
+            elif tool_name in ("control", "manage_schedules", "undo"):
+                self.metrics.record_action(elapsed)
+            else:
+                self.metrics.record_state(elapsed)
+            return result
+
         def _opt_str(val: Any) -> str | None:
             if val is None:
                 return None
@@ -826,6 +862,10 @@ class DynamicToolSuite:
                 return self._finalize({"ok": False, "error": "invalid_day"})
             except Exception:
                 forecast = None
+            if hasattr(self.state_reader, "async_warm_user"):
+                await self.state_reader.async_warm_user(caller.user_id)
+            if not allow_all_visible(rec):
+                return self._finalize({"ok": False, "error": "entity_not_found"})
             result = ({"ok": True, "entity_id": entity_id, **forecast} if forecast
                       else {"ok": False, "error": "forecast_unavailable"})
             return self._finalize(_stamp_taint(result) if private else result)

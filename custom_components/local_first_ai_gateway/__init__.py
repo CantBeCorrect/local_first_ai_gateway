@@ -218,7 +218,7 @@ async def async_setup_entry(hass, entry):
             new_dyn_cfg = DynamicEntitiesConfig.from_options(
                 {**updated_entry.options, "dynamic_gateway_local_url": updated_entry.data[CONF_URL]}
             )
-            await rt.dynamic_entities.async_reconfigure(new_dyn_cfg, api=rt.settings.api)
+            await rt.dynamic_entities.async_reconfigure(new_dyn_cfg, api=rt.settings.api, entry_id=updated_entry.entry_id)
 
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     register_repairs(hass, entry)
@@ -235,4 +235,6 @@ async def async_unload_entry(hass, entry):
 
 async def async_remove_entry(hass, entry):
     from .snapshots import snapshot_store
+    from .dynamic_entities.durable import ha_store
+    await ha_store(hass, entry.entry_id).async_remove()
     await snapshot_store(hass, entry.entry_id).async_remove()

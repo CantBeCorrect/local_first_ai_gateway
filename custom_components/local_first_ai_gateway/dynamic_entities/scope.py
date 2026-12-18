@@ -59,6 +59,10 @@ class PrivateEntityRef:
         return entity_id == self.entity_id
 
 
+PROTECTION_LABELS = ("explicit_only", "protected", "read_only", "hidden")
+BROAD_OFF_DOMAINS = ("light", "fan", "media_player", "switch", "input_boolean", "climate", "remote")
+
+
 @dataclass(frozen=True, slots=True)
 class DynamicEntitiesConfig:
     """Validated HA-local configuration for v1.7.0 dynamic entity discovery."""
@@ -69,7 +73,11 @@ class DynamicEntitiesConfig:
     search_limit: int = 8
     initial_context_bytes: int = 4096
     result_bytes: int = 8192
-    action_target_limit: int = 20
+    action_target_limit: int = 100
+    v2: bool = False
+    protection_labels: tuple[str, ...] = tuple("ai_gateway_" + name for name in PROTECTION_LABELS)
+    reference_minutes: int = 20
+    broad_off: tuple[str, ...] = ("light", "fan", "media_player")
     area_hints: bool = True
     presence_enabled: bool = False
     presence_entity: str = ""
@@ -125,7 +133,7 @@ class DynamicEntitiesConfig:
         search_limit = _coerce_int(raw.get("dynamic_search_limit", 8), 8, 1, 20)
         initial_bytes = _coerce_int(raw.get("dynamic_initial_context_bytes", 4096), 4096, 256, 8192)
         result_bytes = _coerce_int(raw.get("dynamic_result_bytes", 8192), 8192, 1024, 32768)
-        target_limit = _coerce_int(raw.get("dynamic_action_target_limit", 20), 20, 1, 100)
+        target_limit = _coerce_int(raw.get("dynamic_action_target_limit", 100), 100, 1, 100)
         area_hints = bool(raw.get("dynamic_area_hints", True))
 
         presence_entity = str(raw.get("dynamic_presence_entity", "")).strip()
@@ -181,6 +189,10 @@ class DynamicEntitiesConfig:
             initial_context_bytes=initial_bytes,
             result_bytes=result_bytes,
             action_target_limit=target_limit,
+            protection_labels=tuple(str(raw.get("dynamic_label_" + label) or "ai_gateway_" + label).strip() for label in PROTECTION_LABELS),
+            v2=raw.get("dynamic_api_v2") is True,
+            reference_minutes=_coerce_int(raw.get("dynamic_reference_minutes", 20), 20, 15, 30),
+            broad_off=tuple(d for d in BROAD_OFF_DOMAINS if d in raw.get("dynamic_broad_off", BROAD_OFF_DOMAINS[:3])),
             area_hints=area_hints,
             presence_enabled=presence_enabled,
             presence_entity=presence_entity,

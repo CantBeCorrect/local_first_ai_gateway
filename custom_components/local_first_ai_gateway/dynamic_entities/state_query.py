@@ -293,7 +293,7 @@ def read_states(
         return {"ok": False, "error": "missing_attribute"}
     if group_by is not None:
         group_by = group_by.strip().lower()
-    if group_by not in (None, "area"):
+    if group_by not in (None, "area", "domain", "state"):
         return {"ok": False, "error": "unsupported_group_by", "allowed_group_by": ["area"]}
     if group_by and not aggregation:
         aggregation = "count"
@@ -373,14 +373,16 @@ def read_states(
             return result
         groups: dict[str | None, list[_Match]] = {}
         for match in matches:
-            groups.setdefault(match.rec.area_name or match.rec.area_id, []).append(match)
+            key = (match.live.state if group_by == "state" else match.rec.domain
+                   if group_by == "domain" else match.rec.area_name or match.rec.area_id)
+            groups.setdefault(key, []).append(match)
         rows = []
         for area, members in groups.items():
             group = _aggregate(members, aggregation, attribute)
             if "error" in group:
                 return {"ok": False, **group}
-            rows.append({"area": area, **group})
-        field = sort_by or "area"
+            rows.append({group_by: area, **group})
+        field = sort_by if sort_by and sort_by != "area" else group_by
         rows.sort(key=lambda row: row[field] if row[field] is not None else "", reverse=order == "desc")
         result["groups"] = rows[offset:offset + limit]
         more = len(rows) > offset + limit

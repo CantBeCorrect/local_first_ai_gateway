@@ -110,13 +110,13 @@ def _build_schema(spec: dict[str, tuple[type, bool, str]]):
         fields: dict[Any, Any] = {}
         for name, (typ, req, desc) in spec.items():
             key = prob.Required(name, description=desc) if req else prob.Optional(name, description=desc)
-            fields[key] = prob.Any(int, float) if typ is float else typ
+            fields[key] = prob.Any(str, bool, int, float) if typ is object else prob.Any(int, float) if typ is float else typ
         return prob.Schema(fields)
     import voluptuous as vol  # type: ignore[import-not-found]
     fields = {}
     for name, (typ, req, desc) in spec.items():
         key = vol.Required(name, description=desc) if req else vol.Optional(name, description=desc)
-        fields[key] = vol.Any(int, float) if typ is float else typ
+        fields[key] = vol.Any(str, bool, int, float) if typ is object else vol.Any(int, float) if typ is float else typ
     return vol.Schema(fields)
 
 
@@ -153,6 +153,7 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
         )
 
     for entry in ent_reg.entities.values():
+        seen_ids.add(entry.entity_id)
         if getattr(entry, "disabled_by", None) is not None and not isinstance(entry.disabled_by, RegistryEntryDisabler):
             continue
         if entry.disabled_by is not None:
@@ -165,9 +166,8 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
         area_name, area_aliases, floor_id, floor_name, floor_aliases = _area_and_floor(effective_area_id)
         attrs = state.attributes if state is not None else {}
         member_ids = tuple(str(m) for m in (attrs.get("entity_id") or ()) if isinstance(m, str))
-        is_group = bool(member_ids) and (
-            getattr(entry, "platform", None) == "group" or entry.domain in ("group", "light", "switch", "cover", "fan")
-        )
+        is_group = (getattr(entry, "platform", None) == "group" or entry.domain == "group"
+                    or bool(member_ids) and entry.domain in ("light", "switch", "cover", "fan"))
         name = (
             (state.name if state is not None else None)
             or entry.name
@@ -175,7 +175,7 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
             or entry.entity_id
         )
         aliases = tuple(sorted(str(a) for a in (getattr(entry, "aliases", ()) or ()) if a))
-        raw_labels = getattr(entry, "labels", ()) or ()
+        raw_labels = set(getattr(entry, "labels", ()) or ()) | set(getattr(device, "labels", ()) or ())
         label_values: set[str] = set()
         for lb in raw_labels:
             lb_str = str(lb).strip()
@@ -202,18 +202,19 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
                 floor_name=floor_name,
                 floor_aliases=floor_aliases,
                 labels=labels,
+                label_ids=tuple(sorted(raw_labels)),
                 available=(state is not None and state.state not in ("unavailable",)),
                 registry_id=entry.id,
                 unique_id=entry.unique_id,
                 source="registry",
                 is_group=is_group,
                 group_member_ids=member_ids,
+                device_id=entry.device_id,
                 device_name=(device.name_by_user or device.name) if device is not None else None,
                 platform=getattr(entry, "platform", None),
                 translation_key=getattr(entry, "translation_key", None),
             )
         )
-        seen_ids.add(entry.entity_id)
 
     # Preserve exposed unregistered state-only entities without silent loss.
     for eid, state in states_by_id.items():
@@ -259,6 +260,9 @@ class HaStateReader:
             self._users.pop(user_id, None)
         else:
             self._users[user_id] = user
+
+    def has_service(self, domain: str, action: str) -> bool:
+        return self._hass.services.has_service(domain, action)
 
     def group_members_current(self, rec: EntityRecord) -> bool:
         """Block stale groups until their new members have been indexed."""
@@ -738,6 +742,8 @@ class ConversationIdleResetManager:
 
         if isinstance(all_logs, dict):
             all_logs.pop(conversation_id, None)
+        if getattr(self, "on_expire", None):
+            self.on_expire(conversation_id)
         if self._taint_tracker is not None and hasattr(self._taint_tracker, "clear_conversation"):
             self._taint_tracker.clear_conversation(conversation_id)
         _LOGGER.debug("Expired idle conversation %s after configured timeout", conversation_id)
@@ -785,6 +791,17 @@ if HA_AVAILABLE:
                 return entry.options.get(CONF_BRAVE_SEARCH_KEY)
         return None
 
+    def _user_turn():
+        """Use HA-authored user turns only. LLM arguments cannot supply consent."""
+        if ha_chat_log is None or not (log := ha_chat_log.current_chat_log.get()) or not getattr(log, "content", None):
+            return None
+        users = [m for m in log.content if isinstance(m, ha_chat_log.UserContent)]
+        if not users or users[-1] not in log.content[log.turn_start:]:
+            return None
+        return (users[-1].created.isoformat(), users[-1].content,
+                users[-2].created.isoformat() if len(users) > 1 else None)
+
+
     class _DynamicTool(llm.Tool):
         """HA Tool delegating directly to DynamicToolSuite."""
 
@@ -815,6 +832,7 @@ if HA_AVAILABLE:
                 tool_input.tool_args,
                 caller,
                 invocation_id=getattr(tool_input, "id", None),
+                turn=_user_turn() if self._suite.v2 else None,
             )
             if hasattr(llm, "ToolResult"):
                 return llm.ToolResult(data=result, error=not result.get("ok", True))
@@ -846,7 +864,7 @@ if HA_AVAILABLE:
             caller = inspect_ollama_caller(hass, llm_context)
             verification = self._suite.policy.verify_caller(self._suite.scope, caller)
             key = _brave_search_key(hass, self._suite, caller) if verification.allowed else None
-            if key:
+            if key and self._suite.active:
                 result = await async_search_web(async_get_clientsession(hass), tool_input.tool_args.get("query"), key)
                 result, _ = enforce_result_byte_budget(result, self._suite.policy.config.result_bytes)
             else:
@@ -921,6 +939,9 @@ if HA_AVAILABLE:
             language = caller.language or self.hass.config.language
             web_search_enabled = bool(_brave_search_key(self.hass, self._suite, caller))
             tag = _history_tag(self.hass, caller)
+            priority, hint = self._suite.v2.context(
+                caller, sat_area_id, prompt_scope is ScopeKind.PRIVATE, _visible
+            ) if self._suite.v2 else (None, "")
             prompt, _ = build_initial_context(
                 snap,
                 replace(cfg, initial_context_bytes=cfg.initial_context_bytes - len(tag)) if tag else cfg,
@@ -930,103 +951,120 @@ if HA_AVAILABLE:
                 satellite_area_name=sat_area_name or sat_area_id,
                 presence_hint=presence_hint,
                 web_search_enabled=web_search_enabled,
+                priority=priority,
+                reference_hint=hint,
             )
             prompt += tag
             self._suite.metrics.last_initial_context_bytes = len(prompt.encode("utf-8"))
 
-            tools: list[llm.Tool] = [
-                _DynamicTool(
-                    self._suite,
-                    "search_entities",
-                    "Search exposed smart-home entities by name, alias, area, floor, or domain.",
-                    _build_schema({
-                        "query": (str, False, "Entity name, alias, or device type keywords"),
-                        "area": (str, False, "Optional area name"),
-                        "floor": (str, False, "Optional floor name"),
-                        "domain": (str, False, "Optional domain filter (light, switch, sensor, climate, etc.)"),
-                        "device_class": (str, False, "Optional device class"),
-                        "limit": (int, False, "Max matches to return (1-20)"),
-                        "cursor": (str, False, "Pagination cursor from prior search"),
-                    }),
-                    read_only=True,
-                ),
-                _DynamicTool(
-                    self._suite,
-                    "get_area_entities",
-                    "List exposed entities in an explicit area or floor.",
-                    _build_schema({
-                        "area": (str, False, "Area name or ID"),
-                        "floor": (str, False, "Floor name or ID"),
-                        "domain": (str, False, "Optional domain filter"),
-                        "limit": (int, False, "Page size (1-20)"),
-                        "cursor": (str, False, "Pagination cursor"),
-                    }),
-                    read_only=True,
-                ),
-                _DynamicTool(
-                    self._suite,
-                    "get_entity_states",
-                    "Read live states. Use compact=true for lists, aggregation=count for totals (e.g. domain=light, state=on).",
-                    _build_schema({
-                        "entity_ids": (list, False, "List of exact entity IDs"),
-                        "entity_id": (str, False, "Single exact entity ID"),
-                        "query": (str, False, "Optional query when ID was not yet looked up"),
-                        "area": (str, False, "Area name or ID, usable alone"),
-                        "floor": (str, False, "Floor name or ID"),
-                        "domain": (str, False, "Domain, usable alone"),
-                        "device_class": (str, False, "Device class, e.g. window for binary_sensor"),
-                        "state": (str, False, "Exact live HA state, e.g. on, off, unlocked, unavailable. Applied before paging."),
-                        "limit": (int, False, "Page size (1-20)"),
-                        "cursor": (str, False, "next_cursor from the previous page"),
-                        "compact": (bool, False, "Return a short list. Omit for last_changed and last_updated."),
-                        "exclude_groups": (bool, False, "Omit groups before counting or listing individual devices"),
-                        "group_by": (str, False, "area for per-room aggregates. Defaults to count."),
-                        "sort_by": (str, False, "value (numeric), state, area, name, entity_id, last_changed, last_updated or grouped count"),
-                        "order": (str, False, "asc or desc before paging"),
-                        "attribute": (str, False, "Read/filter an allowed scalar attribute, e.g. brightness_pct or current_temperature"),
-                        "attribute_value": (str, False, "Exact attribute filter. above and below also apply to attribute."),
-                        "include_capabilities": (bool, False, "Include device modes, ranges, choices and allowed controls"),
-                        "above": (float, False, "Numeric state strictly greater than this value"),
-                        "below": (float, False, "Numeric state strictly less than this value"),
-                        "unit": (str, False, "Exact unit of measurement, e.g. %, °C or W. No conversion."),
-                        "aggregation": (str, False, "count, min, max, average or sum across all matches, independent of paging"),
-                    }),
-                    read_only=True,
-                ),
-                _DynamicTool(
-                    self._suite,
-                    "control_entities",
-                    _GERMAN_CONTROL_DESCRIPTION if is_german_language(language) else _CONTROL_DESCRIPTION,
-                    _build_schema({
-                        "action": (str, True, "Allowed action (turn_on, turn_off, toggle, press, set_temperature, set_preset_mode, open_cover, close_cover, set_cover_tilt_position, media_next_track, volume_up, select_source, start, pause, stop, add_item, remove_item, update_item, cancel_scheduled, etc.)"),
-                        "entity_ids": (list, False, "Exact target entity IDs"),
-                        "entity_id": (str, False, "Single exact target entity ID"),
-                        "query": (str, False, "Target name or alias"),
-                        "area": (str, False, "Target area"),
-                        "floor": (str, False, "Target floor"),
-                        "domain": (str, False, "Target domain"),
-                        "group_intent": (bool, False, "Set true only for explicit multi-device/all commands"),
-                        "brightness_pct": (float, False, "Light turn_on or rainbow target brightness, 0-100. With a fade, hold this level at the end. Use turn_off to fade to darkness."),
-                        "relative_brightness_pct": (float, False, "For light turn_on, signed change as a percentage of brightness at execution. Use +50 for 50% brighter or -10 for 10% dimmer/less, including when delayed. Can combine with transition. Omit brightness_pct."),
-                        "color_name": (str, False, "Light turn_on target color. Use a CSS color name or a common German name, e.g. blue or blau."),
-                        "transition": (float, False, "Light turn_on or turn_off fade duration in seconds. Use for 'over' or 'fade'."),
-                        "delay_seconds": (float, False, "Seconds from now before this action starts (works on lights and non-light devices, e.g. switch, fan, cover, climate, media_player, vacuum, script)."),
-                        "off_after_seconds": (float, False, "Seconds to wait after turning on/starting before switching off/stopping (lights and supported non-light devices like switch, fan, climate, media_player, remote, vacuum, cover)."),
-                        "cycle_seconds": (float, False, "Required for rainbow. Seconds for one full color cycle, e.g. 1800 for half an hour. Repeats until stopped."),
-                        "params": (
-                            dict,
-                            False,
-                            "Optional extra action parameters. Light: rgb_color, color_temp_kelvin, hs_color, xy_color, brightness, effect, flash (short/long). "
-                            "Climate: temperature, target_temp_high, target_temp_low, hvac_mode, preset_mode, fan_mode, swing_mode, humidity. "
-                            "Cover: position, tilt_position. Fan: percentage, oscillating, direction (forward/reverse), preset_mode, percentage_step. "
-                            "Media: volume_level, is_volume_muted, source, sound_mode, shuffle, repeat (off/all/one). Vacuum: fan_speed. "
-                            "Timer: duration. Todo: item, rename, status (needs_action/completed), due_date, due_datetime, description. "
-                            "Datetime/Date/Time: date, time, datetime. Remote: activity. Number/Counter/Text: value. Select: option.",
-                        ),
-                    }),
-                    read_only=False,
-                ),
-            ]
+            if engine := self._suite.v2:
+                from .contract import DESCRIPTIONS, WRITES, contract
+                specs = contract()[1]
+                tools = [
+                    _DynamicTool(self._suite, name, DESCRIPTIONS[name], _build_schema(specs[name]),
+                                 read_only=name not in WRITES)
+                    for name in engine.names()
+                    if (name != "get_history" or (cfg.history_enabled_private if prompt_scope is ScopeKind.PRIVATE
+                                                  else cfg.history_enabled_public))
+                    and (name != "control" or any(
+                        rec.domain in ALLOWED_ACTIONS and _visible(rec)
+                        and self._suite.state_reader.can_control(caller.user_id, rec.entity_id)
+                        and engine.policies.get(rec.entity_id, 0) < 3 for rec in snap.sorted_records))
+                ]
+            else:
+                tools: list[llm.Tool] = [
+                    _DynamicTool(
+                        self._suite,
+                        "search_entities",
+                        "Search exposed smart-home entities by name, alias, area, floor, or domain.",
+                        _build_schema({
+                            "query": (str, False, "Entity name, alias, or device type keywords"),
+                            "area": (str, False, "Optional area name"),
+                            "floor": (str, False, "Optional floor name"),
+                            "domain": (str, False, "Optional domain filter (light, switch, sensor, climate, etc.)"),
+                            "device_class": (str, False, "Optional device class"),
+                            "limit": (int, False, "Max matches to return (1-20)"),
+                            "cursor": (str, False, "Pagination cursor from prior search"),
+                        }),
+                        read_only=True,
+                    ),
+                    _DynamicTool(
+                        self._suite,
+                        "get_area_entities",
+                        "List exposed entities in an explicit area or floor.",
+                        _build_schema({
+                            "area": (str, False, "Area name or ID"),
+                            "floor": (str, False, "Floor name or ID"),
+                            "domain": (str, False, "Optional domain filter"),
+                            "limit": (int, False, "Page size (1-20)"),
+                            "cursor": (str, False, "Pagination cursor"),
+                        }),
+                        read_only=True,
+                    ),
+                    _DynamicTool(
+                        self._suite,
+                        "get_entity_states",
+                        "Read live states. Use compact=true for lists, aggregation=count for totals (e.g. domain=light, state=on).",
+                        _build_schema({
+                            "entity_ids": (list, False, "List of exact entity IDs"),
+                            "entity_id": (str, False, "Single exact entity ID"),
+                            "query": (str, False, "Optional query when ID was not yet looked up"),
+                            "area": (str, False, "Area name or ID, usable alone"),
+                            "floor": (str, False, "Floor name or ID"),
+                            "domain": (str, False, "Domain, usable alone"),
+                            "device_class": (str, False, "Device class, e.g. window for binary_sensor"),
+                            "state": (str, False, "Exact live HA state, e.g. on, off, unlocked, unavailable. Applied before paging."),
+                            "limit": (int, False, "Page size (1-20)"),
+                            "cursor": (str, False, "next_cursor from the previous page"),
+                            "compact": (bool, False, "Return a short list. Omit for last_changed and last_updated."),
+                            "exclude_groups": (bool, False, "Omit groups before counting or listing individual devices"),
+                            "group_by": (str, False, "area for per-room aggregates. Defaults to count."),
+                            "sort_by": (str, False, "value (numeric), state, area, name, entity_id, last_changed, last_updated or grouped count"),
+                            "order": (str, False, "asc or desc before paging"),
+                            "attribute": (str, False, "Read/filter an allowed scalar attribute, e.g. brightness_pct or current_temperature"),
+                            "attribute_value": (str, False, "Exact attribute filter. above and below also apply to attribute."),
+                            "include_capabilities": (bool, False, "Include device modes, ranges, choices and allowed controls"),
+                            "above": (float, False, "Numeric state strictly greater than this value"),
+                            "below": (float, False, "Numeric state strictly less than this value"),
+                            "unit": (str, False, "Exact unit of measurement, e.g. %, °C or W. No conversion."),
+                            "aggregation": (str, False, "count, min, max, average or sum across all matches, independent of paging"),
+                        }),
+                        read_only=True,
+                    ),
+                    _DynamicTool(
+                        self._suite,
+                        "control_entities",
+                        _GERMAN_CONTROL_DESCRIPTION if is_german_language(language) else _CONTROL_DESCRIPTION,
+                        _build_schema({
+                            "action": (str, True, "Allowed action (turn_on, turn_off, toggle, press, set_temperature, set_preset_mode, open_cover, close_cover, set_cover_tilt_position, media_next_track, volume_up, select_source, start, pause, stop, add_item, remove_item, update_item, cancel_scheduled, etc.)"),
+                            "entity_ids": (list, False, "Exact target entity IDs"),
+                            "entity_id": (str, False, "Single exact target entity ID"),
+                            "query": (str, False, "Target name or alias"),
+                            "area": (str, False, "Target area"),
+                            "floor": (str, False, "Target floor"),
+                            "domain": (str, False, "Target domain"),
+                            "group_intent": (bool, False, "Set true only for explicit multi-device/all commands"),
+                            "brightness_pct": (float, False, "Light turn_on or rainbow target brightness, 0-100. With a fade, hold this level at the end. Use turn_off to fade to darkness."),
+                            "relative_brightness_pct": (float, False, "For light turn_on, signed change as a percentage of brightness at execution. Use +50 for 50% brighter or -10 for 10% dimmer/less, including when delayed. Can combine with transition. Omit brightness_pct."),
+                            "color_name": (str, False, "Light turn_on target color. Use a CSS color name or a common German name, e.g. blue or blau."),
+                            "transition": (float, False, "Light turn_on or turn_off fade duration in seconds. Use for 'over' or 'fade'."),
+                            "delay_seconds": (float, False, "Seconds from now before this action starts (works on lights and non-light devices, e.g. switch, fan, cover, climate, media_player, vacuum, script)."),
+                            "off_after_seconds": (float, False, "Seconds to wait after turning on/starting before switching off/stopping (lights and supported non-light devices like switch, fan, climate, media_player, remote, vacuum, cover)."),
+                            "cycle_seconds": (float, False, "Required for rainbow. Seconds for one full color cycle, e.g. 1800 for half an hour. Repeats until stopped."),
+                            "params": (
+                                dict,
+                                False,
+                                "Optional extra action parameters. Light: rgb_color, color_temp_kelvin, hs_color, xy_color, brightness, effect, flash (short/long). "
+                                "Climate: temperature, target_temp_high, target_temp_low, hvac_mode, preset_mode, fan_mode, swing_mode, humidity. "
+                                "Cover: position, tilt_position. Fan: percentage, oscillating, direction (forward/reverse), preset_mode, percentage_step. "
+                                "Media: volume_level, is_volume_muted, source, sound_mode, shuffle, repeat (off/all/one). Vacuum: fan_speed. "
+                                "Timer: duration. Todo: item, rename, status (needs_action/completed), due_date, due_datetime, description. "
+                                "Datetime/Date/Time: date, time, datetime. Remote: activity. Number/Counter/Text: value. Select: option.",
+                            ),
+                        }),
+                        read_only=False,
+                    ),
+                ]
             if any(
                 rec.domain == "todo" and _visible(rec)
                 for rec in snap.sorted_records
@@ -1075,7 +1113,7 @@ if HA_AVAILABLE:
                     }),
                     read_only=True,
                 ))
-            if "get_entity_history" in self._suite.available_tool_names():
+            if not self._suite.v2 and "get_entity_history" in self._suite.available_tool_names():
                 tools.append(
                     _DynamicTool(
                         self._suite,

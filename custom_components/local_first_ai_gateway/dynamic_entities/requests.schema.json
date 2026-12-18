@@ -1,0 +1,513 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Dynamic Entity API v2 core tool call",
+  "description": "Design contract for normalized calls. HA supplies the name separately. Runtime semantic rules in README.md also apply.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {"name": {"const": "find_entities"}, "arguments": {"$ref": "#/$defs/find_entities"}},
+      "required": ["name", "arguments"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {"name": {"const": "get_states"}, "arguments": {"$ref": "#/$defs/get_states"}},
+      "required": ["name", "arguments"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {"name": {"const": "summarize_states"}, "arguments": {"$ref": "#/$defs/summarize_states"}},
+      "required": ["name", "arguments"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {"name": {"const": "get_history"}, "arguments": {"$ref": "#/$defs/get_history"}},
+      "required": ["name", "arguments"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {"name": {"const": "control"}, "arguments": {"$ref": "#/$defs/control"}},
+      "required": ["name", "arguments"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {"name": {"const": "manage_schedules"}, "arguments": {"$ref": "#/$defs/manage_schedules"}},
+      "required": ["name", "arguments"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {"name": {"const": "undo"}, "arguments": {"$ref": "#/$defs/undo"}},
+      "required": ["name", "arguments"],
+      "additionalProperties": false
+    }
+  ],
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S", "maxLength": 256},
+    "id": {"type": "string", "pattern": "^[a-z0-9_]+\\.[a-z0-9_]+$", "maxLength": 256},
+    "seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 86400},
+    "page": {
+      "type": "object",
+      "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 20}, "cursor": {"$ref": "#/$defs/text"}}
+    },
+    "sort": {"type": "object", "properties": {"order": {"enum": ["asc", "desc"]}}},
+    "location": {
+      "type": "object",
+      "properties": {
+        "area": {"$ref": "#/$defs/text"},
+        "floor": {"$ref": "#/$defs/text"},
+        "scope": {"enum": ["current_area", "home"]}
+      },
+      "allOf": [
+        {
+          "if": {"required": ["scope"]},
+          "then": {"not": {"anyOf": [{"required": ["area"]}, {"required": ["floor"]}]}}
+        }
+      ]
+    },
+    "base": {
+      "type": "object",
+      "properties": {
+        "entity_id": {"$ref": "#/$defs/id"},
+        "entity_ids": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/id"},
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "query": {"$ref": "#/$defs/text"},
+        "reference": {
+          "enum": [
+            "last_entity",
+            "last_selection",
+            "last_controlled",
+            "last_results",
+            "last_area",
+            "current_area",
+            "remaining_candidates"
+          ]
+        },
+        "domain": {"$ref": "#/$defs/text"},
+        "device_class": {"$ref": "#/$defs/text"},
+        "label": {"$ref": "#/$defs/text"},
+        "capability": {"$ref": "#/$defs/text"},
+        "exclude_groups": {"type": "boolean"}
+      },
+      "oneOf": [
+        {"required": ["entity_id"]},
+        {"required": ["entity_ids"]},
+        {"required": ["query"]},
+        {"required": ["reference"]},
+        {
+          "not": {
+            "anyOf": [
+              {"required": ["entity_id"]},
+              {"required": ["entity_ids"]},
+              {"required": ["query"]},
+              {"required": ["reference"]}
+            ]
+          }
+        }
+      ]
+    },
+    "live": {
+      "type": "object",
+      "properties": {
+        "state": {"$ref": "#/$defs/text"},
+        "attribute": {"$ref": "#/$defs/text"},
+        "attribute_value": {"type": ["string", "number", "boolean"]},
+        "above": {"type": "number"},
+        "below": {"type": "number"},
+        "unit": {"$ref": "#/$defs/text"}
+      },
+      "dependentRequired": {"attribute_value": ["attribute"]}
+    },
+    "exclude": {
+      "type": "object",
+      "allOf": [
+        {"$ref": "#/$defs/location"},
+        {"$ref": "#/$defs/base"},
+        {"$ref": "#/$defs/live"},
+        {
+          "minProperties": 1,
+          "not": {
+            "anyOf": [{"required": ["scope"]}, {"required": ["reference"]}, {"required": ["exclude_groups"]}]
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "selector": {
+      "allOf": [
+        {"$ref": "#/$defs/base"},
+        {"$ref": "#/$defs/location"},
+        {"type": "object", "properties": {"exclude": {"$ref": "#/$defs/exclude"}}}
+      ]
+    },
+    "target": {
+      "type": "object",
+      "allOf": [{"$ref": "#/$defs/selector"}, {"$ref": "#/$defs/live"}, {"$ref": "#/$defs/anchor"}],
+      "unevaluatedProperties": false
+    },
+    "anchor": {
+      "anyOf": [
+        {"required": ["entity_id"]},
+        {"required": ["entity_ids"]},
+        {"required": ["query"]},
+        {"required": ["reference"]},
+        {"required": ["domain"]},
+        {"required": ["device_class"]},
+        {"required": ["area"]},
+        {"required": ["floor"]},
+        {"required": ["label"]},
+        {"required": ["scope"]}
+      ]
+    },
+    "find_entities": {
+      "type": "object",
+      "allOf": [
+        {"$ref": "#/$defs/selector"},
+        {"$ref": "#/$defs/page"},
+        {
+          "type": "object",
+          "properties": {"include_related": {"type": "boolean"}, "include_capabilities": {"type": "boolean"}}
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "get_states": {
+      "type": "object",
+      "allOf": [
+        {"$ref": "#/$defs/selector"},
+        {"$ref": "#/$defs/live"},
+        {"$ref": "#/$defs/page"},
+        {"$ref": "#/$defs/sort"},
+        {
+          "type": "object",
+          "properties": {
+            "compact": {"type": "boolean"},
+            "include_capabilities": {"type": "boolean"},
+            "sort_by": {"enum": ["state", "value", "name", "area", "entity_id", "last_changed", "last_updated"]}
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "summarize_states": {
+      "type": "object",
+      "allOf": [
+        {"$ref": "#/$defs/selector"},
+        {"$ref": "#/$defs/live"},
+        {"$ref": "#/$defs/page"},
+        {"$ref": "#/$defs/sort"},
+        {
+          "type": "object",
+          "properties": {
+            "aggregation": {"enum": ["count", "min", "max", "average", "sum", "overview"]},
+            "group_by": {"enum": ["area", "domain", "state"]},
+            "sort_by": {"enum": ["area", "count", "value"]}
+          },
+          "required": ["aggregation"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "period": {"enum": ["today", "yesterday", "this_week", "last_week", "this_month", "last_month"]},
+    "get_history": {
+      "type": "object",
+      "allOf": [
+        {"$ref": "#/$defs/selector"},
+        {"$ref": "#/$defs/anchor"},
+        {
+          "type": "object",
+          "properties": {
+            "aggregation": {
+              "enum": ["summary", "delta", "transitions", "count", "duration", "last_occurrence", "state_at"]
+            },
+            "source": {"enum": ["auto", "recorder", "statistics"]},
+            "hours": {"type": "number", "exclusiveMinimum": 0, "maximum": 8784},
+            "period": {"$ref": "#/$defs/period"},
+            "start": {"$ref": "#/$defs/text"},
+            "end": {"$ref": "#/$defs/text"},
+            "at": {"$ref": "#/$defs/text"},
+            "compare_to": {"anyOf": [{"$ref": "#/$defs/period"}, {"const": "previous_period"}]},
+            "compare_start": {"$ref": "#/$defs/text"},
+            "compare_end": {"$ref": "#/$defs/text"},
+            "state": {"$ref": "#/$defs/text"},
+            "attribute": {"$ref": "#/$defs/text"}
+          },
+          "dependentRequired": {"end": ["start"], "compare_start": ["compare_end"], "compare_end": ["compare_start"]}
+        },
+        {
+          "oneOf": [
+            {"required": ["hours"]},
+            {"required": ["period"]},
+            {"required": ["start"]},
+            {"required": ["at"]},
+            {
+              "not": {
+                "anyOf": [
+                  {"required": ["hours"]},
+                  {"required": ["period"]},
+                  {"required": ["start"]},
+                  {"required": ["at"]}
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "oneOf": [
+            {"required": ["compare_to"]},
+            {"required": ["compare_start"]},
+            {"not": {"anyOf": [{"required": ["compare_to"]}, {"required": ["compare_start"]}]}}
+          ]
+        },
+        {
+          "if": {"required": ["at"]},
+          "then": {"not": {"anyOf": [{"required": ["compare_to"]}, {"required": ["compare_start"]}]}}
+        },
+        {
+          "if": {"required": ["aggregation"], "properties": {"aggregation": {"const": "state_at"}}},
+          "then": {"required": ["at"]},
+          "else": {"not": {"required": ["at"]}}
+        },
+        {
+          "if": {"required": ["aggregation"], "properties": {"aggregation": {"const": "duration"}}},
+          "then": {"required": ["state"]}
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "predicate": {
+      "type": "object",
+      "properties": {
+        "entity_id": {"$ref": "#/$defs/id"},
+        "state": {"$ref": "#/$defs/text"},
+        "above": {"type": "number"},
+        "below": {"type": "number"},
+        "unit": {"$ref": "#/$defs/text"}
+      },
+      "required": ["entity_id"],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": ["state"],
+          "not": {"anyOf": [{"required": ["above"]}, {"required": ["below"]}, {"required": ["unit"]}]}
+        },
+        {
+          "required": ["unit"],
+          "anyOf": [{"required": ["above"]}, {"required": ["below"]}],
+          "not": {"required": ["state"]}
+        }
+      ]
+    },
+    "delay": {"type": "number", "maximum": 2592000, "exclusiveMinimum": 0},
+    "week": {"type": "number", "maximum": 604800, "exclusiveMinimum": 0},
+    "instant": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "condition": {
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "entity_id": {"$ref": "#/$defs/id"},
+            "state": {"$ref": "#/$defs/text"},
+            "above": {"type": "number"},
+            "below": {"type": "number"},
+            "unit": {"$ref": "#/$defs/text"},
+            "trigger": {"enum": ["when_true", "on_crossing"]}
+          },
+          "required": ["entity_id"],
+          "additionalProperties": false,
+          "oneOf": [
+            {
+              "required": ["state"],
+              "not": {"anyOf": [{"required": ["above"]}, {"required": ["below"]}, {"required": ["unit"]}]}
+            },
+            {
+              "required": ["unit"],
+              "anyOf": [{"required": ["above"]}, {"required": ["below"]}],
+              "not": {"required": ["state"]}
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "all": {"type": "array", "items": {"$ref": "#/$defs/predicate"}, "minItems": 1, "maxItems": 8},
+            "trigger": {"enum": ["when_true", "on_crossing"]}
+          },
+          "required": ["all"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "any": {"type": "array", "items": {"$ref": "#/$defs/predicate"}, "minItems": 1, "maxItems": 8},
+            "trigger": {"enum": ["when_true", "on_crossing"]}
+          },
+          "required": ["any"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "timing": {
+      "type": "object",
+      "properties": {
+        "delay_seconds": {"$ref": "#/$defs/delay"},
+        "execute_at": {"$ref": "#/$defs/instant"},
+        "off_after_seconds": {"$ref": "#/$defs/week"},
+        "condition": {"$ref": "#/$defs/condition"},
+        "for_seconds": {"$ref": "#/$defs/week"},
+        "expires_in_seconds": {"$ref": "#/$defs/week"}
+      },
+      "dependentRequired": {"for_seconds": ["condition"], "expires_in_seconds": ["condition"]},
+      "oneOf": [
+        {"required": ["delay_seconds"]},
+        {"required": ["execute_at"]},
+        {"required": ["condition"]},
+        {
+          "not": {
+            "anyOf": [{"required": ["delay_seconds"]}, {"required": ["execute_at"]}, {"required": ["condition"]}]
+          }
+        }
+      ]
+    },
+    "command": {
+      "type": "object",
+      "properties": {
+        "action": {"$ref": "#/$defs/text"},
+        "params": {"type": "object", "maxProperties": 32},
+        "brightness_pct": {"type": "number", "minimum": 0, "maximum": 100},
+        "relative_brightness_pct": {"type": "number", "minimum": -100, "maximum": 100},
+        "color_name": {"$ref": "#/$defs/text"},
+        "transition": {"$ref": "#/$defs/seconds"},
+        "cycle_seconds": {"$ref": "#/$defs/seconds"}
+      },
+      "required": ["action"],
+      "allOf": [
+        {
+          "if": {"required": ["brightness_pct"]},
+          "then": {"not": {"anyOf": [{"required": ["relative_brightness_pct"]}]}}
+        }
+      ]
+    },
+    "batch_item": {
+      "type": "object",
+      "allOf": [
+        {"type": "object", "properties": {"target": {"$ref": "#/$defs/target"}}, "required": ["target"]},
+        {"$ref": "#/$defs/command"}
+      ],
+      "unevaluatedProperties": false
+    },
+    "control": {
+      "oneOf": [
+        {
+          "type": "object",
+          "allOf": [
+            {"$ref": "#/$defs/selector"},
+            {"$ref": "#/$defs/anchor"},
+            {"$ref": "#/$defs/live"},
+            {"$ref": "#/$defs/command"},
+            {"$ref": "#/$defs/timing"}
+          ],
+          "unevaluatedProperties": false
+        },
+        {
+          "type": "object",
+          "allOf": [
+            {
+              "type": "object",
+              "properties": {
+                "actions": {"type": "array", "items": {"$ref": "#/$defs/batch_item"}, "minItems": 1, "maxItems": 10}
+              },
+              "required": ["actions"]
+            },
+            {"$ref": "#/$defs/timing"}
+          ],
+          "unevaluatedProperties": false
+        }
+      ]
+    },
+    "manage_schedules": {
+      "oneOf": [
+        {
+          "type": "object",
+          "allOf": [
+            {"type": "object", "properties": {"operation": {"const": "list"}}, "required": ["operation"]},
+            {"$ref": "#/$defs/page"}
+          ],
+          "unevaluatedProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"operation": {"enum": ["get", "cancel"]}, "job_id": {"$ref": "#/$defs/text"}},
+          "required": ["operation", "job_id"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": {"const": "reschedule"},
+            "job_id": {"$ref": "#/$defs/text"},
+            "delay_seconds": {"$ref": "#/$defs/delay"},
+            "execute_at": {"$ref": "#/$defs/instant"}
+          },
+          "required": ["operation", "job_id"],
+          "additionalProperties": false,
+          "oneOf": [{"required": ["delay_seconds"]}, {"required": ["execute_at"]}]
+        }
+      ]
+    },
+    "undo": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {"operation": {"const": "revert"}, "steps": {"type": "integer", "minimum": 1, "maximum": 5}},
+          "required": ["operation"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"operation": {"const": "revert"}, "record_id": {"$ref": "#/$defs/text"}},
+          "required": ["operation", "record_id"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": {"const": "capture"},
+            "target": {"$ref": "#/$defs/target"},
+            "name": {"$ref": "#/$defs/text"}
+          },
+          "required": ["operation", "target", "name"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"operation": {"enum": ["restore", "discard"]}, "snapshot_id": {"$ref": "#/$defs/text"}},
+          "required": ["operation", "snapshot_id"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "allOf": [
+            {"type": "object", "properties": {"operation": {"const": "list"}}, "required": ["operation"]},
+            {"$ref": "#/$defs/page"}
+          ],
+          "unevaluatedProperties": false
+        }
+      ]
+    }
+  }
+}

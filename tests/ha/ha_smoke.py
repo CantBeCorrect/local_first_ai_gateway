@@ -360,6 +360,64 @@ async def validate_web_lookup():
                 assert (await instance.async_call_tool(search_input)).error
                 assert len(requests) == 1
 
+                # Use HA's actual LLM tool registry, Ollama serializer, chat user turns and local store.
+                from dataclasses import replace
+                from homeassistant.components.ollama.entity import _parse_tool_args
+                from homeassistant.core import Context
+                v2 = importlib.import_module(PREFIX + ".dynamic_entities.v2")
+                index = importlib.import_module(PREFIX + ".dynamic_entities.index")
+                tools = importlib.import_module(PREFIX + ".dynamic_entities.tools")
+                actions = importlib.import_module(PREFIX + ".dynamic_entities.actions")
+                rec = index.EntityRecord("switch.pump", "switch", "Pump", registry_id="reg-pump",
+                                         labels=("ai_gateway_protected",))
+                suite.index = index.EntityMetadataIndex(lambda: [rec])
+                suite.policy = dynamic.ScopePolicy(replace(config, v2=True))
+                suite.state_reader = SimpleNamespace(
+                    is_exposed=lambda *_: True, can_read=lambda *_: True, can_control=lambda *_: True,
+                    get_state=lambda eid: tools.LiveEntityState(eid, "on"),
+                    area_for_device=lambda *_: (None, None))
+                execute = AsyncMock(return_value=actions.ActionInvocationOutcome(True, False))
+                suite.action_controller = actions.ActionController(SimpleNamespace(execute=execute))
+                context.context = Context(user_id="user-a")
+                chat = SimpleNamespace(conversation_id=chat_id, turn_start=0,
+                                       content=[adapter.ha_chat_log.UserContent("Turn off the pump")])
+                adapter.ha_chat_log.current_chat_log.get = lambda: chat
+                engine = v2.EntityAPI(suite, hass, "test")
+                await engine.open()
+                try:
+                    api_v2 = await get_api()
+                    names = {t.name for t in api_v2.tools}
+                    assert names == {"control", "manage_schedules", "undo", "get_states", "find_entities", "summarize_states"}, names
+                    for tool in api_v2.tools:
+                        _format_tool(tool, api_v2.custom_serializer)
+                    arguments = _parse_tool_args({"actions": json.dumps([
+                        {"target": {"entity_id": rec.entity_id}, "action": "turn_off"}])})
+                    control = next(tool for tool in api_v2.tools if tool.name == "control")
+                    condition = {"entity_id": "sensor.room", "above": 25, "unit": "°C"}
+                    parsed = _parse_tool_args({"entity_id": rec.entity_id, "action":"turn_off",
+                                               "condition":json.dumps(condition), "for_seconds":30})
+                    assert control.parameters(parsed)["condition"] == condition
+                    flow = importlib.import_module(PREFIX + ".config_flow")
+                    fake_flow = SimpleNamespace(config_entry=SimpleNamespace(options={}),
+                                                async_show_form=lambda **kw: kw, async_create_entry=lambda **kw: kw)
+                    step = flow.GatewayOptionsFlow.async_step_dynamic_entities
+                    form = await step(fake_flow)
+                    values = form["data_schema"]({"dynamic_api_v2":True,"dynamic_label_protected":"sensitive"})
+                    updated = await step(fake_flow, values)
+                    assert updated["data"]["dynamic_label_protected"] == "sensitive"
+                    assert updated["data"]["dynamic_api_v2"]
+                    pending = await api_v2.async_call_tool(llm.ToolInput(tool_name="control", tool_args=arguments))
+                    assert pending.data["status"] == "pending_confirmation", pending
+                    execute.assert_not_awaited()
+                    chat.turn_start = 1
+                    chat.content.append(adapter.ha_chat_log.UserContent("Yes"))
+                    result = await api_v2.async_call_tool(llm.ToolInput(tool_name="control", tool_args=arguments))
+                    assert result.data["status"] == "accepted_unverified", result
+                    execute.assert_awaited_once()
+                    assert await engine.journal.storage.async_load()
+                finally:
+                    await engine.close()
+
 
 asyncio.run(validate_web_lookup())
 

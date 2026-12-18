@@ -208,6 +208,13 @@
         "title": "Dynamic entity discovery",
         "description": "HA-local dynamic discovery API settings. Enabling registers one unified compact API so official Ollama can use it instead of eager Assist. Private-only entities are blocked on cloud routes and taint the conversation local-only once accessed.",
         "data": {
+          "dynamic_label_explicit_only": "Label ID for explicit targeting only (v2)",
+          "dynamic_label_protected": "Label ID for conversational confirmation (v2)",
+          "dynamic_label_read_only": "Label ID for read-only access (v2)",
+          "dynamic_label_hidden": "Label ID for hidden entities (v2)",
+          "dynamic_api_v2": "Use Dynamic Entity API v2 (preview, replaces the v1 tools)",
+          "dynamic_reference_minutes": "Remember entity references for this many minutes (v2)",
+          "dynamic_broad_off": "Device types for turn everything off (v2)",
           "dynamic_entity_api_enabled": "Enable dynamic home control LLM API",
           "dynamic_context_mode": "Context mode",
           "dynamic_conversation_idle_reset_seconds": "Conversation idle reset timeout (seconds; 0 = HA default 5 min)",

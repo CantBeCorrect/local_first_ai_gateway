@@ -1,5 +1,20 @@
 # Home Assistant management integration — cumulative guide through v1.1.1
 
+## Dynamic Entity API v2 preview
+
+V1 remains the default. To try the [seven core tools](dynamic-entity-api-v2/README.md), first let any v1 timers and effects finish. They cannot migrate across the change. Back up your HA configuration before installing the preview.
+
+1. Copy the ZIP's `custom_components/local_first_ai_gateway` directory into HA's `/config/custom_components` and restart Home Assistant.
+2. Open **Local First AI Gateway → Configure → Dynamic entity discovery**. Enable dynamic entity discovery and **Use Dynamic Entity API v2**. Review the existing target limit. New configurations default to 100 and existing lower limits are preserved.
+3. Review the four label IDs before exposing devices to Assist. The defaults are `ai_gateway_explicit_only`, `ai_gateway_protected`, `ai_gateway_read_only` and `ai_gateway_hidden`. Unlabeled exposed entities have normal access. A device or group label can restrict its members. Protected operations need a separate user reply such as “yes” or “ja” within 60 seconds in the same HA chat.
+4. Select **Local First AI Gateway — Dynamic Home Control** for the Ollama agent, update any custom prompts naming old tools and start a fresh chat. Try “Which lights are on?” first.
+
+The default “everything off” scope includes lights, fans and media players. References expire after 20 minutes of inactivity, configurable from 15 to 30. The default initial prompt and result budgets remain 4,096 and 8,192 bytes. For a larger catalog, try 6,144 and 16,384 bytes respectively.
+
+Use `manage_schedules` or the dynamic entities dashboard card to review and cancel pending one-time actions. Cancellation leaves changes that already happened in place. Use `undo` to restore eligible verified changes or capture a named snapshot before a movie. Recurring schedules still require HA automations.
+
+**Before reverting to v1**, cancel outstanding jobs and remove Assist exposure for devices that rely on v2 protection. V1 cannot enforce the four protection labels. The remaining sections describe v1 unless explicitly marked otherwise.
+
 ## Voice control for lights
 
 Enable the gateway's Dynamic Entity API and select **Local First AI Gateway — Dynamic Home Control** as the control API for the Ollama conversation agent. Lights must be exposed to Assist.
@@ -21,7 +36,7 @@ The English sentence file supplies voice commands for the separate built-in Home
 
 Relative fades use the brightness when the fade starts. A 10% reduction from 60% sets a target of about 54%. To schedule both effects in one request, say “In ten minutes, fade the desk lamp to ten percent less over thirty minutes, and in five minutes start a rainbow cycle on the same lamp lasting twenty-seven minutes per cycle.”
 
-Pending actions start independently. A new light change takes over any active effect that changes the same setting, so a brightness fade and a color cycle can run together. A power-off ends active fades and cycles on that light. The stop command cancels active and pending timed changes for the light. The integration clears them when Home Assistant restarts or when the integration is reconfigured or unloaded.
+Pending actions start independently. A new light change takes over any active effect that changes the same setting, so a brightness fade and a color cycle can run together. A power-off ends active fades and cycles on that light. The stop command cancels active and pending timed changes for the light. V1 clears them when Home Assistant restarts or when the integration is reconfigured or unloaded.
 
 v1.1.1 adds raw power diagnostics and independent administrator-confirmed manual sleep/shutdown. See [upgrade and acceptance](v1.1.1-upgrade.md) for dashboard/resource troubleshooting and safe rollout. Earlier sections document v1.1.0 behavior.
 

@@ -17,6 +17,7 @@ _ALL_CHANNELS = frozenset({"brightness", "color"})
 
 @dataclass(eq=False, slots=True)
 class _LightProgram:
+    operation: str | None = None
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     channels: frozenset[str] = frozenset()
 
@@ -53,6 +54,16 @@ class LightPrograms:
             self._cancel(entity_id)
         self._programs.clear()
 
+    def cancel_operation(self, operation: str) -> int:
+        """Stop only the channels still owned by this v2 operation."""
+        count = 0
+        for programs in self._programs.values():
+            for program in programs:
+                if program.operation == operation and not program.cancelled.is_set():
+                    program.cancelled.set()
+                    count += 1
+        return count
+
     def _cancel(
         self, entity_id: str, *, except_program: _LightProgram | None = None, channels: frozenset[str] | None = None
     ) -> bool:
@@ -85,6 +96,8 @@ class LightPrograms:
         *,
         user_id: str | None,
         authorize: Callable[[], Awaitable[bool]],
+        operation: str | None = None,
+        finished: Callable[[bool, bool], Awaitable[None]] | None = None,
     ) -> ActionInvocationOutcome:
         if self._closed:
             return ActionInvocationOutcome(False, False, error="light_controls_unavailable")
@@ -123,7 +136,7 @@ class LightPrograms:
                 except ValueError:
                     return ActionInvocationOutcome(False, False, error="invalid_value:color_name")
 
-        program = _LightProgram()
+        program = _LightProgram(operation=operation)
         lock = self._locks.setdefault(entity_id, asyncio.Lock())
 
         def _begin() -> tuple[Any, dict[str, Any]] | ActionInvocationOutcome:
@@ -162,7 +175,10 @@ class LightPrograms:
         programs = self._programs.setdefault(entity_id, set())
         programs.add(program)
 
+        verified = False
+
         async def _write(service: str, data: dict[str, Any]) -> bool:
+            nonlocal verified
             async with lock:
                 if program.cancelled.is_set():
                     return False
@@ -174,9 +190,11 @@ class LightPrograms:
                 if service == "turn_off":
                     self._cancel(entity_id, except_program=program, channels=_ALL_CHANNELS)
                 outcome = await self._executor.execute(entity_id, "light", service, data, user_id=user_id)
+                verified = outcome.state_verified
                 return outcome.service_accepted
 
         async def _run() -> None:
+            accepted = False
             try:
                 ready = prepared
                 if ready is None:
@@ -211,6 +229,8 @@ class LightPrograms:
                 programs.discard(program)
                 if not programs and self._programs.get(entity_id) is programs:
                     self._programs.pop(entity_id)
+                if finished:
+                    await finished(accepted and verified, program.cancelled.is_set())
 
         self._create_task(_run(), "Gateway timed light action")
         return ActionInvocationOutcome(True, False, status="scheduled" if delay else "running")
