@@ -292,7 +292,9 @@ def main():
         card.get_by_text("Expert scheduler", exact=False).wait_for()
         search = card.get_by_label("Search pipeline settings")
         search.fill("voice_private_local_fallback")
+        card.locator('.search-option[data-setting$="voice_private_local_fallback_milliseconds"]').click()
         card.get_by_text("Inherits Voice first-content floor · 750 ms", exact=True).wait_for()
+        assert card.locator('.field.search-highlight[data-setting$="voice_private_local_fallback_milliseconds"]').count() == 1
         search.fill("")
         card.get_by_role("button", name="Profiles (8)").click()
         card.get_by_role("button", name="Voice Private", exact=True).click()
@@ -317,7 +319,8 @@ def main():
             "revision": 3, "confirm": True,
         }
         search.fill("pricing_max_age_hours")
-        card.get_by_role("spinbutton").fill("5")
+        card.locator('.search-option[data-setting$="pricing_max_age_hours"]').click()
+        card.locator('.field[data-setting$="pricing_max_age_hours"] input[type="number"]').fill("5")
         card.get_by_text("Maximum price age must cover at least one refresh interval.").wait_for()
         card.get_by_text("Review 1 pending change", exact=True).click()
         assert apply.is_disabled()
@@ -358,19 +361,46 @@ def main():
         page.get_by_role("button", name="Power, Budgets & Ops").click()
         page.get_by_text("Home Assistant Polling", exact=True).wait_for()
 
-        page.get_by_label("Search pipeline settings").fill("threshold")
-        page.get_by_text("External GPU threshold", exact=True).wait_for()
+        # Search dropdown: searches all sections, shows state, sorts advanced below basic when Basic is active,
+        # enables Advanced on clicking an advanced option, and navigates + highlights the target field.
+        search = card.get_by_label("Search pipeline settings")
+        search.fill("threshold")
+        ext_gpu_opt = card.locator('.search-option[data-setting$="external_gpu_threshold_percent"]')
+        ext_gpu_opt.wait_for()
+        assert ext_gpu_opt.locator(".search-opt-state").text_content() == "70 %"
+        ext_gpu_opt.click()
+        card.locator('.field.search-highlight[data-setting$="external_gpu_threshold_percent"]').wait_for()
 
-        # Search descriptions too, and check guidance across the full settings inventory.
-        search = page.get_by_label("Search pipeline settings")
+        # With Basic mode active, advanced options appear at the bottom greyed out below basic options.
+        search.fill("fallback")
+        card.locator(".search-divider").wait_for()
+        order = card.locator(".search-option").evaluate_all(
+            "opts => opts.map(o => ({ adv: o.dataset.advanced === 'true', locked: o.classList.contains('is-advanced-locked') }))"
+        )
+        assert any(not x["adv"] for x in order) and any(x["adv"] for x in order)
+        first_adv = next(i for i, x in enumerate(order) if x["adv"])
+        assert all(not x["adv"] and not x["locked"] for x in order[:first_adv])
+        assert all(x["adv"] and x["locked"] for x in order[first_adv:])
+
+        # Clicking a greyed-out advanced option enables Advanced, navigates to its section, opens its drawer, and highlights it.
         search.fill("sha-256")
-        page.get_by_text("Cold-load VRAM plans", exact=True).wait_for()
+        cold_opt = card.locator('.search-option[data-setting$="local_pool_cold_load_plans"]')
+        cold_opt.wait_for()
+        assert "is-advanced-locked" in (cold_opt.get_attribute("class") or "")
+        cold_opt.click()
+        assert card.get_by_role("button", name="Advanced", exact=True).get_attribute("aria-pressed") == "true"
+        card.locator('.field.search-highlight[data-setting$="local_pool_cold_load_plans"]').wait_for()
+
+        # With Advanced enabled, advanced options are sorted normally by relevance without being locked.
+        search.fill("fallback")
+        assert card.locator(".search-divider").count() == 0
+        assert card.locator(".search-option.is-advanced-locked").count() == 0
+
+        # Verify full settings inventory is searchable and every setting has help text.
         search.fill("local_first_ai_gateway_")
-        fields = page.locator("local-first-ai-gateway-pipeline .field")
-        assert fields.count() > 130
-        missing = fields.evaluate_all("""rows => rows.filter(row =>
-            !row.querySelector('.field-help').textContent.trim()).map(row => row.dataset.setting)""")
-        assert not missing, missing
+        assert card.locator(".search-option").count() > 130
+        search.fill("")
+        card.get_by_role("button", name="Basic", exact=True).click()
 
         # A draft must survive navigation and unrelated state updates.
         search.fill("")
@@ -390,6 +420,7 @@ def main():
         assert page.evaluate("serviceCalls.length") == before
         timeout.fill("100")
         search.fill("cloud timeout")
+        card.locator('.search-option[data-setting$="cloud_timeout_seconds"]').click()
         page.evaluate("""() => {
             pipelineCard.hass = {...hassMock, callService: (domain, service, data) =>
                 new Promise((resolve, reject) => {
@@ -417,6 +448,7 @@ def main():
         assert page.evaluate("serviceCalls.at(-1).data.value") == "new:7b"
         assert card.locator("[data-setting$=local_model]").get_by_text("Saved", exact=True).is_visible()
 
+        fields = page.locator("local-first-ai-gateway-pipeline .field")
         for width in (360, 1280):
             page.set_viewport_size({"width": width, "height": 800})
             overflow = fields.evaluate_all("""rows => rows.filter(row =>

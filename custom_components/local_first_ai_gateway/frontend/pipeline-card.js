@@ -550,6 +550,68 @@ const REVISION = `sensor.${PFX}configuration_revision`;
 const settingKey = eid => eid.split(PFX)[1];
 const available = value => value != null && !['unknown', 'unavailable'].includes(value);
 const displayValue = v => typeof v === 'boolean' ? (v ? 'on' : 'off') : String(v);
+const ADVANCED_FIELD_RE = /_(cloud_penalty_percent|max_cloud_grace_milliseconds|adaptive_first_content_max_milliseconds|local_pool|voice_session_max_seconds|voice_preparation_context_tokens|voice_preparation_cooldown_seconds|voice_preparation_ttl_seconds|voice_duplicate_utterance_window_milliseconds|deferred_poll_seconds|deferred_retention_hours|deferred_max_output_tokens|deferred_deadline_grace_seconds|deferred_execution_timeout_seconds|instant_model_residency_seconds|local_pool_headroom_mib)$/;
+const ADVANCED_PANEL_KEYS = new Set(['preempt_deferred_for_instant', 'preempt_buffered_for_instant']);
+const GROUP_TABS = ['routing', 'routing', 'voice', 'dynamic', 'desktop', 'ops'];
+const TAB_LABELS = {
+  routing: 'Routing & Handover',
+  profiles: 'Profiles',
+  voice: 'Voice & Assist',
+  dynamic: 'Home Control',
+  desktop: 'Desktop & GPU',
+  ops: 'Power, Budgets & Ops',
+};
+const DRAWER_BY_KEY = new Map([
+  ...ALL_SEARCHABLE_GROUPS[1].items.map(([eid]) => [settingKey(eid), 'expert-routing']),
+  ['voice_session_max_seconds', 'voice-limits'],
+  ['voice_telemetry_retention_days', 'voice-limits'],
+  ['voice_telemetry_max_rows', 'voice-limits'],
+  ['gpu_attribution_max_age_seconds', 'gpu-adv'],
+  ['local_pool_cold_load_plans', 'gpu-adv'],
+  ['power_agent_poll_seconds', 'pwr-adv'],
+  ['power_lease_seconds', 'pwr-adv'],
+  ['power_wake_claim_seconds', 'pwr-adv'],
+  ['power_transition_seconds', 'pwr-adv'],
+  ['pricing_refresh_hours', 'price-adv'],
+  ['pricing_max_age_hours', 'price-adv'],
+  ['usd_to_eur_rate_micros', 'price-adv'],
+  ['cost_input_weight', 'price-adv'],
+  ['usage_retention_days', 'price-adv'],
+  ['update_check_interval_seconds', 'upd-adv'],
+  ['windows_update_check_interval_seconds', 'upd-adv'],
+  ['maintenance_lease_seconds', 'upd-adv'],
+]);
+const PARENT_GATE_BY_KEY = new Map([
+  ['cloud_native_streaming_enabled', [`switch.${PFX}cloud_enabled`]],
+  ['cloud_timeout_seconds', [`switch.${PFX}cloud_enabled`]],
+  ['cloud_concurrency', [`switch.${PFX}cloud_enabled`]],
+  ['speculative_handover_enabled', [`switch.${PFX}cloud_enabled`]],
+  ['cloud_penalty_percent', [`switch.${PFX}speculative_handover_enabled`, `switch.${PFX}cloud_enabled`]],
+  ['max_cloud_grace_milliseconds', [`switch.${PFX}speculative_handover_enabled`, `switch.${PFX}cloud_enabled`]],
+  ['local_fallback_milliseconds', [`switch.${PFX}speculative_handover_enabled`, `switch.${PFX}cloud_enabled`]],
+  ['adaptive_first_content_enabled', [`switch.${PFX}speculative_handover_enabled`, `switch.${PFX}cloud_enabled`]],
+  ['adaptive_first_content_max_milliseconds', [`switch.${PFX}speculative_handover_enabled`, `switch.${PFX}cloud_enabled`]],
+  ['voice_adaptive_first_content_max_milliseconds', [`switch.${PFX}voice_adaptive_first_content_enabled`]],
+  ['voice_preparation_profile', [`select.${PFX}voice_preparation_mode`]],
+  ['voice_preparation_context_tokens', [`select.${PFX}voice_preparation_mode`]],
+  ['voice_preparation_ttl_seconds', [`select.${PFX}voice_preparation_mode`]],
+  ['voice_preparation_cooldown_seconds', [`select.${PFX}voice_preparation_mode`]],
+  ['external_gpu_threshold_percent', [`switch.${PFX}desktop_protection_enabled`]],
+  ['desktop_recovery_seconds', [`switch.${PFX}desktop_protection_enabled`]],
+  ['gaming_model_eviction_enabled', [`switch.${PFX}desktop_protection_enabled`]],
+  ['power_restore_policy', [`switch.${PFX}power_management_enabled`]],
+  ['power_idle_seconds', [`switch.${PFX}power_management_enabled`]],
+  ['power_minimum_awake_seconds', [`switch.${PFX}power_management_enabled`]],
+  ['deferred_wake_at_deadline', [`switch.${PFX}deferred_enabled`]],
+  ['deferred_capacity', [`switch.${PFX}deferred_enabled`]],
+  ['deferred_default_wait_seconds', [`switch.${PFX}deferred_enabled`]],
+  ['deferred_deadline_grace_seconds', [`switch.${PFX}deferred_enabled`]],
+  ['deferred_execution_timeout_seconds', [`switch.${PFX}deferred_enabled`]],
+  ['deferred_retention_hours', [`switch.${PFX}deferred_enabled`]],
+  ['deferred_max_output_tokens', [`switch.${PFX}deferred_enabled`]],
+  ['deferred_poll_seconds', [`switch.${PFX}deferred_enabled`]],
+]);
+
 const SETTINGS = new Map();
 for (const group of ALL_SEARCHABLE_GROUPS) {
   for (const [eid, label] of group.items) SETTINGS.set(settingKey(eid), { eid, label });
@@ -725,6 +787,114 @@ function fieldHelp(eid) {
   return HELP[suffix] ? HELP[suffix] + (inheritsNeg ? ' Use -1 for the global value.' : inheritsZero ? ' Use 0 for the global value.' : '') : '';
 }
 
+const SEARCH_CATALOG = (() => {
+  const items = [];
+  let index = 0;
+  for (let gi = 0; gi < ALL_SEARCHABLE_GROUPS.length; gi++) {
+    const group = ALL_SEARCHABLE_GROUPS[gi];
+    const tab = GROUP_TABS[gi];
+    for (const [eid, label] of group.items) {
+      const key = settingKey(eid);
+      const drawerId = DRAWER_BY_KEY.get(key) || null;
+      const advanced = Boolean(drawerId || ADVANCED_PANEL_KEYS.has(key) || ADVANCED_FIELD_RE.test(eid));
+      const help = fieldHelp(eid);
+      items.push({
+        index: index++,
+        eid,
+        key,
+        label,
+        displayLabel: label,
+        tab,
+        section: group.section === TAB_LABELS[tab] ? TAB_LABELS[tab] : `${TAB_LABELS[tab]} · ${group.section}`,
+        profileId: null,
+        drawerId,
+        parentGates: PARENT_GATE_BY_KEY.get(key) || [],
+        advanced,
+        help,
+        _labelLower: label.toLowerCase(),
+        _keyLower: key.toLowerCase(),
+        _eidLower: eid.toLowerCase(),
+        _sectionLower: `${TAB_LABELS[tab]} ${group.section}`.toLowerCase(),
+        _helpLower: help.toLowerCase(),
+      });
+    }
+  }
+  for (const profile of PROFILES) {
+    for (const [isAdvGroup, list] of [[false, profile.fields], [true, profile.advanced]]) {
+      for (const [eid, label] of list) {
+        const key = settingKey(eid);
+        const drawerId = isAdvGroup ? `prof-adv-${profile.id}` : null;
+        const advanced = Boolean(isAdvGroup || ADVANCED_FIELD_RE.test(eid));
+        const displayLabel = `${profile.label} · ${label}`;
+        const section = `Profiles · ${profile.label}`;
+        const help = fieldHelp(eid);
+        items.push({
+          index: index++,
+          eid,
+          key,
+          label,
+          displayLabel,
+          tab: 'profiles',
+          section,
+          profileId: profile.id,
+          drawerId,
+          parentGates: [],
+          advanced,
+          help,
+          _labelLower: displayLabel.toLowerCase(),
+          _keyLower: key.toLowerCase(),
+          _eidLower: eid.toLowerCase(),
+          _sectionLower: section.toLowerCase(),
+          _helpLower: help.toLowerCase(),
+        });
+      }
+    }
+  }
+  return items;
+})();
+
+function scoreSearchItem(item, queryLower, tokens) {
+  const fields = [item._labelLower, item._keyLower, item._eidLower, item._sectionLower, item._helpLower];
+  for (const tok of tokens) {
+    if (!fields.some((f) => f.includes(tok))) return 0;
+  }
+  let score = 0;
+  const wordBoundary = (text, q) => {
+    const idx = text.indexOf(q);
+    if (idx === -1) return -1;
+    if (idx === 0 || /[\s·_\-/()]/.test(text[idx - 1])) return 2;
+    return 1;
+  };
+  if (item._labelLower === queryLower || item.label.toLowerCase() === queryLower || item._keyLower === queryLower || item._eidLower === queryLower) {
+    score += 1000;
+  }
+  if (item._labelLower.startsWith(queryLower) || item.label.toLowerCase().startsWith(queryLower)) {
+    score += 500;
+  } else {
+    const lb = wordBoundary(item._labelLower, queryLower);
+    if (lb === 2) score += 350;
+    else if (lb === 1) score += 250;
+  }
+  if (item._keyLower.startsWith(queryLower)) score += 220;
+  else if (item._keyLower.includes(queryLower)) score += 180;
+  if (item._sectionLower.includes(queryLower)) score += 90;
+  const hb = wordBoundary(item._helpLower, queryLower);
+  if (hb === 2) score += 70;
+  else if (hb === 1) score += 50;
+  if (item._eidLower.includes(queryLower)) score += 20;
+
+  for (const tok of tokens) {
+    const lb = wordBoundary(item._labelLower, tok);
+    if (lb === 2) score += 140;
+    else if (lb === 1) score += 100;
+    else if (item._keyLower.includes(tok)) score += 60;
+    else if (item._sectionLower.includes(tok)) score += 35;
+    else if (item._helpLower.includes(tok)) score += 15;
+    else if (item._eidLower.includes(tok)) score += 10;
+  }
+  return score;
+}
+
 const fmtKpi = (obj) => {
   if (!obj || obj.state === 'unknown' || obj.state === 'unavailable') return '—';
   const u = obj.attributes?.unit_of_measurement || '';
@@ -764,7 +934,60 @@ const PIPELINE_STYLE = `
   .basic .drawer, .basic .advanced { display:none; }
   .top-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px; margin-bottom: 14px; }
   .top-bar h2 { margin: 0; font-size: 1.12rem; font-weight: 600; letter-spacing: -0.01em; }
-  .search-wrap { flex: 1 1 260px; max-width: 380px; }
+  .search-wrap { position: relative; flex: 1 1 260px; max-width: 380px; }
+  .search-dropdown {
+    position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 30;
+    max-height: 380px; overflow-y: auto;
+    background: var(--ha-card-background, var(--card-background-color, #fff));
+    border: 1px solid var(--divider-color); border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+    padding: 4px;
+  }
+  .search-dropdown[hidden] { display: none; }
+  .search-divider {
+    font-size: 0.72rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--secondary-text-color); padding: 8px 10px 4px;
+    border-top: 1px solid var(--divider-color); margin-top: 4px;
+  }
+  .search-divider:first-child { border-top: none; margin-top: 0; }
+  .search-option {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    width: 100%; text-align: start; border: none; background: transparent;
+    color: var(--primary-text-color); font: inherit; padding: 8px 10px; border-radius: 8px;
+    cursor: pointer; transition: background 0.12s, opacity 0.12s;
+  }
+  .search-option:hover, .search-option.is-active { background: var(--secondary-background-color); }
+  .search-option.is-advanced-locked { opacity: 0.52; color: var(--secondary-text-color); }
+  .search-option.is-advanced-locked:hover, .search-option.is-advanced-locked.is-active {
+    opacity: 0.85; background: var(--secondary-background-color);
+  }
+  .search-opt-main { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
+  .search-opt-label { font-size: 0.85rem; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .search-opt-meta { font-size: 0.74rem; color: var(--secondary-text-color); display: flex; align-items: center; gap: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .search-opt-tag {
+    font-size: 0.68rem; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+    border: 1px solid var(--divider-color); background: var(--secondary-background-color);
+    color: var(--secondary-text-color); flex: 0 0 auto;
+  }
+  .search-opt-state {
+    flex: 0 0 auto; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 0.74rem; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--divider-color); background: var(--secondary-background-color);
+    color: var(--primary-text-color); font-variant-numeric: tabular-nums;
+  }
+  .search-opt-state.is-on {
+    border-color: color-mix(in srgb, var(--primary-color, #03a9f4) 45%, transparent);
+    color: var(--primary-color, #29b6f6);
+    background: color-mix(in srgb, var(--primary-color, #03a9f4) 12%, transparent);
+  }
+  .search-opt-state.is-muted { color: var(--secondary-text-color); font-weight: 500; }
+  .search-empty { padding: 10px 12px; font-size: 0.82rem; color: var(--secondary-text-color); }
+  .field.search-highlight {
+    background: color-mix(in srgb, var(--primary-color, #03a9f4) 14%, transparent);
+    outline: 2px solid color-mix(in srgb, var(--primary-color, #03a9f4) 75%, transparent);
+    outline-offset: 2px; border-radius: 8px; padding-inline: 8px;
+    transition: background 0.3s, outline-color 0.3s;
+  }
   input[type="search"], input[type="text"], input[type="number"], select {
     font: inherit; font-size: 0.85rem; color: var(--primary-text-color);
     background: var(--card-background-color, var(--ha-card-background));
@@ -889,11 +1112,26 @@ class GatewayPipelineCard extends HTMLElement {
     this.activeTab = 'routing';
     this.activeProfile = 'voice';
     this.searchQuery = '';
+    this.searchOpen = false;
+    this.searchActiveIndex = -1;
+    this.highlightedSetting = null;
+    this._highlightFallbackGates = [];
+    this._pendingScrollHighlight = false;
+    this._highlightTimer = null;
     this.advanced = false;
     this.review = false;
     this.openDrawers = new Set();
     this.changes = new Map();
     this.lastFingerprint = '';
+    this._onDocPointerDown = (ev) => {
+      if (!this.searchOpen) return;
+      const wrap = this.shadowRoot?.querySelector('.search-wrap');
+      if (wrap && !ev.composedPath().includes(wrap)) {
+        this.searchOpen = false;
+        this.searchActiveIndex = -1;
+        this._renderSearchDropdown();
+      }
+    };
   }
 
   setConfig(config) {
@@ -930,8 +1168,12 @@ class GatewayPipelineCard extends HTMLElement {
     // Never interrupt typing inside a text/number/search input unless the signed-in user changed.
     const activeEl = this.shadowRoot?.activeElement;
     if (!userChanged && activeEl?.tagName === 'INPUT') {
-      const row = activeEl.closest('.field');
-      if (row) this._syncRow(row, row.dataset.setting);
+      if (activeEl.type === 'search') {
+        if (this.searchOpen) this._renderSearchDropdown();
+      } else {
+        const row = activeEl.closest('.field');
+        if (row) this._syncRow(row, row.dataset.setting);
+      }
       this._refreshReview();
       return;
     }
@@ -939,12 +1181,24 @@ class GatewayPipelineCard extends HTMLElement {
   }
 
   connectedCallback() {
+    document.addEventListener('pointerdown', this._onDocPointerDown);
     const target = new URLSearchParams(location.search).get('setting');
-    if (target && /^[a-z_]{1,80}$/.test(target)) this.searchQuery = target;
+    if (target && /^[a-z_]{1,80}$/.test(target)) {
+      const exact = SEARCH_CATALOG.find((item) => item.key === target);
+      if (exact) {
+        this._navigateToSetting(exact, false);
+      } else {
+        this.searchQuery = target;
+        this.searchOpen = true;
+      }
+    }
     if (this._hass) this.render(true);
   }
 
   disconnectedCallback() {
+    document.removeEventListener('pointerdown', this._onDocPointerDown);
+    clearTimeout(this._highlightTimer);
+    this._highlightTimer = null;
     this.lastFingerprint = '';
     this.shadowRoot.replaceChildren();
   }
@@ -990,7 +1244,7 @@ class GatewayPipelineCard extends HTMLElement {
   _fingerprint() {
     const h = this._hass;
     if (!h) return '';
-    const parts = [h.user?.id || '', h.user?.is_admin ? '1' : '0', this.activeTab, this.activeProfile, this.searchQuery];
+    const parts = [h.user?.id || '', h.user?.is_admin ? '1' : '0', this.activeTab, this.activeProfile, this.advanced ? '1' : '0'];
     for (const eid of this._allEntityIds()) {
       const o = h.states?.[eid];
       parts.push(o ? `${o.state}|${o.last_updated || ''}` : '-');
@@ -1482,7 +1736,7 @@ class GatewayPipelineCard extends HTMLElement {
       reset.setAttribute('aria-label', 'Reset ' + label + ' to default');
       info.append(reset);
     }
-    if (/_(cloud_penalty_percent|max_cloud_grace_milliseconds|adaptive_first_content_max_milliseconds|local_pool|voice_session_max_seconds|voice_preparation_context_tokens|voice_preparation_cooldown_seconds|voice_preparation_ttl_seconds|voice_duplicate_utterance_window_milliseconds|deferred_poll_seconds|deferred_retention_hours|deferred_max_output_tokens|deferred_deadline_grace_seconds|deferred_execution_timeout_seconds|instant_model_residency_seconds|local_pool_headroom_mib)$/.test(eid)) {
+    if (ADVANCED_FIELD_RE.test(eid)) {
       row.classList.add('advanced');
     }
     const ctrl = el('div', null, 'field-ctrl');
@@ -2014,27 +2268,127 @@ class GatewayPipelineCard extends HTMLElement {
     return wrap;
   }
 
-  _renderSearchResults(query) {
+  _searchResults(query) {
     const q = query.trim().toLowerCase();
-    const wrap = el('div');
-    wrap.append(el('p', 'Searching Basic and Advanced settings. Clear search to return to the selected tab.', 'muted'));
-    let count = 0;
-    const renderGroup = (title, items) => {
-      const matched = items.filter(([eid, lbl]) => eid.toLowerCase().includes(q) || (lbl || '').toLowerCase().includes(q) || fieldHelp(eid).toLowerCase().includes(q));
-      if (!matched.length) return;
-      const panel = el('div', null, 'panel');
-      panel.style.marginBottom = '10px';
-      panel.append(el('div', title, 'panel-title'));
-      for (const item of matched) {
-        panel.append(this._renderField(item[0], item[1], item[2]));
-        count++;
+    if (!q) return [];
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const matched = [];
+    for (const item of SEARCH_CATALOG) {
+      const score = scoreSearchItem(item, q, tokens);
+      if (score > 0) matched.push({ item, score });
+    }
+    matched.sort((a, b) => {
+      if (!this.advanced && a.item.advanced !== b.item.advanced) {
+        return a.item.advanced ? 1 : -1;
       }
-      wrap.append(panel);
-    };
-    for (const g of ALL_SEARCHABLE_GROUPS) renderGroup(g.section, g.items);
-    for (const p of PROFILES) renderGroup(`Profile · ${p.label}`, [...p.fields, ...p.advanced]);
-    if (!count) wrap.append(el('p', `No settings match "${query}".`, 'muted'));
-    return wrap;
+      if (b.score !== a.score) return b.score - a.score;
+      return a.item.index - b.item.index;
+    });
+    return matched.map((m) => m.item);
+  }
+
+  _formatOptionState(eid) {
+    const obj = stObj(this._hass, eid);
+    const val = this._value(eid);
+    if (!obj || !available(val)) return { text: 'Unavailable', cls: 'is-muted' };
+    const domain = eid.split('.')[0];
+    if (domain === 'switch') {
+      return val === 'on' ? { text: 'On', cls: 'is-on' } : { text: 'Off', cls: 'is-muted' };
+    }
+    if (domain === 'number') {
+      const unit = obj.attributes?.unit_of_measurement || '';
+      return { text: unit ? `${val} ${unit}` : String(val), cls: '' };
+    }
+    if (domain === 'text') {
+      return val === '' ? { text: 'Empty', cls: 'is-muted' } : { text: String(val), cls: '' };
+    }
+    return { text: String(val), cls: val === 'off' ? 'is-muted' : '' };
+  }
+
+  _renderSearchDropdown() {
+    const dropdown = this.shadowRoot?.querySelector('.search-dropdown');
+    const input = this.shadowRoot?.querySelector('.search-wrap input[type="search"]');
+    if (!dropdown) return;
+    const q = this.searchQuery.trim();
+    if (!this.searchOpen || !q) {
+      dropdown.hidden = true;
+      dropdown.replaceChildren();
+      if (input) input.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    const results = this._searchResults(q);
+    dropdown.hidden = false;
+    dropdown.replaceChildren();
+    if (input) input.setAttribute('aria-expanded', 'true');
+    if (!results.length) {
+      dropdown.append(el('div', `No settings match "${q}".`, 'search-empty'));
+      return;
+    }
+    if (this.searchActiveIndex >= results.length) this.searchActiveIndex = results.length - 1;
+    let addedAdvDivider = false;
+    results.forEach((item, idx) => {
+      if (!this.advanced && item.advanced && !addedAdvDivider) {
+        addedAdvDivider = true;
+        dropdown.append(el('div', 'Advanced (click to enable)', 'search-divider'));
+      }
+      const locked = !this.advanced && item.advanced;
+      const cls = `search-option${locked ? ' is-advanced-locked' : ''}${idx === this.searchActiveIndex ? ' is-active' : ''}`;
+      const opt = el('button', null, cls);
+      opt.type = 'button';
+      opt.setAttribute('role', 'option');
+      opt.setAttribute('aria-selected', String(idx === this.searchActiveIndex));
+      opt.dataset.setting = item.eid;
+      opt.dataset.advanced = String(item.advanced);
+      const main = el('span', null, 'search-opt-main');
+      main.append(el('span', item.displayLabel, 'search-opt-label'));
+      const meta = el('span', null, 'search-opt-meta');
+      meta.append(el('span', item.section));
+      if (item.advanced) meta.append(el('span', 'Advanced', 'search-opt-tag'));
+      main.append(meta);
+      const stateInfo = this._formatOptionState(item.eid);
+      const badge = el('span', stateInfo.text, `search-opt-state${stateInfo.cls ? ' ' + stateInfo.cls : ''}`);
+      opt.append(main, badge);
+      opt.addEventListener('click', () => this._navigateToSetting(item));
+      dropdown.append(opt);
+    });
+  }
+
+  _navigateToSetting(item, doRender = true) {
+    if (item.advanced && !this.advanced) this.advanced = true;
+    this.activeTab = item.tab;
+    if (item.profileId) this.activeProfile = item.profileId;
+    if (item.drawerId) this.openDrawers.add(item.drawerId);
+    this.searchOpen = false;
+    this.searchActiveIndex = -1;
+    this.highlightedSetting = item.eid;
+    this._highlightFallbackGates = item.parentGates || [];
+    this._pendingScrollHighlight = true;
+    if (doRender) this.render(true);
+  }
+
+  _applyHighlight() {
+    if (!this.highlightedSetting) return;
+    let target = this.shadowRoot.querySelector(`.field[data-setting="${this.highlightedSetting}"]`);
+    if (!target && this._highlightFallbackGates?.length) {
+      for (const gateEid of this._highlightFallbackGates) {
+        target = this.shadowRoot.querySelector(`.field[data-setting="${gateEid}"]`);
+        if (target) break;
+      }
+    }
+    if (!target) return;
+    target.classList.add('search-highlight');
+    if (this._pendingScrollHighlight) {
+      this._pendingScrollHighlight = false;
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      clearTimeout(this._highlightTimer);
+      const highlightedEid = this.highlightedSetting;
+      this._highlightTimer = setTimeout(() => {
+        if (this.highlightedSetting !== highlightedEid) return;
+        this.highlightedSetting = null;
+        this._highlightFallbackGates = [];
+        this.shadowRoot?.querySelectorAll('.field.search-highlight').forEach((n) => n.classList.remove('search-highlight'));
+      }, 3500);
+    }
   }
 
   render(force = false) {
@@ -2064,15 +2418,61 @@ class GatewayPipelineCard extends HTMLElement {
     const sw = el('div', null, 'search-wrap');
     const search = document.createElement('input');
     search.type = 'search';
-    search.placeholder = 'Search settings and descriptions…';
+    search.placeholder = 'Search all settings…';
     search.setAttribute('aria-label', 'Search pipeline settings');
+    search.setAttribute('role', 'combobox');
+    search.setAttribute('aria-autocomplete', 'list');
+    search.setAttribute('aria-expanded', 'false');
+    search.setAttribute('aria-controls', 'lfag-search-dropdown');
     search.value = this.searchQuery;
+    const dropdown = el('div', null, 'search-dropdown');
+    dropdown.id = 'lfag-search-dropdown';
+    dropdown.setAttribute('role', 'listbox');
+    dropdown.setAttribute('aria-label', 'Matching settings');
+    dropdown.hidden = true;
     search.addEventListener('input', () => {
       this.searchQuery = search.value;
-      const body = this.shadowRoot.querySelector('.tab-body');
-      if (body) body.replaceChildren(this._renderBody(this._hass));
+      this.searchOpen = Boolean(this.searchQuery.trim());
+      this.searchActiveIndex = -1;
+      this._renderSearchDropdown();
     });
-    sw.append(search);
+    search.addEventListener('focus', () => {
+      if (this.searchQuery.trim()) {
+        this.searchOpen = true;
+        this._renderSearchDropdown();
+      }
+    });
+    search.addEventListener('keydown', (ev) => {
+      if (ev.isComposing) return;
+      if (ev.key === 'Escape') {
+        if (this.searchOpen) {
+          ev.preventDefault();
+          this.searchOpen = false;
+          this.searchActiveIndex = -1;
+          this._renderSearchDropdown();
+        }
+        return;
+      }
+      if (!this.searchOpen) return;
+      const results = this._searchResults(this.searchQuery);
+      if (!results.length) return;
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        this.searchActiveIndex = (this.searchActiveIndex + 1) % results.length;
+        this._renderSearchDropdown();
+        dropdown.querySelector('.search-option.is-active')?.scrollIntoView({ block: 'nearest' });
+      } else if (ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        this.searchActiveIndex = this.searchActiveIndex <= 0 ? results.length - 1 : this.searchActiveIndex - 1;
+        this._renderSearchDropdown();
+        dropdown.querySelector('.search-option.is-active')?.scrollIntoView({ block: 'nearest' });
+      } else if (ev.key === 'Enter') {
+        ev.preventDefault();
+        const chosen = results[this.searchActiveIndex >= 0 ? this.searchActiveIndex : 0];
+        if (chosen) this._navigateToSetting(chosen);
+      }
+    });
+    sw.append(search, dropdown);
     top.append(sw);
     card.append(top);
 
@@ -2128,6 +2528,8 @@ class GatewayPipelineCard extends HTMLElement {
       tb.addEventListener('click', () => {
         this.activeTab = id;
         this.searchQuery = '';
+        this.searchOpen = false;
+        this.searchActiveIndex = -1;
         this.render(true);
       });
       tabs.append(tb);
@@ -2139,11 +2541,12 @@ class GatewayPipelineCard extends HTMLElement {
     card.append(body);
 
     this.shadowRoot.replaceChildren(style, card);
+    this._renderSearchDropdown();
+    this._applyHighlight();
     this._refreshReview();
   }
 
   _renderBody(hass) {
-    if (this.searchQuery.trim()) return this._renderSearchResults(this.searchQuery);
     const content = this._tabContent(hass);
     if (!this.advanced) content.classList.add('basic');
     return content;
