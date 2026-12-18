@@ -231,6 +231,45 @@ const ALL_SEARCHABLE_GROUPS = [
       [`number.${PFX}voice_session_max_seconds`, 'Voice session max duration'],
       [`number.${PFX}voice_telemetry_retention_days`, 'Voice telemetry retention'],
       [`number.${PFX}voice_telemetry_max_rows`, 'Voice telemetry max rows'],
+      [`select.${PFX}voice_progress_cue_sound`, 'Progress cue sound'],
+      [`number.${PFX}voice_progress_cue_threshold`, 'Progress cue delay'],
+      [`select.${PFX}satellite_arbitration_mode`, 'Satellite arbitration mode'],
+      [`number.${PFX}satellite_arbitration_window_ms`, 'Arbitration collection window'],
+      [`select.${PFX}satellite_arbitration_presence_mode`, 'Room presence ranking'],
+      [`text.${PFX}satellite_arbitration_presence_entity`, 'Arbitration room sensor ID'],
+      [`number.${PFX}satellite_arbitration_presence_max_age_seconds`, 'Arbitration presence max age'],
+      [`switch.${PFX}voice_extended_run_events`, 'Extended voice run events'],
+    ],
+  },
+  {
+    section: 'Home Control & Dynamic Entities',
+    items: [
+      [`switch.${PFX}dynamic_entity_discovery_enabled`, 'Enable dynamic discovery'],
+      [`select.${PFX}dynamic_context_mode`, 'Context mode'],
+      [`number.${PFX}dynamic_conversation_idle_reset_seconds`, 'Conversation idle reset'],
+      [`switch.${PFX}dynamic_area_hints`, 'Include area hints'],
+      [`text.${PFX}dynamic_presence_entity`, 'Dynamic presence sensor ID'],
+      [`number.${PFX}dynamic_presence_max_age_seconds`, 'Presence max reading age'],
+      [`number.${PFX}dynamic_search_limit`, 'Search result limit'],
+      [`number.${PFX}dynamic_initial_context_bytes`, 'Initial context budget'],
+      [`number.${PFX}dynamic_result_bytes`, 'Tool result budget'],
+      [`number.${PFX}dynamic_action_target_limit`, 'Targets per group command'],
+      [`switch.${PFX}dynamic_entity_history_enabled`, 'Allow entity history queries'],
+      [`number.${PFX}dynamic_history_max_hours`, 'History max time range'],
+      [`number.${PFX}dynamic_history_max_entities`, 'History max entities'],
+      [`switch.${PFX}dynamic_api_v2`, 'Use Dynamic Entity API v2 (preview)'],
+      [`number.${PFX}dynamic_reference_minutes`, 'Remember entity references'],
+      [`text.${PFX}dynamic_label_explicit_only`, 'Explicit targets only label'],
+      [`text.${PFX}dynamic_label_protected`, 'Require confirmation label'],
+      [`text.${PFX}dynamic_label_read_only`, 'Read-only label'],
+      [`text.${PFX}dynamic_label_hidden`, 'Hidden label'],
+      [`switch.${PFX}dynamic_broad_off_light`, 'Broad off · Lights'],
+      [`switch.${PFX}dynamic_broad_off_fan`, 'Broad off · Fans'],
+      [`switch.${PFX}dynamic_broad_off_media_player`, 'Broad off · Media players'],
+      [`switch.${PFX}dynamic_broad_off_switch`, 'Broad off · Switches'],
+      [`switch.${PFX}dynamic_broad_off_input_boolean`, 'Broad off · Toggle helpers'],
+      [`switch.${PFX}dynamic_broad_off_climate`, 'Broad off · Climate devices'],
+      [`switch.${PFX}dynamic_broad_off_remote`, 'Broad off · Remotes'],
     ],
   },
   {
@@ -283,6 +322,9 @@ const ALL_SEARCHABLE_GROUPS = [
       [`number.${PFX}deferred_retention_hours`, 'Deferred result retention'],
       [`number.${PFX}deferred_max_output_tokens`, 'Deferred max output tokens'],
       [`number.${PFX}deferred_poll_seconds`, 'Deferred poll interval'],
+      [`number.${PFX}queue_polling_interval`, 'Queue polling interval'],
+      [`number.${PFX}settings_polling_interval`, 'Settings polling interval'],
+      [`number.${PFX}status_polling_interval`, 'Status polling interval'],
     ],
   },
 ];
@@ -462,6 +504,48 @@ const DEFAULTS = {
   "windows_update_check_interval_seconds": 900
 };
 
+const OPTION_DEFAULTS = {
+  "dynamic_entity_discovery_enabled": false,
+  "dynamic_api_v2": false,
+  "dynamic_reference_minutes": 20,
+  "dynamic_presence_entity": "",
+  "dynamic_label_explicit_only": "ai_gateway_explicit_only",
+  "dynamic_label_protected": "ai_gateway_protected",
+  "dynamic_label_read_only": "ai_gateway_read_only",
+  "dynamic_label_hidden": "ai_gateway_hidden",
+  "dynamic_broad_off_light": true,
+  "dynamic_broad_off_fan": true,
+  "dynamic_broad_off_media_player": true,
+  "dynamic_broad_off_switch": false,
+  "dynamic_broad_off_input_boolean": false,
+  "dynamic_broad_off_climate": false,
+  "dynamic_broad_off_remote": false,
+  "dynamic_context_mode": "hybrid",
+  "dynamic_conversation_idle_reset_seconds": 60,
+  "dynamic_search_limit": 8,
+  "dynamic_initial_context_bytes": 4096,
+  "dynamic_result_bytes": 8192,
+  "dynamic_action_target_limit": 100,
+  "dynamic_area_hints": true,
+  "dynamic_presence_max_age_seconds": 60,
+  "dynamic_entity_history_enabled": false,
+  "dynamic_history_max_hours": 24,
+  "dynamic_history_max_entities": 6,
+  "voice_progress_cue_threshold": 1500,
+  "voice_progress_cue_sound": "chime",
+  "voice_extended_run_events": false,
+  "satellite_arbitration_mode": "off",
+  "satellite_arbitration_window_ms": 250,
+  "satellite_arbitration_presence_mode": "off",
+  "satellite_arbitration_presence_entity": "",
+  "satellite_arbitration_presence_max_age_seconds": 120,
+  "queue_polling_interval": 5,
+  "settings_polling_interval": 15,
+  "status_polling_interval": 15
+};
+const OPTION_KEYS = new Set(Object.keys(OPTION_DEFAULTS));
+const defaultFor = key => DEFAULTS[key] ?? OPTION_DEFAULTS[key];
+
 const REVISION = `sensor.${PFX}configuration_revision`;
 const settingKey = eid => eid.split(PFX)[1];
 const available = value => value != null && !['unknown', 'unavailable'].includes(value);
@@ -593,6 +677,43 @@ const HELP = {
   deferred_retention_hours: 'How long completed job results remain available for retrieval.',
   deferred_max_output_tokens: 'Cap generated tokens per deferred reply. Lower limits may cut answers short.',
   deferred_poll_seconds: 'Time between checks for deferred jobs ready to run.',
+  voice_progress_cue_sound: 'Spoken or chime cue played when a voice turn waits past the threshold.',
+  voice_progress_cue_threshold: 'Delay before playing the voice progress cue. 0 disables the cue.',
+  satellite_arbitration_mode: 'Set to active to cancel overlapping loser pipelines on compatible satellites; dry_run records decisions only.',
+  satellite_arbitration_window_ms: 'Overlap collection window for grouping simultaneous satellite triggers.',
+  satellite_arbitration_presence_mode: 'Prefer occupied rooms or explicit presence sensors when choosing a winning satellite.',
+  satellite_arbitration_presence_entity: 'Optional room presence sensor entity ID. Leave blank to reuse the Dynamic Home Control presence sensor.',
+  satellite_arbitration_presence_max_age_seconds: 'Ignore room presence readings older than this many seconds.',
+  voice_extended_run_events: 'Emit additive privacy-safe voice pipeline telemetry events.',
+  dynamic_entity_discovery_enabled: 'Register the unified compact Dynamic Home Control LLM API for Ollama.',
+  dynamic_context_mode: 'Hybrid pins priority entities in context alongside search; lookup_only relies on search tools.',
+  dynamic_conversation_idle_reset_seconds: 'Clear dynamic conversation state after this much idle time. 0 uses HA’s 5-minute default.',
+  dynamic_area_hints: 'Include the satellite’s Home Assistant area in dynamic discovery context.',
+  dynamic_presence_entity: 'Optional presence sensor entity ID used to resolve current area.',
+  dynamic_presence_max_age_seconds: 'Ignore presence readings older than this many seconds.',
+  dynamic_search_limit: 'Default maximum matches returned by dynamic entity search.',
+  dynamic_initial_context_bytes: 'UTF-8 byte budget for initial dynamic entity context.',
+  dynamic_result_bytes: 'UTF-8 byte budget for dynamic tool responses.',
+  dynamic_action_target_limit: 'Maximum devices controlled by a single group action.',
+  dynamic_entity_history_enabled: 'Allow bounded read-only history queries for eligible entities.',
+  dynamic_history_max_hours: 'Maximum lookback window for dynamic entity history queries.',
+  dynamic_history_max_entities: 'Maximum entities included in a single history query.',
+  dynamic_api_v2: 'Opt-in Dynamic Entity API v2 preview with protection labels, durable schedules, and undo.',
+  dynamic_reference_minutes: 'Remember conversational entity references across turns for this many minutes (v2).',
+  dynamic_label_explicit_only: 'Home Assistant label ID requiring explicit entity targeting (v2).',
+  dynamic_label_protected: 'Home Assistant label ID requiring conversational confirmation before acting (v2).',
+  dynamic_label_read_only: 'Home Assistant label ID blocking state changes while allowing reads (v2).',
+  dynamic_label_hidden: 'Home Assistant label ID hiding entities from dynamic discovery (v2).',
+  dynamic_broad_off_light: 'Include lights when asked to turn everything off (v2).',
+  dynamic_broad_off_fan: 'Include fans when asked to turn everything off (v2).',
+  dynamic_broad_off_media_player: 'Include media players when asked to turn everything off (v2).',
+  dynamic_broad_off_switch: 'Include switches when asked to turn everything off (v2).',
+  dynamic_broad_off_input_boolean: 'Include input_boolean toggle helpers when asked to turn everything off (v2).',
+  dynamic_broad_off_climate: 'Include climate devices when asked to turn everything off (v2).',
+  dynamic_broad_off_remote: 'Include remotes when asked to turn everything off (v2).',
+  queue_polling_interval: 'How often Home Assistant polls the gateway queue endpoint.',
+  settings_polling_interval: 'How often Home Assistant polls gateway settings.',
+  status_polling_interval: 'How often Home Assistant polls gateway and Ollama reachability status.',
 };
 
 function fieldHelp(eid) {
@@ -1037,7 +1158,7 @@ class GatewayPipelineCard extends HTMLElement {
     const skipped = items.filter(([eid]) => !available(stVal(this._hass, eid)) || this.changes.get(eid)?.phase === 'saving');
     for (const [eid] of items) {
       if (!available(stVal(this._hass, eid)) || this.changes.get(eid)?.phase === 'saving') continue;
-      const value = DEFAULTS[settingKey(eid)];
+      const value = defaultFor(settingKey(eid));
       if (value !== undefined) this._stage(eid, displayValue(value));
     }
     this.batchMessage = skipped.length ? `Skipped ${skipped.length} unavailable or busy settings.`
@@ -1120,9 +1241,10 @@ class GatewayPipelineCard extends HTMLElement {
       details.append(item);
     }
     const blocked = this.applying || [...this.changes.values()].some(c => c.phase === 'saving');
+    const needsRevision = pending.some(([eid]) => !OPTION_KEYS.has(settingKey(eid)));
     const revision = stVal(this._hass, REVISION);
-    if (!/^\d+$/.test(revision)) notes.push('Waiting for the configuration revision. Individual saves remain available.');
-    details.append(actionButton(this.applying ? 'Applying…' : 'Apply all', () => this._applyAll(), !!blocked || !!errors.length || !/^\d+$/.test(revision)),
+    if (needsRevision && !/^\d+$/.test(revision)) notes.push('Waiting for the configuration revision. Individual saves remain available.');
+    details.append(actionButton(this.applying ? 'Applying…' : 'Apply all', () => this._applyAll(), !!blocked || !!errors.length || (needsRevision && !/^\d+$/.test(revision))),
       actionButton('Discard all', () => {
         for (const [eid] of pending) this.changes.delete(eid);
         this.batchMessage = '';
@@ -1135,8 +1257,10 @@ class GatewayPipelineCard extends HTMLElement {
   async _applyAll() {
     const pending = this._pending();
     if (this.applying || !this._hass.user?.is_admin || this._warnings(pending).errors.length) return;
+    const gatewayPending = pending.filter(([eid]) => !OPTION_KEYS.has(settingKey(eid)));
+    const optionPending = pending.filter(([eid]) => OPTION_KEYS.has(settingKey(eid)));
     const changes = {};
-    for (const [eid, c] of pending) {
+    for (const [eid, c] of gatewayPending) {
       const domain = eid.split('.')[0];
       changes[settingKey(eid)] = domain === 'number' ? Number(c.value) : domain === 'switch' ? c.value === 'on' : c.value;
     }
@@ -1145,13 +1269,26 @@ class GatewayPipelineCard extends HTMLElement {
     this.batchMessage = 'Applying changes…';
     this.render(true);
     try {
-      await this._hass.callWS({
-        type: 'call_service', domain: DOMAIN, service: 'apply_pipeline_changes', return_response: true,
-        service_data: { changes, revision: Number(stVal(this._hass, REVISION)), confirm: true,
-          ...(this.config.config_entry_id ? { config_entry_id: this.config.config_entry_id } : {}) },
-      });
-      if (this.applying !== token) return;
-      for (const [eid, c] of pending) this._saved(eid, c.value);
+      if (gatewayPending.length) {
+        await this._hass.callWS({
+          type: 'call_service', domain: DOMAIN, service: 'apply_pipeline_changes', return_response: true,
+          service_data: { changes, revision: Number(stVal(this._hass, REVISION)), confirm: true,
+            ...(this.config.config_entry_id ? { config_entry_id: this.config.config_entry_id } : {}) },
+        });
+        if (this.applying !== token) return;
+        for (const [eid, c] of gatewayPending) this._saved(eid, c.value);
+      }
+      for (const [eid, c] of optionPending) {
+        const domain = eid.split('.')[0];
+        const service = domain === 'switch' ? (c.value === 'on' ? 'turn_on' : 'turn_off')
+          : domain === 'select' ? 'select_option' : 'set_value';
+        const data = domain === 'switch' ? { entity_id: eid }
+          : domain === 'select' ? { entity_id: eid, option: c.value }
+          : { entity_id: eid, value: domain === 'number' ? Number(c.value) : c.value };
+        await this._hass.callService(domain, service, data);
+        if (this.applying !== token) return;
+        this._saved(eid, c.value);
+      }
       this.batchMessage = 'All changes saved.';
       this.reviewOpen = false;
     } catch (e) {
@@ -1194,6 +1331,10 @@ class GatewayPipelineCard extends HTMLElement {
     if (key.endsWith('_allow_cloud') && value === 'on' && this._value(SETTINGS.get('cloud_enabled').eid) === 'off') {
       return 'Global cloud fallback is off. This profile stays local.';
     }
+    if (key === 'satellite_arbitration_presence_entity' && value === '') {
+      const dynPres = this._value(`text.${PFX}dynamic_presence_entity`);
+      if (available(dynPres) && dynPres) return 'Using Dynamic Home Control presence sensor · ' + dynPres;
+    }
     return '';
   }
 
@@ -1228,7 +1369,7 @@ class GatewayPipelineCard extends HTMLElement {
     const reset = row.querySelector('.reset');
     if (reset) {
       const current = this._value(key);
-      const standard = displayValue(DEFAULTS[settingKey(key)]);
+      const standard = displayValue(defaultFor(settingKey(key)));
       reset.hidden = disabled || !available(state) || current === standard;
     }
     for (const control of row.querySelectorAll('.field-ctrl > button, input, select')) {
@@ -1298,6 +1439,16 @@ class GatewayPipelineCard extends HTMLElement {
       this._setChange(eid, { phase: 'invalid', value, message: input.validationMessage });
       return;
     }
+    const key = settingKey(eid);
+    if (key.startsWith('dynamic_label_') && !/^[a-z0-9]+(?:_[a-z0-9]+)*$/.test(value)) {
+      this._setChange(eid, { phase: 'invalid', value, message: 'Use lowercase letters, numbers, and underscores.' });
+      return;
+    }
+    if ((key === 'dynamic_presence_entity' || key === 'satellite_arbitration_presence_entity') &&
+        value && !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(value)) {
+      this._setChange(eid, { phase: 'invalid', value, message: 'Enter an entity ID (domain.name) or leave blank.' });
+      return;
+    }
     this._stage(eid, value);
   }
 
@@ -1324,7 +1475,7 @@ class GatewayPipelineCard extends HTMLElement {
     const help = el('div', fieldHelp(eid), 'field-help');
     help.id = `help-${eid}`;
     info.append(lbl, help, el('div', this._guidance(eid), 'guidance'));
-    const standard = DEFAULTS[settingKey(eid)];
+    const standard = defaultFor(settingKey(eid));
     if (obj && hass.user?.is_admin && standard !== undefined) {
       const reset = actionButton('Reset to ' + (displayValue(standard) || 'empty'), () => this._reset([[eid]]));
       reset.className = 'reset';
@@ -1378,6 +1529,10 @@ class GatewayPipelineCard extends HTMLElement {
         }
       } else {
         inp.maxLength = attrs.max ?? 255;
+        if (attrs.min > 0) {
+          inp.minLength = attrs.min;
+          inp.required = true;
+        }
         if (kindHint === 'model') inp.setAttribute('list', 'lfag-installed-models');
       }
       inp.value = this.changes.get(eid)?.value ?? (['unknown', 'unavailable'].includes(obj.state) ? '' : obj.state);
@@ -1619,6 +1774,99 @@ class GatewayPipelineCard extends HTMLElement {
       [`number.${PFX}voice_telemetry_retention_days`, 'Voice telemetry retention'],
       [`number.${PFX}voice_telemetry_max_rows`, 'Voice telemetry max rows'],
     ]));
+
+    const arbGrid = el('div', null, 'grid2');
+    arbGrid.style.marginTop = '14px';
+    const arbMode = this._value(`select.${PFX}satellite_arbitration_mode`) || 'off';
+    const arbPanel = el('div', null, `panel${arbMode === 'off' ? ' dim' : ''}`);
+    const arbh = el('div', null, 'panel-hdr');
+    arbh.append(el('span', 'Satellite Arbitration', 'panel-title'), el('span', arbMode, `pill ${arbMode === 'off' ? '' : 'cloud'}`));
+    arbPanel.append(
+      arbh,
+      el('p', 'Select satellites in Private, Pinned & Voice Lists below and set mode to active to stop duplicate replies on compatible devices.', 'muted'),
+      this._renderField(`select.${PFX}satellite_arbitration_mode`, 'Arbitration mode'),
+      this._renderField(`number.${PFX}satellite_arbitration_window_ms`, 'Collection window'),
+      this._renderField(`select.${PFX}satellite_arbitration_presence_mode`, 'Room presence ranking'),
+      this._renderField(`text.${PFX}satellite_arbitration_presence_entity`, 'Room sensor ID (optional)'),
+      this._renderField(`number.${PFX}satellite_arbitration_presence_max_age_seconds`, 'Maximum reading age'),
+      this._renderField(`switch.${PFX}voice_extended_run_events`, 'Extended run events'),
+    );
+    arbGrid.append(arbPanel);
+
+    const cuePanel = el('div', null, 'panel');
+    cuePanel.append(
+      el('div', 'Voice Progress Cue', 'panel-title'),
+      this._renderField(`select.${PFX}voice_progress_cue_sound`, 'Sound'),
+      this._renderField(`number.${PFX}voice_progress_cue_threshold`, 'Delay'),
+    );
+    arbGrid.append(cuePanel);
+    wrap.append(arbGrid);
+    return wrap;
+  }
+
+  _renderDynamicTab(hass) {
+    const wrap = el('div');
+    const grid = el('div', null, 'grid2');
+
+    const dynOn = this._enabled(`switch.${PFX}dynamic_entity_discovery_enabled`);
+    const p1 = el('div', null, `panel${dynOn ? '' : ' dim'}`);
+    const p1h = el('div', null, 'panel-hdr');
+    p1h.append(el('span', 'Dynamic Home Control', 'panel-title'), el('span', dynOn ? 'Enabled' : 'Disabled', `pill ${dynOn ? 'cloud' : ''}`));
+    p1.append(
+      p1h,
+      this._renderField(`switch.${PFX}dynamic_entity_discovery_enabled`, 'Enable discovery'),
+      this._renderField(`select.${PFX}dynamic_context_mode`, 'Context mode'),
+      this._renderField(`number.${PFX}dynamic_conversation_idle_reset_seconds`, 'Reset conversation after idle'),
+      this._renderField(`switch.${PFX}dynamic_area_hints`, 'Include area hints'),
+      this._renderField(`text.${PFX}dynamic_presence_entity`, 'Presence sensor ID'),
+      this._renderField(`number.${PFX}dynamic_presence_max_age_seconds`, 'Maximum reading age'),
+      this._renderField(`number.${PFX}dynamic_search_limit`, 'Search result limit'),
+      this._renderField(`number.${PFX}dynamic_initial_context_bytes`, 'Initial context budget'),
+      this._renderField(`number.${PFX}dynamic_result_bytes`, 'Tool result budget'),
+      this._renderField(`number.${PFX}dynamic_action_target_limit`, 'Targets per group command'),
+    );
+    grid.append(p1);
+
+    const v2On = this._enabled(`switch.${PFX}dynamic_api_v2`);
+    const p2 = el('div', null, 'panel');
+    const p2h = el('div', null, 'panel-hdr');
+    p2h.append(el('span', 'Dynamic Entity API v2', 'panel-title'), el('span', v2On ? 'v2 Preview' : 'v1 Default', `pill ${v2On ? 'warn' : ''}`));
+    p2.append(
+      p2h,
+      el('p', 'Changes the tools available to Assist. Let v1 timers and effects finish before switching. Review label IDs before exposing devices. Turning v2 off disables its protections.', 'muted'),
+      this._renderField(`switch.${PFX}dynamic_api_v2`, 'Enable v2 preview'),
+      this._renderField(`number.${PFX}dynamic_reference_minutes`, 'Remember references'),
+      this._renderField(`text.${PFX}dynamic_label_explicit_only`, 'Explicit targets only'),
+      this._renderField(`text.${PFX}dynamic_label_protected`, 'Require confirmation'),
+      this._renderField(`text.${PFX}dynamic_label_read_only`, 'Read only'),
+      this._renderField(`text.${PFX}dynamic_label_hidden`, 'Hidden'),
+    );
+    grid.append(p2);
+
+    const histOn = this._enabled(`switch.${PFX}dynamic_entity_history_enabled`);
+    const p3 = el('div', null, `panel${histOn ? '' : ' dim'}`);
+    p3.append(
+      el('div', 'Entity History', 'panel-title'),
+      this._renderField(`switch.${PFX}dynamic_entity_history_enabled`, 'Allow history queries'),
+      this._renderField(`number.${PFX}dynamic_history_max_hours`, 'Maximum time range'),
+      this._renderField(`number.${PFX}dynamic_history_max_entities`, 'Maximum entities'),
+    );
+    grid.append(p3);
+
+    const p4 = el('div', null, 'panel');
+    p4.append(
+      el('div', 'Include in “Turn Everything Off” (v2)', 'panel-title'),
+      this._renderField(`switch.${PFX}dynamic_broad_off_light`, 'Lights'),
+      this._renderField(`switch.${PFX}dynamic_broad_off_fan`, 'Fans'),
+      this._renderField(`switch.${PFX}dynamic_broad_off_media_player`, 'Media players'),
+      this._renderField(`switch.${PFX}dynamic_broad_off_switch`, 'Switches'),
+      this._renderField(`switch.${PFX}dynamic_broad_off_input_boolean`, 'Toggle helpers'),
+      this._renderField(`switch.${PFX}dynamic_broad_off_climate`, 'Climate devices'),
+      this._renderField(`switch.${PFX}dynamic_broad_off_remote`, 'Remotes'),
+    );
+    grid.append(p4);
+
+    wrap.append(grid);
     return wrap;
   }
 
@@ -1753,6 +2001,15 @@ class GatewayPipelineCard extends HTMLElement {
     }
     grid.append(p4);
 
+    const p5 = el('div', null, 'panel');
+    p5.append(
+      el('div', 'Home Assistant Polling', 'panel-title'),
+      this._renderField(`number.${PFX}queue_polling_interval`, 'Queue'),
+      this._renderField(`number.${PFX}settings_polling_interval`, 'Settings'),
+      this._renderField(`number.${PFX}status_polling_interval`, 'Status'),
+    );
+    grid.append(p5);
+
     wrap.append(grid);
     return wrap;
   }
@@ -1862,6 +2119,7 @@ class GatewayPipelineCard extends HTMLElement {
       ['routing', 'Routing & Handover'],
       ['profiles', 'Profiles (8)'],
       ['voice', 'Voice & Assist'],
+      ['dynamic', 'Home Control'],
       ['desktop', 'Desktop & GPU'],
       ['ops', 'Power, Budgets & Ops'],
     ]) {
@@ -1895,6 +2153,7 @@ class GatewayPipelineCard extends HTMLElement {
     switch (this.activeTab) {
       case 'profiles': return this._renderProfilesTab(hass);
       case 'voice': return this._renderVoiceTab(hass);
+      case 'dynamic': return this._renderDynamicTab(hass);
       case 'desktop': return this._renderDesktopTab(hass);
       case 'ops': return this._renderOpsTab(hass);
       default: return this._renderRoutingTab(hass);

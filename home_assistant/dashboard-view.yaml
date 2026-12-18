@@ -843,35 +843,52 @@ views:
         - number.local_first_ai_gateway_deferred_execution_timeout_seconds
         - number.local_first_ai_gateway_deferred_retention_hours
         - number.local_first_ai_gateway_deferred_max_output_tokens
+        arbitration_and_cues:
+        - select.local_first_ai_gateway_satellite_arbitration_mode
+        - number.local_first_ai_gateway_satellite_arbitration_window_ms
+        - select.local_first_ai_gateway_satellite_arbitration_presence_mode
+        - text.local_first_ai_gateway_satellite_arbitration_presence_entity
+        - number.local_first_ai_gateway_satellite_arbitration_presence_max_age_seconds
+        - switch.local_first_ai_gateway_voice_extended_run_events
+        - select.local_first_ai_gateway_voice_progress_cue_sound
+        - number.local_first_ai_gateway_voice_progress_cue_threshold
+        dynamic_control:
+        - switch.local_first_ai_gateway_dynamic_entity_discovery_enabled
+        - select.local_first_ai_gateway_dynamic_context_mode
+        - number.local_first_ai_gateway_dynamic_conversation_idle_reset_seconds
+        - switch.local_first_ai_gateway_dynamic_area_hints
+        - text.local_first_ai_gateway_dynamic_presence_entity
+        - number.local_first_ai_gateway_dynamic_presence_max_age_seconds
+        - number.local_first_ai_gateway_dynamic_search_limit
+        - number.local_first_ai_gateway_dynamic_initial_context_bytes
+        - number.local_first_ai_gateway_dynamic_result_bytes
+        - number.local_first_ai_gateway_dynamic_action_target_limit
+        - switch.local_first_ai_gateway_dynamic_entity_history_enabled
+        - number.local_first_ai_gateway_dynamic_history_max_hours
+        - number.local_first_ai_gateway_dynamic_history_max_entities
+        - switch.local_first_ai_gateway_dynamic_api_v2
+        - number.local_first_ai_gateway_dynamic_reference_minutes
+        - text.local_first_ai_gateway_dynamic_label_explicit_only
+        - text.local_first_ai_gateway_dynamic_label_protected
+        - text.local_first_ai_gateway_dynamic_label_read_only
+        - text.local_first_ai_gateway_dynamic_label_hidden
+        - switch.local_first_ai_gateway_dynamic_broad_off_light
+        - switch.local_first_ai_gateway_dynamic_broad_off_fan
+        - switch.local_first_ai_gateway_dynamic_broad_off_media_player
+        - switch.local_first_ai_gateway_dynamic_broad_off_switch
+        - switch.local_first_ai_gateway_dynamic_broad_off_input_boolean
+        - switch.local_first_ai_gateway_dynamic_broad_off_climate
+        - switch.local_first_ai_gateway_dynamic_broad_off_remote
+        polling:
+        - number.local_first_ai_gateway_queue_polling_interval
+        - number.local_first_ai_gateway_settings_polling_interval
+        - number.local_first_ai_gateway_status_polling_interval
       grid_options:
         columns: full
         rows: auto
   - type: grid
-    column_span: 1
+    column_span: 3
     cards:
-    - type: entities
-      title: Satellite arbitration
-      show_header_toggle: false
-      entities:
-      - entity: select.local_first_ai_gateway_satellite_arbitration_mode
-        name: Arbitration mode
-      - entity: number.local_first_ai_gateway_satellite_arbitration_window_ms
-        name: Collection window
-      - entity: select.local_first_ai_gateway_satellite_arbitration_presence_mode
-        name: Room presence ranking
-      - entity: text.local_first_ai_gateway_satellite_arbitration_presence_entity
-        name: Room sensor ID (optional)
-      - entity: number.local_first_ai_gateway_satellite_arbitration_presence_max_age_seconds
-        name: Maximum reading age
-      - entity: switch.local_first_ai_gateway_voice_extended_run_events
-        name: Extended run events
-      grid_options:
-        columns: full
-        rows: auto
-    - type: markdown
-      content: |
-        Select satellites below and set **Arbitration mode** to **active** to stop duplicate replies on compatible devices. **dry_run** records decisions only.
-        Leave the room sensor ID blank to use the Dynamic Home Control presence sensor.
     - type: custom:local-first-ai-gateway-dynamic-entities
       title: Private, Pinned & Voice Lists
       list_entities:
@@ -880,119 +897,6 @@ views:
         - text.local_first_ai_gateway_voice_satellites
         - text.local_first_ai_gateway_estimated_playback_satellites
         - text.local_first_ai_gateway_preferred_satellites
-      grid_options:
-        columns: full
-        rows: auto
-  - type: grid
-    column_span: 1
-    cards:
-    - type: entities
-      title: Dynamic Home Control
-      show_header_toggle: false
-      entities:
-      - entity: switch.local_first_ai_gateway_dynamic_entity_discovery_enabled
-        name: Enable discovery
-      - entity: select.local_first_ai_gateway_dynamic_context_mode
-        name: Context mode
-      - entity: number.local_first_ai_gateway_dynamic_conversation_idle_reset_seconds
-        name: Reset conversation after idle
-      - entity: switch.local_first_ai_gateway_dynamic_area_hints
-        name: Include area hints
-      - entity: text.local_first_ai_gateway_dynamic_presence_entity
-        name: Presence sensor ID
-      - entity: number.local_first_ai_gateway_dynamic_presence_max_age_seconds
-        name: Maximum reading age
-      - entity: number.local_first_ai_gateway_dynamic_search_limit
-        name: Search result limit
-      - entity: number.local_first_ai_gateway_dynamic_initial_context_bytes
-        name: Initial context budget
-      - entity: number.local_first_ai_gateway_dynamic_result_bytes
-        name: Tool result budget
-      - entity: number.local_first_ai_gateway_dynamic_action_target_limit
-        name: Targets per group command
-      grid_options:
-        columns: full
-        rows: auto
-    - type: entities
-      title: Entity history
-      show_header_toggle: false
-      entities:
-      - entity: switch.local_first_ai_gateway_dynamic_entity_history_enabled
-        name: Allow history queries
-      - entity: number.local_first_ai_gateway_dynamic_history_max_hours
-        name: Maximum time range
-      - entity: number.local_first_ai_gateway_dynamic_history_max_entities
-        name: Maximum entities
-      grid_options:
-        columns: full
-        rows: auto
-    - type: entities
-      title: Voice progress cue
-      show_header_toggle: false
-      entities:
-      - entity: select.local_first_ai_gateway_voice_progress_cue_sound
-        name: Sound
-      - entity: number.local_first_ai_gateway_voice_progress_cue_threshold
-        name: Delay
-      grid_options:
-        columns: full
-        rows: auto
-    - type: entities
-      title: Home Assistant polling
-      show_header_toggle: false
-      entities:
-      - entity: number.local_first_ai_gateway_queue_polling_interval
-        name: Queue
-      - entity: number.local_first_ai_gateway_settings_polling_interval
-        name: Settings
-      - entity: number.local_first_ai_gateway_status_polling_interval
-        name: Status
-      grid_options:
-        columns: full
-        rows: auto
-  - type: grid
-    column_span: 1
-    cards:
-    - type: markdown
-      content: |
-        **Dynamic Entity API v2** changes the tools available to Assist. Let v1 timers and effects finish before switching. Review label IDs before exposing devices. Turning v2 off disables its protections.
-    - type: entities
-      title: Dynamic Entity API v2
-      show_header_toggle: false
-      entities:
-      - entity: switch.local_first_ai_gateway_dynamic_api_v2
-        name: Enable v2 preview
-      - entity: number.local_first_ai_gateway_dynamic_reference_minutes
-        name: Remember references
-      - entity: text.local_first_ai_gateway_dynamic_label_explicit_only
-        name: Explicit targets only
-      - entity: text.local_first_ai_gateway_dynamic_label_protected
-        name: Require confirmation
-      - entity: text.local_first_ai_gateway_dynamic_label_read_only
-        name: Read only
-      - entity: text.local_first_ai_gateway_dynamic_label_hidden
-        name: Hidden
-      grid_options:
-        columns: full
-        rows: auto
-    - type: entities
-      title: Include in “turn everything off”
-      show_header_toggle: false
-      entities:
-      - entity: switch.local_first_ai_gateway_dynamic_broad_off_light
-        name: Lights
-      - entity: switch.local_first_ai_gateway_dynamic_broad_off_fan
-        name: Fans
-      - entity: switch.local_first_ai_gateway_dynamic_broad_off_media_player
-        name: Media players
-      - entity: switch.local_first_ai_gateway_dynamic_broad_off_switch
-        name: Switches
-      - entity: switch.local_first_ai_gateway_dynamic_broad_off_input_boolean
-        name: Toggle helpers
-      - entity: switch.local_first_ai_gateway_dynamic_broad_off_climate
-        name: Climate devices
-      - entity: switch.local_first_ai_gateway_dynamic_broad_off_remote
-        name: Remotes
       grid_options:
         columns: full
         rows: auto

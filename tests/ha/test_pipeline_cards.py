@@ -108,6 +108,10 @@ def main():
             ['number.' + P + 'pricing_refresh_hours']: mk('24', {min:1,max:168}),
             ['number.' + P + 'cloud_timeout_seconds']: mk('95', { min: 1, max: 600, step: 1, unit_of_measurement: 's' }),
             ['number.' + P + 'external_gpu_threshold_percent']: mk('70', { min: 1, max: 100, step: 1, unit_of_measurement: '%' }),
+            ['switch.' + P + 'dynamic_entity_discovery_enabled']: mk('on'),
+            ['text.' + P + 'dynamic_label_protected']: mk('custom_protected', { min: 1, max: 255 }),
+            ['select.' + P + 'satellite_arbitration_mode']: mk('off', { options: ['off', 'dry_run', 'active'] }),
+            ['number.' + P + 'queue_polling_interval']: mk('10', { min: 2, max: 300, step: 1, unit_of_measurement: 's' }),
           };
           window.hassMock = {
             user: { id: 'admin', is_admin: true },
@@ -330,6 +334,29 @@ def main():
         page.get_by_role("button", name="Voice & Assist").click()
         page.get_by_label("Preparation mode", exact=True).select_option("awake_only")
         assert page.evaluate("serviceCalls.some(c => c.domain==='select' && c.data.option==='awake_only')")
+        page.get_by_text("Satellite Arbitration", exact=True).wait_for()
+        page.get_by_text("Voice Progress Cue", exact=True).wait_for()
+
+        page.get_by_role("button", name="Home Control").click()
+        page.get_by_text("Dynamic Entity API v2", exact=True).wait_for()
+        lbl_input = card.get_by_role("textbox", name="Require confirmation")
+        lbl_input.fill("Bad Label")
+        card.get_by_text("Use lowercase letters, numbers, and underscores.", exact=True).wait_for()
+        assert card.get_by_role("button", name="Save Require confirmation").is_disabled()
+        card.get_by_role("button", name="Reset Require confirmation to default").click()
+        card.get_by_text("Review 1 pending change", exact=True).click()
+        before_batch = page.evaluate("batchCalls.length")
+        card.get_by_role("button", name="Apply all").click()
+        card.get_by_text("All changes saved.").wait_for()
+        assert page.evaluate("batchCalls.length") == before_batch
+        assert page.evaluate("serviceCalls.at(-1)") == {
+            "domain": "text", "service": "set_value",
+            "data": {"entity_id": "text.local_first_ai_gateway_dynamic_label_protected", "value": "ai_gateway_protected"},
+        }
+        card.get_by_label("Review all edits before saving").uncheck()
+
+        page.get_by_role("button", name="Power, Budgets & Ops").click()
+        page.get_by_text("Home Assistant Polling", exact=True).wait_for()
 
         page.get_by_label("Search pipeline settings").fill("threshold")
         page.get_by_text("External GPU threshold", exact=True).wait_for()
