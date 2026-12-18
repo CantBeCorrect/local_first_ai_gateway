@@ -28,12 +28,16 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
 
   set hass(value) {
     const old = this._hass?.user;
+    const changed = this.config.list_entities?.some(id =>
+      this._hass?.states?.[id]?.last_updated !== value?.states?.[id]?.last_updated
+    );
     this._hass = value;
     if (old && (old.id !== value?.user?.id || old.is_admin !== value?.user?.is_admin)) {
       this.initialized = false;
       this.generation++;
     }
     if (this.isConnected && !this.initialized) this.init();
+    else if (this.isConnected && changed && value?.user?.is_admin && !this.saving) this.load();
   }
 
   connectedCallback() {
@@ -166,6 +170,9 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
   }
 
   async savePatch(patch, seq) {
+    if (this.saving || seq !== this.generation) return;
+    this.saving = true;
+    this.contentEl.inert = true;
     this.statusEl.textContent = 'Saving…';
     try {
       const updated = await this.callAction('set_dynamic_entity_lists', patch);
@@ -177,6 +184,9 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
       if (seq === this.generation) {
         this.statusEl.textContent = e?.message || 'Save failed.';
       }
+    } finally {
+      this.saving = false;
+      this.contentEl.inert = false;
     }
   }
 

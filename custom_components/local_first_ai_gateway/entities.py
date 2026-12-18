@@ -16,6 +16,9 @@ from .const import (
     DEFAULT_SETTINGS_INTERVAL,
     DEFAULT_STATUS_INTERVAL,
     CONF_ARBITRATION_DRY_RUN,
+    CONF_ARBITRATION_PREFERRED_SATELLITES,
+    CONF_DYNAMIC_PRIVATE_ENTITIES,
+    CONF_DYNAMIC_PINNED_ENTITIES,
     CONF_ARBITRATION_MODE,
     CONF_ARBITRATION_PRESENCE_MAX_AGE,
     DEFAULT_ARBITRATION_PRESENCE_MAX_AGE,
@@ -270,6 +273,11 @@ def effective_arbitration_mode(options):
 
 
 OPTION_SETTINGS = [
+    OptionSetting("dynamic_pinned_entities", "Pinned entities", CONF_DYNAMIC_PINNED_ENTITIES, "text", (), 1, 255),
+    OptionSetting("dynamic_private_entities", "Private entities", CONF_DYNAMIC_PRIVATE_ENTITIES, "text", (), 1, 255),
+    OptionSetting("voice_satellites", "Voice satellites", "voice_satellites", "text", (), 1, 255),
+    OptionSetting("voice_estimate_only", "Estimated playback satellites", "voice_estimate_only", "text", (), 1, 255),
+    OptionSetting("arbitration_preferred_satellites", "Preferred satellites", CONF_ARBITRATION_PREFERRED_SATELLITES, "text", (), 1, 255),
     OptionSetting("dynamic_entity_api_enabled", "Dynamic entity discovery enabled", CONF_DYNAMIC_ENTITY_API_ENABLED, "switch", False),
     OptionSetting("dynamic_api_v2", "Dynamic API v2", "dynamic_api_v2", "switch", False),
     OptionSetting("dynamic_reference_minutes", "Dynamic reference minutes", "dynamic_reference_minutes", "number", 20, 15, 30, "min"),
@@ -340,20 +348,23 @@ class OptionSettingEntity(Entity):
         return options.get(key, self.spec.default)
 
     async def async_added_to_hass(self):
-        async def _updated(_hass, _entry):
-            self.async_write_ha_state()
+        self.async_on_remove(self._entry.add_update_listener(self._options_updated))
 
-        self.async_on_remove(self._entry.add_update_listener(_updated))
+    async def _options_updated(self, _hass, _entry):
+        self.async_write_ha_state()
+
+    async def _require_admin(self):
+        if self._context and self._context.user_id:
+            user = await self.hass.auth.async_get_user(self._context.user_id)
+            if user is None or not user.is_admin:
+                raise HomeAssistantError("Changing this setting requires an administrator.")
 
     async def set_value(self, value):
         key = self.spec.option_key
         # These controls can weaken Assist protections. Keep the former
         # administrator check for edits made by signed-in users.
         if key in ("dynamic_api_v2", "dynamic_broad_off") or key.startswith("dynamic_label_"):
-            if self._context and self._context.user_id:
-                user = await self.hass.auth.async_get_user(self._context.user_id)
-                if user is None or not user.is_admin:
-                    raise HomeAssistantError("Changing Assist protection requires an administrator.")
+            await self._require_admin()
         updated = dict(self._entry.options)
         if self.spec.member is not None:
             # Merge into the latest selection, including an explicitly empty list.

@@ -147,7 +147,7 @@ def main():
                 return {response:{}};
               }
               if (req.service === 'get_dynamic_entity_lists') {
-                return { response: { private_entities: ['sensor.secret'], pinned_entities: ['light.desk'], presence_entity: '', voice_satellites: ['assist_satellite.one'], private_label: 'ai_gateway_private', pinned_label: 'ai_gateway_pinned', labeled_private_entities: [], labeled_pinned_entities: [], entity_jobs: [
+                return { response: { private_entities: [window.privateId || 'sensor.secret'], pinned_entities: ['light.desk'], presence_entity: '', voice_satellites: ['assist_satellite.one'], private_label: 'ai_gateway_private', pinned_label: 'ai_gateway_pinned', labeled_private_entities: [], labeled_pinned_entities: [], entity_jobs: [
                   {job_id:'job-7', actions:['turn_off'], status:'waiting_time', target_count:3}
                 ] } };
               }
@@ -184,7 +184,7 @@ def main():
           main.append(pipelineCard);
 
           window.dynCard = document.createElement('local-first-ai-gateway-dynamic-entities');
-          dynCard.setConfig({ title: 'Dynamic Lists' });
+          dynCard.setConfig({ title: 'Dynamic Lists', list_entities: ['text.private_list'] });
           dynCard.hass = hassMock;
           main.append(dynCard);
         }""")
@@ -422,6 +422,15 @@ def main():
         # Verify Dynamic Entities card loaded
         page.get_by_text("Private-only entities", exact=True).wait_for()
         page.get_by_text("sensor.secret", exact=True).wait_for()
+
+        # An external edit can replace one private entity without changing the count.
+        page.evaluate("""() => {
+          window.privateId = 'sensor.replacement';
+          dynCard.hass = {...hassMock, states: {...hassMock.states,
+            'text.private_list': {state: '1 selected', last_updated: '2026-03-01T10:00:00Z'}}};
+        }""")
+        page.get_by_text("sensor.replacement", exact=True).wait_for()
+        assert not page.get_by_text("sensor.secret", exact=True).count()
 
         # Non-admin read-only check on pipeline card
         page.evaluate("pipelineCard.hass = { ...hassMock, user: { id: 'viewer', is_admin: false } }")

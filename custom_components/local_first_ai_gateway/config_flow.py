@@ -13,31 +13,20 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 from .api import GatewayApi, GatewayError, normalize_url
+from .cloud_editor import IDENTIFIER
 from .const import (
     DOMAIN, CONF_URL, CONF_TOKEN, CONF_BRAVE_SEARCH_KEY, PROFILE_NAMES,
-    CONF_ARBITRATION_PREFERRED_SATELLITES, CONF_DYNAMIC_PINNED_ENTITIES,
+    CONF_DYNAMIC_PINNED_ENTITIES,
     CONF_DYNAMIC_PRIVATE_ENTITIES,
 )
-from .dynamic_entities.scope import ENTITY_ID_RE, DynamicEntitiesConfig
+from .dynamic_entities.scope import DynamicEntitiesConfig
+from .entity_lists import SUBSETS, SATELLITES, members, update_lists
 from .settings_ops import provider_by_id, model_by_id, remove_provider, remove_model, set_model_order
 
 PASSWORD = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 MULTILINE = TextSelector(TextSelectorConfig(multiline=True))
 ENTITY_MULTI = EntitySelector(EntitySelectorConfig(multiple=True))
 SATELLITE_MULTI = EntitySelector(EntitySelectorConfig(domain="assist_satellite", multiple=True))
-IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
-
-
-def _parse_entity_selection(raw):
-    if raw is None:
-        return []
-    if isinstance(raw, str):
-        items = [x.strip() for x in raw.split(",") if x.strip()]
-    elif isinstance(raw, (list, tuple, set)):
-        items = [str(x).strip() for x in raw if str(x).strip()]
-    else:
-        return []
-    return list(dict.fromkeys(items))
 
 
 def connection_schema(url="http://127.0.0.1:11434"):
@@ -165,15 +154,14 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
         errors = {}
         current = DynamicEntitiesConfig.from_options(self.config_entry.options)
         if user_input is not None:
-            pinned = _parse_entity_selection(user_input.get(CONF_DYNAMIC_PINNED_ENTITIES))
-            private = _parse_entity_selection(user_input.get(CONF_DYNAMIC_PRIVATE_ENTITIES))
-            if len(pinned) <= 20 and all(ENTITY_ID_RE.fullmatch(x) for x in pinned + private):
-                return self.async_create_entry(title="", data={
-                    **self.config_entry.options,
-                    CONF_DYNAMIC_PINNED_ENTITIES: pinned,
-                    CONF_DYNAMIC_PRIVATE_ENTITIES: private,
+            try:
+                updated = update_lists(self.config_entry.options, {
+                    key: user_input.get(key, []) for key in (CONF_DYNAMIC_PINNED_ENTITIES, CONF_DYNAMIC_PRIVATE_ENTITIES)
                 })
-            errors["base"] = "invalid_value"
+            except ValueError:
+                errors["base"] = "invalid_value"
+            else:
+                return self.async_create_entry(title="", data=updated)
         return self.async_show_form(
             step_id="dynamic_entities",
             data_schema=vol.Schema({
@@ -186,28 +174,20 @@ class GatewayOptionsFlow(config_entries.OptionsFlow):
     async def async_step_voice_satellites(self, user_input=None):
         errors = {}
         if user_input is not None:
-            ids = _parse_entity_selection(user_input.get("voice_satellites"))
-            fallback = _parse_entity_selection(user_input.get("voice_estimate_only"))
-            preferred = _parse_entity_selection(user_input.get(CONF_ARBITRATION_PREFERRED_SATELLITES))
-            if (
-                len(ids) <= 64
-                and all(re.fullmatch(r"assist_satellite\.[a-z0-9_]+", s) for s in ids)
-                and set(fallback) <= set(ids)
-                and set(preferred) <= set(ids)
-            ):
-                return self.async_create_entry(title="", data={
-                    **self.config_entry.options,
-                    "voice_satellites": ids,
-                    "voice_estimate_only": fallback,
-                    CONF_ARBITRATION_PREFERRED_SATELLITES: preferred,
+            try:
+                updated = update_lists(self.config_entry.options, {
+                    key: user_input.get(key, []) for key in (SATELLITES, *SUBSETS)
                 })
-            errors["base"] = "invalid_value"
+            except ValueError:
+                errors["base"] = "invalid_value"
+            else:
+                return self.async_create_entry(title="", data=updated)
         options = self.config_entry.options
         return self.async_show_form(
             step_id="voice_satellites",
             data_schema=vol.Schema({
-                vol.Optional(key, default=_parse_entity_selection(options.get(key))): SATELLITE_MULTI
-                for key in ("voice_satellites", "voice_estimate_only", CONF_ARBITRATION_PREFERRED_SATELLITES)
+                vol.Optional(key, default=members(options, key)): SATELLITE_MULTI
+                for key in (SATELLITES, *SUBSETS)
             }),
             errors=errors,
         )

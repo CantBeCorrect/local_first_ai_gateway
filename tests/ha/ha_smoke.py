@@ -23,7 +23,7 @@ assert comparison["profiles"] == {"voice-private": {"override": "small", "pool":
 assert comparison["revision"] == 8 and "never-expose" not in str(comparison)
 assert callable(services.register_services)
 service_defs = yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())
-assert set(service_defs) == {"pipeline_snapshots", "run_health_check", "apply_pipeline_changes", "submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model", "get_dynamic_entity_lists", "set_dynamic_entity_lists"}
+assert set(service_defs) == {"manage_cloud_target", "manage_entity_list", "pipeline_snapshots", "run_health_check", "apply_pipeline_changes", "submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model", "get_dynamic_entity_lists", "set_dynamic_entity_lists"}
 hass = Mock()
 services.register_services(hass)
 power_schema = next(call.kwargs["schema"] for call in hass.services.async_register.call_args_list
@@ -94,9 +94,9 @@ async def validate_dashboard_services():
     hass.config_entries.async_entries.return_value = [SimpleNamespace(state=ConfigEntryState.LOADED, runtime_data=runtime)]
     hass.auth.async_get_user = AsyncMock(return_value=Mock(is_admin=True))
 
-    async def invoke(name, data):
+    async def invoke(name, data, user_id="admin"):
         handler, schema = registered[name]
-        return await handler(ServiceCall(hass, services.DOMAIN, name, schema(data), context=Context(user_id="admin")))
+        return await handler(ServiceCall(hass, services.DOMAIN, name, schema(data), context=Context(user_id=user_id)))
 
     check = await invoke("run_health_check", {})
     assert check["ready"] and check["ollama"] and check["cloud"] is False
@@ -104,6 +104,7 @@ async def validate_dashboard_services():
     await invoke("apply_pipeline_changes", data)
     assert document["settings"]["cloudTimeoutSeconds"] == 90
     entry = hass.config_entries.async_entries.return_value[0]
+    entry.entry_id = "one"
     entry.options = {"arbitration_mode": "active"}
     hass.config_entries.async_update_entry.side_effect = lambda entry, options: setattr(entry, "options", options)
     one, two = "assist_satellite.one", "assist_satellite.two"
@@ -121,14 +122,47 @@ async def validate_dashboard_services():
         pass
     else:
         raise AssertionError("Preferred satellite outside participation list accepted")
+    from homeassistant.helpers import entity_registry as er
+    registry = Mock()
+    registry.async_get.return_value = SimpleNamespace(
+        unique_id="one_opt_dynamic_pinned_entities", platform=services.DOMAIN,
+        config_entry_id="one", disabled_by=None,
+    )
+    bulk = {"list_entity_id": "text.renamed_pins", "operation": "replace",
+            "members": ["sensor.long_entity_name_" + str(i) for i in range(20)]}
+    with patch.object(er, "async_get", return_value=registry):
+        assert await invoke("manage_entity_list", bulk) == {"count": 20}
+        assert entry.options["dynamic_pinned_entities"] == bulk["members"]
+        assert await invoke("manage_entity_list", {**bulk, "members": []}) == {"count": 0}
+        registry.async_get.return_value.unique_id = "one_opt_dynamic_presence_entity"
+        try:
+            await invoke("manage_entity_list", bulk)
+        except HomeAssistantError:
+            pass
+        else:
+            raise AssertionError("Accepted a non-list entity")
+    coordinator.data = {"configuredKeys": []}
+    target = {"operation": "add_provider", "provider_id": "new", "revision": 3, "confirm": True,
+              "fields": {"endpoint": "https://example.invalid/chat"}}
+    for payload, user in ((target, None), ({**target, "confirm": False}, "admin"),
+                          ({**target, "fields": {"apiKey": "forbidden"}}, "admin")):
+        try:
+            await invoke("manage_cloud_target", payload, user)
+        except (HomeAssistantError, services.vol.Invalid):
+            pass
+        else:
+            raise AssertionError("Unconfirmed or unsafe provider change accepted")
+        assert not document["settings"]["providers"]
+    await invoke("manage_cloud_target", target)
+    assert document["settings"]["providers"][0]["apiKey"] is None
     hass.auth.async_get_user.return_value = Mock(is_admin=False)
-    for service, payload in (("apply_pipeline_changes", data), ("run_health_check", {}), ("pipeline_snapshots", {"operation": "list"})):
+    for service, payload in (("manage_cloud_target", target), ("manage_entity_list", bulk), ("apply_pipeline_changes", data), ("run_health_check", {}), ("pipeline_snapshots", {"operation": "list"})):
         try:
             await invoke(service, payload)
         except HomeAssistantError:
             continue
         raise AssertionError("Viewer could invoke " + service)
-    coordinator.mutate.assert_awaited_once()
+    assert coordinator.mutate.await_count == 2
 
 
 asyncio.run(validate_dashboard_services())
@@ -464,6 +498,27 @@ async def validate_option_entities():
             entities[spec.key] = entity
     specs = importlib.import_module(PREFIX + ".entities").OPTION_SETTINGS
     assert len(entities) == len(specs) == len({(s.option_key, s.member) for s in specs})
+    pins = entities["dynamic_pinned_entities"]
+    await pins.async_set_value("+sensor.first,sensor.second")
+    assert pins.native_value == "2 selected"
+    await pins.async_set_value("-sensor.first")
+    assert entry.options["dynamic_pinned_entities"] == ["sensor.second"]
+    private = entities["dynamic_private_entities"]
+    await private.async_set_value("+sensor.hidden")
+    assert private.native_value == "1 selected" and "hidden" not in str(private.extra_state_attributes)
+    revision = private.extra_state_attributes["list_revision"]
+    ref = {"entity_id": "sensor.other", "registry_id": "secret", "quarantined": True}
+    entry.options["dynamic_private_entities"] = [ref]
+    await private._options_updated(hass, entry)
+    assert private.native_value == "1 selected" and private.extra_state_attributes == {"list_revision": revision + 1}
+    await private.async_set_value("+sensor.hidden")
+    assert entry.options["dynamic_private_entities"] == [ref, "sensor.hidden"]
+    await private.async_set_value("-sensor.other")
+    await entities["arbitration_preferred_satellites"].async_set_value("+assist_satellite.one")
+    await entities["voice_estimate_only"].async_set_value("+assist_satellite.one")
+    await entities["voice_satellites"].async_set_value("-assist_satellite.one")
+    assert all(entities[key].native_value == "0 selected" for key in ("voice_satellites", *services.SUBSETS))
+    await entities["voice_satellites"].async_set_value("+assist_satellite.one")
     assert entities["queue_polling_interval"].native_value == 14
     assert entities["arbitration_window_ms"].native_value == 400
     assert entities["arbitration_mode"].current_option == "dry_run"
@@ -489,9 +544,11 @@ async def validate_option_entities():
     cfg = flow.DynamicEntitiesConfig.from_options(entry.options)
     assert cfg.v2 and cfg.reference_minutes == 23 and cfg.protection_labels[1] == "protected_zone"
     assert cfg.broad_off == ("remote",)
+    private.async_set_context(Context(user_id="viewer"))
     entities["dynamic_api_v2"].async_set_context(Context(user_id="viewer"))
     hass.auth.async_get_user = AsyncMock(return_value=SimpleNamespace(is_admin=False))
     for key, method, args in (
+        ("dynamic_private_entities", "async_set_value", ("-sensor.hidden",)),
         ("dynamic_api_v2", "async_turn_off", ()),
         ("dynamic_label_protected", "async_set_value", ("Not A Slug!",)),
         ("dynamic_label_hidden", "async_set_value", ("",)),
@@ -525,7 +582,7 @@ async def validate_option_entities():
             import voluptuous_serialize
             fields = voluptuous_serialize.convert(schema, custom_serializer=cv.custom_serializer)
         assert {field["name"] for field in fields} == expected
-        assert not expected.intersection(s.option_key for s in specs)
+        assert expected <= set(services.LIST_KEYS) and expected <= entities.keys()
         updated = await step(fake, schema({}))
         assert entry.options.items() <= updated["data"].items()
 

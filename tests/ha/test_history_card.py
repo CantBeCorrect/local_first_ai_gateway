@@ -228,14 +228,96 @@ def main():
         page.get_by_text('Settings revision 4').wait_for()
         assert page.evaluate('providerCalls.find(c=>c.service==="set_cloud_target_enabled").service_data.revision') == 3
         assert page.evaluate('providerCalls.find(c=>c.service==="set_cloud_target_enabled").service_data.confirm') is True
+        page.get_by_text('Edit instant order as text').click()
         page.get_by_role('textbox', name='instant model order').fill('p/m')
         page.once('dialog', lambda d: d.accept())
         page.get_by_role('button', name='Save instant order').click()
         page.get_by_text('Settings revision 5').wait_for()
+        page.get_by_text('Edit voice order as text').click()
         page.get_by_role('textbox', name='voice model order').fill('p/m')
         page.once('dialog', lambda d: d.accept())
         page.get_by_role('button', name='Save voice order').click()
         page.get_by_text('Settings revision 6').wait_for()
+        # Cloud administration, including stale revisions, keyed endpoints and profile order.
+        page.evaluate("""() => {
+          const prior = providerHass.callWS;
+          providerHass.callWS = async req => {
+            if (req.service !== 'manage_cloud_target') return prior(req);
+            const d = req.service_data;
+            providerCalls.push(req);
+            if (window.rejectEdit) throw Error('Stale revision');
+            if (!d.confirm || d.revision !== providerMock.revision) throw Error('Wrong revision');
+            const ps = providerMock.providers;
+            const p = ps.find(item => item.id === d.provider_id);
+            const m = p?.models.find(item => item.id === d.model_id);
+            switch (d.operation) {
+              case 'add_provider': ps.push({id:d.provider_id,models:[],...d.fields}); break;
+              case 'edit_provider': Object.assign(p,d.fields); break;
+              case 'remove_provider': ps.splice(ps.indexOf(p),1); break;
+              case 'add_model': p.models.push({id:d.model_id,...d.fields}); break;
+              case 'edit_model': Object.assign(m,d.fields); break;
+              case 'remove_model': p.models.splice(p.models.indexOf(m),1); break;
+              default: throw Error('Unexpected operation');
+            }
+            providerMock.revision++;
+            return {response:{updated:true}};
+          };
+        }""")
+        card = page.locator("local-first-ai-gateway-providers")
+        def click(label, revision=None):
+            if revision:
+                page.once('dialog', lambda d: d.accept())
+            card.get_by_role('button', name=label, exact=True).last.click()
+            if revision:
+                card.get_by_text('Settings revision ' + str(revision), exact=True).wait_for(timeout=4000)
+
+        click('Edit provider')
+        assert card.get_by_label('Chat completions endpoint').is_disabled()
+        assert card.locator('input[type=password]').count() == 0
+        click('Cancel')
+        click('Add provider')
+        card.get_by_label('Provider ID').fill('provider-2')
+        card.get_by_label('Chat completions endpoint').fill('https://example.invalid/chat')
+        click('Save provider', 7)
+        assert page.evaluate('providerMock.providers[1].enabled') is False
+        click('Edit provider')
+        card.get_by_label('Concurrent requests').fill('7')
+        page.evaluate('window.rejectEdit = true')
+        page.once('dialog', lambda d: d.accept())
+        click('Save provider')
+        card.get_by_text('Stale revision', exact=False).wait_for()
+        assert card.get_by_label('Concurrent requests').input_value() == "7"
+        page.evaluate('window.rejectEdit = false')
+        click('Save provider', 8)
+        click('Add model')
+        card.get_by_label('Model ID').fill('fast')
+        card.get_by_label('API model name').fill('cloud/v2')
+        card.get_by_label('Reasoning effort').select_option('high')
+        card.get_by_label('Input USD per million tokens').fill('0')
+        card.get_by_label('Stream usage').uncheck()
+        click('Save model', 9)
+        assert page.evaluate('providerCalls.at(-2).service_data.fields.input_usd_per_million') == 0
+        assert page.evaluate('providerCalls.at(-2).service_data.fields.output_usd_per_million') is None
+        assert page.evaluate('providerCalls.at(-2).service_data.fields.supports_stream_usage') is False
+        click('Edit model')
+        card.get_by_label('Temperature').fill('0.4')
+        click('Save model', 10)
+        assert page.evaluate('providerMock.providers[1].models[0].temperature') == .4
+        instant = card.locator('section').filter(has_text='instant model order')
+        instant.get_by_label('Choose instant model').select_option('provider-2/fast')
+        instant.get_by_role('button',name='Append').click()
+        instant.get_by_label('Move provider-2/fast up').click()
+        click('Save instant order', 11)
+        assert page.evaluate('providerMock.profiles.instant.model_order') == ['provider-2/fast', 'p/m']
+        instant.get_by_label('Remove provider-2/fast from instant').click()
+        click('Save instant order', 12)
+        page.once('dialog', lambda d: d.dismiss())
+        click('Remove model')
+        assert page.evaluate('providerMock.revision') == 12
+        click('Remove model', 13)
+        click('Remove provider', 14)
+        assert page.evaluate('providerMock.providers.length') == 1
+        assert not page.evaluate('providerCalls.some(req => /api_?key/i.test(JSON.stringify(req.service_data)))')
         page.evaluate('providerCard.hass={...providerHass,user:{id:"admin",is_admin:false}}')
         page.get_by_text('Provider management is available only to Home Assistant administrators.').wait_for()
         assert page.get_by_role('button', name='Enable model', exact=True).count() == 0

@@ -512,3 +512,61 @@ pipeline_snapshots:
     confirm:
       selector:
         boolean:
+manage_entity_list:
+  name: Manage gateway entity list
+  description: Add, remove or replace multiple members of one list. Replacing with an empty list clears it.
+  fields:
+    list_entity_id:
+      required: true
+      name: Gateway list
+      selector:
+        entity:
+          filter:
+            - domain: text
+              integration: local_first_ai_gateway
+    operation:
+      required: true
+      default: add
+      selector:
+        select:
+          options: [add, remove, replace]
+    members:
+      required: true
+      selector:
+        entity:
+          multiple: true
+manage_cloud_target:
+  name: Manage cloud provider or model
+  description: Apply a confirmed change to the displayed revision. Credentials are managed in Configure only.
+  fields:
+    operation:
+      required: true
+      selector:
+        select:
+          options: [add_provider, edit_provider, remove_provider, add_model, edit_model, remove_model]
+    provider_id:
+      required: true
+      selector:
+        text:
+    model_id:
+      selector:
+        text:
+    fields:
+      description: Editable fields from the dashboard. Omit for removals.
+      selector:
+        object:
+    revision:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 2147483647
+          mode: box
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:

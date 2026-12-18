@@ -17,6 +17,7 @@ from .const import (CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INT
                     CONF_DYNAMIC_PRESENCE_ENTITY,
                     CONF_VOICE_PROGRESS_CUE_THRESHOLD_MS, DEFAULT_VOICE_PROGRESS_CUE_THRESHOLD_MS,
                     CONF_VOICE_PROGRESS_CUE_SOUND, DEFAULT_VOICE_PROGRESS_CUE_SOUND)
+from .entity_lists import entity_ids
 from .coordinator import GatewayCoordinator
 from .entities import effective_arbitration_mode
 
@@ -34,25 +35,13 @@ class RuntimeData:
     voice_options_snapshot: tuple[Any, ...] = ()
 
 
-def _entity_list_option(raw: Any) -> list[str]:
-    if raw is None:
-        return []
-    if isinstance(raw, str):
-        items = [s.strip() for s in raw.split(",") if s.strip()]
-    elif isinstance(raw, (list, tuple, set)):
-        items = [str(s).strip() for s in raw if str(s).strip()]
-    else:
-        return []
-    return list(dict.fromkeys(items))
-
-
 def _voice_options_snapshot(options: Any) -> tuple[Any, ...]:
-    satellites = tuple(s for s in _entity_list_option(options.get("voice_satellites")) if s.startswith("assist_satellite."))
-    estimate_only = tuple(s for s in _entity_list_option(options.get("voice_estimate_only")) if s.startswith("assist_satellite."))
+    satellites = tuple(s for s in entity_ids(options.get("voice_satellites")) if s.startswith("assist_satellite."))
+    estimate_only = tuple(s for s in entity_ids(options.get("voice_estimate_only")) if s.startswith("assist_satellite."))
     voice_extended = bool(options.get("voice_extended_events", False))
     arb_mode = effective_arbitration_mode(options)
     arb_window = int(options.get(CONF_ARBITRATION_WINDOW_MS, DEFAULT_ARBITRATION_WINDOW_MS))
-    arb_preferred = tuple(s for s in _entity_list_option(options.get(CONF_ARBITRATION_PREFERRED_SATELLITES)) if s in satellites)
+    arb_preferred = tuple(s for s in entity_ids(options.get(CONF_ARBITRATION_PREFERRED_SATELLITES)) if s in satellites)
     arb_pres_mode = str(options.get(CONF_ARBITRATION_PRESENCE_MODE, DEFAULT_ARBITRATION_PRESENCE_MODE))
     arb_pres_entity = str(options.get(CONF_ARBITRATION_PRESENCE_ENTITY) or "").strip()
     if satellites and arb_mode != "off" and arb_pres_mode != "off" and not arb_pres_entity:
@@ -199,7 +188,7 @@ async def async_setup_entry(hass, entry):
         rt.status.update_interval = timedelta(seconds=int(updated_entry.options.get(CONF_STATUS_INTERVAL, DEFAULT_STATUS_INTERVAL)))
         if rt.progress_cue is not None:
             new_satellites = tuple(
-                s for s in _entity_list_option(updated_entry.options.get("voice_satellites"))
+                s for s in entity_ids(updated_entry.options.get("voice_satellites"))
                 if s.startswith("assist_satellite.")
             )
             rt.progress_cue.reconfigure(

@@ -17,6 +17,8 @@ from .const import (
 )
 from .dynamic_entities.scope import ENTITY_ID_RE, DynamicEntitiesConfig
 from .entities import SETTINGS
+from .entity_lists import LIST_KEYS, SATELLITES, SUBSETS, edit_list, entity_ids, members, update_lists
+from .cloud_editor import MODEL_FIELDS, OPERATIONS, PROVIDER_FIELDS, edit_cloud_target, editor_configuration
 from .health import dashboard_checks
 from .coordinator import ERROR_TEXT
 from .settings_ops import apply_pipeline_changes, provider_by_id, model_by_id, set_model_order
@@ -24,22 +26,8 @@ from .sensor import provider_attributes
 from .voice_sessions import label_satellites
 
 
-def _as_entity_list(raw):
-    if raw is None:
-        return []
-    if isinstance(raw, str):
-        items = [x.strip() for x in raw.split(",") if x.strip()]
-    elif isinstance(raw, (list, tuple, set)):
-        items = [str(x).strip() for x in raw if str(x).strip()]
-    else:
-        return []
-    return list(dict.fromkeys(items))
-
-
 def _dynamic_lists_snapshot(entry, runtime):
     cfg = DynamicEntitiesConfig.from_options(entry.options)
-    satellites = [s for s in _as_entity_list(entry.options.get("voice_satellites")) if s.startswith("assist_satellite.")]
-    estimate_only = [s for s in _as_entity_list(entry.options.get("voice_estimate_only")) if s in satellites]
     labeled_private = []
     labeled_pinned = []
     dyn = getattr(runtime, "dynamic_entities", None)
@@ -56,11 +44,7 @@ def _dynamic_lists_snapshot(entry, runtime):
         "private_entities": [ref.entity_id for ref in cfg.private_entities],
         "pinned_entities": list(cfg.pinned_entities),
         "presence_entity": cfg.presence_entity,
-        "voice_satellites": satellites,
-        "voice_estimate_only": estimate_only,
-        CONF_ARBITRATION_PREFERRED_SATELLITES: [
-            s for s in _as_entity_list(entry.options.get(CONF_ARBITRATION_PREFERRED_SATELLITES)) if s in satellites
-        ],
+        **{key: members(entry.options, key) for key in (SATELLITES, *SUBSETS)},
         "private_label": cfg.private_label,
         "pinned_label": cfg.pinned_label,
         "labeled_private_entities": labeled_private,
@@ -71,7 +55,7 @@ def _dynamic_lists_snapshot(entry, runtime):
 
 
 def register_services(hass):
-    async def entry_and_runtime(call):
+    async def resolve_entry(call):
         # Management token authorizes all job contents. Restrict explicit user calls to admins;
         # trusted HA automations/scripts may run without a user_id.
         if call.context.user_id is not None:
@@ -79,14 +63,27 @@ def register_services(hass):
             if user is None or not user.is_admin:
                 raise HomeAssistantError("Gateway management requires an administrator.")
         entries = [e for e in hass.config_entries.async_entries(DOMAIN) if e.state == ConfigEntryState.LOADED]
+        if call.service == "manage_entity_list":
+            from homeassistant.helpers import entity_registry as er
+            record = er.async_get(hass).async_get(call.data["list_entity_id"])
+            if record is None or record.platform != DOMAIN or record.disabled_by is not None:
+                raise HomeAssistantError("Select an enabled gateway list entity.")
+            entries = [e for e in entries if e.entry_id == record.config_entry_id]
         if (entry_id := call.data.get("config_entry_id")) is not None:
             entries = [e for e in entries if e.entry_id == entry_id]
         if len(entries) != 1:
             raise HomeAssistantError("Select exactly one loaded gateway configuration entry.")
-        return entries[0], entries[0].runtime_data
+        entry = entries[0]
+        if call.service == "manage_entity_list":
+            key = next((k for k in LIST_KEYS if record.unique_id == f"{entry.entry_id}_opt_{k}"), None)
+            if not key:
+                raise HomeAssistantError("Select a gateway list entity.")
+            return entry, key
+        return entry, None
 
     async def handler(call):
-        entry, runtime = await entry_and_runtime(call)
+        entry, list_key = await resolve_entry(call)
+        runtime = entry.runtime_data
         api = runtime.status.api
         try:
             if call.service == "pipeline_snapshots":
@@ -120,6 +117,13 @@ def register_services(hass):
                 except GatewayError as exc:
                     raise HomeAssistantError(ERROR_TEXT.get(exc.code, "Could not apply changes.")) from None
                 return {}
+            if call.service == "manage_entity_list":
+                try:
+                    updated = edit_list(entry.options, list_key, call.data["operation"], call.data["members"])
+                except ValueError as exc:
+                    raise HomeAssistantError(str(exc)) from None
+                hass.config_entries.async_update_entry(entry, options=updated)
+                return {"count": len(members(updated, list_key))}
             if call.service == "get_dynamic_entity_lists":
                 return _dynamic_lists_snapshot(entry, runtime)
             if call.service == "set_dynamic_entity_lists":
@@ -129,33 +133,20 @@ def register_services(hass):
                             or dyn.entry_id != entry.entry_id or not await dyn.v2.cancel(call.data["cancel_entity_job"])):
                         raise HomeAssistantError("Job unavailable or already executed.")
                     return _dynamic_lists_snapshot(entry, runtime)
-                updated = dict(entry.options)
-                if "private_entities" in call.data:
-                    priv = _as_entity_list(call.data["private_entities"])
-                    if not all(ENTITY_ID_RE.match(x) for x in priv):
-                        raise HomeAssistantError("Invalid entity ID in private_entities.")
-                    updated[CONF_DYNAMIC_PRIVATE_ENTITIES] = priv
-                if "pinned_entities" in call.data:
-                    pinned = _as_entity_list(call.data["pinned_entities"])
-                    if len(pinned) > 20 or not all(ENTITY_ID_RE.match(x) for x in pinned):
-                        raise HomeAssistantError("pinned_entities allows at most 20 valid entity IDs.")
-                    updated[CONF_DYNAMIC_PINNED_ENTITIES] = pinned
+                aliases = {"private_entities": CONF_DYNAMIC_PRIVATE_ENTITIES,
+                           "pinned_entities": CONF_DYNAMIC_PINNED_ENTITIES,
+                           **{key: key for key in (SATELLITES, *SUBSETS)}}
+                try:
+                    updated = update_lists(entry.options, {
+                        key: call.data[field] for field, key in aliases.items() if field in call.data
+                    })
+                except ValueError as exc:
+                    raise HomeAssistantError(str(exc)) from None
                 if "presence_entity" in call.data:
                     pres = str(call.data["presence_entity"] or "").strip()
                     if pres and not ENTITY_ID_RE.match(pres):
                         raise HomeAssistantError("Invalid presence_entity ID.")
                     updated[CONF_DYNAMIC_PRESENCE_ENTITY] = pres
-                subsets = ("voice_estimate_only", CONF_ARBITRATION_PREFERRED_SATELLITES)
-                if "voice_satellites" in call.data or any(k in call.data for k in subsets):
-                    sats = _as_entity_list(call.data.get("voice_satellites", updated.get("voice_satellites")))
-                    if len(sats) > 64 or not all(s.startswith("assist_satellite.") and ENTITY_ID_RE.match(s) for s in sats):
-                        raise HomeAssistantError("voice_satellites must contain at most 64 assist_satellite entity IDs.")
-                    updated["voice_satellites"] = sats
-                    for key in subsets:
-                        selected = _as_entity_list(call.data.get(key, updated.get(key)))
-                        if key in call.data and not set(selected).issubset(sats):
-                            raise HomeAssistantError("Choose only participating voice satellites.")
-                        updated[key] = [s for s in selected if s in sats]
                 if "private_label" in call.data:
                     updated[CONF_DYNAMIC_PRIVATE_LABEL] = str(call.data["private_label"] or "").strip()[:64]
                 if "pinned_label" in call.data:
@@ -196,7 +187,18 @@ def register_services(hass):
                 return result
             if call.service == "list_provider_configuration":
                 doc = await runtime.settings.document()
-                return {"revision": doc["revision"], **provider_attributes(doc)}
+                return editor_configuration(doc, provider_attributes(doc))
+            if call.service == "manage_cloud_target":
+                if not call.context.user_id or not call.data["confirm"]:
+                    raise HomeAssistantError("An administrator must confirm this cloud configuration change.")
+                # mutate refreshes the redacted document under the coordinator lock.
+                def edit(settings):
+                    edit_cloud_target(settings, call.data, runtime.settings.data["configuredKeys"])
+                try:
+                    await runtime.settings.mutate(edit, call.data["revision"])
+                except GatewayError as exc:
+                    raise HomeAssistantError(ERROR_TEXT.get(exc.code, "Cloud configuration rejected.")) from None
+                return {"updated": True}
             if call.service == "set_cloud_target_enabled":
                 if not call.data["confirm"]:
                     raise HomeAssistantError("Confirm the provider/model change.")
@@ -237,7 +239,7 @@ def register_services(hass):
                 return {"passed": passed, "entity_id": entity_id}
             if call.service == "list_history":
                 page = await api.history(call.data["limit"], call.data["offset"], **{k: call.data[k] for k in ("conversation", "source", "route", "outcome") if k in call.data})
-                satellites = [s for s in _as_entity_list(entry.options.get("voice_satellites"))
+                satellites = [s for s in entity_ids(entry.options.get("voice_satellites"))
                               if s.startswith("assist_satellite.")]
                 label_satellites(page["requests"], entry.entry_id, satellites)
                 return page
@@ -302,6 +304,19 @@ def register_services(hass):
         "get_history_content": vol.Schema(base | {vol.Required("request_id"): cv.string, vol.Required("confirm"): cv.boolean}),
         "desktop_power": vol.Schema(base | {vol.Required("operation"): vol.In(DESKTOP_POWER_OPERATIONS), vol.Required("confirm"): cv.boolean}),
         "list_provider_configuration": vol.Schema(base),
+        "manage_cloud_target": vol.Schema(base | {
+            vol.Required("operation"): vol.In(OPERATIONS),
+            vol.Required("provider_id"): str,
+            vol.Optional("model_id"): str,
+            vol.Optional("fields"): {vol.In(PROVIDER_FIELDS.keys() | MODEL_FIELDS.keys()): vol.Any(str, bool, int, float, None)},
+            vol.Required("revision"): vol.All(int, vol.Range(min=0)),
+            vol.Required("confirm"): bool,
+        }),
+        "manage_entity_list": vol.Schema({
+            vol.Required("list_entity_id"): cv.entity_domain("text"),
+            vol.Required("operation"): vol.In(("add", "remove", "replace")),
+            vol.Required("members"): [cv.entity_id],
+        }),
         "set_cloud_target_enabled": vol.Schema(base | {vol.Required("provider_id"): cv.string, vol.Optional("model_id"): cv.string, vol.Required("enabled"): cv.boolean, vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
         "set_profile_model_order": vol.Schema(base | {vol.Required("profile"): vol.In(["instant", "interactive", "balanced", "voice", "background", "eventually"]), vol.Required("model_order"): [cv.string], vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
         "test_ai_task": vol.Schema(base | {vol.Required("entity_id"): cv.entity_id, vol.Required("confirm"): cv.boolean}),
@@ -335,4 +350,4 @@ def register_services(hass):
         }),
     }
     for name, schema in schemas.items():
-        hass.services.async_register(DOMAIN, name, handler, schema=schema, supports_response=SupportsResponse.OPTIONAL if name in ("manage_waiting_request", "clear_waiting_queue", "delete_history", "desktop_power", "set_cloud_target_enabled", "set_profile_model_order", "revalidate_metadata", "load_model", "unload_model", "set_dynamic_entity_lists") else SupportsResponse.ONLY)
+        hass.services.async_register(DOMAIN, name, handler, schema=schema, supports_response=SupportsResponse.OPTIONAL if name in ("manage_cloud_target", "manage_entity_list", "manage_waiting_request", "clear_waiting_queue", "delete_history", "desktop_power", "set_cloud_target_enabled", "set_profile_model_order", "revalidate_metadata", "load_model", "unload_model", "set_dynamic_entity_lists") else SupportsResponse.ONLY)

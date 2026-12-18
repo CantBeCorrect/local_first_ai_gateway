@@ -27,6 +27,79 @@ def example():
                      "private": {"priority": "background", "allowCloud": False, "modelOrder": []}}}, "configuredKeys": ["p"]}
 
 
+class CloudEditorTests(unittest.TestCase):
+    def setUp(self):
+        self.editor = importlib.import_module("gateway_test.cloud_editor")
+        self.doc = example()
+        self.settings = self.doc["settings"]
+        self.p = self.settings["providers"][0]
+
+    def apply(self, operation, provider="p", model_id=None, **fields):
+        data = {"operation": operation, "provider_id": provider, "fields": fields}
+        if model_id is not None:
+            data["model_id"] = model_id
+        self.editor.edit_cloud_target(self.settings, data, self.doc["configuredKeys"])
+
+    def test_create_update_remove_and_preserve_unedited_fields(self):
+        self.apply("add_provider", "new", endpoint="https://example.invalid/chat", daily_budget_cents=500)
+        created = self.settings["providers"][1]
+        self.assertFalse(created["enabled"])
+        self.assertIsNone(created["apiKey"])
+        self.apply("edit_provider", "new", concurrency=8, monthly_budget_cents=900)
+        self.assertEqual(created["dailyBudgetCents"], 500)
+        self.apply("add_model", "new", "one", **{
+            "model": "one:v2", "supports_tools": True, "supports_json": False, "supports_stream_usage": False,
+            "reasoning_effort": "high", "max_completion_tokens": 400, "temperature": 0.1,
+            "input_usd_per_million": 0, "output_usd_per_million": 0.25,
+        })
+        model = created["models"][0]
+        self.assertFalse(model["supportsStreamUsage"])
+        self.assertEqual(model["maxCompletionTokens"], 400)
+        self.assertEqual(model["inputUsdPerMillion"], 0)
+        self.apply("edit_model", "new", "one", temperature=None, supports_tools=False)
+        self.assertIsNone(model["temperature"])
+        self.assertEqual(model["outputUsdPerMillion"], 0.25)
+        self.apply("remove_model", "new", "one")
+        self.assertFalse(created["models"])
+        self.apply("remove_provider", "new")
+        self.assertEqual(self.settings["providers"], [self.p])
+        self.apply("edit_provider", enabled=False)
+        self.assertEqual(self.p["apiKey"], "mock-private-key")
+        self.assertEqual(len(self.p["models"]), 2)
+
+    def test_reject_unsafe_edits_and_references(self):
+        original = copy.deepcopy(self.settings)
+        for op, args in (
+            ("add_provider", {"endpoint": "https://example.invalid"}),
+            ("remove_provider", {}),
+            ("remove_model", {"model_id": "a"}),
+            ("edit_provider", {"endpoint": "https://another.invalid"}),
+            ("edit_provider", {"apiKey": "replacement"}),
+            ("edit_provider", {"concurrency": True}),
+            ("edit_model", {"model_id": "a", "supports_streaming": "true"}),
+            ("edit_model", {"model_id": "a", "temperature": float("nan")}),
+            ("edit_model", {"model_id": "a", "max_completion_tokens": 0}),
+            ("edit_model", {"model_id": "a", "input_usd_per_million": -1}),
+            ("edit_model", {"model_id": "a", "id": "renamed"}),
+            ("edit_model", {"model_id": "a", "daily_budget_cents": 10_000_001}),
+        ):
+            with self.subTest(op=op, args=args), self.assertRaises(api_module.GatewayError):
+                self.apply(op, **args)
+            self.assertEqual(self.settings, original)
+
+    def test_redact_and_reject_credentials_in_endpoint(self):
+        for endpoint in ("https://user:pass@host.test", "https://host.test/?api_key=secret",
+                         "http://host.test", "https://host.test/#secret", "https://host.test:bad"):
+            with self.assertRaises(api_module.GatewayError):
+                self.apply("add_provider", "new", endpoint=endpoint)
+            self.p["endpoint"] = endpoint
+            public = {"providers": [{"models": [{}, {}]}]}
+            result = self.editor.editor_configuration(self.doc, public)
+            self.assertIsNone(result["providers"][0]["endpoint"])
+            self.assertNotIn("apiKey", str(result))
+            self.assertNotIn("mock-private-key", str(result))
+
+
 class SnapshotTests(unittest.IsolatedAsyncioTestCase):
     async def test_retention_and_restore(self):
         from entity_inventory import setting_specs

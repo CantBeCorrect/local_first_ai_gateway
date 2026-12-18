@@ -20,6 +20,7 @@ ERROR_TEXT = {
     "unavailable": "Management API disabled or unavailable.", "invalid_settings": "Gateway rejected these settings; check ranges and dependent fields.",
     "cannot_connect": "Cannot connect to the gateway.", "unsupported_version": "Gateway does not expose the required v0.4 management API.",
     "invalid_response": "Unexpected response from gateway.", "http_error": "Gateway request failed.",
+    "keyed_endpoint": "Use Configure to replace or clear the provider key when changing its endpoint.",
     "model_referenced": "Remove this model from all explicit profile orders before deleting it.",
     "not_found": "Provider or model no longer exists.", "invalid_order": "Use unique existing provider/model IDs.",
     "private_profile": "Local-only profiles cannot have a cloud model order.",

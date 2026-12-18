@@ -139,9 +139,31 @@ Broker settings writes fetch a fresh revision, preserve existing credentials via
 
 Queue metadata includes active local, waiting local and active cloud requests, IDs, original/effective priorities, captured privacy policy and remaining budget where available. Prompts, histories, credentials and client addresses are not included. The integration filters queue fields and excludes request arrays from recorder attributes. The queue is a monitoring view; cancel/reprioritize/pause and manual wake/preload actions need future authenticated broker endpoints.
 
+## Entity and satellite lists
+
+Open **AI Gateway → Configuration → Private, Pinned & Voice Lists** to search and select multiple entities. The same five lists are available under the integration's **Configure** menu and as [configuration entities on the gateway device](home-assistant-entities.md#editable-entity-lists). All three editors use the same saved selections. Removing a participating satellite also removes it from the preferred and estimated-playback lists.
+
+Each text entity shows the number selected. This keeps private IDs out of recorded entity state and avoids Home Assistant's 255-character state limit. For a quick edit, replace the count with `+light.kitchen,light.hall` to add both or `-light.hall` to remove one. To select multiple members with Home Assistant's entity picker, use **Developer tools → Actions → Local First AI Gateway → Manage gateway entity list**.
+
+```yaml
+action: local_first_ai_gateway.manage_entity_list
+data:
+  list_entity_id: text.local_first_ai_gateway_pinned_entities
+  operation: add
+  members:
+    - light.kitchen
+    - light.hall
+```
+
+Use `remove` to drop selected members or `replace` to set the entire list. **Replacing with `members: []` clears the list.** Action inputs can appear in automation traces. Only administrators can edit lists interactively.
+
 ## Providers and models
 
-Open Settings → Devices & services → Local First AI Gateway → Configure. The configuration menu offers:
+As an administrator, open **AI Gateway → Configuration → Cloud Providers & Model Order**. Use **Add provider**, then **Add model** under that provider. Edit or remove either from the same card. Set provider and model budgets in cents and model prices in USD per million tokens. Leave both prices empty for automatic pricing. Use **Configure → Edit provider** for credentials or to change the endpoint of a provider with a saved key.
+
+Under **Profile cloud model order**, choose a model, click **Append**, then use the arrows to reorder it. You can also paste one `providerId/modelId` per line. Save each profile separately. An empty list allows all eligible models. Remove references from every profile before deleting a provider or model.
+
+You can also use **Settings → Devices & services → Local First AI Gateway → Configure**.
 
 - Add, edit or remove a provider: immutable identifier, endpoint, enabled state, concurrency and write-only key replacement/clear. When changing a provider's endpoint, the broker requires explicitly replacing or clearing its old key; do not silently reuse credentials at a new destination. A provider ID can be changed by adding a new provider and migrating model references, then deleting the old one.
 - Add, edit or remove models under each provider: immutable identifier, exact provider API model name, enabled state, capabilities (tools, structured JSON, streaming), optional reasoning effort, temperature and output-token limit. `provider_default` / blank leaves a parameter unset. Only declare capabilities the provider really supports.
@@ -238,7 +260,7 @@ See [the v1.0 acceptance guide](home-assistant-acceptance.md) for the installabl
 
 ## v1.1 current workflow
 
-Use the six gateway views in `home_assistant/dashboard-view.yaml` and the merge utility with `--replace-gateway` for an existing dashboard. The history card has metadata-only defaults, explicit content retrieval, filters and page export. Provider/model enablement and order can be changed directly on its card; creation, keys, prices and budgets remain Configure forms. Queue actions and safeguarded desktop actions are direct dashboard controls. The native `test_ai_task` and `test_conversation` actions replace the optional package. See [upgrade guide](v1.1-upgrade.md) and [inventory](home-assistant-entities.md). Inferred conversation IDs are not authoritative HA conversation IDs.
+Use the six gateway views in `home_assistant/dashboard-view.yaml` and the merge utility with `--replace-gateway` for an existing dashboard. The history card has metadata-only defaults, explicit content retrieval, filters and page export. Use the cloud providers card to manage providers, models, prices, budgets and profile order. Manage API keys in Configure. Queue actions and safeguarded desktop actions are direct dashboard controls. The native `test_ai_task` and `test_conversation` actions replace the optional package. See [upgrade guide](v1.1-upgrade.md) and [inventory](home-assistant-entities.md). Inferred conversation IDs are not authoritative HA conversation IDs.
 
 ## Export conversations for LLM troubleshooting
 

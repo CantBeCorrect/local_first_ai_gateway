@@ -60,7 +60,7 @@ Queue attributes: `active_request`, `waiting`, `cloud_requests`, `queue_limit`, 
 
 ## Configuration forms
 
-All provider/model fields (ID at creation, enabled, HTTPS endpoint, concurrency, credential replacement/clear, model name, capabilities, optional reasoning effort/temperature/token limit), profile model order and multi-entity lists are editable through **Settings → Devices & services → Local First AI Gateway → Configure**. Private cloud permission is not editable. No unsupported queue mutation or power/update entities are created.
+Use [AI Gateway → Configuration](home-assistant.md#providers-and-models) or the integration’s **Configure** menu for providers, models, profile order and multi-entity lists. Only Configure handles credentials and endpoint changes for providers with saved keys. The five lists also have [device entities](#editable-entity-lists). Private cloud permission is not editable. No unsupported queue mutation or power/update entities are created.
 
 ## v0.6.0 additions
 
@@ -185,6 +185,8 @@ Native actions (all in `local_first_ai_gateway`):
 - `clear_waiting_queue` — Cancel all waiting requests without cloud fallback. Active inference is unaffected.
 - `get_history_content` — Explicit administrator-only retrieval. May contain sensitive content; avoid traces and exports.
 - `desktop_power` — Wake manually, expedite a gateway-owned restoration, or request independent manual sleep/shutdown after explicit confirmation. Independent actions can affect an unlocked PC; save work first.
+- `manage_entity_list` — Add, remove or replace multiple members of one list entity. Returns the resulting count.
+- `manage_cloud_target` — Add, edit or remove a provider or model with administrator confirmation and the displayed settings revision. API keys stay in Configure.
 - `list_provider_configuration` — Return redacted provider/model configuration and current settings revision.
 - `set_cloud_target_enabled` — Set a provider or individual model enabled flag using the displayed settings revision. Existing order and credentials are retained.
 - `set_profile_model_order` — Replace a cloud-eligible profile's explicit model order using provider/model IDs and displayed revision. Empty order uses all eligible models.
@@ -194,7 +196,7 @@ Native actions (all in `local_first_ai_gateway`):
 
 ## Complete default native entity ID index (v1.1)
 
-All 337 IDs below are represented across the six gateway views. Verify the live entity registry if you renamed any entities.
+All 342 IDs below are represented across the six gateway views. Verify the live entity registry if you renamed any entities.
 
 ### binary_sensor (22)
 
@@ -579,3 +581,13 @@ Open the gateway device or the **AI Gateway → Configuration** dashboard. Chang
 - `number.local_first_ai_gateway_queue_polling_interval`
 - `number.local_first_ai_gateway_settings_polling_interval`
 - `number.local_first_ai_gateway_status_polling_interval`
+
+### Editable entity lists
+
+Each entity displays a count. Enter `+light.kitchen,light.hall` to add members or `-light.hall` to remove one. Use the [list pickers or the manage_entity_list action](home-assistant.md#entity-and-satellite-lists) for bulk edits.
+
+- `text.local_first_ai_gateway_pinned_entities`
+- `text.local_first_ai_gateway_private_entities`
+- `text.local_first_ai_gateway_voice_satellites`
+- `text.local_first_ai_gateway_estimated_playback_satellites`
+- `text.local_first_ai_gateway_preferred_satellites`

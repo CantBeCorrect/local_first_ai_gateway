@@ -874,6 +874,12 @@ views:
         Leave the room sensor ID blank to use the Dynamic Home Control presence sensor.
     - type: custom:local-first-ai-gateway-dynamic-entities
       title: Private, Pinned & Voice Lists
+      list_entities:
+        - text.local_first_ai_gateway_pinned_entities
+        - text.local_first_ai_gateway_private_entities
+        - text.local_first_ai_gateway_voice_satellites
+        - text.local_first_ai_gateway_estimated_playback_satellites
+        - text.local_first_ai_gateway_preferred_satellites
       grid_options:
         columns: full
         rows: auto
@@ -991,7 +997,7 @@ views:
         columns: full
         rows: auto
   - type: grid
-    column_span: 2
+    column_span: 3
     cards:
     - type: heading
       heading: Cloud Providers & Model Order
