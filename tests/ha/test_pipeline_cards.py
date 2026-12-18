@@ -420,7 +420,7 @@ def main():
         assert page.evaluate("serviceCalls.length") == before
         timeout.fill("100")
         search.fill("cloud timeout")
-        card.locator('.search-option[data-setting$="cloud_timeout_seconds"]').click()
+        card.locator('.search-option[data-setting="number.local_first_ai_gateway_cloud_timeout_seconds"]').click()
         page.evaluate("""() => {
             pipelineCard.hass = {...hassMock, callService: (domain, service, data) =>
                 new Promise((resolve, reject) => {
