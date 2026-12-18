@@ -6,11 +6,12 @@ public enum HandoverRoute { Local, Cloud }
 public sealed record HandoverCandidate<T>(HandoverRoute Route, T Value, long Started, long Completed) where T : class;
 public sealed record HandoverPolicy(int CloudPenaltyPercent = 10, int MaxCloudGraceMilliseconds = 500,
     int LocalFallbackMilliseconds = 3000, int LocalGenerationStallSeconds = 10, int LocalQueueWaitMilliseconds = 2000,
-    bool HardFirstOfferDeadline = false)
+    bool HardFirstOfferDeadline = false, int ActiveProgressMaxMilliseconds = 0)
 {
     public void Validate() {
         if (CloudPenaltyPercent is < 0 or > 100 || MaxCloudGraceMilliseconds is < 0 or > 10000 ||
-            LocalFallbackMilliseconds is < 0 or > 60000 || LocalGenerationStallSeconds is < 1 or > 120 || LocalQueueWaitMilliseconds is < 0 or > 60000) throw new ArgumentOutOfRangeException(nameof(HandoverPolicy));
+            LocalFallbackMilliseconds is < 0 or > 60000 || LocalGenerationStallSeconds is < 1 or > 120 ||
+            LocalQueueWaitMilliseconds is < 0 or > 60000 || ActiveProgressMaxMilliseconds is < 0 or > 60000) throw new ArgumentOutOfRangeException(nameof(HandoverPolicy));
     }
     public TimeSpan CloudGrace(TimeSpan elapsed) {
         Validate();
@@ -41,13 +42,24 @@ public sealed class SpeculativeHandover(TimeProvider? timeProvider = null)
             (TimeSpan Remaining,string Reason) Deadline() {
                 if(policy.HardFirstOfferDeadline && policy.LocalFallbackMilliseconds==0)
                     return (TimeSpan.Zero,"first_content_timeout");
-                var progress=policy.HardFirstOfferDeadline ? null : lastProgress?.Invoke();
+                var rawProgress=lastProgress?.Invoke();
                 var dispatch=dispatchStarted?.Invoke();
-                bool awaitingAdmission=dispatchStarted is not null && dispatch is null && progress is null;
-                var duration=progress.HasValue?TimeSpan.FromSeconds(policy.LocalGenerationStallSeconds):
+                if(policy.HardFirstOfferDeadline) {
+                    if(rawProgress.HasValue && policy.ActiveProgressMaxMilliseconds>policy.LocalFallbackMilliseconds) {
+                        var ceiling=TimeSpan.FromMilliseconds(policy.ActiveProgressMaxMilliseconds)-clock.GetElapsedTime(dispatch??start);
+                        var stall=TimeSpan.FromSeconds(policy.LocalGenerationStallSeconds)-clock.GetElapsedTime(rawProgress.Value);
+                        return ceiling<=stall ? (ceiling,"active_progress_ceiling") : (stall,"generation_stalled");
+                    }
+                    bool awaitingHard=dispatchStarted is not null && dispatch is null;
+                    var hardDuration=TimeSpan.FromMilliseconds(awaitingHard?policy.LocalQueueWaitMilliseconds:policy.LocalFallbackMilliseconds);
+                    return (hardDuration-clock.GetElapsedTime(dispatch??start),
+                        awaitingHard?"local_queue_timeout":"first_content_timeout");
+                }
+                bool awaitingAdmission=dispatchStarted is not null && dispatch is null && rawProgress is null;
+                var duration=rawProgress.HasValue?TimeSpan.FromSeconds(policy.LocalGenerationStallSeconds):
                     TimeSpan.FromMilliseconds(awaitingAdmission?policy.LocalQueueWaitMilliseconds:policy.LocalFallbackMilliseconds);
-                return (duration-clock.GetElapsedTime(progress??dispatch??start),
-                    progress.HasValue?"generation_stalled":awaitingAdmission?"local_queue_timeout":"first_content_timeout");
+                return (duration-clock.GetElapsedTime(rawProgress??dispatch??start),
+                    rawProgress.HasValue?"generation_stalled":awaitingAdmission?"local_queue_timeout":"first_content_timeout");
             }
             while (!local.IsCompleted) {
                 ct.ThrowIfCancellationRequested();

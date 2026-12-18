@@ -223,6 +223,8 @@ const ALL_SEARCHABLE_GROUPS = [
       [`number.${PFX}voice_first_content_milliseconds`, 'Voice first-content floor'],
       [`switch.${PFX}voice_adaptive_first_content_enabled`, 'Voice adaptive first-content'],
       [`number.${PFX}voice_adaptive_first_content_max_milliseconds`, 'Voice adaptive first-content max'],
+      [`select.${PFX}voice_progress_extension_scope`, 'Voice progress extension scope'],
+      [`number.${PFX}voice_active_progress_max_milliseconds`, 'Voice active-progress ceiling'],
       [`select.${PFX}voice_preparation_mode`, 'Proactive preparation mode'],
       [`select.${PFX}voice_preparation_profile`, 'Preparation target profile'],
       [`number.${PFX}voice_preparation_context_tokens`, 'Preparation context tokens'],
@@ -454,6 +456,7 @@ const DEFAULTS = {
   "update_check_interval_seconds": 60,
   "usage_retention_days": 90,
   "usd_to_eur_rate_micros": 0,
+  "voice_active_progress_max_milliseconds": 4500,
   "voice_adaptive_first_content_enabled": true,
   "voice_adaptive_first_content_max_milliseconds": 2000,
   "voice_allow_cloud": true,
@@ -486,6 +489,7 @@ const DEFAULTS = {
   "voice_private_max_cloud_grace_milliseconds": -1,
   "voice_private_priority": "instant",
   "voice_private_queue_first": true,
+  "voice_progress_extension_scope": "local_affinity",
   "voice_queue_first": true,
   "voice_response_target_words": 0,
   "voice_selection_strategy": "ordered",
@@ -592,6 +596,7 @@ const PARENT_GATE_BY_KEY = new Map([
   ['adaptive_first_content_enabled', [`switch.${PFX}speculative_handover_enabled`, `switch.${PFX}cloud_enabled`]],
   ['adaptive_first_content_max_milliseconds', [`switch.${PFX}speculative_handover_enabled`, `switch.${PFX}cloud_enabled`]],
   ['voice_adaptive_first_content_max_milliseconds', [`switch.${PFX}voice_adaptive_first_content_enabled`]],
+  ['voice_active_progress_max_milliseconds', [`select.${PFX}voice_progress_extension_scope`]],
   ['voice_preparation_profile', [`select.${PFX}voice_preparation_mode`]],
   ['voice_preparation_context_tokens', [`select.${PFX}voice_preparation_mode`]],
   ['voice_preparation_ttl_seconds', [`select.${PFX}voice_preparation_mode`]],
@@ -689,6 +694,8 @@ const HELP = {
   voice_first_content_milliseconds: 'Minimum time to give local voice generation before cloud fallback.',
   voice_adaptive_first_content_enabled: 'Use recent voice performance to adjust the wait for local speech content.',
   voice_adaptive_first_content_max_milliseconds: 'Upper limit on the adaptive wait for the first local voice content.',
+  voice_progress_extension_scope: 'Choose which voice turns may extend past the first-content budget once local tokens start streaming (off, local_affinity_tools, local_affinity, or all_warm).',
+  voice_active_progress_max_milliseconds: 'Hard wall-clock ceiling for local voice generation after live tokens begin streaming (0 disables extension).',
   voice_preparation_mode: 'Prepare the voice model ahead of a turn, only while awake or with permission to wake the desktop.',
   voice_preparation_profile: 'Choose which profile supplies the model to prepare for voice requests.',
   voice_preparation_context_tokens: 'Size of the context window to prepare. Larger windows use more memory.',
@@ -2002,6 +2009,11 @@ class GatewayPipelineCard extends HTMLElement {
     );
     if (this._enabled(`switch.${PFX}voice_adaptive_first_content_enabled`)) {
       p1.append(this._renderField(`number.${PFX}voice_adaptive_first_content_max_milliseconds`, 'Adaptive first-content max'));
+    }
+    const extScope = this._value(`select.${PFX}voice_progress_extension_scope`) || 'local_affinity';
+    p1.append(this._renderField(`select.${PFX}voice_progress_extension_scope`, 'Active-progress extension scope'));
+    if (extScope !== 'off') {
+      p1.append(this._renderField(`number.${PFX}voice_active_progress_max_milliseconds`, 'Active-progress ceiling'));
     }
     grid.append(p1);
 

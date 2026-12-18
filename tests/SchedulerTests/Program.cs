@@ -400,6 +400,11 @@ static void ProfileMigration() {
     Check(migratedFromSix.Profiles.Count==8 && migratedFromSix.Profiles["voice-private"].AllowCloud==false,"v1.5.x 6-profile migration adds voice profiles");
     try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceAdaptiveFirstContentEnabled=true,VoiceFirstContentMilliseconds=2500,VoiceAdaptiveFirstContentMaxMilliseconds=2000}); throw new Exception("Invalid voice adaptive bounds accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
     try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceDeliveryMode="invalid"}); throw new Exception("Invalid voice delivery mode accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceProgressExtensionScope="invalid"}); throw new Exception("Invalid voice progress extension scope accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceActiveProgressMaxMilliseconds=-1}); throw new Exception("Negative voice active progress max accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceActiveProgressMaxMilliseconds=15001}); throw new Exception("Oversized voice active progress max accepted"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
+    foreach(var scope in new[]{"off","local_affinity_tools","local_affinity","all_warm"})
+        LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {VoiceProgressExtensionScope=scope,VoiceActiveProgressMaxMilliseconds=4500});
     var badPrivate=new Dictionary<string,LocalFirstAiGateway.Management.ProfileSettings>(cfg.Profiles) { ["voice-private"]=cfg.Profiles["voice-private"] with {AllowCloud=true} };
     try { LocalFirstAiGateway.Management.RuntimeSettings.Validate(cfg with {Profiles=badPrivate}); throw new Exception("voice-private allowed cloud"); } catch(LocalFirstAiGateway.Management.SettingsException) { }
     Check(migrated.Profiles["interactive"]==legacy["balanced"] && !migrated.Profiles["interactive"].AllowCloud,"Balanced settings/privacy preserved exactly");

@@ -2052,13 +2052,22 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
     var adaptive=isVoiceProfile
         ? (cfg.VoiceAdaptiveFirstContentEnabled ? voiceLatency.Budget(voiceLatencyKey,policy.LocalFallbackMilliseconds,cfg.VoiceAdaptiveFirstContentMaxMilliseconds) : (policy.LocalFallbackMilliseconds,0))
         : (cfg.AdaptiveFirstContentEnabled ? localLatency.Budget(latencyKey,policy.LocalFallbackMilliseconds,cfg.AdaptiveFirstContentMaxMilliseconds) : (policy.LocalFallbackMilliseconds,0));
-    policy=policy with {LocalFallbackMilliseconds=adaptive.Item1, HardFirstOfferDeadline=isVoiceProfile};
     // An actual continuation with a verified effective context gets an exclusive
     // head start even when the previous answer was cloud. No cache claim or
     // affinity is manufactured; ordinary new conversations still race.
     bool residentContinuation=residentPool is null && endpoint=="/api/chat" && learnContext && requiredContext is not null && observed?.IsContinuation==true && router.ReadyFor(targetModel, requiredContext);
     bool prefixHintEligible=residentPool is null && endpoint=="/api/chat" && learnContext && requiredContext is not null && observed?.CanTrackAffinity==true && input["format"] is null;
-    bool voiceWarmHeadStart=isVoiceProfile && policy.LocalFallbackMilliseconds>0 && residentPool is null && router.ReadyFor(targetModel, requiredContext);
+    bool voiceWarmHeadStart=isVoiceProfile && adaptive.Item1>0 && residentPool is null && router.ReadyFor(targetModel, requiredContext);
+    bool voiceHasTools=input["tools"] is JsonArray { Count: > 0 };
+    bool voiceToolContinuation=input["messages"] is JsonArray { Count: > 0 } voiceMsgs && voiceMsgs[^1] is JsonObject lastVoiceMsg && string.Equals(lastVoiceMsg["role"]?.ToString(),"tool",StringComparison.OrdinalIgnoreCase);
+    bool voiceProgressExtensionEligible=isVoiceProfile && cfg.VoiceActiveProgressMaxMilliseconds>0 && adaptive.Item1>0 && cfg.VoiceProgressExtensionScope switch {
+        "local_affinity_tools" => affinity && (voiceHasTools || voiceToolContinuation),
+        "local_affinity" => affinity,
+        "all_warm" => affinity || prepared || residentContinuation || voiceWarmHeadStart,
+        _ => false
+    };
+    int activeProgressMaxMs=voiceProgressExtensionEligible ? Math.Max(adaptive.Item1,cfg.VoiceActiveProgressMaxMilliseconds) : 0;
+    policy=policy with {LocalFallbackMilliseconds=adaptive.Item1, HardFirstOfferDeadline=isVoiceProfile, ActiveProgressMaxMilliseconds=activeProgressMaxMs};
     bool localHeadStart=isVoiceProfile
         ? voiceWarmHeadStart || (policy.LocalFallbackMilliseconds>0 && (affinity || prepared || residentContinuation || queueFirst)) || residentPool is not null
         : affinity || prepared || residentContinuation || queueFirst || residentPool is not null;

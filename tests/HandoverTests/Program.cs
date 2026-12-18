@@ -288,14 +288,67 @@ Check(voiceTracker.Budget(vkey,0,2000)==(0,0),"zero floor never turns into posit
 var target2=target1 with {ResidencyEpoch=Guid.NewGuid()};
 Check(voiceTracker.Budget(VoiceOfferLatencyTracker.For(target2,500,toolInput,false),750,2000)==(750,0),"new residency epoch isolates latency bucket");
 
-// HardFirstOfferDeadline: reasoning/partial tool progress must NOT extend the voice precommit deadline.
+// HardFirstOfferDeadline: reasoning/partial tool progress must NOT extend the voice precommit deadline when ActiveProgressMaxMilliseconds is 0.
 var hardPending=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
 long hardProgress=clock.GetTimestamp();
 int hardCloudCalls=0;
 var hardPolicy=new HandoverPolicy(10,500,40,10,2000,HardFirstOfferDeadline:true);
 var hardWinner=await race.SelectAsync(hardPending.Task,()=>{hardCloudCalls++;return Done(oldCloud);},true,hardPolicy,ct,()=>Interlocked.Read(ref hardProgress));
-Check(hardWinner?.Route==HandoverRoute.Cloud && hardCloudCalls==1,"hard first-offer deadline ignores reasoning/partial tool progress");
+Check(hardWinner?.Route==HandoverRoute.Cloud && hardCloudCalls==1,"hard first-offer deadline ignores reasoning/partial tool progress when extension is disabled");
 hardPending.TrySetResult(null);
+
+// Two-phase bounded active-progress extension:
+// 1. No progress before Phase 1 budget falls back immediately with first_content_timeout.
+{
+    var pending=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+    string? extTrigger=null;
+    int clouds=0;
+    var p=new HandoverPolicy(10,500,40,10,2000,HardFirstOfferDeadline:true,ActiveProgressMaxMilliseconds:400);
+    var t0=clock.GetTimestamp();
+    var w=await race.SelectAsync(pending.Task,()=>{clouds++;return Done(oldCloud);},true,p,ct,()=>null,r=>extTrigger??=r);
+    Check(w?.Route==HandoverRoute.Cloud && clouds==1 && extTrigger=="first_content_timeout" && clock.GetElapsedTime(t0).TotalMilliseconds<250,"no progress falls back at Phase 1 budget without waiting for ceiling");
+    pending.TrySetResult(null);
+}
+// 2. Active token progress extends past Phase 1 budget (40ms) so local finishes at ~120ms with 0 cloud dispatch.
+{
+    var pending=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+    long? prog=clock.GetTimestamp();
+    int clouds=0;
+    var p=new HandoverPolicy(10,500,40,10,2000,HardFirstOfferDeadline:true,ActiveProgressMaxMilliseconds:500);
+    _ = Task.Run(async ()=>{
+        for(int i=0;i<3;i++) { await Task.Delay(35,ct); prog=clock.GetTimestamp(); }
+        pending.TrySetResult(new(HandoverRoute.Local,"local-tool-batch",clock.GetTimestamp(),clock.GetTimestamp()));
+    },ct);
+    var w=await race.SelectAsync(pending.Task,()=>{clouds++;return Done(oldCloud);},true,p,ct,()=>prog);
+    Check(w?.Route==HandoverRoute.Local && w.Value=="local-tool-batch" && clouds==0,"active progress extends Phase 1 budget so local wins without cloud dispatch");
+}
+// 3. Continuous progress past hard ceiling falls back with active_progress_ceiling.
+{
+    var pending=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var keepAlive=new CancellationTokenSource();
+    long? prog=clock.GetTimestamp();
+    string? extTrigger=null;
+    int clouds=0;
+    var p=new HandoverPolicy(10,500,40,10,2000,HardFirstOfferDeadline:true,ActiveProgressMaxMilliseconds:140);
+    _ = Task.Run(async ()=>{
+        while(!keepAlive.IsCancellationRequested) { prog=clock.GetTimestamp(); try { await Task.Delay(20,keepAlive.Token); } catch { break; } }
+    });
+    var w=await race.SelectAsync(pending.Task,()=>{clouds++;return Done(oldCloud);},true,p,ct,()=>prog,r=>extTrigger??=r);
+    keepAlive.Cancel();
+    pending.TrySetResult(null);
+    Check(w?.Route==HandoverRoute.Cloud && clouds==1 && extTrigger=="active_progress_ceiling","runaway active progress falls back at hard ceiling with active_progress_ceiling");
+}
+// 4. Stalled after initial progress falls back early with generation_stalled before a long ceiling.
+{
+    var pending=new TaskCompletionSource<HandoverCandidate<string>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+    long? prog=clock.GetTimestamp();
+    string? extTrigger=null;
+    int clouds=0;
+    var p=new HandoverPolicy(10,500,40,1,2000,HardFirstOfferDeadline:true,ActiveProgressMaxMilliseconds:5000);
+    var w=await race.SelectAsync(pending.Task,()=>{clouds++;return Done(oldCloud);},true,p,ct,()=>prog,r=>extTrigger??=r);
+    pending.TrySetResult(null);
+    Check(w?.Route==HandoverRoute.Cloud && clouds==1 && extTrigger=="generation_stalled","stalled local stream after progress falls back with generation_stalled");
+}
 
 // v1.7.0 Option 1 Dynamic Tainting tests: HasLocalOnlyTaint, ToolCallFingerprint parity, ToolCallRouteLedger, sticky ConversationTracker taint.
 Check(ConversationPrivacy.HasLocalOnlyTaint(JsonNode.Parse("""{"messages":[{"role":"user","content":"hi"},{"role":"tool","content":"{\"ok\":true,\"_gateway_privacy\":\"local_only\"}"}]}""")!.AsObject()), "top-level tool taint marker detected");

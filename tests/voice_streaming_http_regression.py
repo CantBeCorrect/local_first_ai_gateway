@@ -113,6 +113,15 @@ class Local(Handler):
                 self.ndjson('', done=True, done_reason='stop', prompt_eval_count=8, eval_count=3, load_duration=1000000)
                 return
 
+            if prompt in ('voice-active-progress-tool', 'schedule-bedroom-curtain-slow'):
+                self.start_stream('application/x-ndjson')
+                for _ in range(6):
+                    self.ndjson('', thinking='planning batch...')
+                    time.sleep(0.11)
+                self.ndjson('', tool_calls=[{'function': {'name': 'turn_on', 'arguments': {'entity_id': 'light.kitchen'}}}])
+                self.ndjson('', done=True, done_reason='tool_calls', prompt_eval_count=8, eval_count=16, load_duration=1000000)
+                return
+
             if prompt == 'voice-adaptive-suppress-narration':
                 self.start_stream('application/x-ndjson')
                 self.ndjson('Ich suche jetzt die passenden Sensoren und Lichter.')
@@ -601,6 +610,56 @@ def main():
                     _ = res.read()
                 until(idle)
                 assert len(CLOUD_CALLS) == cloud_before and row(rid)['cloudDispatchCount'] == 0, 'Adaptive voice budget failed to prevent cloud dispatch'
+
+                # 10. Progress-aware voice continuation budget: on a local_affinity turn where local actively
+                #     streams frames (~660ms) past the 300ms first-content cap, local_affinity scope keeps it
+                #     local with 0 cloud dispatches; switching scope to 'off' falls back to cloud at 300ms.
+                update_settings(
+                    voiceFirstContentMilliseconds=300,
+                    voiceAdaptiveFirstContentEnabled=False,
+                    voiceAdaptiveFirstContentMaxMilliseconds=300,
+                    voiceProgressExtensionScope='local_affinity',
+                    voiceActiveProgressMaxMilliseconds=3000,
+                )
+                until(lambda: call('/gateway/queue')[1]['localModelReady'] and idle())
+                # Turn 1 establishes local_affinity on this conversation.
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': [{'role': 'user', 'content': 'turn on kitchen light kv1'}], 'stream': True, 'tools': tools}), timeout=10) as res:
+                    assert res.headers['X-Gateway-Route'] == 'local'
+                    _ = res.read()
+                until(idle)
+                # Turn 2 continues the conversation with active progress (~660ms > 300ms cap, < 3000ms ceiling).
+                cloud_before = len(CLOUD_CALLS)
+                cont_msgs = [
+                    {'role': 'user', 'content': 'turn on kitchen light kv1'},
+                    {'role': 'assistant', 'content': 'Alles klar.'},
+                    {'role': 'user', 'content': 'voice-active-progress-tool'},
+                ]
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': cont_msgs, 'stream': True, 'tools': tools}), timeout=10) as res:
+                    assert res.headers['X-Gateway-Route'] == 'local'
+                    rid = res.headers['X-Gateway-Request-Id']
+                    lines = [json.loads(line) for line in res if line.strip()]
+                    assert any(l.get('message', {}).get('tool_calls') for l in lines), lines
+                until(idle)
+                assert len(CLOUD_CALLS) == cloud_before and row(rid)['cloudDispatchCount'] == 0, f'Active progress extension failed to keep local_affinity turn local: {row(rid)}'
+
+                # With scope='off', the same ~660ms active local stream hits the 300ms hard deadline and falls back to cloud.
+                update_settings(voiceProgressExtensionScope='off')
+                until(lambda: call('/gateway/queue')[1]['localModelReady'] and idle())
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': [{'role': 'user', 'content': 'check office window kv2'}], 'stream': True, 'tools': tools}), timeout=10) as res:
+                    assert res.headers['X-Gateway-Route'] == 'local'
+                    _ = res.read()
+                until(idle)
+                cont_msgs_off = [
+                    {'role': 'user', 'content': 'check office window kv2'},
+                    {'role': 'assistant', 'content': 'Alles klar.'},
+                    {'role': 'user', 'content': 'schedule-bedroom-curtain-slow'},
+                ]
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice:latest', 'messages': cont_msgs_off, 'stream': True, 'tools': tools}), timeout=10) as res:
+                    rid_off = res.headers['X-Gateway-Request-Id']
+                    route_off = res.headers['X-Gateway-Route']
+                    _ = res.read()
+                until(idle)
+                assert route_off == 'cloud', (route_off, row(rid_off))
 
                 print('Voice streaming, tool holding, SSE bridge, hard privacy, post-commit abort, adaptive budget and history regression passed.')
             except BaseException:

@@ -68,6 +68,8 @@ public sealed record RuntimeSettings
     public int VoiceFirstContentMilliseconds { get; init; } = 750;
     public bool VoiceAdaptiveFirstContentEnabled { get; init; } = true;
     public int VoiceAdaptiveFirstContentMaxMilliseconds { get; init; } = 2000;
+    public string VoiceProgressExtensionScope { get; init; } = "local_affinity";
+    public int VoiceActiveProgressMaxMilliseconds { get; init; } = 4500;
     public string VoiceDeliveryMode { get; init; } = "adaptive";
     public int VoiceDuplicateUtteranceWindowMilliseconds { get; init; } = 4000;
     public int VoiceResponseTargetWords { get; init; } = 0;
@@ -178,7 +180,7 @@ public sealed record RuntimeSettings
             MetadataCacheSeconds = g.GetValue("MetadataCacheSeconds",60), ProbeTimeoutSeconds = g.GetValue("ProbeTimeoutSeconds",2), MetadataTimeoutSeconds = g.GetValue("MetadataTimeoutSeconds",3),
             LocalModel = (r["LocalModel"] ?? "").Trim(), CloudEnabled = r.GetValue("CloudEnabled",false), KeepAliveSeconds = r.GetValue("KeepAliveSeconds",60), WarmupContextTokens=r.GetValue("WarmupContextTokens",0),
             WarmupTimeoutSeconds = r.GetValue("WarmupTimeoutSeconds",180), WarmupCooldownSeconds = r.GetValue("WarmupCooldownSeconds",10), ReadinessPollSeconds = r.GetValue("ReadinessPollSeconds",2), CloudTimeoutSeconds = r.GetValue("CloudTimeoutSeconds",90), CloudConcurrency = r.GetValue("CloudConcurrency",4), SpeculativeHandoverEnabled = r.GetValue("SpeculativeHandoverEnabled",true),
-            VoiceFirstContentMilliseconds = r.GetValue("VoiceFirstContentMilliseconds",750), VoiceAdaptiveFirstContentEnabled = r.GetValue("VoiceAdaptiveFirstContentEnabled",true), VoiceAdaptiveFirstContentMaxMilliseconds = r.GetValue("VoiceAdaptiveFirstContentMaxMilliseconds",2000), VoiceDeliveryMode = (r["VoiceDeliveryMode"] ?? "adaptive").Trim(), VoiceDuplicateUtteranceWindowMilliseconds = r.GetValue("VoiceDuplicateUtteranceWindowMilliseconds",4000),
+            VoiceFirstContentMilliseconds = r.GetValue("VoiceFirstContentMilliseconds",750), VoiceAdaptiveFirstContentEnabled = r.GetValue("VoiceAdaptiveFirstContentEnabled",true), VoiceAdaptiveFirstContentMaxMilliseconds = r.GetValue("VoiceAdaptiveFirstContentMaxMilliseconds",2000), VoiceProgressExtensionScope = (r["VoiceProgressExtensionScope"] ?? "local_affinity").Trim(), VoiceActiveProgressMaxMilliseconds = r.GetValue("VoiceActiveProgressMaxMilliseconds",4500), VoiceDeliveryMode = (r["VoiceDeliveryMode"] ?? "adaptive").Trim(), VoiceDuplicateUtteranceWindowMilliseconds = r.GetValue("VoiceDuplicateUtteranceWindowMilliseconds",4000),
             Profiles = profiles, Providers = providers };
     }
     public static InferencePriority Priority(string s) => s switch { "background" => InferencePriority.Background, "normal" => InferencePriority.Normal, "interactive" => InferencePriority.Interactive, "instant" => InferencePriority.Instant, _ => throw new SettingsException("Invalid priority.") };
@@ -213,6 +215,8 @@ public sealed record RuntimeSettings
         Range(s.VoiceFirstContentMilliseconds,0,10000,nameof(s.VoiceFirstContentMilliseconds));
         Range(s.VoiceAdaptiveFirstContentMaxMilliseconds,0,10000,nameof(s.VoiceAdaptiveFirstContentMaxMilliseconds));
         if(s.VoiceAdaptiveFirstContentEnabled && s.VoiceAdaptiveFirstContentMaxMilliseconds<s.VoiceFirstContentMilliseconds) throw new SettingsException("Voice adaptive max first-content wait must be at least the floor.");
+        if(s.VoiceProgressExtensionScope is not ("off" or "local_affinity_tools" or "local_affinity" or "all_warm")) throw new SettingsException("Voice progress extension scope must be off, local_affinity_tools, local_affinity or all_warm.");
+        Range(s.VoiceActiveProgressMaxMilliseconds,0,15000,nameof(s.VoiceActiveProgressMaxMilliseconds));
         if(s.VoiceDeliveryMode is not ("adaptive" or "early_text_with_tools" or "legacy_complete")) throw new SettingsException("Voice delivery mode must be adaptive, early_text_with_tools or legacy_complete.");
         Range(s.VoiceDuplicateUtteranceWindowMilliseconds,0,10000,nameof(s.VoiceDuplicateUtteranceWindowMilliseconds));
         Range(s.LocalFallbackMilliseconds,0,60000,nameof(s.LocalFallbackMilliseconds)); Range(s.HandoverQueueWaitMilliseconds,0,60000,nameof(s.HandoverQueueWaitMilliseconds)); Range(s.ConversationAffinityMinutes,1,240,nameof(s.ConversationAffinityMinutes)); Range(s.HandoverLoserWarmupMilliseconds,0,60000,nameof(s.HandoverLoserWarmupMilliseconds));

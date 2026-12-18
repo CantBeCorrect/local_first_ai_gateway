@@ -34,6 +34,7 @@ function appendTools(parent, title, entries, valueKey) {
 }
 const reasons = {
   first_content_timeout: ['Local inference did not produce usable content within the wait budget.', 'local_fallback_milliseconds'],
+  active_progress_ceiling: ['Local generation remained active but did not finish a usable voice response before the active-progress ceiling.', 'voice_active_progress_max_milliseconds'],
   local_queue_timeout: ['No local slot opened before the queue deadline.', 'handover_queue_wait_milliseconds'],
   local_wait_timeout: ['The wait for local availability expired.', 'local_wait_seconds'],
   queue_full: ['The local queue had no room for this request.', 'queue_limit'],

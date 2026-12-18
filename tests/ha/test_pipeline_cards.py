@@ -97,6 +97,8 @@ def main():
             ['select.' + P + 'currency']: mk('EUR', { options: ['USD', 'EUR'] }),
             ['select.' + P + 'voice_priority']: mk('instant', { options: ['background', 'normal', 'interactive', 'instant'] }),
             ['select.' + P + 'voice_delivery_mode']: mk('adaptive', { options: ['adaptive', 'early_text_with_tools', 'legacy_complete'] }),
+            ['select.' + P + 'voice_progress_extension_scope']: mk('local_affinity', { options: ['off', 'local_affinity_tools', 'local_affinity', 'all_warm'] }),
+            ['number.' + P + 'voice_active_progress_max_milliseconds']: mk('4500', { min: 0, max: 15000, unit_of_measurement: 'ms' }),
             ['select.' + P + 'voice_preparation_mode']: mk('off', { options: ['off', 'awake_only', 'wake_and_prepare'] }),
             ['text.' + P + 'local_model']: mk('qwen3:8b'),
             ['text.' + P + 'voice_local_model_override']: mk(''),
