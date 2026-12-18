@@ -451,6 +451,46 @@ class VoiceReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bad_timing["field"], "params")
         self.assertIn("transition", bad_timing.get("hint", ""))
 
+        bad_cond_top_sensor = await self.call(
+            "control",
+            entity_id="binary_sensor.window_home_office",
+            domain="binary_sensor",
+            state="on",
+            condition={"trigger": "on_crossing", "occurrence": 2},
+            actions=[{"target": {"entity_id": "light.hue_go"}, "action": "turn_on", "params": {"color_name": "weihnachtsrot"}}],
+        )
+        self.assertFalse(bad_cond_top_sensor["ok"])
+        self.assertEqual(bad_cond_top_sensor["field"], "condition")
+        self.assertIn("INSIDE condition", bad_cond_top_sensor.get("hint", ""))
+
+        bad_cond_missing_pred = await self.call(
+            "control",
+            entity_id="light.hue_go",
+            action="rainbow",
+            cycle_seconds=10,
+            condition={"trigger": "on_crossing", "occurrence": 2},
+        )
+        self.assertFalse(bad_cond_missing_pred["ok"])
+        self.assertEqual(bad_cond_missing_pred["field"], "condition")
+        self.assertIn("entity_id", bad_cond_missing_pred.get("hint", ""))
+
+        bad_cond_missing_state = await self.call(
+            "control",
+            entity_id="light.hue_go",
+            action="turn_on",
+            condition={"entity_id": "binary_sensor.window_home_office", "trigger": "on_crossing"},
+        )
+        self.assertFalse(bad_cond_missing_state["ok"])
+        self.assertEqual(bad_cond_missing_state["field"], "condition")
+        self.assertIn("state", bad_cond_missing_state.get("hint", ""))
+
+        # German compound light colors normalize cleanly to valid CSS3 color names.
+        for german, expected_css in (("weihnachtsrot", "crimson"), ("weihnachtsgrün", "forestgreen"), ("warmweiß", "antiquewhite")):
+            self.calls.clear()
+            res = await self.call("control", entity_id="light.hue_go", action="turn_on", color_name=german)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(self.calls[-1][2].get("color_name"), expected_css)
+
     async def test_phase3_condition_occurrence_and_after_time(self):
         # 1. occurrence=2 ("übernächstes Mal") starting closed, with unavailable blip + HA restart.
         self.set_state("binary_sensor.window_home_office", "off", device_class="window")

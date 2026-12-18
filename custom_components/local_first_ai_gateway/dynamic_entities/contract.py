@@ -35,7 +35,7 @@ HINTS = {
     "actions": "Multi-target batch only: [{target:{...}, action, params?}]. Omit for single target.",
     "action": "HA action, e.g. turn_on, turn_off, set_temperature, rainbow, stop_light_effect.",
     "params": "Extra action fields (not delay_seconds/off_after_seconds): temperature, position, volume_level, percentage, option.",
-    "condition": "One-time trigger object (window/door open='on', closed='off'; trigger='on_crossing' or 'when_true'; occurrence=N for Nth crossing e.g. 2='übernächstes Mal'; after=ISO timestamp).",
+    "condition": "Trigger object: {entity_id, state (open='on'/closed='off') or above/below+unit, trigger='on_crossing'|'when_true', occurrence=N, after=ISO} (or all/any). Put trigger sensor entity_id and state INSIDE condition, never at top level.",
     "execute_at": "Future ISO 8601 timestamp with UTC offset (or earliest watch time with condition).",
     "delay_seconds": "Top-level wait seconds before execution (not fade duration).",
     "for_seconds": "Seconds condition must hold continuously.",
@@ -45,7 +45,7 @@ HINTS = {
     "cycle_seconds": "Rainbow cycle duration in seconds.",
     "relative_brightness_pct": "Signed change (+/-10, 25, 50).",
     "brightness_pct": "Target brightness percent (0-100).",
-    "color_name": "Light color name (CSS or German, e.g. blue, blau).",
+    "color_name": "Standard CSS or basic German light color name (e.g. red, green, blue, gold, white, rot, grün, blau, weiß).",
     "target": "Selector for named snapshot.",
     "at": "ISO timestamp for state_at.",
     "compare_to": "Named period or previous_period.",
@@ -146,10 +146,31 @@ def _diagnose_argument_error(name: str, args: dict) -> tuple[str | None, str | N
         return None, None
     if "scope" in args and ("area" in args or "floor" in args):
         return "scope", "Do not combine scope with area or floor; pass either scope or area/floor."
+    cond = args.get("condition")
+    if name == "control" and isinstance(cond, dict):
+        if not (cond.keys() & {"entity_id", "all", "any"}):
+            if "actions" in args and (args.keys() & {"entity_id", "domain", "state"}):
+                return (
+                    "condition",
+                    "Put trigger sensor entity_id and state (or above/below+unit) INSIDE condition (e.g. condition={entity_id:'binary_sensor.door_contact', state:'on', trigger:'on_crossing', occurrence:2}), and omit top-level entity_id/domain/state when using actions[].",
+                )
+            return (
+                "condition",
+                "condition requires entity_id plus state (window/door open='on', closed='off') or above/below+unit, or all[]/any[] predicates (e.g. condition={entity_id:'binary_sensor.door_contact', state:'on', trigger:'on_crossing', occurrence:2}).",
+            )
+        if "entity_id" in cond:
+            has_state = "state" in cond
+            has_bound = "above" in cond or "below" in cond
+            if has_state and (has_bound or "unit" in cond):
+                return "condition", "Do not combine condition.state with above, below, or unit."
+            if not has_state and not has_bound:
+                return "condition", "condition.entity_id requires either state (window/door open='on', closed='off') or above/below with unit."
+            if has_bound and "unit" not in cond:
+                return "condition.unit", "Numeric condition (above/below) requires unit (exact unit_of_measurement)."
     if name == "control" and "actions" in args:
         clashing = args.keys() & {
             "entity_id", "entity_ids", "query", "reference", "action",
-            "area", "floor", "scope", "domain", "device_class", "label", "params",
+            "area", "floor", "scope", "domain", "device_class", "label", "params", "state",
         }
         if clashing:
             return (
@@ -163,7 +184,6 @@ def _diagnose_argument_error(name: str, args: dict) -> tuple[str | None, str | N
         return "delay_seconds", "Pass either execute_at or delay_seconds, not both."
     if "delay_seconds" in args and "condition" in args:
         return "delay_seconds", "Do not combine delay_seconds with condition; pass after (ISO timestamp) inside condition to start watching after a time."
-    cond = args.get("condition")
     if isinstance(cond, dict):
         if "execute_at" in args and "after" in cond:
             return "execute_at", "Pass either condition.after or execute_at, not both."
