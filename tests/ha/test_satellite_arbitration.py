@@ -12,6 +12,7 @@ import pathlib
 import sys
 import types
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PKG_NAME = "gateway_arb_test"
@@ -1092,6 +1093,89 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(d_hall.admitted)
         self.assertEqual(d_liv.winner_reason, "instant_occupancy_area")
 
+    async def test_listening_attribute_change_does_not_create_another_wake(self) -> None:
+        entity_id = "assist_satellite.a"
+        hass = types.SimpleNamespace(states={}, async_create_task=Mock())
+        entry = types.SimpleNamespace(async_on_unload=Mock())
+        cfg = adapters.build_arbitration_config("entry", [entity_id], mode="active")
+        coord = arb.SatelliteArbitrationCoordinator(cfg, adapters.SimulatedNativeGateAdapter())
+        observer = adapters.HaSatelliteArbitrationObserver(hass, entry, coord, [entity_id])
+        track = Mock()
+        with patch.dict(sys.modules, {
+            "homeassistant.core": types.SimpleNamespace(callback=lambda callback: callback),
+            "homeassistant.helpers.event": types.SimpleNamespace(async_track_state_change_event=track),
+        }):
+            observer.start()
+        callback = track.call_args.args[2]
+        listening = types.SimpleNamespace(entity_id=entity_id, state="listening")
+        callback(types.SimpleNamespace(data={"old_state": listening, "new_state": listening}))
+        hass.async_create_task.assert_not_called()
+        callback(types.SimpleNamespace(data={"old_state": None, "new_state": listening}))
+        hass.async_create_task.assert_called_once()
+        await hass.async_create_task.call_args.args[0]
+        self.assertEqual(coord.diagnostics_snapshot()["counters"]["candidate_count"], 1)
+
+    async def test_active_observer_awaits_ha_pipeline_cancellation(self) -> None:
+        """Exercise HA's async cancel hook with real tasks, including a delayed wake."""
+        class Satellite:
+            def __init__(self):
+                self._pipeline_task = asyncio.create_task(asyncio.Event().wait())
+
+            async def _cancel_running_pipeline(self):
+                self._pipeline_task.cancel()
+                try:
+                    await self._pipeline_task
+                except asyncio.CancelledError:
+                    pass
+                self._pipeline_task = None
+
+        for delayed in (False, True):
+            with self.subTest(delayed=delayed):
+                clock = VirtualClock()
+                first, preferred = "assist_satellite.a", "assist_satellite.b"
+                entities = {first: Satellite(), preferred: Satellite()}
+                loser, winner = (entity._pipeline_task for entity in entities.values())
+                self.addCleanup(loser.cancel)
+                self.addCleanup(winner.cancel)
+                component = types.SimpleNamespace(get_entity=entities.get)
+                hass = types.SimpleNamespace(data={"assist_satellite": component})
+                adapter = adapters.HaActiveSatelliteAdapter(hass)
+                cfg = adapters.build_arbitration_config(
+                    "entry", list(entities), mode="active", preferred_satellites=[preferred]
+                )
+                coord = arb.SatelliteArbitrationCoordinator(cfg, adapter, clock=clock, sleep_fn=clock.sleep)
+                observer = adapters.HaSatelliteArbitrationObserver(hass, None, coord, list(entities))
+                if delayed:
+                    await observer._handle_state(first, "listening")
+                    clock.advance(0.95)  # 1.2s after the first wake, including collection
+                    await observer._handle_state(preferred, "listening")
+                else:
+                    await asyncio.gather(
+                        observer._handle_state(first, "listening"),
+                        observer._handle_state(preferred, "listening"),
+                    )
+                self.assertTrue(loser.cancelled())
+                self.assertIsNone(entities[first]._pipeline_task)
+                self.assertFalse(winner.done())
+                self.assertEqual(coord.diagnostics_snapshot()["counters"]["duplicate_suppressions"], 1)
+
+    async def test_active_adapter_awaits_hook_without_task_and_reports_errors(self) -> None:
+        async def cancel():
+            await asyncio.sleep(0)
+            raise RuntimeError("cancel failed")
+
+        entity = types.SimpleNamespace(_cancel_running_pipeline=cancel)
+        component = types.SimpleNamespace(get_entity=lambda _: entity)
+        hass = types.SimpleNamespace(data={"assist_satellite": component})
+        repairs = []
+        adapter = adapters.HaActiveSatelliteAdapter(
+            hass, on_degraded=lambda degraded, reason: repairs.append((degraded, reason))
+        )
+        with self.assertRaisesRegex(RuntimeError, "cancel failed"):
+            await adapter.cancel_run(arb.ArbitrationCandidate("run", "sat", 1.0, 1), "group", winner_run_id="other")
+        self.assertEqual(repairs[-1], (True, "pipeline_cancel_failed:RuntimeError"))
+        self.assertFalse(adapter.actions)
+
     async def test_ha_active_satellite_adapter_cancellation_and_repair_degradation(self) -> None:
         """HaActiveSatelliteAdapter cancels losing _pipeline_task and signals repair warning if degraded."""
         degraded_events: list[tuple[bool, str]] = []
@@ -1141,6 +1225,11 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(degraded_adapter.capabilities.supported_active_arbitration)
         self.assertEqual(degraded_missing[-1], (True, "assist_satellite_component_unavailable"))
+
+        # HA may finish setting up assist_satellite after the gateway.
+        hass_missing.data["assist_satellite"] = FakeComponent()
+        self.assertTrue(degraded_adapter.capabilities.supported_active_arbitration)
+        self.assertEqual(degraded_missing[-1], (False, ""))
 
         # Entity without _pipeline_task or _cancel_running_pipeline -> triggers degraded callback and fails closed
         degraded_hook: list[tuple[bool, str]] = []

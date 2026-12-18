@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from inspect import isawaitable
 from typing import Any, Callable
 
 from .satellite_arbitration import (
@@ -274,8 +275,8 @@ class HaActiveSatelliteAdapter(SatelliteArbitrationAdapter):
     """Opt-in HA-local active pipeline cancellation adapter.
 
     Resolves the losing AssistSatelliteEntity via HA's assist_satellite EntityComponent,
-    emits a duplicate_wake_up_detected PipelineEvent (so ESPHome/Voice PE aborts silently
-    without error chimes), and cancels the active _pipeline_task during STT.
+    emits a duplicate_wake_up_detected PipelineEvent for compatible satellites,
+    and requests cancellation of the active pipeline during STT.
 
     All internal HA accesses are runtime-probed and fail-safe; any missing hook or runtime
     cancellation failure invokes on_degraded(True, reason) to raise a native HA Repair warning.
@@ -294,9 +295,19 @@ class HaActiveSatelliteAdapter(SatelliteArbitrationAdapter):
         self._hass = hass
         self._on_degraded = on_degraded
         self.actions: deque[dict[str, Any]] = deque(maxlen=max(1, max_records))
-        component = self._get_component()
-        supported = component is not None and hasattr(component, "get_entity")
-        self.capabilities = AdapterCapabilities(
+        self._capabilities: AdapterCapabilities | None = None
+        self._refresh_capabilities()
+
+    @property
+    def capabilities(self) -> AdapterCapabilities:
+        # The gateway may load before assist_satellite during HA startup.
+        return self._refresh_capabilities()
+
+    def _refresh_capabilities(self) -> AdapterCapabilities:
+        supported = callable(getattr(self._get_component(), "get_entity", None))
+        if self._capabilities and self._capabilities.supported_active_arbitration == supported:
+            return self._capabilities
+        self._capabilities = AdapterCapabilities(
             observed_only=not supported,
             supported_active_arbitration=supported,
             pre_intent_gate=supported,
@@ -316,6 +327,7 @@ class HaActiveSatelliteAdapter(SatelliteArbitrationAdapter):
             self._notify_degraded(True, "assist_satellite_component_unavailable")
         else:
             self._notify_degraded(False, "")
+        return self._capabilities
 
     def _notify_degraded(self, degraded: bool, reason: str) -> None:
         if self._on_degraded is None:
@@ -405,18 +417,18 @@ class HaActiveSatelliteAdapter(SatelliteArbitrationAdapter):
         cancelled = False
 
         try:
-            if task_active:
+            if task_active or not has_task_attr:
                 event_emitted = self._emit_duplicate_wake_event(entity)
                 if callable(cancel_method):
-                    cancel_method()
+                    # Core's async hook cancels and drains the pipeline. Calling
+                    # it without awaiting leaves the losing satellite running.
+                    result = cancel_method()
+                    if isawaitable(result):
+                        await result
                     cancelled = True
                 elif callable(getattr(task, "cancel", None)):
                     task.cancel()
                     cancelled = True
-            elif callable(cancel_method) and not has_task_attr:
-                event_emitted = self._emit_duplicate_wake_event(entity)
-                cancel_method()
-                cancelled = True
         except Exception as exc:
             self._notify_degraded(True, f"pipeline_cancel_failed:{type(exc).__name__}")
             raise
@@ -669,7 +681,9 @@ class HaSatelliteArbitrationObserver:
             if self._closed:
                 return
             state = event.data.get("new_state")
-            if state is None:
+            previous = event.data.get("old_state")
+            # Attribute updates while listening are still the same pipeline.
+            if state is None or (previous is not None and previous.state == state.state):
                 return
             self.hass.async_create_task(self._handle_state(state.entity_id, state.state))
 
