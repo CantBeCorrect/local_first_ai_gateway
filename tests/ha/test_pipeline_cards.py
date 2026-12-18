@@ -344,7 +344,7 @@ def main():
         card.get_by_text("Use lowercase letters, numbers, and underscores.", exact=True).wait_for()
         assert card.get_by_role("button", name="Save Require confirmation").is_disabled()
         card.get_by_role("button", name="Reset Require confirmation to default").click()
-        card.get_by_text("Review 1 pending change", exact=True).click()
+        card.get_by_text("Review 1 pending change", exact=True).wait_for()
         before_batch = page.evaluate("batchCalls.length")
         card.get_by_role("button", name="Apply all").click()
         card.get_by_text("All changes saved.").wait_for()
