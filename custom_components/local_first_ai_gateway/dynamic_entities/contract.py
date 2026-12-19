@@ -216,6 +216,16 @@ def _diagnose_argument_error(name: str, args: dict) -> tuple[str | None, str | N
                 "actions",
                 "Do not combine top-level target/reference/action with actions[]; for a single target pass entity_id, action, and light params at top level without actions[].",
             )
+    if name == "control" and "actions" not in args:
+        target_keys = {
+            "entity_id", "entity_ids", "query", "reference",
+            "area", "floor", "scope", "domain", "device_class", "label",
+        }
+        if not (args.keys() & target_keys):
+            return (
+                "entity_id",
+                "Missing target device(s): pass entity_id, entity_ids, area (+ domain), scope, reference, or actions[].",
+            )
     selectors = [k for k in ("entity_id", "entity_ids", "query", "reference") if k in args]
     if len(selectors) > 1:
         return selectors[0], "Pass only one of entity_id, entity_ids, query, or reference."

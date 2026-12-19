@@ -469,17 +469,38 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(event["lock_wait_ms"], 0)
 
     async def test_occurrence_check_leaves_relative_and_negated_references_alone(self):
-        for text in (
-            "Nicht das übernächste Mal, sondern erst danach.",
-            "Beim übernächsten Mal danach.",
-            "Beim zweiten Mal ausschalten und beim dritten Mal insgesamt einschalten.",
+        for text, occ in (
+            ("Nicht das übernächste Mal, sondern erst danach.", 3),
+            ("Beim übernächsten Mal danach.", 3),
+            ("Beim zweiten Mal ausschalten und beim dritten Mal insgesamt einschalten.", 3),
+            (
+                "Das nächste Mal, wenn die Balkontür aufgeht, mach bitte die Treppenlichter warmweiß "
+                "und das übernächste Mal, wenn die Balkontür aufgeht, mach bitte die Lichter in der Küche bunt.",
+                1,
+            ),
+            (
+                "Das nächste Mal, wenn die Balkontür aufgeht, mach bitte die Treppenlichter warmweiß "
+                "und das übernächste Mal, wenn die Balkontür aufgeht, mach bitte die Lichter in der Küche bunt.",
+                2,
+            ),
         ):
             out = await self.call(
                 turn=(str(next(self.ids)), text, None), action="turn_on", entity_id="fan.air",
-                condition=dict(entity_id="switch.plug", state="on", trigger="on_crossing", occurrence=3),
+                condition=dict(entity_id="switch.plug", state="on", trigger="on_crossing", occurrence=occ),
             )
             self.assertEqual(out["status"], "scheduled", out)
-            self.assertEqual(out["occurrence"], 3)
+            self.assertEqual(out["occurrence"], occ)
+
+    async def test_control_missing_target_returns_actionable_hint(self):
+        out = await self.call(
+            action="turn_on",
+            color_name="warmweiß",
+            condition=dict(entity_id="switch.plug", state="on", trigger="on_crossing"),
+            transition=5,
+        )
+        self.assertEqual(out["error"], "invalid_arguments", out)
+        self.assertEqual(out["field"], "entity_id", out)
+        self.assertIn("Missing target", out["hint"])
 
     async def test_expired_consent_and_revoked_dispatch(self):
         args = dict(entity_id="light.guard", action="turn_off")

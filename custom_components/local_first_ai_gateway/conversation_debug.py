@@ -837,6 +837,8 @@ def correlate_voice_runs(
         if vr.get("runId") in matched_pipeline_run_ids:
             unlinked.append(dict(vr))
             continue
+        if vr.get("gatewayRequestId"):
+            continue
         if vr.get("satelliteKey") in satellite_keys and earliest is not None and latest is not None:
             created = _parse_utc(vr.get("createdAt")) or _parse_utc(vr.get("updatedAt"))
             if created is not None and (earliest - timedelta(seconds=60)) <= created <= (latest + timedelta(seconds=60)):

@@ -36,6 +36,12 @@ def _check_occurrence(condition, speech):
     text = " ".join(speech.casefold().split())
     if re.search(r"\b(nicht|statt|anstatt|sondern)\b", text):
         return
+    # Multi-schedule turns that also ask for the next/first occurrence (e.g.
+    # "das nächste Mal ... und das übernächste Mal ...") legitimately need
+    # occurrence=1 alongside higher occurrences, unless "nächstes Mal danach"
+    # is only clarified by an explicit total ("also das dritte Mal insgesamt").
+    if re.search(r"\b(erst|nächst)(?:e|en|es) mal\b(?!\s+(?:danach|darauf|später)\b)", text):
+        return
     counts = re.findall(
         r"\b(übernächst|zweit|dritt|viert)(?:e|en|es) mal\b( insgesamt\b| von jetzt an\b)?",
         text,

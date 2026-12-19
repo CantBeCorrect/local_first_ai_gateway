@@ -218,6 +218,7 @@ class ConversationDebugTests(unittest.IsolatedAsyncioTestCase):
         voice_runs = [
             {"runKey": "run:gw-run-1", "runId": "gw-run-1", "gatewayRequestId": req1_id, "satelliteKey": sat_key, "createdAt": t0.isoformat()},
             {"runKey": "run:ap-run-2", "runId": "ap-run-2", "satelliteKey": sat_key, "pipelinePath": "native_fast_path", "createdAt": (t0 + timedelta(seconds=10)).isoformat()},
+            {"runKey": "run:earlier-other-conv", "runId": "earlier-other-conv", "gatewayRequestId": "22222222-2222-2222-2222-222222222222", "satelliteKey": sat_key, "createdAt": (t0 - timedelta(seconds=30)).isoformat()},
             {"runKey": "run:unrelated", "runId": "unrelated", "satelliteKey": other_sat_key, "createdAt": t0.isoformat()},
         ]
 

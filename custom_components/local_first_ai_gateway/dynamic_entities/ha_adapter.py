@@ -175,10 +175,10 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
         floor = floor_reg.async_get_floor(area.floor_id) if getattr(area, "floor_id", None) else None
         return (
             area.name,
-            tuple(sorted(getattr(area, "aliases", ()) or ())),
+            tuple(sorted(a.strip() for a in (getattr(area, "aliases", ()) or ()) if isinstance(a, str) and a.strip())),
             floor.floor_id if floor else None,
             floor.name if floor else None,
-            tuple(sorted(getattr(floor, "aliases", ()) or ())) if floor else (),
+            tuple(sorted(a.strip() for a in (getattr(floor, "aliases", ()) or ()) if isinstance(a, str) and a.strip())) if floor else (),
         )
 
     for entry in ent_reg.entities.values():
@@ -203,7 +203,7 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
             or entry.original_name
             or entry.entity_id
         )
-        aliases = tuple(sorted(str(a) for a in (getattr(entry, "aliases", ()) or ()) if a))
+        aliases = tuple(sorted(a.strip() for a in (getattr(entry, "aliases", ()) or ()) if isinstance(a, str) and a.strip()))
         raw_labels = set(getattr(entry, "labels", ()) or ()) | set(getattr(device, "labels", ()) or ())
         label_values: set[str] = set()
         for lb in raw_labels:
