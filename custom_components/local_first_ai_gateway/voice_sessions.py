@@ -3,6 +3,7 @@ import asyncio
 from collections import deque
 from datetime import datetime, timezone
 import hashlib
+import math
 import re
 import time
 import uuid
@@ -12,6 +13,73 @@ SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 VALID_QUALITY = {"measured", "estimated", "unavailable"}
 VALID_ARBITRATION = {"accepted", "rejected", "expired", "unknown", "disabled", "unsupported"}
 VALID_PIPELINE_PATH = {"native_fast_path", "llm", "unknown"}
+
+
+# Assist records these events in its bounded in-memory pipeline debug history.
+# Event data can contain private text and audio URLs. Read only the satellite
+# on run-start, then event type and HA timestamp (never the audio offset).
+_PIPELINE_MARKS = {
+    "stt-vad-start": "vadSpeechStartMonotonic",
+    "stt-vad-end": "vadSpeechEndMonotonic",
+    "stt-end": "sttFinalMonotonic",
+    "intent-start": "intentStartMonotonic",
+    "intent-progress": "intentFirstProgressMonotonic",
+    "intent-end": "intentEndMonotonic",
+    "tts-start": "ttsStartMonotonic",
+}
+# Older gateways strictly reject unknown keys. Send additions only after
+# capability negotiation, including on the next phase of the first turn.
+_ENDPOINT_FIELDS = {"listeningMonotonic", "respondingMonotonic", "lastSpeechMonotonic", "vadSilenceTargetMs"}
+
+
+def _assist_pipeline_marks(hass, entity, run):
+    """Match one STT start to the listening transition, then pin that run locally."""
+    debug = getattr(getattr(hass, "data", {}).get("assist_pipeline"), "pipeline_debug", None)
+    if not debug or "listening_utc" not in run:
+        return
+    if "pipeline_key" not in run:
+        match = None
+        for pipeline, runs in debug.items():
+            for key, record in runs.items():
+                events = record.events
+                if not events or events[0].type != "run-start" or (events[0].data or {}).get("satellite_id") != entity:
+                    continue
+                # A pipeline may have been waiting for a wake word for hours.
+                start = next((e for e in events[:8] if e.type == "stt-start"), None)
+                if start is None:
+                    continue
+                utc = datetime.fromisoformat(start.timestamp)
+                if not 0 <= (run["listening_utc"] - utc).total_seconds() <= 0.25:
+                    continue
+                if events[-1].type == "run-end" and datetime.fromisoformat(events[-1].timestamp) < run["listening_utc"]:
+                    continue
+                if match is not None:
+                    return  # ambiguous, don't borrow another turn's events
+                match = (pipeline, key)
+        if match is None:
+            return
+        run["pipeline_key"] = match
+
+    pipeline, key = run["pipeline_key"]
+    record = debug.get(pipeline, {}).get(key)
+    if record is None:
+        return
+    # Anchor HA event offsets once to the listening transition. Reject wall
+    # clock jumps and never combine HA timestamps with gateway timestamps.
+    marks = run["marks"]
+    anchor = marks["listeningMonotonic"]
+    elapsed = time.monotonic() - anchor
+    if abs((datetime.now(timezone.utc) - run["listening_utc"]).total_seconds() - elapsed) > 0.25:
+        return
+    for index in range(run.get("pipeline_cursor", 0), len(record.events)):
+        event = record.events[index]
+        run["pipeline_cursor"] = index + 1
+        mark = _PIPELINE_MARKS.get(event.type)
+        if mark is None or mark in marks:
+            continue
+        offset = (datetime.fromisoformat(event.timestamp) - run["listening_utc"]).total_seconds()
+        if 0 <= offset <= min(600, elapsed + 0.001):
+            marks[mark] = anchor + offset
 
 
 def satellite_key(entry_id, entity):
@@ -60,6 +128,7 @@ class VoiceSessionBridge:
         self.gateway_capabilities = None
         self.lifecycle_events = deque(maxlen=256)
         self.counters = {
+            "pipeline_timing_errors": 0,
             "transitions": 0,
             "followup_starts": 0,
             "overlapping_runs": 0,
@@ -214,7 +283,7 @@ class VoiceSessionBridge:
 
     def _update_run_state(self, entity, current, phase, attributes=None, extra=None):
         now_mono = time.monotonic()
-        now_utc = datetime.now(timezone.utc).isoformat()
+        now_utc = datetime.now(timezone.utc)
         session_id = current[0]
         run = self.runs.get(entity)
         if run is None or run["session"] != session_id:
@@ -230,16 +299,28 @@ class VoiceSessionBridge:
             }
             self.runs[entity] = run
         run["sequence"] += 1
-        run["observed_utc"] = now_utc
+        run["observed_utc"] = now_utc.isoformat()
         run["monotonic_time"] = now_mono
         if phase == "wake_detected" and "wakeDetectedMonotonic" not in run["marks"]:
             run["marks"]["wakeDetectedMonotonic"] = now_mono
-        elif phase == "listening" and "listening" not in run["marks"]:
-            run["marks"]["listening"] = now_mono
-        elif phase == "processing" and "intentStartMonotonic" not in run["marks"]:
-            run["marks"]["intentStartMonotonic"] = now_mono
-        elif phase == "responding" and "ttsStartMonotonic" not in run["marks"]:
-            run["marks"]["ttsStartMonotonic"] = now_mono
+        elif phase == "listening" and "listeningMonotonic" not in run["marks"]:
+            run["marks"]["listeningMonotonic"] = now_mono
+            run["listening_utc"] = now_utc
+            if self.extended_events:
+                try:
+                    components = getattr(self.hass, "data", {}).get("entity_components", {})
+                    component = components.get("assist_satellite")
+                    satellite = component.get_entity(entity) if component else None
+                    resolve = getattr(satellite, "_resolve_vad_sensitivity", None)
+                    seconds = resolve() if callable(resolve) else None
+                    if type(seconds) in (float, int) and 0 < seconds <= 60:
+                        run["meta"]["vadSilenceTargetMs"] = round(seconds * 1000, 3)
+                except Exception:
+                    self.counters["pipeline_timing_errors"] += 1
+        elif phase == "processing":
+            run.setdefault("processing", now_mono)
+        elif phase == "responding":
+            run["marks"].setdefault("respondingMonotonic", now_mono)
         elif phase == "idle" and entity not in self.estimate_only and "playbackFinishMonotonic" not in run["marks"] and "playbackStartMonotonic" in run["marks"]:
             run["marks"]["playbackFinishMonotonic"] = now_mono
         if isinstance(extra, dict):
@@ -296,7 +377,7 @@ class VoiceSessionBridge:
             "profile": profile if isinstance(profile, str) and len(profile) <= 64 else None,
             "arbitrationOutcome": arbitration_outcome if arbitration_outcome in VALID_ARBITRATION else None,
             "groupKey": self._safe_id(group_key),
-            "reason": reason if isinstance(reason, str) and len(reason) <= 64 else None,
+            "reason": reason if self._safe_id(reason) and len(reason) <= 64 else None,
             "pipelinePath": pipeline_path if pipeline_path in VALID_PIPELINE_PATH else None,
             "gatewayRequestId": gateway_request_id if isinstance(gateway_request_id, str) and len(gateway_request_id) <= 64 else None,
             "isAnnouncement": is_announcement if isinstance(is_announcement, bool) else None,
@@ -304,15 +385,18 @@ class VoiceSessionBridge:
             "isWakeWordStartup": is_wake_word_startup if isinstance(is_wake_word_startup, bool) else None,
             "errorStage": error_stage if isinstance(error_stage, str) and len(error_stage) <= 64 else None,
         }
-        allowed_marks = {"wakeDetectedMonotonic", "vadSpeechStartMonotonic", "vadSpeechEndMonotonic",
+        allowed_marks = {"listeningMonotonic", "respondingMonotonic", "lastSpeechMonotonic",
+                         "wakeDetectedMonotonic", "vadSpeechStartMonotonic", "vadSpeechEndMonotonic",
                          "sttFinalMonotonic", "intentStartMonotonic", "intentFirstProgressMonotonic",
                          "intentEndMonotonic", "ttsStartMonotonic", "firstAudioMonotonic",
                          "playbackStartMonotonic", "playbackFinishMonotonic"}
         allowed_durations = {"haIndexRebuildMs", "haContextBuildMs", "haToolSchemaMs", "haLocalIntentMs"}
         for k, v in stage_marks.items():
-            if k in allowed_marks and isinstance(v, (int, float)) and v >= 0:
+            if type(v) not in (int, float) or not 0 <= v < math.inf:
+                continue
+            if k in allowed_marks:
                 extra[k] = float(v)
-            elif k in allowed_durations and isinstance(v, (int, float)) and v >= 0:
+            elif k in allowed_durations:
                 extra[k] = round(float(v), 3)
         if self._safe_id(run_id):
             existing = self.runs.get(entity)
@@ -369,9 +453,20 @@ class VoiceSessionBridge:
         for key in ("arbitrationOutcome", "reason", "pipelinePath", "gatewayRequestId", "isAnnouncement", "continuousListening", "isWakeWordStartup", "errorStage", "haIndexRebuildMs", "haContextBuildMs", "haToolSchemaMs", "haLocalIntentMs"):
             if key in run["meta"] and run["meta"][key] is not None:
                 payload[key] = run["meta"][key]
+        if self.extended_events and (wire_phase != "listening" or is_heartbeat):
+            try:
+                _assist_pipeline_marks(self.hass, entity, run)
+            except Exception:
+                # The internal debug format is optional and may vary by HA version.
+                self.counters["pipeline_timing_errors"] += 1
+        endpoint_timing = (self.gateway_capabilities or {}).get("endpointTiming")
+        if endpoint_timing and "vadSilenceTargetMs" in run["meta"]:
+            payload["vadSilenceTargetMs"] = run["meta"]["vadSilenceTargetMs"]
         for key, val in run["marks"].items():
-            if key != "listening":
+            if endpoint_timing or key not in _ENDPOINT_FIELDS:
                 payload[key] = val
+        if "processing" in run:
+            payload.setdefault("intentStartMonotonic", run["processing"])
         return payload
 
     async def _send(self, entity, expected, *, is_heartbeat=False, force_extended=False):

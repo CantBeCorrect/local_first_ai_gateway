@@ -23,7 +23,7 @@ def main():
           window.calls=[];
           window.records=[
             {id:'1',hasContent:true,satelliteEntityId:'assist_satellite.study',voiceCorrelationQuality:'ha_device',
-              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
+              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200,listeningToProcessingMs:3400,speechEndToSttFinalMs:450,speechEndToRespondingMs:1300,vadSilenceTargetMs:700},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
               localTimeline:{start:0.1,queueStart:0.1,queueEnd:0.2,dispatch:0.2,cancel:2.4,end:2.5},
               cloudTimeline:{start:1,dispatch:1.1,offer:1.7,downstream:1.85,end:2},
               localSeconds:1.05,cloudSeconds:1,cloudPenaltyPercent:10,localAffinityAfter:true,fallbackTrigger:"first_content_timeout",firstContentBudgetMilliseconds:750,affinityDecision:"retained_after_cloud_win",localFirstProgressSeconds:0.21,localPreparedAfter:true,localFailureDetail:"context_overflow"},sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
@@ -42,6 +42,9 @@ def main():
         }''')
         page.get_by_text('4 requests on this page').wait_for()
         assert 'assist_satellite.study' in page.locator('.request > summary').first.inner_text()
+        assert 'Listening 3.4 s' in page.locator('.request > summary').first.inner_text()
+        assert 'STT after detection 0.45 s' in page.locator('.request > summary').first.inner_text()
+        assert 'Detected end to responding 1.3 s' in page.locator('.request > summary').first.inner_text()
         assert 'Playback 1.2 s' in page.locator('.request > summary').first.inner_text()
         assert '€0.0008' in page.locator('.group').first.inner_text()
         assert page.locator('.group').count() == 3, 'Unassigned rows were incorrectly grouped'
@@ -84,6 +87,9 @@ def main():
         page.get_by_text("The wait budget was 750 ms.", exact=False).wait_for()
         assert "local_fallback_milliseconds" in page.get_by_text("Review related settings").first.get_attribute("href")
         page.get_by_text("All timings and technical details", exact=True).first.click()
+        for label, expected in [('Last voiced frame to detected end', 'Unavailable'), ('Configured silence target', '700'),
+                                ('Detected end to final transcript', '450'), ('Detected end to first audio', 'Unavailable')]:
+            assert page.get_by_text(label+' (ms)', exact=True).evaluate('e=>e.nextElementSibling.textContent') == expected
         page.get_by_text('Shared warm-up ID', exact=True).wait_for()
         page.get_by_text('Handover mode', exact=True).wait_for()
         page.get_by_text('Local prepared after', exact=True).wait_for()

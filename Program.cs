@@ -305,7 +305,7 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
         deduplicated,
         voiceHoldRemainingSeconds,
         preparationOutcome = prepOutcome,
-        capabilities = new { protocolVersion = 1, runEvents = true, preparationMode = prepMode, holdSeconds = voiceHoldSeconds }
+        capabilities = new { protocolVersion = 1, runEvents = true, endpointTiming = true, preparationMode = prepMode, holdSeconds = voiceHoldSeconds }
     });
 });
 app.MapGet("/gateway/manage/voice/runs", (int? limit, int? offset, string? route, string? outcome, string? profile, string? model) => {

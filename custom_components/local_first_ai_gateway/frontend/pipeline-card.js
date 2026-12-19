@@ -756,7 +756,7 @@ const HELP = {
   satellite_arbitration_presence_mode: 'Prefer occupied rooms or explicit presence sensors when choosing a winning satellite.',
   satellite_arbitration_presence_entity: 'Optional room presence sensor entity ID. Leave blank to reuse the Dynamic Home Control presence sensor.',
   satellite_arbitration_presence_max_age_seconds: 'Ignore room presence readings older than this many seconds.',
-  voice_extended_run_events: 'Emit additive privacy-safe voice pipeline telemetry events.',
+  voice_extended_run_events: 'Collect timing for selected satellites, including Assist speech detection and transcription when available. No audio or transcripts are sent by this option.',
   dynamic_entity_discovery_enabled: 'Register the unified compact Dynamic Home Control LLM API for Ollama.',
   dynamic_context_mode: 'Hybrid pins priority entities in context alongside search; lookup_only relies on search tools.',
   dynamic_conversation_idle_reset_seconds: 'Clear dynamic conversation state after this much idle time. 0 uses HA’s 5-minute default.',
@@ -1032,6 +1032,11 @@ const PIPELINE_STYLE = `
     background: color-mix(in srgb, var(--secondary-background-color) 32%, var(--ha-card-background, var(--card-background-color, #fff)));
     display: flex; flex-direction: column; gap: 8px; min-width: 0;
   }
+  .voice-timing { margin-bottom: 14px; overflow-x: auto; }
+  .voice-timing table { width: 100%; border-collapse: collapse; font-size: 0.84rem; font-variant-numeric: tabular-nums; }
+  .voice-timing th, .voice-timing td { padding: 6px 3px; text-align: right; border-bottom: 1px solid var(--divider-color); }
+  .voice-timing tr > :first-child { text-align: left; }
+  .voice-timing td:not(:first-child) { white-space: nowrap; }
   .panel.dim { opacity: 0.65; }
   .panel-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
   .panel-title { font-size: 0.94rem; font-weight: 600; }
@@ -1240,6 +1245,7 @@ class GatewayPipelineCard extends HTMLElement {
       `sensor.${PFX}voice_session_count`,
       `sensor.${PFX}voice_hold_remaining_seconds`,
       `sensor.${PFX}voice_preparation_state`,
+      `sensor.${PFX}voice_runs_total`,
       `sensor.${PFX}voice_p50_gateway_ms`,
       `sensor.${PFX}voice_p95_gateway_ms`,
     ]);
@@ -1983,6 +1989,40 @@ class GatewayPipelineCard extends HTMLElement {
     return wrap;
   }
 
+  _voiceTiming(hass) {
+    const panel = el('div', null, 'panel voice-timing');
+    panel.append(el('div', 'Voice timing', 'panel-title'),
+      this._renderField(`switch.${PFX}voice_extended_run_events`, 'Extended run events'));
+    const stats = stObj(hass, `sensor.${PFX}voice_runs_total`)?.attributes?.percentiles;
+    const intervals = [
+      ['Listening to processing', 'listeningToProcessingMs'],
+      ['Listening to detected end', 'listeningToSpeechEndMs'],
+      ['Last voiced frame to detected end', 'endOfUtteranceDetectionMs'],
+      ['Detected end to final transcript', 'speechEndToSttFinalMs'],
+      ['Processing to responding', 'processingToRespondingMs'],
+      ['Detected end to responding', 'speechEndToRespondingMs'],
+      ['Detected end to first audio', 'endToEndSpeechEndToAudioMs'],
+      ['Listening to responding', 'listeningToRespondingMs'],
+    ];
+    if (!intervals.some(([, key]) => stats?.[key]?.count > 0)) {
+      panel.append(el('p', 'Select your voice satellites and enable extended run events to measure new turns. Both the gateway and the integration need to support voice timing.', 'muted'));
+      return panel;
+    }
+    const table = el('table');
+    const header = el('tr');
+    for (const label of ['Interval', 'Median', 'p95', 'Runs']) header.append(el('th', label));
+    table.append(header);
+    const ms = v => Number.isFinite(v) ? Math.round(v) + ' ms' : '—';
+    for (const [label, key] of intervals) {
+      const sample = stats[key];
+      const row = el('tr');
+      row.append(el('td', label), el('td', ms(sample?.p50)), el('td', ms(sample?.p95)), el('td', sample?.count ?? 0));
+      table.append(row);
+    }
+    panel.append(table, el('p', 'Each interval uses only runs with both timestamps. Listening includes your speech. Responding can precede playback. Intervals overlap. See Technical history for individual turns.', 'muted'));
+    return panel;
+  }
+
   _renderVoiceTab(hass) {
     const wrap = el('div');
     const kpis = el('div', null, 'kpi-strip');
@@ -1997,7 +2037,7 @@ class GatewayPipelineCard extends HTMLElement {
       box.append(el('div', k, 'kpi-k'), el('div', fmtKpi(stObj(hass, eid)), 'kpi-v'));
       kpis.append(box);
     }
-    wrap.append(kpis);
+    wrap.append(kpis, this._voiceTiming(hass));
 
     const grid = el('div', null, 'grid2');
     const p1 = el('div', null, 'panel');
@@ -2066,7 +2106,6 @@ class GatewayPipelineCard extends HTMLElement {
       this._renderField(`select.${PFX}satellite_arbitration_presence_mode`, 'Room presence ranking'),
       this._renderField(`text.${PFX}satellite_arbitration_presence_entity`, 'Room sensor ID (optional)'),
       this._renderField(`number.${PFX}satellite_arbitration_presence_max_age_seconds`, 'Maximum reading age'),
-      this._renderField(`switch.${PFX}voice_extended_run_events`, 'Extended run events'),
     );
     arbGrid.append(arbPanel);
 

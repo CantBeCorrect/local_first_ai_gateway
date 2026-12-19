@@ -379,6 +379,23 @@ try {
     if(VoiceRunTelemetryStore.ValidEvent(new("sat","sess","listening",MonotonicTime:double.NaN),out _,out _)) throw new Exception("NaN monotonic time accepted");
     if(VoiceRunTelemetryStore.ValidEvent(new("sat","sess","listening",Quality:"high"),out _,out _)) throw new Exception("Invalid quality enum accepted");
     var reqId=Guid.NewGuid();
+    if(VoiceRunTelemetryStore.ValidEvent(new("sat","sess","listening",LastSpeechMonotonic:double.PositiveInfinity),out _,out _) ||
+       VoiceRunTelemetryStore.ValidEvent(new("sat","sess","listening",VadSilenceTargetMs:-1),out _,out _))
+        throw new Exception("Invalid endpoint timing accepted");
+    var listeningEvent=new VoiceRunEventInput("sat-b","sess-b","listening",1,"run-b",1,100.0);
+    voiceStore.ObserveEvent(listeningEvent,null,null,14,100);
+    voiceStore.ObserveEvent(listeningEvent with {Sequence=2,MonotonicTime=108.0},null,null,14,100);
+    var timing=voiceStore.ObserveEvent(listeningEvent with {Sequence=3,Phase="responding",MonotonicTime=112.0,
+        VadSpeechStartMonotonic=100.5,VadSpeechEndMonotonic=109.5,SttFinalMonotonic=109.5,
+        IntentStartMonotonic=110.0,VadSilenceTargetMs=700},null,null,14,100)!;
+    if(timing.ListeningToProcessingMs!=10000 || timing.ListeningToRespondingMs!=12000 ||
+       timing.EndOfUtteranceDetectionMs!=null || timing.SpeechEndToSttFinalMs!=0 ||
+       timing.HaTtsStartMonotonic!=null || timing.EndToEndSpeechEndToAudioMs!=null)
+        throw new Exception("Listening heartbeat shifted timing or missing audio/detection timing was inferred");
+    if((timing with {HaLastSpeechMonotonic=110}).EndOfUtteranceDetectionMs!=null ||
+       (timing with {HaLastSpeechMonotonic=100}).EndOfUtteranceDetectionMs!=null)
+        throw new Exception("Reversed speech timing must remain unavailable");
+    voiceStore.Delete(timing.RunKey);
     var ev1=new VoiceRunEventInput("sat-a","sess-1","listening",1,"run-1",1,10.0,voiceClock.Now,"measured","voice","accepted","group-1",WakeDetectedMonotonic:9.5,VadSpeechStartMonotonic:10.2,VadSpeechEndMonotonic:11.0,GatewayRequestId:reqId.ToString());
     var r1=voiceStore.ObserveEvent(ev1,reqId,"started_awake_only",14,100)!;
     var evDup=ev1 with { Phase="error", Sequence=1 };

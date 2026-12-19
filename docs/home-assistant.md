@@ -297,6 +297,23 @@ With routing enabled, the gateway advertises support for opaque Assist labels. D
 
 Refresh history after the satellite returns to idle. Run-level information can appear on multiple requests in one turn. A responding state, generated speech, and a return to idle cannot prove that sound was audible. First-audio and playback timing depend on the satellite or adapter providing those events. Missing events mean playback is unconfirmed. Voice telemetry has separate retention from request history.
 
+### Diagnosing a slow voice response
+
+Select the satellites as described above. In **Configuration → Voice & Assist → Voice timing**, enable **Extended run events**. Arbitration can stay off. Repeat the same short command a few times on one satellite, then open **Technical history → All timings and technical details** after each turn. The gateway request duration covers only one part of the wait.
+
+| Interval | What it tells you |
+|---|---|
+| Listening to processing | How long Assist stayed in its listening state, including your speech, end detection and transcription. |
+| Listening to detected end | How long it took Assist to declare the utterance complete, including time spent speaking. Compare commands of similar length. |
+| Last voiced frame to detected end | The end detector's delay when an adapter provides the last voiced frame. Standard Assist events lack this timestamp. The configured silence target is a separate setting. |
+| Detected end to final transcript | How long speech recognition took to finish after the detector fired. A long wait here can keep the listening light on. |
+| Processing to responding | Time until Assist entered the responding state. Check intent, HA preparation, model load, prompt processing, tool rounds and cloud fallback in the same turn. |
+| Detected end to first audio | Time from detection until an adapter reports first audio. Responding can precede playback. |
+
+**Voice timing** shows the median, 95th percentile and sample count per interval for up to 2,000 recent retained runs. Intervals overlap. Missing endpoints stay unavailable and do not count as zero. The integration diagnostics download includes these aggregates and missing event counts under `voice_timing`. The bridge reads timing metadata from Home Assistant's in-memory Assist debug history for the matching satellite and STT start. It uses state changes alone if the internal format is unavailable or a match is ambiguous. It requires no audio recording and sends no audio or transcript for timing.
+
+If the delay is before detection, compare the satellite's **End of speech detection** setting with its previous value. A more aggressive setting can cut off a pause inside a command.
+
 ### Speaker volume
 
 For voice commands, expose the satellite's volume-capable `media_player` to Assist, or its dedicated `number` entity if the device provides one. Use an alias specific to that speaker. The integration supports `volume_up`, `volume_down`, `volume_set` (0 to 1) and `volume_mute` on media players, and `set_value` for numbers. The device must support the action. Satellite diagnostics do not grant control or automatically bind “your volume” to a speaker. For scheduled quiet hours, a Home Assistant automation can set volume directly without exposing that control to the model.

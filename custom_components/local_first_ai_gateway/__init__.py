@@ -136,7 +136,7 @@ async def async_setup_entry(hass, entry):
                 presence_stale_seconds=arb_pres_age,
             )
             event_sink = (
-                make_voice_bridge_event_sink(voice_bridge, entry.entry_id, sat_list)
+                make_voice_bridge_event_sink(voice_bridge, entry.entry_id, sat_list, state_tracked=True)
                 if voice_bridge.extended_events
                 else noop_voice_run_event_sink
             )
@@ -161,6 +161,7 @@ async def async_setup_entry(hass, entry):
                 entry,
                 arb_coordinator,
                 sat_list,
+                session_for=lambda entity: (voice_bridge.sessions.get(entity) or (None,))[0],
                 presence_mode=arb_pres_mode,
                 presence_entity_id=arb_pres_entity or None,
                 presence_max_age_seconds=arb_pres_age,

@@ -338,6 +338,10 @@ function voiceSummary(row) {
   const p = row.playback;
   if (p) {
     parts.push('Run ' + p.phase);
+    if (p.listeningToProcessingMs != null) parts.push('Listening ' + fmtSec(p.listeningToProcessingMs/1000));
+    if (p.speechEndToSttFinalMs != null) parts.push('STT after detection ' + fmtSec(p.speechEndToSttFinalMs/1000));
+    if (p.endToEndSpeechEndToAudioMs != null) parts.push('Detected end to first audio ' + fmtSec(p.endToEndSpeechEndToAudioMs/1000));
+    else if (p.speechEndToRespondingMs != null) parts.push('Detected end to responding ' + fmtSec(p.speechEndToRespondingMs/1000));
     if (p.errorStage) parts.push('Error at ' + p.errorStage);
     if (p.playbackStartObserved) {
       parts.push(p.playbackDurationMs != null ? 'Playback ' + fmtSec(p.playbackDurationMs/1000) : 'Playback started');
@@ -650,6 +654,9 @@ class GatewayHistoryCard extends HTMLElement {
         const voice=voiceSummary(row);
         if(voice) detail.querySelector('summary').append(element('div',voice,'muted voice'));
         detail.append(decision(row));
+        if (row.playback?.listeningToProcessingMs != null) {
+          detail.append(element('p','Listening includes your speech and transcription. Assist reports when it detects the end of speech. The silence target is a setting. Responding can start before audible playback. Voice intervals overlap the gateway request.','muted'));
+        }
         detail.addEventListener('toggle', () => {
           if (detail.open && !detail.querySelector('.timeline')) detail.querySelector('.decision').after(requestTimeline(row));
         });
@@ -665,7 +672,21 @@ class GatewayHistoryCard extends HTMLElement {
           add('Voice event quality',p.quality);
           add('Arbitration',p.arbitrationOutcome);
           add('Voice event reason',p.reason);
-          add('Speech recognition duration (ms)',stageVal(p.speechDurationMs,'speechRecognition'));
+          const timing=(label,value)=>add(label+' (ms)',value==null?'Unavailable':fmtNum(value));
+          timing('Listening to responding',p.listeningToRespondingMs);
+          timing('Listening to processing',p.listeningToProcessingMs);
+          timing('Listening to detected speech start',p.listeningToSpeechStartMs);
+          timing('Detected speech start to detected end',p.speechDurationMs);
+          timing('Listening to detected end',p.listeningToSpeechEndMs);
+          timing('Configured silence target',p.vadSilenceTargetMs);
+          timing('Last voiced frame to detected end',p.endOfUtteranceDetectionMs);
+          timing('Detected end to final transcript',p.speechEndToSttFinalMs);
+          timing('Final transcript to intent start',p.sttFinalToIntentStartMs);
+          timing('Intent start to first progress',p.intentFirstProgressMs);
+          timing('Intent duration',p.intentDurationMs);
+          timing('Processing to responding',p.processingToRespondingMs);
+          timing('Detected end to responding',p.speechEndToRespondingMs);
+          timing('Detected end to first audio',p.endToEndSpeechEndToAudioMs);
           add('HA local intent matching (ms)',stageVal(p.haLocalIntentMs,'haLocalIntent'));
           add('Entity index rebuild (ms)',stageVal(p.haIndexRebuildMs,'entityIndexRebuild'));
           add('Initial context build (ms)',stageVal(p.haContextBuildMs,'initialContextBuild'));

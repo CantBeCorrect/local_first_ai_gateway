@@ -1,4 +1,5 @@
 """Native Home Assistant config-entry diagnostics, metadata only."""
+from .api import voice_timing_summary
 from .health import diagnostics
 
 async def async_get_config_entry_diagnostics(hass, config_entry):
@@ -11,6 +12,7 @@ async def async_get_config_entry_diagnostics(hass, config_entry):
     voice_sessions = getattr(runtime, "voice_sessions", None)
     if voice_sessions is not None:
         result["voice_sessions"] = voice_sessions.diagnostics_snapshot()
+        result["voice_timing"] = voice_timing_summary((runtime.status.data or {}).get("voiceTelemetry"))
     progress_cue = getattr(runtime, "progress_cue", None)
     if progress_cue is not None:
         result["voice_progress_cue"] = progress_cue.diagnostics_snapshot()

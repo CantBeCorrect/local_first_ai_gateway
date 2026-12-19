@@ -5,7 +5,39 @@ import asyncio
 import uuid
 import aiohttp
 
+_VOICE_INTERVALS = (
+    "listeningToProcessingMs", "listeningToSpeechEndMs", "endOfUtteranceDetectionMs",
+    "speechEndToSttFinalMs", "processingToRespondingMs", "speechEndToRespondingMs",
+    "listeningToRespondingMs", "endToEndSpeechEndToAudioMs",
+)
+_VOICE_TIMINGS = (
+    *_VOICE_INTERVALS, "vadSilenceTargetMs", "listeningToSpeechStartMs", "speechDurationMs",
+    "sttFinalToIntentStartMs", "intentFirstProgressMs", "intentDurationMs",
+)
 DESKTOP_POWER_OPERATIONS = ("wake", "sleep", "shutdown", "manual_sleep", "manual_shutdown")
+
+
+def voice_timing_summary(data):
+    """Allow only numeric aggregate timings and missing-event counts in diagnostics."""
+    if not isinstance(data, dict):
+        return {}
+
+    def numbers(row, keys):
+        return {key: row[key] for key in keys if type(row.get(key)) in (int, float) or
+                (key in row and row[key] is None)}
+
+    timing = {}
+    missing = data.get("missingStageCounts")
+    if isinstance(missing, dict):
+        timing["missingStageCounts"] = numbers(missing, (
+            "lastSpeech", "vadSpeechEnd", "sttFinal", "firstAudio", "playbackStart", "gatewayCorrelation",
+        ))
+    stats = data.get("percentiles")
+    if isinstance(stats, dict):
+        keys = (*_VOICE_INTERVALS, "gatewayTotalMs", "gatewayFirstByteMs", "gatewayFirstContentMs", "gatewayLoadMs")
+        timing["percentiles"] = {key: numbers(stats[key], ("count", "p50", "p90", "p95"))
+                                 for key in keys if isinstance(stats.get(key), dict)}
+    return timing
 
 
 class GatewayError(Exception):
@@ -137,7 +169,7 @@ class GatewayApi:
                   "preambleSuppressed", "unexecutedPromiseDetected", "readOnlyNudgeAttempted", "readOnlyNudgeRecovered",
                   "modelDigest", "effectiveContext", "contextSource", "residencyEpoch", "voiceRunKey", "voiceCorrelationQuality",
                   "satelliteKey", "duplicateOf", "duplicateDelayMs")
-        stage_keys = ("speechRecognition", "haLocalIntent", "entityIndexRebuild", "initialContextBuild",
+        stage_keys = ("listening", "endOfUtteranceDetection", "sttFinalization", "speechRecognition", "haLocalIntent", "entityIndexRebuild", "initialContextBuild",
                       "toolSchemaPrep", "ttsStreaming", "phononFirstAudio", "satellitePlayback")
         def safe_row(row):
             value = {k: row[k] for k in fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
@@ -147,9 +179,9 @@ class GatewayApi:
                     "phase", "quality", "arbitrationOutcome", "reason", "errorStage",
                     "respondingObserved", "ttsObserved", "firstAudioObserved", "playbackStartObserved", "playbackFinishObserved",
                     "ttsToFirstAudioMs", "firstAudioToPlaybackStartMs", "playbackDurationMs",
-                    "speechDurationMs", "speechEndToSttFinalMs",
                     "haLocalIntentMs", "haIndexRebuildMs", "haContextBuildMs", "haToolSchemaMs",
                 ) if isinstance(playback.get(k), (str, bool, int, float))}
+                safe_playback.update({k: playback[k] for k in _VOICE_TIMINGS if type(playback.get(k)) in (float, int)})
                 avail = playback.get("stageAvailability")
                 if isinstance(avail, dict):
                     safe_avail = {k: avail[k] for k in stage_keys if avail.get(k) in ("measured", "unavailable")}
@@ -257,11 +289,10 @@ class GatewayApi:
                       "arbitrationOutcome", "reason", "errorStage", "pipelinePath", "language", "createdAt", "updatedAt",
                       "correlationQuality", "gatewayRequestId", "route", "actualModel", "modelDigest", "effectiveContext",
                       "contextSource", "coldLoad", "isContinuation", "hasTools", "toolRoundCount", "toolDurationSeconds",
-                      "preparationOutcome", "wakeToListeningMs", "listeningToSpeechStartMs", "speechDurationMs",
-                      "speechEndToSttFinalMs", "sttFinalToIntentStartMs", "intentFirstProgressMs", "intentDurationMs",
+                      "preparationOutcome", "wakeToListeningMs", *_VOICE_TIMINGS,
                       "intentEndToTtsStartMs", "ttsToFirstAudioMs", "firstAudioToPlaybackStartMs", "playbackDurationMs",
                       "haLocalIntentMs", "haIndexRebuildMs", "haContextBuildMs", "haToolSchemaMs",
-                      "endToEndSpeechEndToAudioMs", "gatewayPreDispatchMs", "gatewayQueueWaitMs", "gatewayReadyWaitMs",
+                      "gatewayPreDispatchMs", "gatewayQueueWaitMs", "gatewayReadyWaitMs",
                       "gatewayLoadMs", "gatewayPromptEvalMs", "gatewayEvalMs", "gatewayFirstByteMs",
                       "gatewayFirstContentMs", "gatewayTotalMs", "inputTokens", "outputTokens", "promptCachedTokens",
                       "estimatedApiCostUsd", "gatewayOutcome")
@@ -409,6 +440,5 @@ class GatewayApi:
         voice_prep = fields(doc.get("voicePreparation"), ("mode", "profile", "targetModel", "active", "lastOutcome", "lastReason", "lastAttemptUtc", "startedCount", "coalescedCount", "cancelledCount", "blockedCount"))
         raw_vt = doc.get("voiceTelemetry")
         voice_telemetry = fields(raw_vt, ("totalRuns", "warmRuns", "coldRuns", "unknownWarmthRuns", "localRuns", "cloudRuns", "nativeFastPathRuns", "suppressedOrRejectedRuns", "failedRuns", "totalEstimatedCostUsd")) if isinstance(raw_vt, dict) else {}
-        if isinstance(raw_vt, dict) and isinstance(raw_vt.get("percentiles"), dict):
-            voice_telemetry["percentiles"] = {k: fields(v, ("count", "p50", "p90", "p95")) for k, v in raw_vt["percentiles"].items() if k in ("endToEndSpeechEndToAudioMs", "gatewayTotalMs", "gatewayFirstByteMs", "gatewayFirstContentMs", "gatewayLoadMs") and isinstance(v, dict)}
+        voice_telemetry.update(voice_timing_summary(raw_vt))
         return {k: doc.get(k) for k in ("ollamaReachable", "assistContextV1", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "exchangeRate": fields(doc.get("exchangeRate"), ("displayCurrency", "usdToDisplay", "usdToEur", "source", "fixingDate", "fetchedAt", "stale")), "runnerContext": runner_ctx, "gamingEviction": fields(doc.get("gamingEviction"), ("state", "evictedCount", "model", "reason")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": model_health, "localModels": local_models, "voicePreparation": voice_prep, "voiceTelemetry": voice_telemetry, "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "unidentifiedPercent", "protectedPercent", "attributionVersion", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}

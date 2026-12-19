@@ -55,6 +55,31 @@ class FakeApi:
 
 
 class V16HaIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admission_does_not_end_listening_or_split_the_run(self):
+        hass, api = FakeHass(), FakeApi()
+        entity = "assist_satellite.study"
+        bridge = vs.VoiceSessionBridge(hass, types.SimpleNamespace(entry_id="entry"), api,
+                                       [entity], extended_events=True)
+        sink = adapters.make_voice_bridge_event_sink(bridge, "entry", [entity], state_tracked=True)
+        bridge._observe(entity, "listening")
+        await hass.drain()
+        first = api.calls[-1][1]["data"]
+        sink(arb.VoiceRunEvent(entity, first["session"], "admitted", "measured",
+                               runId="obs-1-assist_satellite.study", arbitrationOutcome="admitted",
+                               reason="admitted:single_candidate"))
+        await hass.drain()
+        admitted = api.calls[-1][1]["data"]
+        self.assertEqual(admitted["phase"], "listening")
+        self.assertEqual(admitted["reason"], "admitted_single_candidate")
+        self.assertEqual(admitted["runId"], first["runId"])
+        self.assertNotIn("intentStartMonotonic", admitted)
+        bridge._observe(entity, "processing")
+        bridge._observe(entity, "listening")
+        sink(arb.VoiceRunEvent(entity, first["session"], "suppressed", "measured"))
+        await hass.drain()
+        self.assertEqual(bridge.sessions[entity][1], "listening")
+        self.assertNotEqual(bridge.sessions[entity][0], first["session"])
+
     async def test_arbitration_sink_bridges_to_voice_session_bridge_and_survives_offline_gateway(self):
         hass = FakeHass()
         api = FakeApi(fail=False)

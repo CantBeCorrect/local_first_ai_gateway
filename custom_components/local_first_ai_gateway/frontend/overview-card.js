@@ -833,7 +833,7 @@ class GatewayOverviewCard extends HTMLElement {
     const deferredWaiting = numVal(hass, `sensor.${PFX}deferred_waiting`) ?? 0;
     s1Meta.append(
       el('span', `Voice sessions: ${voiceSessions}`),
-      el('span', voiceP50 !== null ? `Voice p50: ${Math.round(voiceP50)} ms` : 'Voice p50: —'),
+      el('span', voiceP50 !== null ? `Voice gateway p50: ${Math.round(voiceP50)} ms` : 'Voice gateway p50: —'),
       el('span', `Deferred: ${deferredWaiting}`),
     );
     s1.append(s1Meta);

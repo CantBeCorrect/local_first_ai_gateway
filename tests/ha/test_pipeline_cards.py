@@ -78,6 +78,11 @@ def main():
             ['sensor.' + P + 'cloud_today_unknown_cost']: mk('0'),
             ['sensor.' + P + 'cloud_models']: mk('3'),
             ['sensor.' + P + 'voice_session_count']: mk('1'),
+            ['switch.' + P + 'voice_extended_run_events']: mk('on'),
+            ['sensor.' + P + 'voice_runs_total']: mk('12', { percentiles: {
+              listeningToProcessingMs: {count:12, p50:2400, p95:3800},
+              speechEndToSttFinalMs: {count:8, p50:0, p95:704.4},
+            }}),
             ['sensor.' + P + 'voice_p50_gateway_ms']: mk('420', { unit_of_measurement: 'ms' }),
             ['sensor.' + P + 'deferred_waiting']: mk('0'),
             ['sensor.' + P + 'power_manual_block_reason']: mk('eligible'),
@@ -338,6 +343,9 @@ def main():
         page.get_by_text("Strict Local-Only", exact=True).wait_for()
 
         page.get_by_role("button", name="Voice & Assist").click()
+        table = card.locator(".voice-timing table")
+        assert table.locator("tr", has_text="Detected end to final transcript").locator("td").all_text_contents()[1:] == ["0 ms", "704 ms", "8"]
+        assert table.locator("tr", has_text="Last voiced frame").locator("td").all_text_contents()[1:] == ["—", "—", "0"]
         page.get_by_label("Preparation mode", exact=True).select_option("awake_only")
         assert page.evaluate("serviceCalls.some(c => c.domain==='select' && c.data.option==='awake_only')")
         page.get_by_text("Satellite Arbitration", exact=True).wait_for()

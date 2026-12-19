@@ -234,7 +234,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.last = dict(request.query)
         if request.method == "DELETE":
             return web.json_response({"deleted": 1})
-        return web.json_response({"requests": [{"id": "test", "satelliteKey": "sat", "preambleSuppressed": True, "unexecutedPromiseDetected": True, "readOnlyNudgeAttempted": True, "readOnlyNudgeRecovered": True, "playback": {"phase": "idle", "secret": "private", "playbackDurationMs": 420, "haIndexRebuildMs": 0.5, "haContextBuildMs": 1.2, "haToolSchemaMs": 0.3, "stageAvailability": {"entityIndexRebuild": "measured", "haLocalIntent": "unavailable", "secretStage": "measured", "phononFirstAudio": "bad"}}, "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt", "toolResults": [{"content": "secret tool result"}], "conversationAttribution": "inferred", "queueWaitSeconds": 0.25, "handover": {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "firstContentBudgetMilliseconds": 6000, "firstContentSampleCount": 3, "localCachedPromptTokens": 80, "localInputTokens": 100, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference", "localTimeline": {"start": 0.1, "end": 0.6, "cancel": -3, "prompt": "sensitive"}, "selectedAtSeconds": 0.5, "secret": "do not retain"}, "sharedWarmup": {"id": "warm", "stage": "ready", "loadSeconds": 3.2, "private": "do not retain"}}], "nextOffset": 5, "displayCurrency": "EUR", "usdToDisplay": 0.8, "exchangeRateDate": "2026-12-08"})
+        return web.json_response({"requests": [{"id": "test", "satelliteKey": "sat", "preambleSuppressed": True, "unexecutedPromiseDetected": True, "readOnlyNudgeAttempted": True, "readOnlyNudgeRecovered": True, "playback": {"phase": "idle", "secret": "private", "playbackDurationMs": 420, "listeningToProcessingMs": 2345, "speechEndToSttFinalMs": 0, "vadSilenceTargetMs": 700, "haIndexRebuildMs": 0.5, "haContextBuildMs": 1.2, "haToolSchemaMs": 0.3, "stageAvailability": {"endOfUtteranceDetection": "unavailable", "entityIndexRebuild": "measured", "haLocalIntent": "unavailable", "secretStage": "measured", "phononFirstAudio": "bad"}}, "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt", "toolResults": [{"content": "secret tool result"}], "conversationAttribution": "inferred", "queueWaitSeconds": 0.25, "handover": {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "firstContentBudgetMilliseconds": 6000, "firstContentSampleCount": 3, "localCachedPromptTokens": 80, "localInputTokens": 100, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference", "localTimeline": {"start": 0.1, "end": 0.6, "cancel": -3, "prompt": "sensitive"}, "selectedAtSeconds": 0.5, "secret": "do not retain"}, "sharedWarmup": {"id": "warm", "stage": "ready", "loadSeconds": 3.2, "private": "do not retain"}}], "nextOffset": 5, "displayCurrency": "EUR", "usdToDisplay": 0.8, "exchangeRateDate": "2026-12-08"})
 
     async def history_content(self, request):
         self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
@@ -282,6 +282,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             "pricing": {"enabled": True, "sources": [{"source": "litellm", "lastSuccess": "2026-12-01T00:00:00Z", "secret": "hidden"}],
                         "models": [{"provider": "p", "model": "a", "quote": {"input": 1, "output": 2, "source": "litellm", "stale": False, "secret": "hidden"}}]},
             "deployment": {"maintenanceActive": True, "installedVersion": "v0.8.0", "windowsInstalledVersion": "v1.2.0", "windowsTargetVersion": "v1.2.1", "windowsUpdateState": "installing", "windowsUpdateActive": True, "windowsLastCheckUtc": "2026-12-07T18:00:00Z", "windowsUpdaterRuntimeVersion": "v1.3.1", "updateEvents": [{"component": "windows", "state": "installed", "secret": "hidden"}], "reservationId": "hidden", "secret": "hidden"},
+            "voiceTelemetry": {"percentiles": {"speechEndToSttFinalMs": {"count": 5, "p50": 0, "p95": 803, "secret": "hidden"}, "secret": {}},
+                               "missingStageCounts": {"vadSpeechEnd": 2, "lastSpeech": 5, "secret": "hidden"}},
             "runnerContext": {"requestedContext": None, "effectiveContext": 16384, "contextSource": "learned", "contextVerified": True, "loadedContext": 16384, "sharedPreparationJoins": 2, "incompatiblePreparationWaits": 1, "lastPreparationDecision": "joined_compatible", "private": "hidden"},
             "desktopProtection": {"state": "gateway_busy", "blockLocal": False, "externalPercent": 5, "managedOllamaPercent": 95, "unidentifiedPercent": 2, "protectedPercent": 7, "attributionVersion": 2, "ageSeconds": 1.5, "vramTotalBytes": 16000, "vramUsedBytes": 10000, "processNames": ["private.exe"]},
             "deferred": {"waiting": 1, "healthy": True, "jobs": [{"id": "test", "state": "waiting", "prompt": "hidden", "result": "hidden"}]}})
@@ -353,6 +355,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pricing_and_deployment_metadata(self):
         status = await self.client.status()
+        self.assertEqual(status["voiceTelemetry"]["percentiles"], {"speechEndToSttFinalMs": {"count": 5, "p50": 0, "p95": 803}})
+        self.assertEqual(status["voiceTelemetry"]["missingStageCounts"], {"vadSpeechEnd": 2, "lastSpeech": 5})
         self.assertEqual(status["pricing"]["models"][0]["quote"]["input"], 1)
         self.assertEqual(status["pricing"]["sources"][0]["source"], "litellm")
         self.assertTrue(status["deployment"]["maintenanceActive"])
@@ -364,6 +368,22 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["deployment"]["updateEvents"], [{"component":"windows","state":"installed"}])
         self.assertNotIn("reservationId", status["deployment"])
         self.assertNotIn("secret", repr(status))
+
+    async def test_voice_diagnostics_export_only_numeric_timings(self):
+        diagnostics = importlib.import_module("gateway_test.diagnostics")
+        runtime = types.SimpleNamespace(
+            status=types.SimpleNamespace(last_update_success=True, data={"voiceTelemetry": {
+                "percentiles": {"speechEndToSttFinalMs": {"p50": 0, "p95": 504, "p90": "secret", "text": "secret"}},
+                "missingStageCounts": {"firstAudio": 9, "secret": "secret"}, "runs": ["secret"],
+            }}),
+            voice_sessions=types.SimpleNamespace(diagnostics_snapshot=lambda: {}),
+        )
+        result = await diagnostics.async_get_config_entry_diagnostics(None, types.SimpleNamespace(runtime_data=runtime))
+        self.assertEqual(result["voice_timing"], {
+            "percentiles": {"speechEndToSttFinalMs": {"p50": 0, "p95": 504}},
+            "missingStageCounts": {"firstAudio": 9},
+        })
+        self.assertNotIn("secret", repr(result))
 
     async def test_runner_context_provenance(self):
         runner = (await self.client.status())["runnerContext"]
@@ -435,10 +455,14 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             {
                 "phase": "idle",
                 "playbackDurationMs": 420,
+                "listeningToProcessingMs": 2345,
+                "speechEndToSttFinalMs": 0,
+                "vadSilenceTargetMs": 700,
                 "haIndexRebuildMs": 0.5,
                 "haContextBuildMs": 1.2,
                 "haToolSchemaMs": 0.3,
                 "stageAvailability": {
+                    "endOfUtteranceDetection": "unavailable",
                     "entityIndexRebuild": "measured",
                     "haLocalIntent": "unavailable",
                 },

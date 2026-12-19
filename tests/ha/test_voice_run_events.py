@@ -1,5 +1,7 @@
 """Pure Python tests for extended VoiceSessionBridge VoiceRunEvent reporting and legacy fallback."""
 import asyncio
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 import importlib.util
 import pathlib
 import types
@@ -122,6 +124,93 @@ class VoiceRunEventBridgeTests(unittest.IsolatedAsyncioTestCase):
         idle_evt = api.calls[-1][1]['data']
         self.assertEqual(idle_evt['phase'], 'idle_estimated')
         self.assertEqual(idle_evt['quality'], 'estimated')
+
+    async def test_assist_pipeline_timing_is_scoped_and_content_free(self):
+        entity = "assist_satellite.kitchen"
+        hass, api = FakeHass(), Api({"runEvents": True, "endpointTiming": True})
+        now = datetime.now(timezone.utc)
+        def event(kind, seconds, **data):
+            return types.SimpleNamespace(type=kind, timestamp=(now + timedelta(seconds=seconds)).isoformat(), data=data)
+
+        events = [event("run-start", -60, satellite_id=entity, conversation_id="secret"),
+                  event("stt-start", 0)]
+        debug = {"pipeline": {
+            "other": types.SimpleNamespace(events=[event("run-start", 0, satellite_id="assist_satellite.hall"),
+                                                    event("stt-start", 0), event("stt-vad-end", 0.1)]),
+            "old": types.SimpleNamespace(events=[event("run-start", -12, satellite_id=entity),
+                                                  event("stt-start", -10), event("stt-vad-end", -8)]),
+            "secret-run": types.SimpleNamespace(events=events),
+        }}
+        satellite = types.SimpleNamespace(_resolve_vad_sensitivity=lambda: 0.7)
+        hass.data = {"assist_pipeline": types.SimpleNamespace(pipeline_debug=debug),
+                     "entity_components": {"assist_satellite": types.SimpleNamespace(get_entity=lambda _: satellite)}}
+        bridge = mod.VoiceSessionBridge(hass, types.SimpleNamespace(entry_id="entry"), api, [entity], extended_events=True)
+        with patch.object(mod, "time") as clock, patch.object(mod, "datetime", wraps=datetime) as wall:
+            def advance(seconds):
+                clock.monotonic.return_value = 100 + seconds
+                wall.now.return_value = now + timedelta(seconds=seconds)
+
+            advance(0)
+            bridge._observe(entity, "listening")
+            await hass.drain()
+            first = api.calls[-1][1]["data"]
+            self.assertNotIn("vadSilenceTargetMs", first)  # strict v1 until capability reply
+            self.assertNotIn("vadSpeechEndMonotonic", first)
+            events.extend([event("stt-vad-start", 0.4, timestamp=901),
+                           event("stt-vad-end", 3, timestamp=3501),
+                           event("stt-end", 3.8, stt_output={"text": "secret"}),
+                           event("intent-start", 3.9, intent_input="secret")])
+            advance(3.9)
+            bridge._observe(entity, "processing")
+            await hass.drain()
+            events.extend([event("intent-progress", 4.1, text="secret"),
+                           event("intent-progress", 4.2), event("intent-end", 5),
+                           event("tts-start", 5.1, tts_input="secret")])
+            advance(5.1)
+            bridge._observe(entity, "responding")
+            await hass.drain()
+            data = api.calls[-1][1]["data"]
+            self.assertEqual(len(api.calls), 3)
+            self.assertEqual(data["runId"], first["runId"])
+            self.assertEqual(data["listeningMonotonic"], 100)
+            self.assertEqual(data["vadSilenceTargetMs"], 700)
+            self.assertEqual(data["vadSpeechStartMonotonic"], 100.4)
+            self.assertEqual(data["vadSpeechEndMonotonic"], 103)
+            self.assertEqual(data["sttFinalMonotonic"], 103.8)
+            self.assertEqual(data["intentFirstProgressMonotonic"], 104.1)
+            self.assertEqual(data["intentEndMonotonic"], 105)
+            self.assertEqual(data["respondingMonotonic"], 105.1)
+            self.assertEqual(data["ttsStartMonotonic"], 105.1)
+            self.assertNotIn("lastSpeechMonotonic", data)
+            self.assertNotIn("firstAudioMonotonic", data)
+            self.assertNotIn("secret", repr(api.calls) + repr(bridge.diagnostics_snapshot()))
+            advance(6)
+            bridge._observe(entity, "listening")
+            await hass.drain()
+            self.assertNotIn("vadSpeechEndMonotonic", api.calls[-1][1]["data"])
+
+    async def test_ambiguous_or_incompatible_pipeline_keeps_state_timing(self):
+        entity = "assist_satellite.study"
+        hass, api = FakeHass(), Api({"runEvents": True, "endpointTiming": True})
+        now = datetime.now(timezone.utc).isoformat()
+        events = [types.SimpleNamespace(type=kind, timestamp=now, data={"satellite_id": entity})
+                  for kind in ("run-start", "stt-start", "stt-vad-end")]
+        record = types.SimpleNamespace(events=events)
+        hass.data = {"assist_pipeline": types.SimpleNamespace(pipeline_debug={"p": {"a": record, "b": record}})}
+        bridge = mod.VoiceSessionBridge(hass, types.SimpleNamespace(entry_id="entry"), api, [entity], extended_events=True)
+        bridge._observe(entity, "listening")
+        await hass.drain()
+        bridge._observe(entity, "processing")
+        await hass.drain()
+        self.assertNotIn("vadSpeechEndMonotonic", api.calls[-1][1]["data"])
+        hass.data["assist_pipeline"].pipeline_debug = {"p": {"bad": object()}}
+        bridge._observe(entity, "responding")
+        await hass.drain()
+        data = api.calls[-1][1]["data"]
+        self.assertIn("listeningMonotonic", data)
+        self.assertIn("intentStartMonotonic", data)
+        self.assertNotIn("vadSpeechEndMonotonic", data)
+        self.assertEqual(bridge.counters["pipeline_timing_errors"], 1)
 
     async def test_capability_fallback_on_older_gateway(self):
         hass = FakeHass()

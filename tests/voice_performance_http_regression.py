@@ -415,6 +415,7 @@ def main():
                     'wakeDetectedMonotonic': 99.6, 'vadSpeechStartMonotonic': 100.1,
                 }, token=admin)
                 assert code == 200 and resp_awake['preparationOutcome'] == 'started_awake_only', resp_awake
+                assert resp_awake['capabilities']['endpointTiming'] is True
                 assert resp_awake['voiceHoldRemainingSeconds'] == 0, resp_awake
                 until(lambda: call('/gateway/status')[1]['voicePreparation']['lastOutcome'] == 'ready')
                 with lock:
@@ -437,6 +438,7 @@ def main():
                 assert call('/gateway/manage/voice/session', {
                     'satellite': 'sat-a', 'session': 's-awake', 'phase': 'processing',
                     'eventVersion': 1, 'runId': 'run-awake', 'sequence': 2,
+                    'listeningMonotonic': 100.0, 'lastSpeechMonotonic': 100.5, 'vadSilenceTargetMs': 250,
                     'monotonicTime': 100.9, 'vadSpeechEndMonotonic': 100.8, 'sttFinalMonotonic': 100.9,
                 }, token=admin)[0] == 200
 
@@ -452,6 +454,7 @@ def main():
                 assert call('/gateway/manage/voice/session', {
                     'satellite': 'sat-a', 'session': 's-awake', 'phase': 'idle',
                     'eventVersion': 1, 'runId': 'run-awake', 'sequence': 3,
+                    'respondingMonotonic': 101.5, 'intentEndMonotonic': 101.4,
                     'monotonicTime': 101.9, 'firstAudioMonotonic': 101.6,
                     'pipelinePath': 'llm', 'gatewayRequestId': gw_req_id,
                 }, token=admin)[0] == 200
@@ -460,6 +463,18 @@ def main():
                 bound = next(r for r in history['requests'] if r['id'] == gw_req_id)
                 assert bound['voiceCorrelationQuality'] == 'explicit' and bound['satelliteKey'] == 'sat-a'
                 assert bound['playback']['firstAudioObserved'] and not bound['playback']['playbackStartObserved']
+
+                playback = bound['playback']
+                assert playback['listeningToProcessingMs'] == 900
+                assert playback['listeningToSpeechEndMs'] == 800
+                assert playback['vadSilenceTargetMs'] == 250
+                assert playback['endOfUtteranceDetectionMs'] == 300
+                assert playback['speechEndToSttFinalMs'] == 100
+                assert playback['processingToRespondingMs'] == 600
+                assert playback['speechEndToRespondingMs'] == 700
+                assert playback['endToEndSpeechEndToAudioMs'] == 800
+                assert playback['intentDurationMs'] == 500
+                assert playback['stageAvailability']['endOfUtteranceDetection'] == 'measured'
 
                 # Verify correlated VoiceRunRecord in /gateway/manage/voice/runs
                 code, runs_doc, _ = call('/gateway/manage/voice/runs', token=admin)
@@ -472,6 +487,9 @@ def main():
                 assert abs(run_awake['endToEndSpeechEndToAudioMs'] - 800.0) < 1.0, run_awake
                 assert run_awake['playbackDurationMs'] is None, run_awake  # missing stage remains null
                 assert runs_doc['summary']['percentiles']['endToEndSpeechEndToAudioMs']['count'] >= 1
+
+                assert runs_doc['summary']['percentiles']['endOfUtteranceDetectionMs']['p50'] == 300
+                assert runs_doc['summary']['percentiles']['speechEndToSttFinalMs']['p50'] == 100
 
                 # 12. Speculative listening prep must NOT preempt active real inference
                 with lock:

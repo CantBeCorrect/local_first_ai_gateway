@@ -233,6 +233,7 @@ def make_voice_bridge_event_sink(
     bridge: Any,
     entry_id: str,
     satellites: list[str],
+    *, state_tracked: bool = False,
 ) -> Callable[[VoiceRunEvent], None]:
     """Bridge HA-local arbitration VoiceRunEvents into Track B's VoiceSessionBridge.
 
@@ -251,6 +252,18 @@ def make_voice_bridge_event_sink(
             if entity is None:
                 return
             phase = _VOICE_PHASE_MAP.get(event.phase, event.phase)
+            run_id = event.runId
+            if state_tracked:
+                # The state listener owns phase timing and the opaque run ID.
+                # Admission can precede the end of speech by several seconds.
+                current = bridge.sessions.get(entity)
+                if current is None or event.sessionId != current[0]:
+                    return
+                if event.phase in ("admitted", "observed"):
+                    phase = current[1]
+                elif phase != "rejected":
+                    return  # already reported by the state listener
+                run_id = None
             if phase not in _VALID_VOICE_PHASES:
                 return
             mapped_outcome = _ARBITRATION_OUTCOME_MAP.get(
@@ -259,12 +272,12 @@ def make_voice_bridge_event_sink(
             bridge.report_run_event(
                 entity,
                 phase,
-                run_id=event.runId,
+                run_id=run_id,
                 quality=event.quality,
                 profile=event.profile,
                 arbitration_outcome=mapped_outcome,
                 group_key=event.groupKey,
-                reason=event.reason,
+                reason=event.reason.replace(":", "_") if event.reason else None,
             )
         except Exception:
             return
@@ -683,6 +696,7 @@ class HaSatelliteArbitrationObserver:
         occupancy_entry_window_seconds: float = 15.0,
         satellite_areas: dict[str, tuple[str | None, str | None]] | None = None,
         presence_resolver: Callable[..., PresenceSignal | None] | None = None,
+        session_for: Callable[[str], str | None] | None = None,
     ) -> None:
         self.hass = hass
         self.entry = entry
@@ -695,6 +709,7 @@ class HaSatelliteArbitrationObserver:
         self._occupancy_entry_window_seconds = float(occupancy_entry_window_seconds)
         self._satellite_areas = dict(satellite_areas or {})
         self._presence_resolver = presence_resolver or resolve_live_presence_signal
+        self._session_for = session_for
         self._unsubscribe: Any = None
         self._seq_by_entity: dict[str, int] = {}
         self._active_run_by_entity: dict[str, str] = {}
@@ -722,12 +737,13 @@ class HaSatelliteArbitrationObserver:
             # Attribute updates while listening are still the same pipeline.
             if state is None or (previous is not None and previous.state == state.state):
                 return
-            self.hass.async_create_task(self._handle_state(state.entity_id, state.state))
+            session = self._session_for(state.entity_id) if self._session_for and state.state == "listening" else None
+            self.hass.async_create_task(self._handle_state(state.entity_id, state.state, session))
 
         self._unsubscribe = async_track_state_change_event(self.hass, self.entities, _on_state_changed)
         self.entry.async_on_unload(self.close)
 
-    async def _handle_state(self, entity_id: str, phase: str) -> None:
+    async def _handle_state(self, entity_id: str, phase: str, session: str | None = None) -> None:
         if self._closed or entity_id not in self.entities:
             return
         lock = self._entity_locks.setdefault(entity_id, asyncio.Lock())
@@ -761,6 +777,7 @@ class HaSatelliteArbitrationObserver:
                 candidate = ArbitrationCandidate(
                     run_id=run_id,
                     satellite_key=entity_id,
+                    session_id=session,
                     entity_id=entity_id,
                     monotonic_arrival=now,
                     sequence=seq,
