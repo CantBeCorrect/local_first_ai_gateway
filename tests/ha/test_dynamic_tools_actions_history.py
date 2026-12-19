@@ -1730,6 +1730,8 @@ class ToolSchemaModeTests(unittest.TestCase):
         self.assertGreater(len(std_states_spec), len(simple_states_spec))
         self.assertIn("aggregation", std_states_spec)
         self.assertNotIn("aggregation", simple_states_desc)
+        self.assertIn("window/door 'on'=open, 'off'=closed", simple_states_desc)
+        self.assertIn("window/door 'on'=open, 'off'=closed", std_states_desc)
 
         simple_hist_desc, simple_hist_spec = adapter_mod._v1_history_tool_spec(cfg, True)
         std_hist_desc, std_hist_spec = adapter_mod._v1_history_tool_spec(cfg, False)
@@ -1737,6 +1739,98 @@ class ToolSchemaModeTests(unittest.TestCase):
         self.assertGreater(len(std_hist_spec), len(simple_hist_spec))
         self.assertIn("compare_to", std_hist_spec)
         self.assertNotIn("min/max/mean", simple_hist_desc)
+
+    def test_v1_control_tool_spec_domain_scoping_and_prompt_accuracy(self):
+        from local_first_ai_gateway.dynamic_entities import ha_adapter as adapter_mod
+
+        all_desc_en, all_spec = adapter_mod._v1_control_tool_spec(set(), "en", False)
+        scoped_desc_de, scoped_spec = adapter_mod._v1_control_tool_spec({"light", "climate"}, "de", True)
+        self.assertEqual(set(all_spec), set(scoped_spec))
+        self.assertEqual(len(scoped_spec), 16)
+        self.assertIn("Light:", scoped_spec["params"][2])
+        self.assertIn("Climate:", scoped_spec["params"][2])
+        self.assertNotIn("Todo:", scoped_spec["params"][2])
+        self.assertNotIn("Vacuum:", scoped_spec["params"][2])
+        self.assertNotIn("add_item", scoped_spec["action"][2])
+        self.assertLess(len(scoped_spec["params"][2]), len(all_spec["params"][2]))
+        self.assertLess(len(scoped_desc_de), 260)
+        self.assertIn("Control exposed devices", all_desc_en)
+
+        snap = asyncio.run(idx_mod.EntityMetadataIndex(lambda: [
+            idx_mod.EntityRecord("light.desk", "light", "Desk Light", area_id="office", area_name="Office"),
+        ]).async_rebuild_now())
+        for schema_mode in ("simple", "standard"):
+            cfg_mode = scope_mod.DynamicEntitiesConfig.from_options({"dynamic_tool_schema": schema_mode})
+            for lang in ("en", "de"):
+                prompt, has_ents = ctx_mod.build_static_instructions(
+                    snap, cfg_mode, scope_mod.ScopeKind.PUBLIC, is_visible=lambda _r: True, language=lang
+                )
+                self.assertTrue(has_ents)
+                self.assertNotIn("never label", prompt)
+                self.assertNotIn("nie label", prompt)
+                self.assertIn("After search_entities, call control_entities immediately", prompt)
+                if schema_mode == "simple":
+                    self.assertNotIn("next_cursor", prompt)
+                else:
+                    self.assertIn("next_cursor", prompt)
+
+    def test_v1_error_hints_and_active_tool_tracking(self):
+        async def _run():
+            suite, _, executor, _, _ = make_fixture()
+            caller = scope_mod.CallerInfo(
+                platform="ollama",
+                assistant="conversation",
+                agent_id="conversation.gateway_public",
+                agent_model="gateway-voice:latest",
+                agent_endpoint_url="http://127.0.0.1:8000",
+                conversation_id="conv-hints",
+                device_id="dev-sat-1",
+            )
+
+            bad_action = await suite.call_tool(
+                "control_entities", {"entity_id": "light.desk_lamp", "action": "open_cover"}, caller
+            )
+            self.assertFalse(bad_action["ok"])
+            self.assertEqual(bad_action["error"], "unsupported_action")
+            self.assertIn("turn_on", bad_action["allowed_actions"])
+
+            no_target = await suite.call_tool("control_entities", {"action": "turn_on"}, caller)
+            self.assertFalse(no_target["ok"])
+            self.assertIn("search_entities", no_target["hint"])
+
+            dup_params = await suite.call_tool(
+                "control_entities",
+                {"entity_id": "light.desk_lamp", "action": "turn_on", "brightness_pct": 50, "params": {"brightness_pct": 40}},
+                caller,
+            )
+            self.assertFalse(dup_params["ok"])
+            self.assertEqual(dup_params["error"], "duplicate_action_parameters")
+            self.assertEqual(dup_params["duplicate_params"], ["brightness_pct"])
+            self.assertIn("hint", dup_params)
+
+            empty_states = await suite.call_tool("get_entity_states", {}, caller)
+            self.assertFalse(empty_states["ok"])
+            self.assertEqual(empty_states["error"], "not_found_or_unauthorized")
+            self.assertIn("hint", empty_states)
+
+            # Verify active tool tracking during in-flight v1 execution
+            observed_active = []
+            orig_execute = executor.execute
+
+            async def _slow_execute(entity_id, domain, action, params, *, user_id=None):
+                observed_active.append(suite.has_active_tool_for_device("dev-sat-1"))
+                return await orig_execute(entity_id, domain, action, params, user_id=user_id)
+
+            executor.execute = _slow_execute
+            self.assertFalse(suite.has_active_tool_for_device("dev-sat-1"))
+            res = await suite.call_tool(
+                "control_entities", {"entity_id": "light.desk_lamp", "action": "turn_on"}, caller
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(observed_active, [True])
+            self.assertFalse(suite.has_active_tool_for_device("dev-sat-1"))
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

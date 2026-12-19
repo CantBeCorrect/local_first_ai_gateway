@@ -29,21 +29,12 @@ CONF_LLM_HASS_API = "llm_hass_api"
 _PRIVATE_WEB_PROFILES = {"gateway-private", "gateway-private-interactive", "gateway-voice-private"}
 
 _CONTROL_DESCRIPTION = (
-    "Control exposed devices. For lights, use turn_on for brightness or color, turn_off, "
-    "rainbow for a repeating color cycle, or stop_light_effect to cancel a timer, fade, or cycle. "
-    "Use a separate call for each requested action, even on the same light. "
-    "Scheduled actions wait independently, and brightness can change while a color cycle runs."
+    "Control exposed devices. Lights: turn_on (brightness/color), turn_off, toggle, rainbow (color cycle), "
+    "stop_light_effect. Send one call per action; scheduled actions wait independently."
 )
 _GERMAN_CONTROL_DESCRIPTION = (
-    "Steuere freigegebene Geräte. Für Licht nutze turn_on zum Einschalten, Dimmen oder für eine Farbe, "
-    "turn_off zum Ausschalten oder Ausdimmen, toggle zum Umschalten, rainbow für einen wiederholten "
-    "Farbwechsel und stop_light_effect zum Stoppen. "
-    "Sende je Aktion einen Aufruf und verwende bei derselben Lampe dasselbe Ziel. "
-    "„In zehn Minuten über dreißig Minuten um zehn Prozent dimmen“: action=turn_on, delay_seconds=600, "
-    "transition=1800, relative_brightness_pct=-10. "
-    "„In fünf Minuten Regenbogen, 27 Minuten pro Durchlauf“: action=rainbow, delay_seconds=300, cycle_seconds=1620. "
-    "Die relative Änderung bezieht sich auf die Helligkeit beim Start der Aktion. "
-    "Beide Aktionen können gleichzeitig laufen. Für „zehn Minuten anlassen“ setze off_after_seconds=600."
+    "Steuere freigegebene Geräte. Licht: turn_on (Helligkeit/Farbe), turn_off, toggle, rainbow (Farbwechsel), "
+    "stop_light_effect. Je Aktion ein Aufruf; geplante Aktionen laufen unabhängig."
 )
 
 try:
@@ -789,7 +780,7 @@ def _v1_states_tool_spec(simple_schema: bool) -> tuple[str, dict[str, tuple[Any,
     """Return (description, schema_spec) for v1 get_entity_states in simple or standard mode."""
     if simple_schema:
         return (
-            "Fetch live state and allowlisted attributes for discovered entities.",
+            "Fetch live states for exposed entities (window/door 'on'=open, 'off'=closed).",
             {
                 "entity_ids": (list, False, "List of exact entity IDs"),
                 "entity_id": (str, False, "Single exact entity ID"),
@@ -799,7 +790,7 @@ def _v1_states_tool_spec(simple_schema: bool) -> tuple[str, dict[str, tuple[Any,
             },
         )
     return (
-        "Read live states. Use compact=true for lists, aggregation=count for totals (e.g. domain=light, state=on).",
+        "Read live states (window/door 'on'=open, 'off'=closed). Use compact=true for lists, aggregation=count for totals (e.g. domain=light, state=on).",
         {
             "entity_ids": (list, False, "List of exact entity IDs"),
             "entity_id": (str, False, "Single exact entity ID"),
@@ -863,6 +854,77 @@ def _v1_history_tool_spec(cfg: Any, simple_schema: bool) -> tuple[str, dict[str,
             "source": (str, False, "auto (default), recorder or statistics for long-term summary and delta"),
         },
     )
+
+
+_V1_DOMAIN_ACTION_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("light", "switch", "input_boolean", "fan", "climate", "media_player", "remote", "script", "scene"), "turn_on, turn_off, toggle"),
+    (("button", "input_button"), "press"),
+    (("climate",), "set_temperature, set_preset_mode"),
+    (("cover",), "open_cover, close_cover, set_cover_position"),
+    (("media_player",), "media_play_pause, media_next_track, volume_up, select_source"),
+    (("vacuum", "timer"), "start, pause, stop"),
+    (("todo",), "add_item, update_item, remove_item"),
+)
+
+_V1_DOMAIN_PARAM_HINTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (("light",), "Light: color_temp_kelvin, rgb_color, effect.", "Light: rgb_color, color_temp_kelvin, hs_color, xy_color, brightness, effect, flash."),
+    (("climate",), "Climate: temperature, hvac_mode, preset_mode.", "Climate: temperature, target_temp_high, target_temp_low, hvac_mode, preset_mode, fan_mode, swing_mode, humidity."),
+    (("cover",), "Cover: position.", "Cover: position, tilt_position."),
+    (("fan",), "Fan: percentage, oscillating, preset_mode.", "Fan: percentage, oscillating, direction, preset_mode, percentage_step."),
+    (("media_player",), "Media: volume_level, is_volume_muted, source.", "Media: volume_level, is_volume_muted, source, sound_mode, shuffle, repeat."),
+    (("vacuum",), "Vacuum: fan_speed.", "Vacuum: fan_speed."),
+    (("timer",), "Timer: duration.", "Timer: duration."),
+    (("todo",), "Todo: item, status, due_date.", "Todo: item, rename, status (needs_action/completed), due_date, due_datetime, description."),
+    (("datetime", "date", "time", "input_datetime"), "Datetime: date, time, datetime.", "Datetime/Date/Time: date, time, datetime."),
+    (("remote",), "Remote: activity.", "Remote: activity."),
+    (("number", "input_number", "counter", "text", "input_text"), "Number/Text: value.", "Number/Counter/Text: value."),
+    (("select", "input_select"), "Select: option.", "Select: option."),
+)
+
+
+def _v1_control_tool_spec(
+    visible_domains: set[str] | frozenset[str],
+    language: str | None,
+    simple_schema: bool,
+) -> tuple[str, dict[str, tuple[Any, bool, str]]]:
+    """Return (description, schema_spec) for v1 control_entities scoped to visible home domains."""
+    domains = set(visible_domains)
+    action_parts: list[str] = []
+    for doms, hint in _V1_DOMAIN_ACTION_HINTS:
+        if not domains or domains.intersection(doms):
+            action_parts.append(hint)
+    action_desc = f"HA action ({', '.join(action_parts)}, cancel_scheduled)." if action_parts else "Allowed HA action (turn_on, turn_off, toggle, etc.)."
+
+    param_parts: list[str] = []
+    for doms, simple_hint, std_hint in _V1_DOMAIN_PARAM_HINTS:
+        if not domains or domains.intersection(doms):
+            param_parts.append(simple_hint if simple_schema else std_hint)
+    params_desc = (
+        ("Extra action params (not delay_seconds/off_after_seconds). " + " ".join(param_parts))
+        if param_parts
+        else "Optional extra action parameters."
+    )
+
+    spec: dict[str, tuple[Any, bool, str]] = {
+        "action": (str, True, action_desc),
+        "entity_ids": (list, False, "Exact target entity IDs"),
+        "entity_id": (str, False, "Single exact target entity ID"),
+        "query": (str, False, "Target name or alias"),
+        "area": (str, False, "Target area"),
+        "floor": (str, False, "Target floor"),
+        "domain": (str, False, "Target domain"),
+        "group_intent": (bool, False, "Set true only for explicit multi-device/all commands"),
+        "brightness_pct": (float, False, "Light brightness 0-100 (absolute target)."),
+        "relative_brightness_pct": (float, False, "Signed light brightness change at start (+50 brighter, -10 dimmer). Omit brightness_pct."),
+        "color_name": (str, False, "Light color (CSS or German name, e.g. blue, blau)."),
+        "transition": (float, False, "Fade duration in seconds ('over'/'innerhalb')."),
+        "delay_seconds": (float, False, "Top-level wait seconds before execution."),
+        "off_after_seconds": (float, False, "Top-level seconds to hold before switching off/stopping."),
+        "cycle_seconds": (float, False, "Rainbow cycle duration in seconds."),
+        "params": (dict, False, params_desc),
+    }
+    desc = _GERMAN_CONTROL_DESCRIPTION if is_german_language(language) else _CONTROL_DESCRIPTION
+    return desc, spec
 
 
 if HA_AVAILABLE:
@@ -1161,7 +1223,15 @@ if HA_AVAILABLE:
                         and engine.policies.get(rec.entity_id, 0) < 3 for rec in snap.sorted_records))
                 ]
             else:
-                states_description, states_spec = _v1_states_tool_spec(cfg.tool_schema == "simple")
+                simple_schema = cfg.tool_schema == "simple"
+                states_description, states_spec = _v1_states_tool_spec(simple_schema)
+                controllable_domains = {
+                    rec.domain
+                    for rec in snap.sorted_records
+                    if rec.domain in ALLOWED_ACTIONS
+                    and _visible(rec)
+                    and self._suite.state_reader.can_control(caller.user_id, rec.entity_id)
+                }
                 tools: list[llm.Tool] = [
                     _DynamicTool(
                         self._suite,
@@ -1198,40 +1268,20 @@ if HA_AVAILABLE:
                         _build_schema(states_spec, metrics=self._suite.metrics),
                         read_only=True,
                     ),
-                    _DynamicTool(
-                        self._suite,
-                        "control_entities",
-                        _GERMAN_CONTROL_DESCRIPTION if is_german_language(language) else _CONTROL_DESCRIPTION,
-                        _build_schema({
-                            "action": (str, True, "Allowed action (turn_on, turn_off, toggle, press, set_temperature, set_preset_mode, open_cover, close_cover, set_cover_tilt_position, media_next_track, volume_up, select_source, start, pause, stop, add_item, remove_item, update_item, cancel_scheduled, etc.)"),
-                            "entity_ids": (list, False, "Exact target entity IDs"),
-                            "entity_id": (str, False, "Single exact target entity ID"),
-                            "query": (str, False, "Target name or alias"),
-                            "area": (str, False, "Target area"),
-                            "floor": (str, False, "Target floor"),
-                            "domain": (str, False, "Target domain"),
-                            "group_intent": (bool, False, "Set true only for explicit multi-device/all commands"),
-                            "brightness_pct": (float, False, "Light turn_on or rainbow target brightness, 0-100. With a fade, hold this level at the end. Use turn_off to fade to darkness."),
-                            "relative_brightness_pct": (float, False, "For light turn_on, signed change as a percentage of brightness at execution. Use +50 for 50% brighter or -10 for 10% dimmer/less, including when delayed. Can combine with transition. Omit brightness_pct."),
-                            "color_name": (str, False, "Light turn_on target color. Use a CSS color name or a common German name, e.g. blue or blau."),
-                            "transition": (float, False, "Light turn_on or turn_off fade duration in seconds. Use for 'over' or 'fade'."),
-                            "delay_seconds": (float, False, "Seconds from now before this action starts (works on lights and non-light devices, e.g. switch, fan, cover, climate, media_player, vacuum, script)."),
-                            "off_after_seconds": (float, False, "Seconds to wait after turning on/starting before switching off/stopping (lights and supported non-light devices like switch, fan, climate, media_player, remote, vacuum, cover)."),
-                            "cycle_seconds": (float, False, "Required for rainbow. Seconds for one full color cycle, e.g. 1800 for half an hour. Repeats until stopped."),
-                            "params": (
-                                dict,
-                                False,
-                                "Optional extra action parameters. Light: rgb_color, color_temp_kelvin, hs_color, xy_color, brightness, effect, flash (short/long). "
-                                "Climate: temperature, target_temp_high, target_temp_low, hvac_mode, preset_mode, fan_mode, swing_mode, humidity. "
-                                "Cover: position, tilt_position. Fan: percentage, oscillating, direction (forward/reverse), preset_mode, percentage_step. "
-                                "Media: volume_level, is_volume_muted, source, sound_mode, shuffle, repeat (off/all/one). Vacuum: fan_speed. "
-                                "Timer: duration. Todo: item, rename, status (needs_action/completed), due_date, due_datetime, description. "
-                                "Datetime/Date/Time: date, time, datetime. Remote: activity. Number/Counter/Text: value. Select: option.",
-                            ),
-                        }),
-                        read_only=False,
-                    ),
                 ]
+                if controllable_domains:
+                    control_description, control_spec = _v1_control_tool_spec(
+                        controllable_domains, language, simple_schema
+                    )
+                    tools.append(
+                        _DynamicTool(
+                            self._suite,
+                            "control_entities",
+                            control_description,
+                            _build_schema(control_spec, metrics=self._suite.metrics),
+                            read_only=False,
+                        )
+                    )
             if any(
                 rec.domain == "todo" and _visible(rec)
                 for rec in snap.sorted_records
@@ -1246,7 +1296,7 @@ if HA_AVAILABLE:
                             "entity_id": (str, False, "Single todo entity ID"),
                             "query": (str, False, "Optional list name keywords"),
                             "status": (str, False, "Filter: needs_action (default), completed, or all"),
-                        }),
+                        }, metrics=self._suite.metrics),
                         read_only=True,
                     )
                 )
@@ -1266,7 +1316,7 @@ if HA_AVAILABLE:
                             "hours": (float, False, "Lookahead hours from start (default 24, max 720)"),
                             "start_date_time": (str, False, "Optional ISO start timestamp"),
                             "end_date_time": (str, False, "Optional ISO end timestamp"),
-                        }),
+                        }, metrics=self._suite.metrics),
                         read_only=True,
                     )
                 )
@@ -1277,7 +1327,7 @@ if HA_AVAILABLE:
                     _build_schema({
                         "entity_id": (str, True, "Exact weather entity ID"),
                         "day": (str, True, "today, tomorrow or local YYYY-MM-DD"),
-                    }),
+                    }, metrics=self._suite.metrics),
                     read_only=True,
                 ))
             if not self._suite.v2 and "get_entity_history" in self._suite.available_tool_names():

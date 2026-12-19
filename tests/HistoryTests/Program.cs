@@ -271,6 +271,20 @@ try {
     var priorTurnControlInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Turn off TV"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"control","arguments":{"entity_id":"media_player.tv","action":"turn_off"}}}]},{"role":"tool","tool_name":"control","content":"{\"ok\":true}"},{"role":"assistant","content":"Done."},{"role":"user","content":"Turn on Hue Go"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"find_entities","arguments":{"query":"Hue Go"}}}]},{"role":"tool","tool_name":"find_entities","content":"{\"ok\":true,\"entities\":[{\"entity_id\":\"light.hue_go\"}]}"}],"tools":[{"type":"function","function":{"name":"find_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control","parameters":{"type":"object"}}}]}""")!.AsObject();
     if(!VoiceNarrationClassifier.HasPostDiscoveryZeroWriteContext(priorTurnControlInput))
         throw new Exception("Control call in an earlier user turn must not block control nudge on a new discovery turn");
+
+    // V1 tool schemas (search_entities + control_entities) receive tool-name-accurate nudges.
+    var v1ToolsInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Mach Hue Go an"}],"tools":[{"type":"function","function":{"name":"search_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control_entities","parameters":{"type":"object"}}}]}""")!.AsObject();
+    if(!VoiceNarrationClassifier.TryBuildReadOnlyNudge(v1ToolsInput,"Ich suche die passenden Lichter für deinen Wunsch.",out var v1ReadOnlyNudge) || v1ReadOnlyNudge is null)
+        throw new Exception("Expected v1 read-only nudge to build");
+    var v1ReadOnlyMsg=v1ReadOnlyNudge["messages"]!.AsArray().Last()!["content"]!.GetValue<string>();
+    if(!v1ReadOnlyMsg.Contains("search_entities") || v1ReadOnlyMsg.Contains("find_entities"))
+        throw new Exception($"V1 read-only nudge must reference search_entities, not find_entities: {v1ReadOnlyMsg}");
+    var v1PostDiscoveryInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Turn on Hue Go"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"search_entities","arguments":{"query":"Hue Go"}}}]},{"role":"tool","tool_name":"search_entities","content":"{\"ok\":true,\"matches\":[{\"entity_id\":\"light.hue_go\",\"name\":\"Hue Go\"}]}"}],"tools":[{"type":"function","function":{"name":"search_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control_entities","parameters":{"type":"object"}}}]}""")!.AsObject();
+    if(!VoiceNarrationClassifier.TryBuildPostDiscoveryControlNudge(v1PostDiscoveryInput,"I'll turn on the Hue Go light now.",out var v1ControlNudge) || v1ControlNudge is null)
+        throw new Exception("Expected v1 post-discovery control nudge to build");
+    var v1ControlMsg=v1ControlNudge["messages"]!.AsArray().Last()!["content"]!.GetValue<string>();
+    if(!v1ControlMsg.Contains("control_entities") || !v1ControlMsg.Contains("search_entities") || v1ControlMsg.Contains("find_entities"))
+        throw new Exception($"V1 control nudge must reference control_entities and search_entities: {v1ControlMsg}");
     var holdScanner=new NativeChatStreamScanner(allowTools:true, adaptiveBuffering:true, holdTextUntilTerminal:true);
     var holdLine=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"I'll turn on the Hue Go light now."}}""");
     if(holdScanner.FeedLine(holdLine) is not null || holdScanner.OutboundLength!=0)

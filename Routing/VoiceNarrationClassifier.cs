@@ -659,6 +659,13 @@ public static class VoiceNarrationClassifier
         }
         if (controlTools.Count == 0) return false;
 
+        var controlName = controlTools
+            .Select(t => t?["function"]?["name"]?.GetValue<string>())
+            .FirstOrDefault(n => !string.IsNullOrEmpty(n)) ?? "control";
+        var discoveryName = tools
+            .Select(t => t?["function"]?["name"]?.GetValue<string>())
+            .FirstOrDefault(n => n is "find_entities" or "search_entities") ?? "find_entities";
+
         var cloned = (JsonObject)input.DeepClone();
         cloned["tools"] = controlTools;
         var clonedMessages = cloned["messages"]!.AsArray();
@@ -670,7 +677,7 @@ public static class VoiceNarrationClassifier
         clonedMessages.Add(new JsonObject
         {
             ["role"] = "user",
-            ["content"] = "Do not narrate, plan, or confirm an unexecuted device action in text. No control tool has been executed yet. Call the control tool now using the exact entity_id from find_entities (or selector) and the requested action. In German always use informal 'du', never formal 'Sie'."
+            ["content"] = $"Do not narrate, plan, or confirm an unexecuted device action in text. No control tool has been executed yet. Call {controlName} now using the exact entity_id from {discoveryName} (or selector) and the requested action. In German always use informal 'du', never formal 'Sie'."
         });
         nudgedInput = cloned;
         return true;
@@ -703,6 +710,12 @@ public static class VoiceNarrationClassifier
         }
         if (readOnlyTools.Count == 0) return false;
 
+        var discoveryName = readOnlyTools
+            .Select(t => t?["function"]?["name"]?.GetValue<string>())
+            .FirstOrDefault(n => n is "find_entities" or "search_entities")
+            ?? readOnlyTools.Select(t => t?["function"]?["name"]?.GetValue<string>()).FirstOrDefault(n => !string.IsNullOrEmpty(n))
+            ?? "find_entities";
+
         var cloned = (JsonObject)input.DeepClone();
         cloned["tools"] = readOnlyTools;
         var clonedMessages = cloned["messages"]!.AsArray();
@@ -714,7 +727,7 @@ public static class VoiceNarrationClassifier
         clonedMessages.Add(new JsonObject
         {
             ["role"] = "user",
-            ["content"] = "Do not announce searching in text. Execute the read-only discovery tool call now (e.g. find_entities with query, area, or domain). In German always use informal 'du', never formal 'Sie'."
+            ["content"] = $"Do not announce searching in text. Execute the read-only discovery tool call now (e.g. {discoveryName} with query, area, or domain). In German always use informal 'du', never formal 'Sie'."
         });
         nudgedInput = cloned;
         return true;

@@ -297,7 +297,7 @@ class DynamicEntityRuntime:
 
     def has_active_tool_for_satellite(self, satellite_entity_id: str) -> bool:
         """Return True if a dynamic entity tool call is currently executing for this satellite."""
-        if not self.v2:
+        if not self.v2 and self._public_suite is None:
             return False
         device_id = None
         if HA_AVAILABLE:
@@ -308,4 +308,6 @@ class DynamicEntityRuntime:
                 device_id = getattr(ent, "device_id", None) if ent is not None else None
             except Exception:
                 device_id = None
-        return self.v2.has_active_tool_for_device(device_id)
+        if self.v2 and self.v2.has_active_tool_for_device(device_id):
+            return True
+        return bool(self._public_suite and self._public_suite.has_active_tool_for_device(device_id))

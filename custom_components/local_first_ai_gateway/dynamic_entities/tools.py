@@ -208,6 +208,7 @@ class DynamicToolSuite:
     ) -> None:
         self.active = True
         self.v2 = None
+        self._active_by_device: dict[str, int] = {}
         self.scope = scope
         self.policy = policy
         self.index = index
@@ -377,6 +378,12 @@ class DynamicToolSuite:
             self.metrics.errors += 1
         return bounded
 
+    def has_active_tool_for_device(self, device_id: str | None) -> bool:
+        """Return True if a dynamic entity tool call is currently executing for this device."""
+        if not device_id:
+            return False
+        return self._active_by_device.get(device_id, 0) > 0
+
     async def call_tool(
         self,
         tool_name: str,
@@ -388,6 +395,34 @@ class DynamicToolSuite:
     ) -> dict[str, Any]:
         if not self.active:
             return {"ok": False, "error": "stale_api_session"}
+        dev_id = caller.device_id
+        if dev_id:
+            self._active_by_device[dev_id] = self._active_by_device.get(dev_id, 0) + 1
+        try:
+            return await self._call_tool_inner(
+                tool_name,
+                args,
+                caller,
+                invocation_id=invocation_id,
+                turn=turn,
+            )
+        finally:
+            if dev_id:
+                rem = self._active_by_device.get(dev_id, 1) - 1
+                if rem <= 0:
+                    self._active_by_device.pop(dev_id, None)
+                else:
+                    self._active_by_device[dev_id] = rem
+
+    async def _call_tool_inner(
+        self,
+        tool_name: str,
+        args: Mapping[str, Any] | None,
+        caller: CallerInfo,
+        *,
+        invocation_id: str | None = None,
+        turn=None,
+    ) -> dict[str, Any]:
         self.metrics.tool_invocations += 1
         verification = self.policy.verify_caller(self.scope, caller)
         if not verification.allowed:
@@ -634,7 +669,10 @@ class DynamicToolSuite:
                 if not (query or has_specific_domain(domain) or has_specific_area(area)
                         or floor or has_specific_domain(device_class) or state_filter
                         or unit or attribute or above is not None or below is not None):
-                    return self._finalize(denied)
+                    return self._finalize({
+                        **denied,
+                        "hint": "Pass entity_id, query, area, or domain to read live states.",
+                    })
                 sat_area_id, pres_area_id = self._contextual_areas(caller)
                 ranked, tainted = await _rank_read(
                     query=query, area=area, floor=floor, domain=domain,
@@ -679,8 +717,14 @@ class DynamicToolSuite:
                 field: clean_args[field] for field in _LIGHT_CONTROL_FIELDS
                 if clean_args.get(field) is not None
             }
-            if light_fields.keys() & (params or {}).keys():
-                return self._finalize({"ok": False, "error": "duplicate_action_parameters"})
+            dup_keys = light_fields.keys() & (params or {}).keys()
+            if dup_keys:
+                return self._finalize({
+                    "ok": False,
+                    "error": "duplicate_action_parameters",
+                    "duplicate_params": sorted(dup_keys),
+                    "hint": "Pass light and timing fields at top level, not inside params.",
+                })
             params = {**(params or {}), **light_fields}
 
             sat_area_id, pres_area_id = self._contextual_areas(caller)

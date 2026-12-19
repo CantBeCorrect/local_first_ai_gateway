@@ -660,6 +660,10 @@ class ActionController:
                 "error": resolution.error,
                 "ambiguous": resolution.ambiguous,
             }
+            if not (target_ids or query or area or floor or domain):
+                result["hint"] = (
+                    "Provide entity_id (or query/area + domain) to target a device, or call search_entities first."
+                )
             if resolution.ambiguous and resolution.candidates:
                 result["candidates"] = [
                     {
@@ -682,7 +686,9 @@ class ActionController:
             clean_params, err = validate_action_params(rec.domain, action, params)
             if err:
                 err_resp: dict[str, Any] = {"ok": False, "error": err, "domain": rec.domain}
-                if err == "unsupported_action_parameters":
+                if err == "unsupported_action":
+                    err_resp["allowed_actions"] = sorted(ALLOWED_ACTIONS.get(rec.domain, ()))
+                elif err == "unsupported_action_parameters":
                     err_resp["allowed_params"] = sorted(_allowed_params_for(rec.domain, action))
                 return err_resp
             preflighted.append((rec, clean_params))
