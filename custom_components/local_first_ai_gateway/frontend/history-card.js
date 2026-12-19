@@ -474,7 +474,9 @@ class GatewayHistoryCard extends HTMLElement {
       dialog label { display:flex; gap:9px; align-items:center; padding:9px 4px; cursor:pointer; font-size:.88rem; overflow-wrap:anywhere; }
       dialog input { flex:none; width:17px; height:17px; accent-color:var(--primary-color); }
       dialog .choices { margin:12px 0; max-height:36dvh; overflow:auto; }
-      dialog .choices label { border-top:1px solid var(--divider-color); }
+      dialog .choice-row { display:flex; align-items:center; gap:8px; border-top:1px solid var(--divider-color); }
+      dialog .choice-row label { flex:1; }
+      dialog .choice-debug { flex:none; padding:4px 8px; font-size:.78rem; }
       dialog label:hover { background:var(--secondary-background-color); }
       dialog .field-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr)); }
       dialog .toolbar:last-child { justify-content:flex-end; margin-bottom:0; }
@@ -628,7 +630,11 @@ class GatewayHistoryCard extends HTMLElement {
           if(message?.responseText) appendText(section,'Assistant',message.responseText,'message');
         }
         if(!section.childElementCount) continue;
-        section.prepend(element('div',fmtTime(rows[0].completedAt),'muted'));
+        const header=element('div',null,'toolbar');
+        header.append(element('div',fmtTime(rows[0].completedAt),'muted'));
+        const debugBtn=this.button('Export debug bundle',()=>this.exportGroupDebug(rows,debugBtn));
+        header.append(debugBtn);
+        section.prepend(header);
         transcript.append(section);
       }
       if(!transcript.childElementCount) transcript.append(element('p','No conversation messages available on this page.','muted'));
@@ -648,7 +654,12 @@ class GatewayHistoryCard extends HTMLElement {
       section.append(element('h3',grouped?(first.source||'Conversation'):'Individual request'));
       const known=rows.filter(r=>typeof r.estimatedApiCostUsd==='number');const total=known.reduce((sum,r)=>sum+r.estimatedApiCostUsd,0);
       section.append(element('div',`${rows.length} request${rows.length===1?'':'s'} · known API cost ${this.cost(total)}${known.length<rows.length?' + unknown costs':''}${grouped?' · '+(first.conversationAttribution||'explicit'):''}`,'muted'));
-      if(grouped){section.append(element('div',first.conversationId,'muted'));section.append(this.button('Filter this conversation',()=>{this.controls.conversation.value=first.conversationId;this.controls.source.value=first.source||'';this.filters={...this.filters,conversation:first.conversationId};if(first.source)this.filters.source=first.source;else delete this.filters.source;this.offset=0;this.load();}));}
+      if(grouped){section.append(element('div',first.conversationId,'muted'));}
+      const groupActions=element('div',null,'toolbar');
+      if(grouped){groupActions.append(this.button('Filter this conversation',()=>{this.controls.conversation.value=first.conversationId;this.controls.source.value=first.source||'';this.filters={...this.filters,conversation:first.conversationId};if(first.source)this.filters.source=first.source;else delete this.filters.source;this.offset=0;this.load();}));}
+      const debugBtn=this.button('Export debug bundle',()=>this.exportGroupDebug(rows,debugBtn));
+      groupActions.append(debugBtn);
+      section.append(groupActions);
       for(const row of rows) {
         const detail=element('details',null,'request');detail.append(element('summary',`${fmtTime(row.completedAt)} · ${row.route||'Not dispatched'} · ${row.actualModel||row.requestedModel||'Unknown model'} · ${row.outcome||'Unknown'} · ${fmtSec(row.totalSeconds)} · ${this.cost(row.estimatedApiCostUsd)}`));
         const voice=voiceSummary(row);
@@ -785,10 +796,72 @@ class GatewayHistoryCard extends HTMLElement {
     }
   }
 
+  async fetchDebugBundles(groupsList, onProgress, isActive = () => this.isConnected && this._hass?.user?.is_admin) {
+    const conversations = [];
+    let schemaVersion = 1;
+    let exportedAt = new Date().toISOString();
+    let gatewayIntegrationVersion = null;
+    for (let i = 0; i < groupsList.length; i++) {
+      const rows = groupsList[i];
+      if (onProgress) onProgress(i + 1, groupsList.length);
+      const first = rows[0];
+      const payload = {
+        include_content: true,
+        include_ha_debug: true,
+        confirm: true,
+        ...(first.source ? { source: first.source } : {}),
+        ...(first.conversationId
+          ? { conversation_id: first.conversationId }
+          : { request_ids: rows.map(r => r.id) }),
+      };
+      const bundle = await this.service('export_conversation_debug', payload);
+      if (!isActive()) return null;
+      if (bundle.schemaVersion != null) schemaVersion = bundle.schemaVersion;
+      if (bundle.exportedAt) exportedAt = bundle.exportedAt;
+      if (bundle.gatewayIntegrationVersion != null) gatewayIntegrationVersion = bundle.gatewayIntegrationVersion;
+      if (Array.isArray(bundle.conversations)) {
+        conversations.push(...bundle.conversations);
+      }
+    }
+    const slug = groupsList.length === 1
+      ? String(groupsList[0][0].conversationId || groupsList[0][0].id).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 64)
+      : 'bundle';
+    return {
+      data: { schemaVersion, exportedAt, ...(gatewayIntegrationVersion != null ? { gatewayIntegrationVersion } : {}), conversations },
+      filename: groupsList.length === 1 ? `gateway-debug-${slug}.json` : 'gateway-debug-bundle.json',
+    };
+  }
+
+  async exportGroupDebug(rows, triggerButton) {
+    if (!this.isConnected || !this._hass?.user?.is_admin) return;
+    if (triggerButton) triggerButton.disabled = true;
+    if (this.status) {
+      this.status.textContent = 'Collecting gateway and Home Assistant debug data…';
+      this.status.className = 'status muted';
+    }
+    try {
+      const result = await this.fetchDebugBundles([rows]);
+      if (!result) return;
+      downloadJson(result.data, result.filename);
+      if (this.status) {
+        this.status.textContent = `Downloaded ${result.filename}`;
+        this.status.className = 'status muted';
+      }
+    } catch (error) {
+      if (this.status) {
+        this.status.textContent = 'Debug export failed. ' + (error?.message || 'Check the integration and gateway.');
+        this.status.className = 'status error';
+      }
+    } finally {
+      if (triggerButton && triggerButton.isConnected) triggerButton.disabled = false;
+    }
+  }
+
   openConversationExport() {
     const dialog=element('dialog');
     dialog.setAttribute('aria-label','Export conversations');
     const active=()=>dialog.open && dialog.isConnected && this._hass?.user?.is_admin;
+    const listTools=element('div',null,'toolbar');
     const list=element('div',null,'choices');
     const options=element('details');
     const tools=element('div',null,'toolbar');
@@ -803,6 +876,8 @@ class GatewayHistoryCard extends HTMLElement {
       const count=choices.filter(item=>item.check.checked).length;
       submit.textContent=`Download JSON (${count})`;
       submit.disabled=busy || !count || !fields.some(item=>item.check.checked);
+      debugSubmit.textContent=`Download full debug (${count})`;
+      debugSubmit.disabled=busy || !count;
       more.disabled=busy;
     };
     const checkbox=(parent,label,checked)=>{
@@ -822,6 +897,34 @@ class GatewayHistoryCard extends HTMLElement {
         update();
       }));
     }
+    listTools.append(
+      this.button('Select none',()=>{ for(const item of choices) item.check.checked=false; update(); }),
+      this.button('Non-private only',()=>{ for(const item of choices) item.check.checked=!item.isPrivate; update(); })
+    );
+
+    const cancelBtn=this.button('Cancel',()=>dialog.close());
+    const runDebugExport=async(selectedGroups)=>{
+      if(!active() || busy || !selectedGroups.length) return;
+      busy=true;
+      update();
+      const controls=[...dialog.querySelectorAll('input, button')].filter(el=>el!==cancelBtn);
+      for(const control of controls) control.disabled=true;
+      try {
+        const result=await this.fetchDebugBundles(
+          selectedGroups,
+          (idx,total)=>{ status.textContent=`Collecting debug data (${idx} of ${total})…`; },
+          active
+        );
+        if(!result) return;
+        downloadJson(result.data,result.filename);
+        dialog.close();
+      } catch(error) {
+        status.textContent='Debug export failed. '+error.message;
+        for(const control of controls) control.disabled=false;
+        busy=false;
+        update();
+      }
+    };
 
     const iterator=this.exportGroups(active);
     const more=this.button('Select 20 more',async()=>{
@@ -841,7 +944,11 @@ class GatewayHistoryCard extends HTMLElement {
           const label=[isPrivate?'Private':null,fmtTime(first.completedAt),profiles.join(', '),
             satelliteLabel(first),first.source,first.conversationId || first.id,`${rows.length} request${rows.length===1?'':'s'}`,
             rows.some(r=>r.hasContent)?null:'Metadata only'].filter(Boolean).join(' · ');
-          choices.push({rows,check:checkbox(list,label,!isPrivate)});
+          const rowBox=element('div',null,'choice-row');
+          const check=checkbox(rowBox,label,!isPrivate);
+          rowBox.append(this.button('Debug',()=>runDebugExport([rows]),'choice-debug'));
+          list.append(rowBox);
+          choices.push({rows,isPrivate,check});
           if(last) { more.hidden=true; break; }
         }
         status.textContent=choices.length?'':'No conversations match the current filters.';
@@ -859,7 +966,7 @@ class GatewayHistoryCard extends HTMLElement {
       if(!active() || busy || !selected.length || !included.length) return;
       busy=true;
       update();
-      const controls=dialog.querySelectorAll('input, details button');
+      const controls=[...dialog.querySelectorAll('input, button')].filter(el=>el!==cancelBtn);
       for(const control of controls) control.disabled=true;
       try {
         const conversations=[];
@@ -892,10 +999,11 @@ class GatewayHistoryCard extends HTMLElement {
         update();
       }
     });
-    footer.append(this.button('Cancel',()=>dialog.close()),submit);
+    const debugSubmit=this.button('Download full debug',()=>runDebugExport(choices.filter(item=>item.check.checked).map(item=>item.rows)));
+    footer.append(cancelBtn,submit,debugSubmit);
     dialog.append(element('h2','Export conversations'),
-      element('p','Newest first, using current filters. Private conversations start unchecked. Messages and tool data can contain sensitive information. Review the file before sharing.','muted'),
-      options,list,more,status,footer);
+      element('p','Newest first, using current filters. Private conversations start unchecked. Full debug bundles also include all gateway timings, voice telemetry, and Home Assistant Assist debug runs. Review the file before sharing.','muted'),
+      options,listTools,list,more,status,footer);
     dialog.addEventListener('close',()=>dialog.remove(),{once:true});
     this.card.append(dialog);
     dialog.showModal();

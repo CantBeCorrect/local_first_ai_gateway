@@ -21,6 +21,8 @@ from .entity_lists import LIST_KEYS, SATELLITES, SUBSETS, edit_list, entity_ids,
 from .cloud_editor import MODEL_FIELDS, OPERATIONS, PROVIDER_FIELDS, edit_cloud_target, editor_configuration
 from .health import dashboard_checks
 from .coordinator import ERROR_TEXT
+from .conversation_debug import build_conversation_debug_bundle, gateway_conversation_hash
+from .frontend import get_version
 from .settings_ops import apply_pipeline_changes, provider_by_id, model_by_id, set_model_order
 from .sensor import provider_attributes
 from .voice_sessions import label_satellites
@@ -179,6 +181,112 @@ def register_services(hass):
                 if call.context.user_id is None or not call.data["confirm"]:
                     raise HomeAssistantError("An administrator must explicitly request history content.")
                 return await api.history_content(call.data["request_id"])
+            if call.service == "export_conversation_debug":
+                # Explicit administrator-only retrieval; bundle includes prompts, responses, and HA Assist debug traces.
+                if call.context.user_id is None or not call.data["confirm"]:
+                    raise HomeAssistantError("An administrator must explicitly confirm debug export.")
+                conv_filter = call.data.get("conversation_id")
+                source_filter = call.data.get("source")
+                req_ids = list(dict.fromkeys(call.data.get("request_ids") or ()))
+                if not conv_filter and not req_ids:
+                    raise HomeAssistantError("Provide conversation_id or request_ids.")
+
+                async def _fetch_history_pages(conversation=None, source=None, target_ids=None, max_pages=20):
+                    collected = {}
+                    offset = 0
+                    for _ in range(max_pages):
+                        kwargs = {}
+                        if conversation:
+                            kwargs["conversation"] = conversation
+                        if source:
+                            kwargs["source"] = source
+                        page = await api.history(200, offset, **kwargs)
+                        for row in page.get("requests", ()):
+                            rid = row.get("id")
+                            if not rid:
+                                continue
+                            if target_ids is None or rid in target_ids:
+                                collected[rid] = row
+                        if target_ids is not None and len(collected) >= len(target_ids):
+                            break
+                        next_offset = page.get("nextOffset")
+                        if next_offset is None or next_offset <= offset:
+                            break
+                        offset = next_offset
+                    return collected
+
+                target_set = set(req_ids) if req_ids else None
+                matched_by_id = {}
+                effective_conv = conv_filter
+                if conv_filter:
+                    matched_by_id = await _fetch_history_pages(
+                        conversation=conv_filter,
+                        source=source_filter,
+                        target_ids=target_set,
+                    )
+                    if not matched_by_id and not req_ids and not conv_filter.startswith(("ha-", "inferred-")):
+                        hashed = gateway_conversation_hash(entry.entry_id, conv_filter)
+                        matched_by_id = await _fetch_history_pages(
+                            conversation=hashed,
+                            source=source_filter,
+                            target_ids=None,
+                        )
+                        if matched_by_id:
+                            effective_conv = hashed
+
+                if target_set is not None and len(matched_by_id) < len(target_set):
+                    missing = target_set - set(matched_by_id)
+                    extra = await _fetch_history_pages(
+                        source=source_filter,
+                        target_ids=missing,
+                        max_pages=10,
+                    )
+                    matched_by_id.update(extra)
+
+                matched_rows = list(matched_by_id.values())
+                satellites = [s for s in entity_ids(entry.options.get("voice_satellites"))
+                              if s.startswith("assist_satellite.")]
+                bridge = getattr(runtime, "voice_sessions", None)
+                label_satellites(matched_rows, entry.entry_id, satellites, getattr(bridge, "listening_timings", ()))
+
+                contents_by_id = {}
+                if call.data.get("include_content", True):
+                    for row in matched_rows:
+                        if row.get("hasContent") is not True:
+                            continue
+                        try:
+                            contents_by_id[row["id"]] = await api.history_content(row["id"])
+                        except GatewayError as exc:
+                            if exc.code in ("cannot_connect", "invalid_auth", "forbidden"):
+                                raise
+                            contents_by_id[row["id"]] = {"id": row["id"], "hasContent": False, "contentError": exc.code}
+
+                voice_runs = []
+                try:
+                    vr_offset = 0
+                    for _ in range(5):
+                        vr_page = await api.voice_runs(200, vr_offset)
+                        runs_batch = vr_page.get("runs") or ()
+                        voice_runs.extend(runs_batch)
+                        next_vr = vr_page.get("nextOffset")
+                        if next_vr is None or next_vr <= vr_offset:
+                            break
+                        vr_offset = next_vr
+                except GatewayError as exc:
+                    if exc.code not in ("unsupported_version", "unavailable", "http_error"):
+                        raise
+
+                return await build_conversation_debug_bundle(
+                    hass,
+                    entry,
+                    runtime,
+                    requests=matched_rows,
+                    contents_by_id=contents_by_id,
+                    voice_runs=voice_runs,
+                    include_ha_debug=bool(call.data.get("include_ha_debug", True)),
+                    gateway_conversation_id=effective_conv,
+                    integration_version=get_version(),
+                )
             if call.service == "desktop_power":
                 if call.context.user_id is None or not call.data["confirm"]:
                     raise HomeAssistantError("An administrator must explicitly confirm desktop power controls.")
@@ -303,6 +411,14 @@ def register_services(hass):
             vol.Optional("confirm", default=True): cv.boolean,
         }),
         "get_history_content": vol.Schema(base | {vol.Required("request_id"): cv.string, vol.Required("confirm"): cv.boolean}),
+        "export_conversation_debug": vol.Schema(base | {
+            vol.Optional("conversation_id"): cv.string,
+            vol.Optional("source"): cv.string,
+            vol.Optional("request_ids"): vol.All([cv.string], vol.Length(min=1, max=200)),
+            vol.Optional("include_content", default=True): cv.boolean,
+            vol.Optional("include_ha_debug", default=True): cv.boolean,
+            vol.Required("confirm"): cv.boolean,
+        }),
         "desktop_power": vol.Schema(base | {vol.Required("operation"): vol.In(DESKTOP_POWER_OPERATIONS), vol.Required("confirm"): cv.boolean}),
         "list_provider_configuration": vol.Schema(base),
         "manage_cloud_target": vol.Schema(base | {

@@ -23,7 +23,7 @@ assert comparison["profiles"] == {"voice-private": {"override": "small", "pool":
 assert comparison["revision"] == 8 and "never-expose" not in str(comparison)
 assert callable(services.register_services)
 service_defs = yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())
-assert set(service_defs) == {"manage_cloud_target", "manage_entity_list", "pipeline_snapshots", "run_health_check", "apply_pipeline_changes", "submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model", "get_dynamic_entity_lists", "set_dynamic_entity_lists"}
+assert set(service_defs) == {"manage_cloud_target", "manage_entity_list", "pipeline_snapshots", "run_health_check", "apply_pipeline_changes", "submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "export_conversation_debug", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model", "get_dynamic_entity_lists", "set_dynamic_entity_lists"}
 hass = Mock()
 services.register_services(hass)
 power_schema = next(call.kwargs["schema"] for call in hass.services.async_register.call_args_list
@@ -619,4 +619,49 @@ async def validate_core_satellite_cancel():
 
 
 asyncio.run(validate_core_satellite_cancel())
+
+
+async def validate_export_conversation_debug():
+    from types import SimpleNamespace
+    from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.core import Context, ServiceCall
+    from homeassistant.exceptions import HomeAssistantError
+
+    conv_debug = importlib.import_module(PREFIX + ".conversation_debug")
+    ha_conv_id = "01JSMOKECONV"
+    gw_conv_id = conv_debug.gateway_conversation_hash("entry-smoke", ha_conv_id)
+    req_id = "11111111-1111-1111-1111-111111111111"
+    api = Mock(
+        history=AsyncMock(return_value={
+            "requests": [{"id": req_id, "conversationId": gw_conv_id, "hasContent": True, "submittedAt": "2026-12-19T12:00:00Z", "completedAt": "2026-12-19T12:00:02Z"}],
+            "nextOffset": None,
+        }),
+        history_content=AsyncMock(return_value={"id": req_id, "hasContent": True, "promptText": "hi", "responseText": "hello"}),
+        voice_runs=AsyncMock(return_value={"runs": [{"runKey": "run:ap-1", "gatewayRequestId": req_id}], "nextOffset": None, "summary": {}}),
+    )
+    runtime = SimpleNamespace(status=Mock(api=api, data={}), settings=Mock(data={}))
+    entry = SimpleNamespace(entry_id="entry-smoke", state=ConfigEntryState.LOADED, options={}, runtime_data=runtime)
+    hass = Mock()
+    hass.data = {
+        "assist_pipeline": SimpleNamespace(pipeline_debug={
+            "p1": {"ap-1": SimpleNamespace(events=[SimpleNamespace(type="run-start", timestamp="2026-12-19T12:00:00Z", data={"conversation_id": ha_conv_id})])}
+        })
+    }
+    hass.config_entries.async_entries.return_value = [entry]
+    hass.auth.async_get_user = AsyncMock(return_value=Mock(is_admin=True))
+    services.register_services(hass)
+    handler, schema = next((c.args[2], c.kwargs["schema"]) for c in hass.services.async_register.call_args_list if c.args[1] == "export_conversation_debug")
+    for payload, uid in (({"conversation_id": gw_conv_id, "confirm": False}, "admin"), ({"conversation_id": gw_conv_id, "confirm": True}, None)):
+        try:
+            await handler(ServiceCall(hass, services.DOMAIN, "export_conversation_debug", schema(payload), context=Context(user_id=uid)))
+        except HomeAssistantError:
+            pass
+        else:
+            raise AssertionError("Unauthorized or unconfirmed export_conversation_debug accepted")
+    bundle = await handler(ServiceCall(hass, services.DOMAIN, "export_conversation_debug", schema({"conversation_id": ha_conv_id, "confirm": True}), context=Context(user_id="admin")))
+    assert bundle["conversations"][0]["haConversationId"] == ha_conv_id
+    assert bundle["conversations"][0]["homeAssistant"]["assistPipelineDebug"]["matchedRuns"][0]["pipelineRunId"] == "ap-1"
+
+
+asyncio.run(validate_export_conversation_debug())
 print("Home Assistant imports, schema, dashboard, light sentences, web lookup, option entities and satellite cancellation passed.")

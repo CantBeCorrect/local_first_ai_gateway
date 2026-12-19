@@ -207,6 +207,41 @@ get_history_content:
     config_entry_id:
       selector:
         text:
+export_conversation_debug:
+  name: Export conversation debug bundle
+  description: >-
+    Explicit administrator-only retrieval combining gateway request history, retained messages/tools,
+    voice telemetry, integration diagnostics, and correlated Home Assistant Assist pipeline debug
+    runs and chat logs. Review before sharing.
+  fields:
+    conversation_id:
+      description: Gateway conversation ID (or raw Home Assistant conversation ID).
+      selector:
+        text:
+    source:
+      description: Optional gateway source identifier to narrow correlation.
+      selector:
+        text:
+    request_ids:
+      description: Optional list of gateway request UUIDs belonging to the conversation.
+      selector:
+        object:
+    include_content:
+      default: true
+      selector:
+        boolean:
+    include_ha_debug:
+      default: true
+      selector:
+        boolean:
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:
 desktop_power:
   name: Request desktop power action
   description: >-

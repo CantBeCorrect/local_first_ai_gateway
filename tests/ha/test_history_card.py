@@ -34,6 +34,7 @@ def main():
             if(req.service==='list_history' && data.limit===100 && window.sample)return {response:{requests:sample}};
             if(req.service==='list_history')return {response:{requests:window.records.filter(r=>(!data.conversation || r.conversationId===data.conversation)&&(!data.route || r.route===data.route)),nextOffset:null,displayCurrency:"EUR",usdToDisplay:0.8,exchangeRateDate:"2026-12-08"}};
             if(req.service==='get_history_content')return {response:{id:data.request_id,hasContent:true,promptText:'<img src=x onerror=alert(1)>',responseText:'retained synthetic response',toolCalls:[{name:'read_test',arguments:'{"entity":"lamp"}'}],toolResults:[{name:'read_test',content:'<img src=x onerror=alert(2)> tool result'}]}};
+            if(req.service==='export_conversation_debug')return {response:{schemaVersion:1,exportedAt:'2026-12-19T12:00:00Z',conversations:[{gatewayConversationId:data.conversation_id||null,source:data.source||null,gateway:{requests:window.records.filter(r=>data.conversation_id?r.conversationId===data.conversation_id:(data.request_ids||[]).includes(r.id)),unlinkedVoiceRuns:[]},homeAssistant:{assistPipelineDebug:{available:true,matchedRuns:[{pipelineRunId:'ap-run-1',correlation:{method:'conversation_id_hash',confidence:'exact'}}]}}}]}};
             if(req.service==='delete_history'){window.records=data.request_id?window.records.filter(r=>r.id!==data.request_id):[];return {response:{deleted:1}};}
             throw Error('Unexpected request');
           }};
@@ -128,6 +129,11 @@ def main():
         assert 'assist_satellite.study' in page.locator('.transcript .voice').inner_text()
         assert page.locator('.message h3').all_text_contents() == ['You', 'Assistant']
         assert page.get_by_text('Tool calls returned', exact=True).count() == 0
+        with page.expect_download() as downloaded:
+            page.locator('.transcript').get_by_role('button', name='Export debug bundle').first.click()
+        assert downloaded.value.suggested_filename == 'gateway-debug-conv1.json'
+        debug_bundle = json.loads(downloaded.value.path().read_text())
+        assert debug_bundle['conversations'][0]['homeAssistant']['assistPipelineDebug']['matchedRuns'][0]['pipelineRunId'] == 'ap-run-1'
         page.get_by_role('button', name='Hide conversations').click()
         assert page.locator('.message').count() == 0
         page.get_by_role('button', name='Technical history', exact=True).click()
@@ -220,6 +226,28 @@ def main():
         assert dialog.get_by_text('Download JSON (17)').is_enabled()
         dialog.get_by_text('Cancel', exact=True).click()
         dialog.wait_for(state='hidden')
+        # Single-conversation full debug export from dialog row and via Select none + Download full debug.
+        page.evaluate('window.failRead=false; window.calls=[]')
+        open_export.click()
+        dialog.get_by_text('Download full debug (17)').wait_for()
+        with page.expect_download() as downloaded:
+            dialog.locator('.choice-debug').first.click()
+        dialog.wait_for(state='hidden')
+        assert downloaded.value.suggested_filename == 'gateway-debug-conv0.json'
+        row_debug = json.loads(downloaded.value.path().read_text())
+        assert row_debug['conversations'][0]['gatewayConversationId'] == 'conv0'
+        open_export.click()
+        dialog.get_by_role('button', name='Select none', exact=True).click()
+        dialog.get_by_text('Download full debug (0)').wait_for()
+        assert dialog.get_by_text('Download full debug (0)').is_disabled()
+        choices.nth(0).check()
+        choices.nth(3).check()
+        with page.expect_download() as downloaded:
+            dialog.get_by_text('Download full debug (2)').click()
+        dialog.wait_for(state='hidden')
+        assert downloaded.value.suggested_filename == 'gateway-debug-bundle.json'
+        multi_debug = json.loads(downloaded.value.path().read_text())
+        assert [c['gatewayConversationId'] for c in multi_debug['conversations']] == ['conv0', 'conv3']
         assert not errors, errors
         page.add_script_tag(path=str(CARD.with_name('providers-card.js')), type='module')
         page.wait_for_function("() => !!customElements.get('local-first-ai-gateway-providers')")

@@ -154,6 +154,7 @@ class VoiceSessionBridge:
         self.gateway_capabilities = None
         self.lifecycle_events = deque(maxlen=256)
         self.listening_timings = deque(maxlen=64)
+        self.recent_pipeline_links = deque(maxlen=128)
         self.counters = {
             "pipeline_timing_errors": 0,
             "transitions": 0,
@@ -484,6 +485,18 @@ class VoiceSessionBridge:
         if self.extended_events and (wire_phase != "listening" or is_heartbeat):
             try:
                 _assist_pipeline_marks(self.hass, entity, run)
+                if not run.get("pipeline_link_recorded") and isinstance(run.get("pipeline_key"), tuple):
+                    pipeline_id, pipeline_run_id = run["pipeline_key"]
+                    self.recent_pipeline_links.append({
+                        "run_id": run["run_id"],
+                        "session_id": run["session"],
+                        "entity_id": entity,
+                        "satellite": satellite,
+                        "pipeline_id": pipeline_id,
+                        "pipeline_run_id": pipeline_run_id,
+                        "listening_utc": run["listening_utc"].isoformat() if "listening_utc" in run else None,
+                    })
+                    run["pipeline_link_recorded"] = True
                 # Keep the comparison local. No new fields on the strict gateway protocol.
                 if not run.get("vad_recorded") and (intervals := _vad_intervals(run)):
                     self.listening_timings.append({
