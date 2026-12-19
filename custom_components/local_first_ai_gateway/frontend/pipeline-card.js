@@ -260,7 +260,7 @@ const ALL_SEARCHABLE_GROUPS = [
       [`switch.${PFX}dynamic_entity_history_enabled`, 'Allow entity history queries'],
       [`number.${PFX}dynamic_history_max_hours`, 'History max time range'],
       [`number.${PFX}dynamic_history_max_entities`, 'History max entities'],
-      [`switch.${PFX}dynamic_api_v2`, 'Use Dynamic Entity API v2 (preview)'],
+      [`select.${PFX}dynamic_tool_schema`, 'Tool schema'],
       [`number.${PFX}dynamic_reference_minutes`, 'Remember entity references'],
       [`text.${PFX}dynamic_label_explicit_only`, 'Explicit targets only label'],
       [`text.${PFX}dynamic_label_protected`, 'Require confirmation label'],
@@ -512,7 +512,7 @@ const DEFAULTS = {
 
 const OPTION_DEFAULTS = {
   "dynamic_entity_discovery_enabled": false,
-  "dynamic_api_v2": false,
+  "dynamic_tool_schema": "standard",
   "dynamic_reference_minutes": 20,
   "dynamic_presence_entity": "",
   "dynamic_label_explicit_only": "ai_gateway_explicit_only",
@@ -770,7 +770,7 @@ const HELP = {
   dynamic_entity_history_enabled: 'Allow bounded read-only history queries for eligible entities.',
   dynamic_history_max_hours: 'Maximum lookback window for dynamic entity history queries.',
   dynamic_history_max_entities: 'Maximum entities included in a single history query.',
-  dynamic_api_v2: 'Opt-in Dynamic Entity API v2 preview with protection labels, durable schedules, and undo.',
+  dynamic_tool_schema: 'Choose tool schema complexity: simple (compact v1 for smaller/faster models), standard (expanded v1 state/history filters), or extended (v2 with protection labels, durable schedules, and undo).',
   dynamic_reference_minutes: 'Remember conversational entity references across turns for this many minutes (v2).',
   dynamic_label_explicit_only: 'Home Assistant label ID requiring explicit entity targeting (v2).',
   dynamic_label_protected: 'Home Assistant label ID requiring conversational confirmation before acting (v2).',
@@ -2143,14 +2143,15 @@ class GatewayPipelineCard extends HTMLElement {
     );
     grid.append(p1);
 
-    const v2On = this._enabled(`switch.${PFX}dynamic_api_v2`);
+    const schemaMode = this._value(`select.${PFX}dynamic_tool_schema`) || 'standard';
+    const schemaLabel = schemaMode === 'extended' ? 'Extended (v2)' : schemaMode === 'simple' ? 'Simple (v1)' : 'Standard (v1)';
     const p2 = el('div', null, 'panel');
     const p2h = el('div', null, 'panel-hdr');
-    p2h.append(el('span', 'Dynamic Entity API v2', 'panel-title'), el('span', v2On ? 'v2 Preview' : 'v1 Default', `pill ${v2On ? 'warn' : ''}`));
+    p2h.append(el('span', 'Dynamic Tool Schema & Protections', 'panel-title'), el('span', schemaLabel, `pill ${schemaMode === 'extended' ? 'warn' : ''}`));
     p2.append(
       p2h,
-      el('p', 'Changes the tools available to Assist. Let v1 timers and effects finish before switching. Review label IDs before exposing devices. Turning v2 off disables its protections.', 'muted'),
-      this._renderField(`switch.${PFX}dynamic_api_v2`, 'Enable v2 preview'),
+      el('p', 'Changes the tools available to Assist. Simple uses compact v1 schemas for smaller models; Standard adds v1 state/history filters; Extended enables API v2 with durable schedules, undo, and label protections. Let v1 timers finish before switching to/from Extended.', 'muted'),
+      this._renderField(`select.${PFX}dynamic_tool_schema`, 'Tool schema'),
       this._renderField(`number.${PFX}dynamic_reference_minutes`, 'Remember references'),
       this._renderField(`text.${PFX}dynamic_label_explicit_only`, 'Explicit targets only'),
       this._renderField(`text.${PFX}dynamic_label_protected`, 'Require confirmation'),

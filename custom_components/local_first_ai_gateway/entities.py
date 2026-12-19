@@ -30,6 +30,9 @@ from .const import (
     DEFAULT_ARBITRATION_WINDOW_MS,
     DEFAULT_ARBITRATION_PRESENCE_MODE,
     CONF_DYNAMIC_ENTITY_API_ENABLED,
+    CONF_DYNAMIC_TOOL_SCHEMA,
+    DEFAULT_DYNAMIC_TOOL_SCHEMA,
+    DYNAMIC_TOOL_SCHEMAS,
     CONF_DYNAMIC_CONTEXT_MODE,
     CONF_DYNAMIC_SEARCH_LIMIT,
     CONF_DYNAMIC_INITIAL_CONTEXT_BYTES,
@@ -49,7 +52,7 @@ from .const import (
     CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS,
     DEFAULT_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS,
 )
-from .dynamic_entities.scope import BROAD_OFF_DOMAINS, PROTECTION_LABELS
+from .dynamic_entities.scope import BROAD_OFF_DOMAINS, PROTECTION_LABELS, effective_dynamic_tool_schema
 
 
 @dataclass(frozen=True)
@@ -282,7 +285,7 @@ OPTION_SETTINGS = [
     OptionSetting("voice_estimate_only", "Estimated playback satellites", "voice_estimate_only", "text", (), 1, 255),
     OptionSetting("arbitration_preferred_satellites", "Preferred satellites", CONF_ARBITRATION_PREFERRED_SATELLITES, "text", (), 1, 255),
     OptionSetting("dynamic_entity_api_enabled", "Dynamic entity discovery enabled", CONF_DYNAMIC_ENTITY_API_ENABLED, "switch", False),
-    OptionSetting("dynamic_api_v2", "Dynamic API v2", "dynamic_api_v2", "switch", False),
+    OptionSetting("dynamic_tool_schema", "Dynamic tool schema", CONF_DYNAMIC_TOOL_SCHEMA, "select", DEFAULT_DYNAMIC_TOOL_SCHEMA, choices=DYNAMIC_TOOL_SCHEMAS),
     OptionSetting("dynamic_reference_minutes", "Dynamic reference minutes", "dynamic_reference_minutes", "number", 20, 15, 30, "min"),
     OptionSetting("dynamic_presence_entity", "Dynamic presence entity", CONF_DYNAMIC_PRESENCE_ENTITY, "text", "", 0, 255),
     *[
@@ -344,6 +347,8 @@ class OptionSettingEntity(Entity):
         key = self.spec.option_key
         if key == CONF_ARBITRATION_MODE:
             return effective_arbitration_mode(options)
+        if key == CONF_DYNAMIC_TOOL_SCHEMA:
+            return effective_dynamic_tool_schema(options)
         if self.spec.member is not None:
             return self.spec.member in options.get(key, BROAD_OFF_DOMAINS[:3])
         if key == CONF_DYNAMIC_HISTORY_ENABLED and key not in options:
@@ -366,7 +371,7 @@ class OptionSettingEntity(Entity):
         key = self.spec.option_key
         # These controls can weaken Assist protections. Keep the former
         # administrator check for edits made by signed-in users.
-        if key in ("dynamic_api_v2", "dynamic_broad_off") or key.startswith("dynamic_label_"):
+        if key in (CONF_DYNAMIC_TOOL_SCHEMA, "dynamic_api_v2", "dynamic_broad_off") or key.startswith("dynamic_label_"):
             await self._require_admin()
         updated = dict(self._entry.options)
         if self.spec.member is not None:
@@ -379,6 +384,8 @@ class OptionSettingEntity(Entity):
             value = [domain for domain in BROAD_OFF_DOMAINS if domain in members]
         if key == CONF_ARBITRATION_MODE:
             updated[CONF_ARBITRATION_DRY_RUN] = value == "dry_run"
+        if key == CONF_DYNAMIC_TOOL_SCHEMA:
+            updated["dynamic_api_v2"] = value == "extended"
         updated[key] = value
         self.hass.config_entries.async_update_entry(self._entry, options=updated)
         self.async_write_ha_state()

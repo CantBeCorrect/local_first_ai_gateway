@@ -541,16 +541,21 @@ async def validate_option_entities():
     assert entities["dynamic_label_protected"].native_value == "sensitive"
     await entities["dynamic_label_protected"].async_set_value("protected_zone")
     await entities["dynamic_reference_minutes"].async_set_native_value(23)
-    await entities["dynamic_api_v2"].async_turn_on()
+    assert entities["dynamic_tool_schema"].current_option == "standard"
+    await entities["dynamic_tool_schema"].async_select_option("simple")
     cfg = flow.DynamicEntitiesConfig.from_options(entry.options)
-    assert cfg.v2 and cfg.reference_minutes == 23 and cfg.protection_labels[1] == "protected_zone"
+    assert cfg.tool_schema == "simple" and not cfg.v2 and not entry.options["dynamic_api_v2"]
+    await entities["dynamic_tool_schema"].async_select_option("extended")
+    cfg = flow.DynamicEntitiesConfig.from_options(entry.options)
+    assert cfg.tool_schema == "extended" and cfg.v2 and entry.options["dynamic_api_v2"]
+    assert cfg.reference_minutes == 23 and cfg.protection_labels[1] == "protected_zone"
     assert cfg.broad_off == ("remote",)
     private.async_set_context(Context(user_id="viewer"))
-    entities["dynamic_api_v2"].async_set_context(Context(user_id="viewer"))
+    entities["dynamic_tool_schema"].async_set_context(Context(user_id="viewer"))
     hass.auth.async_get_user = AsyncMock(return_value=SimpleNamespace(is_admin=False))
     for key, method, args in (
         ("dynamic_private_entities", "async_set_value", ("-sensor.hidden",)),
-        ("dynamic_api_v2", "async_turn_off", ()),
+        ("dynamic_tool_schema", "async_select_option", ("standard",)),
         ("dynamic_label_protected", "async_set_value", ("Not A Slug!",)),
         ("dynamic_label_hidden", "async_set_value", ("",)),
         ("arbitration_presence_entity", "async_set_value", ("bad id",)),

@@ -1692,5 +1692,52 @@ class EntityAnalyticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("average", bad_state_agg["allowed_aggregations"])
 
 
+class ToolSchemaModeTests(unittest.TestCase):
+    def test_effective_tool_schema_defaults_and_migration(self):
+        cfg_default = scope_mod.DynamicEntitiesConfig.from_options({})
+        self.assertEqual(cfg_default.tool_schema, "standard")
+        self.assertFalse(cfg_default.v2)
+
+        cfg_legacy_v2 = scope_mod.DynamicEntitiesConfig.from_options({"dynamic_api_v2": True})
+        self.assertEqual(cfg_legacy_v2.tool_schema, "extended")
+        self.assertTrue(cfg_legacy_v2.v2)
+
+        cfg_simple = scope_mod.DynamicEntitiesConfig.from_options({"dynamic_tool_schema": "simple"})
+        self.assertEqual(cfg_simple.tool_schema, "simple")
+        self.assertFalse(cfg_simple.v2)
+
+        cfg_override = scope_mod.DynamicEntitiesConfig.from_options(
+            {"dynamic_tool_schema": "simple", "dynamic_api_v2": True}
+        )
+        self.assertEqual(cfg_override.tool_schema, "simple")
+        self.assertFalse(cfg_override.v2)
+
+        cfg_extended = scope_mod.DynamicEntitiesConfig.from_options({"dynamic_tool_schema": "extended"})
+        self.assertEqual(cfg_extended.tool_schema, "extended")
+        self.assertTrue(cfg_extended.v2)
+
+        cfg_invalid = scope_mod.DynamicEntitiesConfig.from_options({"dynamic_tool_schema": "unknown"})
+        self.assertEqual(cfg_invalid.tool_schema, "standard")
+        self.assertFalse(cfg_invalid.v2)
+
+    def test_v1_simple_vs_standard_tool_specs(self):
+        from local_first_ai_gateway.dynamic_entities import ha_adapter as adapter_mod
+        cfg = scope_mod.DynamicEntitiesConfig.from_options({"dynamic_tool_schema": "simple"})
+
+        simple_states_desc, simple_states_spec = adapter_mod._v1_states_tool_spec(True)
+        std_states_desc, std_states_spec = adapter_mod._v1_states_tool_spec(False)
+        self.assertEqual(set(simple_states_spec), {"entity_ids", "entity_id", "query", "area", "domain"})
+        self.assertGreater(len(std_states_spec), len(simple_states_spec))
+        self.assertIn("aggregation", std_states_spec)
+        self.assertNotIn("aggregation", simple_states_desc)
+
+        simple_hist_desc, simple_hist_spec = adapter_mod._v1_history_tool_spec(cfg, True)
+        std_hist_desc, std_hist_spec = adapter_mod._v1_history_tool_spec(cfg, False)
+        self.assertEqual(set(simple_hist_spec), {"entity_ids", "entity_id", "hours", "aggregation"})
+        self.assertGreater(len(std_hist_spec), len(simple_hist_spec))
+        self.assertIn("compare_to", std_hist_spec)
+        self.assertNotIn("min/max/mean", simple_hist_desc)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

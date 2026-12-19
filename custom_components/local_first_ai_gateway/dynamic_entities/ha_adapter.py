@@ -785,6 +785,86 @@ class ConversationIdleResetManager:
         self._delays.clear()
 
 
+def _v1_states_tool_spec(simple_schema: bool) -> tuple[str, dict[str, tuple[Any, bool, str]]]:
+    """Return (description, schema_spec) for v1 get_entity_states in simple or standard mode."""
+    if simple_schema:
+        return (
+            "Fetch live state and allowlisted attributes for discovered entities.",
+            {
+                "entity_ids": (list, False, "List of exact entity IDs"),
+                "entity_id": (str, False, "Single exact entity ID"),
+                "query": (str, False, "Optional query when ID was not yet looked up"),
+                "area": (str, False, "Optional area filter"),
+                "domain": (str, False, "Optional domain filter"),
+            },
+        )
+    return (
+        "Read live states. Use compact=true for lists, aggregation=count for totals (e.g. domain=light, state=on).",
+        {
+            "entity_ids": (list, False, "List of exact entity IDs"),
+            "entity_id": (str, False, "Single exact entity ID"),
+            "query": (str, False, "Optional query when ID was not yet looked up"),
+            "area": (str, False, "Area name or ID, usable alone"),
+            "floor": (str, False, "Floor name or ID"),
+            "domain": (str, False, "Domain, usable alone"),
+            "device_class": (str, False, "Device class, e.g. window for binary_sensor"),
+            "state": (str, False, "Exact live HA state, e.g. on, off, unlocked, unavailable. Applied before paging."),
+            "limit": (int, False, "Page size (1-20)"),
+            "cursor": (str, False, "next_cursor from the previous page"),
+            "compact": (bool, False, "Return a short list. Omit for last_changed and last_updated."),
+            "exclude_groups": (bool, False, "Omit groups before counting or listing individual devices"),
+            "group_by": (str, False, "area for per-room aggregates. Defaults to count."),
+            "sort_by": (str, False, "value (numeric), state, area, name, entity_id, last_changed, last_updated or grouped count"),
+            "order": (str, False, "asc or desc before paging"),
+            "attribute": (str, False, "Read/filter an allowed scalar attribute, e.g. brightness_pct or current_temperature"),
+            "attribute_value": (str, False, "Exact attribute filter. above and below also apply to attribute."),
+            "include_capabilities": (bool, False, "Include device modes, ranges, choices and allowed controls"),
+            "above": (float, False, "Numeric state strictly greater than this value"),
+            "below": (float, False, "Numeric state strictly less than this value"),
+            "unit": (str, False, "Exact unit of measurement, e.g. %, °C or W. No conversion."),
+            "aggregation": (str, False, "count, min, max, average or sum across all matches, independent of paging"),
+        },
+    )
+
+
+def _v1_history_tool_spec(cfg: Any, simple_schema: bool) -> tuple[str, dict[str, tuple[Any, bool, str]]]:
+    """Return (description, schema_spec) for v1 get_entity_history in simple or standard mode."""
+    if simple_schema:
+        return (
+            "Read bounded historical summary, delta, or transitions for authorized entities.",
+            {
+                "entity_ids": (list, False, f"Up to {cfg.history_max_entities} entity IDs"),
+                "entity_id": (str, False, "Single entity ID"),
+                "hours": (float, False, "Lookback interval in hours"),
+                "aggregation": (str, False, "summary, delta, or transitions"),
+            },
+        )
+    return (
+        "Read bounded historical summary (includes min/max/mean), delta, or transitions for authorized entities.",
+        {
+            "entity_ids": (list, False, f"Up to {cfg.history_max_entities} entity IDs"),
+            "entity_id": (str, False, "Single entity ID"),
+            "query": (str, False, "Optional query when entity IDs were not yet looked up"),
+            "area": (str, False, "Optional area name or ID filter"),
+            "floor": (str, False, "Optional floor name or ID filter"),
+            "domain": (str, False, "Optional domain filter (e.g. sensor, climate)"),
+            "device_class": (str, False, "Optional device class (e.g. temperature, humidity)"),
+            "hours": (float, False, f"Rolling hours. Max {cfg.history_max_hours} hours per interval, raw history up to 168."),
+            "period": (str, False, "today, yesterday, this_week, last_week, this_month or last_month in home time zone"),
+            "start": (str, False, "ISO local or offset start instead of hours or period"),
+            "end": (str, False, "Exclusive ISO end, defaults to now"),
+            "at": (str, False, "ISO timestamp for state_at"),
+            "aggregation": (str, False, "summary (includes min, max, mean), delta (meters), transitions, count, duration, last_occurrence or state_at"),
+            "state": (str, False, "Target state for duration, count, transitions or last_occurrence, e.g. on"),
+            "attribute": (str, False, "Allowed scalar attribute, e.g. current_temperature or brightness_pct"),
+            "compare_to": (str, False, "Another named period or previous_period for an equal-length preceding interval"),
+            "compare_start": (str, False, "ISO start of custom comparison interval"),
+            "compare_end": (str, False, "ISO end of custom comparison interval"),
+            "source": (str, False, "auto (default), recorder or statistics for long-term summary and delta"),
+        },
+    )
+
+
 if HA_AVAILABLE:
 
     def _history_tag(hass: HomeAssistant, caller: CallerInfo) -> str:
@@ -1022,6 +1102,7 @@ if HA_AVAILABLE:
                 snap.generation,
                 cfg.policy_generation,
                 cfg.v2,
+                cfg.tool_schema,
                 cfg.history_enabled_public,
                 cfg.history_enabled_private,
                 prompt_scope,
@@ -1080,6 +1161,7 @@ if HA_AVAILABLE:
                         and engine.policies.get(rec.entity_id, 0) < 3 for rec in snap.sorted_records))
                 ]
             else:
+                states_description, states_spec = _v1_states_tool_spec(cfg.tool_schema == "simple")
                 tools: list[llm.Tool] = [
                     _DynamicTool(
                         self._suite,
@@ -1093,7 +1175,7 @@ if HA_AVAILABLE:
                             "device_class": (str, False, "Optional device class"),
                             "limit": (int, False, "Max matches to return (1-20)"),
                             "cursor": (str, False, "Pagination cursor from prior search"),
-                        }),
+                        }, metrics=self._suite.metrics),
                         read_only=True,
                     ),
                     _DynamicTool(
@@ -1106,37 +1188,14 @@ if HA_AVAILABLE:
                             "domain": (str, False, "Optional domain filter"),
                             "limit": (int, False, "Page size (1-20)"),
                             "cursor": (str, False, "Pagination cursor"),
-                        }),
+                        }, metrics=self._suite.metrics),
                         read_only=True,
                     ),
                     _DynamicTool(
                         self._suite,
                         "get_entity_states",
-                        "Read live states. Use compact=true for lists, aggregation=count for totals (e.g. domain=light, state=on).",
-                        _build_schema({
-                            "entity_ids": (list, False, "List of exact entity IDs"),
-                            "entity_id": (str, False, "Single exact entity ID"),
-                            "query": (str, False, "Optional query when ID was not yet looked up"),
-                            "area": (str, False, "Area name or ID, usable alone"),
-                            "floor": (str, False, "Floor name or ID"),
-                            "domain": (str, False, "Domain, usable alone"),
-                            "device_class": (str, False, "Device class, e.g. window for binary_sensor"),
-                            "state": (str, False, "Exact live HA state, e.g. on, off, unlocked, unavailable. Applied before paging."),
-                            "limit": (int, False, "Page size (1-20)"),
-                            "cursor": (str, False, "next_cursor from the previous page"),
-                            "compact": (bool, False, "Return a short list. Omit for last_changed and last_updated."),
-                            "exclude_groups": (bool, False, "Omit groups before counting or listing individual devices"),
-                            "group_by": (str, False, "area for per-room aggregates. Defaults to count."),
-                            "sort_by": (str, False, "value (numeric), state, area, name, entity_id, last_changed, last_updated or grouped count"),
-                            "order": (str, False, "asc or desc before paging"),
-                            "attribute": (str, False, "Read/filter an allowed scalar attribute, e.g. brightness_pct or current_temperature"),
-                            "attribute_value": (str, False, "Exact attribute filter. above and below also apply to attribute."),
-                            "include_capabilities": (bool, False, "Include device modes, ranges, choices and allowed controls"),
-                            "above": (float, False, "Numeric state strictly greater than this value"),
-                            "below": (float, False, "Numeric state strictly less than this value"),
-                            "unit": (str, False, "Exact unit of measurement, e.g. %, °C or W. No conversion."),
-                            "aggregation": (str, False, "count, min, max, average or sum across all matches, independent of paging"),
-                        }),
+                        states_description,
+                        _build_schema(states_spec, metrics=self._suite.metrics),
                         read_only=True,
                     ),
                     _DynamicTool(
@@ -1222,32 +1281,13 @@ if HA_AVAILABLE:
                     read_only=True,
                 ))
             if not self._suite.v2 and "get_entity_history" in self._suite.available_tool_names():
+                history_description, history_spec = _v1_history_tool_spec(cfg, cfg.tool_schema == "simple")
                 tools.append(
                     _DynamicTool(
                         self._suite,
                         "get_entity_history",
-                        "Read bounded historical summary (includes min/max/mean), delta, or transitions for authorized entities.",
-                        _build_schema({
-                            "entity_ids": (list, False, f"Up to {cfg.history_max_entities} entity IDs"),
-                            "entity_id": (str, False, "Single entity ID"),
-                            "query": (str, False, "Optional query when entity IDs were not yet looked up"),
-                            "area": (str, False, "Optional area name or ID filter"),
-                            "floor": (str, False, "Optional floor name or ID filter"),
-                            "domain": (str, False, "Optional domain filter (e.g. sensor, climate)"),
-                            "device_class": (str, False, "Optional device class (e.g. temperature, humidity)"),
-                            "hours": (float, False, f"Rolling hours. Max {cfg.history_max_hours} hours per interval, raw history up to 168."),
-                            "period": (str, False, "today, yesterday, this_week, last_week, this_month or last_month in home time zone"),
-                            "start": (str, False, "ISO local or offset start instead of hours or period"),
-                            "end": (str, False, "Exclusive ISO end, defaults to now"),
-                            "at": (str, False, "ISO timestamp for state_at"),
-                            "aggregation": (str, False, "summary (includes min, max, mean), delta (meters), transitions, count, duration, last_occurrence or state_at"),
-                            "state": (str, False, "Target state for duration, count, transitions or last_occurrence, e.g. on"),
-                            "attribute": (str, False, "Allowed scalar attribute, e.g. current_temperature or brightness_pct"),
-                            "compare_to": (str, False, "Another named period or previous_period for an equal-length preceding interval"),
-                            "compare_start": (str, False, "ISO start of custom comparison interval"),
-                            "compare_end": (str, False, "ISO end of custom comparison interval"),
-                            "source": (str, False, "auto (default), recorder or statistics for long-term summary and delta"),
-                        }),
+                        history_description,
+                        _build_schema(history_spec, metrics=self._suite.metrics),
                         read_only=True,
                     )
                 )

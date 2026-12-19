@@ -61,6 +61,19 @@ class PrivateEntityRef:
 
 PROTECTION_LABELS = ("explicit_only", "protected", "read_only", "hidden")
 BROAD_OFF_DOMAINS = ("light", "fan", "media_player", "switch", "input_boolean", "climate", "remote")
+DYNAMIC_TOOL_SCHEMAS = ("simple", "standard", "extended")
+DEFAULT_DYNAMIC_TOOL_SCHEMA = "standard"
+
+
+def effective_dynamic_tool_schema(options: Mapping[str, Any] | None) -> str:
+    """Resolve the active dynamic tool schema tier, preserving legacy dynamic_api_v2=True as extended."""
+    raw = options or {}
+    schema = str(raw.get("dynamic_tool_schema", "")).strip().lower()
+    if schema in DYNAMIC_TOOL_SCHEMAS:
+        return schema
+    if raw.get("dynamic_api_v2") is True:
+        return "extended"
+    return DEFAULT_DYNAMIC_TOOL_SCHEMA
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +88,7 @@ class DynamicEntitiesConfig:
     result_bytes: int = 8192
     action_target_limit: int = 100
     v2: bool = False
+    tool_schema: str = DEFAULT_DYNAMIC_TOOL_SCHEMA
     protection_labels: tuple[str, ...] = tuple("ai_gateway_" + name for name in PROTECTION_LABELS)
     reference_minutes: int = 20
     broad_off: tuple[str, ...] = ("light", "fan", "media_player")
@@ -181,6 +195,8 @@ class DynamicEntitiesConfig:
         private_agent = str(raw.get("dynamic_private_agent", "")).strip()
         gateway_local_url = str(raw.get("dynamic_gateway_local_url", raw.get("url", ""))).strip()
 
+        tool_schema = effective_dynamic_tool_schema(raw)
+
         return cls(
             enabled=enabled,
             context_mode=mode,
@@ -190,7 +206,8 @@ class DynamicEntitiesConfig:
             result_bytes=result_bytes,
             action_target_limit=target_limit,
             protection_labels=tuple(str(raw.get("dynamic_label_" + label) or "ai_gateway_" + label).strip() for label in PROTECTION_LABELS),
-            v2=raw.get("dynamic_api_v2") is True,
+            v2=tool_schema == "extended",
+            tool_schema=tool_schema,
             reference_minutes=_coerce_int(raw.get("dynamic_reference_minutes", 20), 20, 15, 30),
             broad_off=tuple(d for d in BROAD_OFF_DOMAINS if d in raw.get("dynamic_broad_off", BROAD_OFF_DOMAINS[:3])),
             area_hints=area_hints,

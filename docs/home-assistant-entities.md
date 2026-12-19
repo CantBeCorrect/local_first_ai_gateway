@@ -548,7 +548,7 @@ Queue diagnostics include process-local Instant displacement and rejection count
 Open the gateway device or the **AI Gateway → Configuration** dashboard. Changes apply immediately. Existing entity names and saved options are retained. The seven “turn everything off” switches edit individual members of the saved domain list.
 
 - `switch.local_first_ai_gateway_dynamic_entity_discovery_enabled`
-- `switch.local_first_ai_gateway_dynamic_api_v2`
+- `select.local_first_ai_gateway_dynamic_tool_schema`
 - `number.local_first_ai_gateway_dynamic_reference_minutes`
 - `text.local_first_ai_gateway_dynamic_presence_entity`
 - `text.local_first_ai_gateway_dynamic_label_explicit_only`

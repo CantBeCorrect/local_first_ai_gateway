@@ -869,7 +869,7 @@ views:
         - switch.local_first_ai_gateway_dynamic_entity_history_enabled
         - number.local_first_ai_gateway_dynamic_history_max_hours
         - number.local_first_ai_gateway_dynamic_history_max_entities
-        - switch.local_first_ai_gateway_dynamic_api_v2
+        - select.local_first_ai_gateway_dynamic_tool_schema
         - number.local_first_ai_gateway_dynamic_reference_minutes
         - text.local_first_ai_gateway_dynamic_label_explicit_only
         - text.local_first_ai_gateway_dynamic_label_protected
