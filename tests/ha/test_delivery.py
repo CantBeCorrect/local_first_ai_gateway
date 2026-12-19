@@ -90,7 +90,7 @@ other_top_level: keep
         self.assertNotIn('optional YAML package', VIEW)
         self.assertNotIn('/config/integrations', VIEW)
         actions = set(yaml.safe_load((ROOT/'custom_components/local_first_ai_gateway/services.yaml').read_text()))
-        self.assertEqual(len(actions), 26)
+        self.assertEqual(len(actions), 27)
         self.assertTrue(set(re.findall(r'local_first_ai_gateway\.([a-z_]+)', VIEW)) <= actions)
         for view in views:
             nav = view['sections'][0]['cards'][0]
