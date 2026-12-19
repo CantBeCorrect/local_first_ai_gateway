@@ -1269,19 +1269,18 @@ if HA_AVAILABLE:
                         read_only=True,
                     ),
                 ]
-                if controllable_domains:
-                    control_description, control_spec = _v1_control_tool_spec(
-                        controllable_domains, language, simple_schema
+                control_description, control_spec = _v1_control_tool_spec(
+                    controllable_domains, language, simple_schema
+                )
+                tools.append(
+                    _DynamicTool(
+                        self._suite,
+                        "control_entities",
+                        control_description,
+                        _build_schema(control_spec, metrics=self._suite.metrics),
+                        read_only=False,
                     )
-                    tools.append(
-                        _DynamicTool(
-                            self._suite,
-                            "control_entities",
-                            control_description,
-                            _build_schema(control_spec, metrics=self._suite.metrics),
-                            read_only=False,
-                        )
-                    )
+                )
             if any(
                 rec.domain == "todo" and _visible(rec)
                 for rec in snap.sorted_records
