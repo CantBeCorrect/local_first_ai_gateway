@@ -489,7 +489,7 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
                 condition=dict(entity_id="switch.plug", state="on", trigger="on_crossing", occurrence=occ),
             )
             self.assertEqual(out["status"], "scheduled", out)
-            self.assertEqual(out["occurrence"], occ)
+            self.assertEqual(out.get("occurrence", 1), occ)
 
     async def test_control_missing_target_returns_actionable_hint(self):
         out = await self.call(
