@@ -241,7 +241,8 @@ def register_services(hass):
                 page = await api.history(call.data["limit"], call.data["offset"], **{k: call.data[k] for k in ("conversation", "source", "route", "outcome") if k in call.data})
                 satellites = [s for s in entity_ids(entry.options.get("voice_satellites"))
                               if s.startswith("assist_satellite.")]
-                label_satellites(page["requests"], entry.entry_id, satellites)
+                bridge = getattr(runtime, "voice_sessions", None)
+                label_satellites(page["requests"], entry.entry_id, satellites, getattr(bridge, "listening_timings", ()))
                 return page
             if call.service == "delete_history":
                 return await api.delete_history(call.data.get("request_id"), call.data["confirm"])

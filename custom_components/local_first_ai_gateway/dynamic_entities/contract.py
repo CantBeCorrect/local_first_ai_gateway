@@ -10,7 +10,10 @@ DESCRIPTIONS = {
     "find_entities": "Discover exposed devices by spoken name, alias, room, or domain. Call immediately when targets are unknown. Use query (never label) for names/aliases. Suggestions are not authorizations.",
     "get_states": "Read live states (window/door 'on'=open, 'off'=closed).",
     "summarize_states": "Compute totals over matching entities (aggregation='overview' for home status).",
-    "get_history": "Query past states or compare intervals in home time.",
+    "get_history": (
+        "Past states in home time. Never combine period, hours, start (+ optional end), or at. "
+        "For 'when last switched on today' use aggregation='last_occurrence', state='on', period='today' without start."
+    ),
     "control": "Execute or schedule one-time commands. For single target pass entity_id, action, and light params at top level (omit actions[]). For conditional commands pass condition with trigger='on_crossing' or 'when_true'.",
     "manage_schedules": "List, inspect, cancel, or reschedule pending one-time schedules.",
     "undo": "Revert actions/timers, or capture, list, restore, and discard snapshots.",
@@ -47,7 +50,9 @@ HINTS = {
     "brightness_pct": "Target brightness percent (0-100).",
     "color_name": "Standard CSS or basic German light color name (e.g. red, green, blue, gold, white, rot, grün, blau, weiß).",
     "target": "Selector for named snapshot.",
-    "at": "ISO timestamp for state_at.",
+    "start": "ISO time for a custom interval only. Omit with period or hours.",
+    "end": "ISO time, requires start.",
+    "at": "ISO time, required only for state_at. Omit all other time fields.",
     "compare_to": "Named period or previous_period.",
     "cursor": "next_cursor with unchanged filters.",
 }
@@ -76,7 +81,7 @@ CONDITION_FIELDS = {
     "all": (list, False, "All predicates must hold."),
     "any": (list, False, "Any predicate must hold."),
     "trigger": (str, False, "'on_crossing' (wait for next change) or 'when_true' (fire if already true)."),
-    "occurrence": (int, False, "Fire on Nth crossing (1-20; 2='second next time'/'übernächstes Mal')."),
+    "occurrence": (int, False, "Count from now (1-20). Next=1, übernächstes Mal=2, drittes Mal insgesamt=3. Never add previous schedules."),
     "after": (str, False, "Future ISO 8601 timestamp with UTC offset; ignore crossings before this time."),
 }
 
@@ -121,6 +126,8 @@ def contract():
                 hint = _COMPACT_SHARED_HINTS[key]
             else:
                 hint = HINTS.get(key, ", ".join(options) or key.replace("_", " "))
+            if key == "state" and name == "get_history":
+                hint = "Required for duration, optional for count, transitions or last_occurrence."
             if key == "query" and name == "control":
                 hint = "Exact entity name or alias; call find_entities first when unsure."
             if key == "operation":
@@ -140,12 +147,44 @@ def contract():
     return Draft202012Validator(schema, format_checker=FormatChecker()), specs
 
 
+@lru_cache(maxsize=1)
+def _tool_validators():
+    # The envelope uses distinct name constants. Other branches can blame
+    # a valid argument (e.g. summarize_states has a different aggregation).
+    root = contract()[0]
+    return {
+        branch["properties"]["name"]["const"]: root.evolve(schema={**branch, "$defs": root.schema["$defs"]})
+        for branch in root.schema["oneOf"]
+    }
+
+
 def _diagnose_argument_error(name: str, args: dict) -> tuple[str | None, str | None]:
     """Return a concise field + corrective hint for common schema combination mistakes."""
     if not isinstance(args, dict):
         return None, None
     if "scope" in args and ("area" in args or "floor" in args):
         return "scope", "Do not combine scope with area or floor; pass either scope or area/floor."
+    if name == "get_history":
+        if "period" in args and args.keys() & {"start", "end", "hours"}:
+            field = next(k for k in ("start", "end", "hours") if k in args)
+            hint = "For a calendar period keep period and omit start, end and hours."
+            if args.get("aggregation") == "state_at":
+                hint += " For the last change use last_occurrence. state_at requires at alone."
+            return field, hint
+        if "at" in args or args.get("aggregation") == "state_at":
+            if ("at" not in args or args.get("aggregation") != "state_at"
+                    or args.keys() & {"start", "end", "period", "hours", "compare_to", "compare_start", "compare_end"}):
+                return "at", "Use aggregation='state_at' with at and no interval or comparison."
+        if "hours" in args and "start" in args:
+            return "start", "Use hours alone or start with optional end."
+        if "end" in args and "start" not in args:
+            return "end", "Provide start with end."
+        if args.get("aggregation") == "duration" and "state" not in args:
+            return "state", "Provide the state to time, e.g. state='on'."
+        if args.keys() & {"compare_start", "compare_end"} and (
+            "compare_to" in args or not {"compare_start", "compare_end"} <= args.keys()
+        ):
+            return "compare_start", "Use compare_to alone or both compare_start and compare_end."
     cond = args.get("condition")
     if name == "control" and isinstance(cond, dict):
         if not (cond.keys() & {"entity_id", "all", "any"}):
@@ -198,7 +237,8 @@ def validate(name, args):
         # Reject NaN and infinity even inside untyped native service parameters.
         size = len(json.dumps(args, allow_nan=False).encode())
         require(size <= 65536)
-        error = next(contract()[0].iter_errors({"name": name, "arguments": args}), None)
+        validator = _tool_validators().get(name, contract()[0])
+        error = next(validator.iter_errors({"name": name, "arguments": args}), None)
     except (ValueError, TypeError, RecursionError, OverflowError):
         raise Rejected("invalid_arguments", "correct_parameters") from None
     if error:
@@ -212,6 +252,8 @@ def validate(name, args):
             path_parts = path_parts[1:]
         field = diag_field or (".".join(path_parts) if path_parts and path_parts != ["name"] else "arguments")
         details = {"field": field}
+        if not diag_hint and error.validator == "enum" and field == "aggregation":
+            diag_hint = "Choose one of " + ", ".join(error.validator_value) + "."
         if diag_hint:
             details["hint"] = diag_hint
         raise Rejected("invalid_arguments", "correct_parameters", **details)

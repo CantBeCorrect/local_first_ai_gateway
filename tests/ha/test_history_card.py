@@ -23,7 +23,7 @@ def main():
           window.calls=[];
           window.records=[
             {id:'1',hasContent:true,satelliteEntityId:'assist_satellite.study',voiceCorrelationQuality:'ha_device',
-              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200,listeningToProcessingMs:3400,speechEndToSttFinalMs:450,speechEndToRespondingMs:1300,vadSilenceTargetMs:700},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
+              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200,listeningToProcessingMs:3400,speechEndToSttFinalMs:450,speechEndToRespondingMs:1300,vadSilenceTargetMs:700,vadAudioSpanMs:850,vadEventSpanMs:900,vadEventMinusAudioMs:50},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
               localTimeline:{start:0.1,queueStart:0.1,queueEnd:0.2,dispatch:0.2,cancel:2.4,end:2.5},
               cloudTimeline:{start:1,dispatch:1.1,offer:1.7,downstream:1.85,end:2},
               localSeconds:1.05,cloudSeconds:1,cloudPenaltyPercent:10,localAffinityAfter:true,fallbackTrigger:"first_content_timeout",firstContentBudgetMilliseconds:750,affinityDecision:"retained_after_cloud_win",localFirstProgressSeconds:0.21,localPreparedAfter:true,localFailureDetail:"context_overflow"},sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
@@ -88,7 +88,8 @@ def main():
         assert "local_fallback_milliseconds" in page.get_by_text("Review related settings").first.get_attribute("href")
         page.get_by_text("All timings and technical details", exact=True).first.click()
         for label, expected in [('Last voiced frame to detected end', 'Unavailable'), ('Configured silence target', '700'),
-                                ('Detected end to final transcript', '450'), ('Detected end to first audio', 'Unavailable')]:
+                                ('Audio between detected positions', '850'), ('Elapsed minus audio', '50'),
+                                ('Elapsed between speech detection events', '900'), ('Detected end to final transcript', '450'), ('Detected end to first audio', 'Unavailable')]:
             assert page.get_by_text(label+' (ms)', exact=True).evaluate('e=>e.nextElementSibling.textContent') == expected
         page.get_by_text('Shared warm-up ID', exact=True).wait_for()
         page.get_by_text('Handover mode', exact=True).wait_for()
@@ -111,6 +112,7 @@ def main():
             page.get_by_role('button', name='Export displayed JSON').click()
         assert downloaded.value.suggested_filename == 'gateway-request-history-page.json'
         export = downloaded.value.path().read_text()
+        assert 'vadEventMinusAudioMs' in export
         assert 'retained synthetic response' not in export and 'read_test' not in export
         page.get_by_role('button', name='Hide retained text').click()
         assert page.get_by_text('retained synthetic response', exact=True).count() == 0

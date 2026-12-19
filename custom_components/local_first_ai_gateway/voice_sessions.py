@@ -17,7 +17,7 @@ VALID_PIPELINE_PATH = {"native_fast_path", "llm", "unknown"}
 
 # Assist records these events in its bounded in-memory pipeline debug history.
 # Event data can contain private text and audio URLs. Read only the satellite
-# on run-start, then event type and HA timestamp (never the audio offset).
+# on run-start, HA event times and numeric VAD positions in the audio stream.
 _PIPELINE_MARKS = {
     "stt-vad-start": "vadSpeechStartMonotonic",
     "stt-vad-end": "vadSpeechEndMonotonic",
@@ -80,6 +80,28 @@ def _assist_pipeline_marks(hass, entity, run):
         offset = (datetime.fromisoformat(event.timestamp) - run["listening_utc"]).total_seconds()
         if 0 <= offset <= min(600, elapsed + 0.001):
             marks[mark] = anchor + offset
+            if event.type in ("stt-vad-start", "stt-vad-end") and isinstance(getattr(event, "data", None), dict):
+                # Positions share an audio clock (including buffered wake audio).
+                # They are neither HA event times nor the last voiced frame.
+                position = event.data.get("timestamp")
+                if type(position) is int and 0 <= position <= 600_000:
+                    run.setdefault("vad_positions", {})[event.type] = position
+
+
+def _vad_intervals(run):
+    positions = run.get("vad_positions", {})
+    start, end = positions.get("stt-vad-start"), positions.get("stt-vad-end")
+    if start is None or end is None or end < start:
+        return None
+    marks = run["marks"]
+    elapsed = marks["vadSpeechEndMonotonic"] - marks["vadSpeechStartMonotonic"]
+    if elapsed < 0:
+        return None
+    return {
+        "vadAudioSpanMs": end - start,
+        "vadEventSpanMs": round(elapsed * 1000, 3),
+        "vadEventMinusAudioMs": round(elapsed * 1000 - (end - start), 3),
+    }
 
 
 def satellite_key(entry_id, entity):
@@ -101,12 +123,16 @@ def assist_tag(entry_id, conversation_id, device_id, entities, registry):
     return f"\n[lfag-v1:{conversation}:{satellite}]\n"
 
 
-def label_satellites(rows, entry_id, entities):
+def label_satellites(rows, entry_id, entities, listening_timings=()):
+    intervals = {(item["satellite"], "run:" + item["run_id"]): item["intervals"] for item in listening_timings}
     labels = {satellite_key(entry_id, entity): entity for entity in entities}
     for row in rows:
         key = row.get("satelliteKey")
         if key in labels:
             row["satelliteEntityId"] = labels[key]
+            timing = intervals.get((key, row.get("voiceRunKey")))
+            if timing and isinstance(row.get("playback"), dict):
+                row["playback"].update(timing)
 
 
 class VoiceSessionBridge:
@@ -127,6 +153,7 @@ class VoiceSessionBridge:
         self._legacy_fallback = False
         self.gateway_capabilities = None
         self.lifecycle_events = deque(maxlen=256)
+        self.listening_timings = deque(maxlen=64)
         self.counters = {
             "pipeline_timing_errors": 0,
             "transitions": 0,
@@ -229,6 +256,7 @@ class VoiceSessionBridge:
             },
             "counters": dict(self.counters),
             "recent_lifecycle_events": list(self.lifecycle_events),
+            "recent_listening_timings": list(self.listening_timings),
         }
 
     def _observe(self, entity, phase, attributes=None):
@@ -456,6 +484,13 @@ class VoiceSessionBridge:
         if self.extended_events and (wire_phase != "listening" or is_heartbeat):
             try:
                 _assist_pipeline_marks(self.hass, entity, run)
+                # Keep the comparison local. No new fields on the strict gateway protocol.
+                if not run.get("vad_recorded") and (intervals := _vad_intervals(run)):
+                    self.listening_timings.append({
+                        "satellite": satellite, "run_id": run["run_id"],
+                        "listening_utc": run["listening_utc"].isoformat(), "intervals": intervals,
+                    })
+                    run["vad_recorded"] = True
             except Exception:
                 # The internal debug format is optional and may vary by HA version.
                 self.counters["pipeline_timing_errors"] += 1

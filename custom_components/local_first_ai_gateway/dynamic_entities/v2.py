@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from copy import deepcopy
+import re
+from time import perf_counter
 from uuid import uuid4
 
 from .contract import DESCRIPTIONS, WRITES, Rejected, contract, require, validate
@@ -23,6 +25,32 @@ from .plans import dispatch, plan
 from .queries import page, query
 from .resolver import Policy, View, digest, identity, inherited_policies
 from .scope import TAINT_KEY, TAINT_VALUE, ScopeKind, tool_call_fingerprint
+
+
+def _check_occurrence(condition, speech):
+    """Reject clear contradictions in a single HA user turn. Never rewrite a command."""
+    if not isinstance(speech, str):
+        return
+    # Relative follow-ups can refer to an earlier schedule. Only check an
+    # explicit total from now or an unambiguous "übernächstes Mal".
+    text = " ".join(speech.casefold().split())
+    if re.search(r"\b(nicht|statt|anstatt|sondern)\b", text):
+        return
+    counts = re.findall(
+        r"\b(übernächst|zweit|dritt|viert)(?:e|en|es) mal\b( insgesamt\b| von jetzt an\b)?",
+        text,
+    )
+    if len(counts) != 1:
+        return
+    ordinal, total = counts[0]
+    if not total and (ordinal != "übernächst" or re.search(r"\b(danach|darauf|später)\b", text)):
+        return
+    expected = {"übernächst": 2, "zweit": 2, "dritt": 3, "viert": 4}[ordinal]
+    require(
+        condition.get("occurrence", 1) == expected,
+        field="condition.occurrence",
+        hint=f"Check the requested count from now. For that total use occurrence={expected}, without adding prior schedules.",
+    )
 
 
 class EntityAPI:
@@ -248,6 +276,7 @@ class EntityAPI:
         return False
 
     async def call(self, name, args, caller, invocation, *, turn=None, native=False):
+        started = perf_counter()
         dev_key = caller.device_id
         self._active_call_count += 1
         if dev_key:
@@ -257,6 +286,7 @@ class EntityAPI:
         cancelled = False
         try:
             async with self.lock:
+                acquired = perf_counter()
                 view = None
                 memory = {}
                 try:
@@ -314,8 +344,13 @@ class EntityAPI:
                     self.suite.taint_tracker.mark_tainted(caller.conversation_id, self.cfg.policy_generation)
                     self.suite.metrics.private_tainted_responses += 1
                 self._tool_lifecycle_counters["completed"] += 1
-                self._tool_lifecycle_events.append({"event": "complete", "tool": name, "ok": bool(result.get("ok"))})
-                return self.suite._finalize(result)
+                result = self.suite._finalize(result)
+                self._tool_lifecycle_events.append({
+                    "event": "complete", "tool": name, "ok": bool(result.get("ok")),
+                    "duration_ms": round((perf_counter() - started) * 1000, 3),
+                    "lock_wait_ms": round((acquired - started) * 1000, 3),
+                })
+                return result
         except asyncio.CancelledError:
             if not cancelled:
                 self._tool_lifecycle_counters["cancelled"] += 1
@@ -350,6 +385,8 @@ class EntityAPI:
             access(claim, view)
             return dict(claim["result"], replayed=True)
         if name == "control":
+            if self.turn and args.get("condition"):
+                _check_occurrence(args["condition"], self.turn[1])
             commands, skipped = plan(view, args)
             if timed:
                 for test in predicates(args.get("condition", {})) if args.get("condition") else ():

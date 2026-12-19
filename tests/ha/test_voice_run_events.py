@@ -156,8 +156,8 @@ class VoiceRunEventBridgeTests(unittest.IsolatedAsyncioTestCase):
             first = api.calls[-1][1]["data"]
             self.assertNotIn("vadSilenceTargetMs", first)  # strict v1 until capability reply
             self.assertNotIn("vadSpeechEndMonotonic", first)
-            events.extend([event("stt-vad-start", 0.4, timestamp=901),
-                           event("stt-vad-end", 3, timestamp=3501),
+            events.extend([event("stt-vad-start", 0.4, timestamp=1948, extra="secret"),
+                           event("stt-vad-end", 3, timestamp=3948),
                            event("stt-end", 3.8, stt_output={"text": "secret"}),
                            event("intent-start", 3.9, intent_input="secret")])
             advance(3.9)
@@ -183,11 +183,58 @@ class VoiceRunEventBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data["ttsStartMonotonic"], 105.1)
             self.assertNotIn("lastSpeechMonotonic", data)
             self.assertNotIn("firstAudioMonotonic", data)
-            self.assertNotIn("secret", repr(api.calls) + repr(bridge.diagnostics_snapshot()))
+            diag = bridge.diagnostics_snapshot()
+            self.assertNotIn("secret", repr(api.calls) + repr(diag))
+            self.assertEqual(len(diag["recent_listening_timings"]), 1)
+            self.assertNotIn("vadAudioSpanMs", repr(api.calls))
+            key = "run:" + first["runId"]
+            rows = [
+                {"satelliteKey": first["satellite"], "voiceRunKey": key, "playback": {}},
+                {"satelliteKey": first["satellite"], "voiceRunKey": "run:other", "playback": {}},
+                {"satelliteKey": mod.satellite_key("entry", "assist_satellite.hall"),
+                 "voiceRunKey": key, "playback": {}},
+            ]
+            mod.label_satellites(rows, "entry", [entity, "assist_satellite.hall"], bridge.listening_timings)
+            self.assertEqual(rows[0]["playback"], {
+                "vadAudioSpanMs": 2000, "vadEventSpanMs": 2600, "vadEventMinusAudioMs": 600,
+            })
+            self.assertFalse(rows[1]["playback"])
+            self.assertFalse(rows[2]["playback"])
             advance(6)
             bridge._observe(entity, "listening")
             await hass.drain()
             self.assertNotIn("vadSpeechEndMonotonic", api.calls[-1][1]["data"])
+
+    def test_vad_audio_positions_are_optional_and_independent_of_wall_clock(self):
+        for start, end, seconds, expected in [
+            (1948, 4636, 4.022779, 1334.779),
+            (2108, 10908, 11.427435, 2627.435),
+            (0, 1000, 0.8, -200),
+            (0, 1000, 1, 0),
+            (None, 1000, 1, None),
+            (2000, 1000, 1, None),
+            (0, True, 1, None),
+            (0, "secret", 1, None),
+            (0, 600001, 1, None),
+        ]:
+            with self.subTest(start=start, end=end):
+                now = datetime.now(timezone.utc) - timedelta(seconds=15)
+                events = [
+                    types.SimpleNamespace(type="stt-vad-start", timestamp=now.isoformat(), data={"timestamp": start}),
+                    types.SimpleNamespace(type="stt-vad-end", timestamp=(now + timedelta(seconds=seconds)).isoformat(),
+                                          data={"timestamp": end}),
+                ]
+                debug = {"p": {"k": types.SimpleNamespace(events=events)}}
+                hass = types.SimpleNamespace(data={"assist_pipeline": types.SimpleNamespace(pipeline_debug=debug)})
+                run = dict(listening_utc=now, pipeline_key=("p", "k"),
+                           marks={"listeningMonotonic": mod.time.monotonic() - 15})
+                mod._assist_pipeline_marks(hass, "assist_satellite.test", run)
+                self.assertIn("vadSpeechEndMonotonic", run["marks"])
+                intervals = mod._vad_intervals(run)
+                if expected is None:
+                    self.assertIsNone(intervals)
+                else:
+                    self.assertEqual(intervals["vadEventMinusAudioMs"], expected)
 
     async def test_ambiguous_or_incompatible_pipeline_keeps_state_timing(self):
         entity = "assist_satellite.study"

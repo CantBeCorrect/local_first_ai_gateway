@@ -655,7 +655,7 @@ class GatewayHistoryCard extends HTMLElement {
         if(voice) detail.querySelector('summary').append(element('div',voice,'muted voice'));
         detail.append(decision(row));
         if (row.playback?.listeningToProcessingMs != null) {
-          detail.append(element('p','Listening includes your speech and transcription. Assist reports when it detects the end of speech. The silence target is a setting. Responding can start before audible playback. Voice intervals overlap the gateway request.','muted'));
+          detail.append(element('p','Listening includes your speech and transcription. Assist can report speech end when transcription finishes. The difference between elapsed time and audio span can include buffering or transcription. It does not measure silence. Responding can start before audible playback. Voice intervals overlap the gateway request.','muted'));
         }
         detail.addEventListener('toggle', () => {
           if (detail.open && !detail.querySelector('.timeline')) detail.querySelector('.decision').after(requestTimeline(row));
@@ -676,7 +676,9 @@ class GatewayHistoryCard extends HTMLElement {
           timing('Listening to responding',p.listeningToRespondingMs);
           timing('Listening to processing',p.listeningToProcessingMs);
           timing('Listening to detected speech start',p.listeningToSpeechStartMs);
-          timing('Detected speech start to detected end',p.speechDurationMs);
+          timing('Elapsed between speech detection events',p.vadEventSpanMs ?? p.speechDurationMs);
+          timing('Audio between detected positions',p.vadAudioSpanMs);
+          timing('Elapsed minus audio',p.vadEventMinusAudioMs);
           timing('Listening to detected end',p.listeningToSpeechEndMs);
           timing('Configured silence target',p.vadSilenceTargetMs);
           timing('Last voiced frame to detected end',p.endOfUtteranceDetectionMs);

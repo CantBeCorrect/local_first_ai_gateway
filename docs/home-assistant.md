@@ -304,11 +304,17 @@ Select the satellites as described above. In **Configuration → Voice & Assist 
 | Interval | What it tells you |
 |---|---|
 | Listening to processing | How long Assist stayed in its listening state, including your speech, end detection and transcription. |
-| Listening to detected end | How long it took Assist to declare the utterance complete, including time spent speaking. Compare commands of similar length. |
+| Listening to detected end | Time until Assist reported the end event. This can include speech, pauses and transcription. Compare commands of similar length. |
 | Last voiced frame to detected end | The end detector's delay when an adapter provides the last voiced frame. Standard Assist events lack this timestamp. The configured silence target is a separate setting. |
-| Detected end to final transcript | How long speech recognition took to finish after the detector fired. A long wait here can keep the listening light on. |
+| Detected end to final transcript | Gap between the end event and transcript event. Assist can emit both when the transcript arrives, so a zero gap can hide transcription time. |
 | Processing to responding | Time until Assist entered the responding state. Check intent, HA preparation, model load, prompt processing, tool rounds and cloud fallback in the same turn. |
 | Detected end to first audio | Time from detection until an adapter reports first audio. Responding can precede playback. |
+
+In **Technical history → All timings and technical details**, compare **Elapsed between speech detection events** with **Audio between detected positions**. The first uses the times Home Assistant emitted the two events. The second uses the positions in the audio stream reported by the detector. **Elapsed minus audio** can reflect buffering, delayed reporting or transcription. It can be negative when Assist catches up on buffered audio. Neither interval identifies when you physically stopped speaking.
+
+The integration keeps the last 64 matched audio comparisons in memory. They appear in history and the playback section of exports for the same satellite and run until eviction or reload. The integration diagnostics download includes them under `voice_sessions.recent_listening_timings`. For v2 tools, `dynamic_entities.tool_lifecycle.recent_events` shows the total `duration_ms` of each completed call, including `lock_wait_ms` waiting for the tool lock. These calls happen during processing.
+
+For a listening delay with **Next generation voice** enabled, compare three repetitions of the same short question with the Labs setting on and three with it off. Keep the satellite, speech recognizer and room the same. Compare listening to processing first. If only the split between detection and transcription changes, the perceived wait may be the same. Restore the original setting after the test.
 
 **Voice timing** shows the median, 95th percentile and sample count per interval for up to 2,000 recent retained runs. Intervals overlap. Missing endpoints stay unavailable and do not count as zero. The integration diagnostics download includes these aggregates and missing event counts under `voice_timing`. The bridge reads timing metadata from Home Assistant's in-memory Assist debug history for the matching satellite and STT start. It uses state changes alone if the internal format is unavailable or a match is ambiguous. It requires no audio recording and sends no audio or transcript for timing.
 

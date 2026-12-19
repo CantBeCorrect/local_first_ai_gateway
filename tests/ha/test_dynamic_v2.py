@@ -10,6 +10,8 @@ import json
 import unittest
 
 from test_dynamic_tools_actions_history import (
+    FakeHistoryProvider,
+    hist_mod,
     act_mod,
     ctx_mod,
     idx_mod,
@@ -402,6 +404,82 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(result["groups"]), 1)
         result = await self.call("get_history", entity_id="sensor.heat", hours=1)
         self.assertIn("sensor.heat", json.dumps(result), result)
+
+    async def test_history_window_correction_uses_home_midnight(self):
+        self.now = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
+        entity = "light.desk_lamp"
+        provider = FakeHistoryProvider({entity: [
+            hist_mod.HistorySample("2026-11-30T22:00:00Z", "off"),
+            hist_mod.HistorySample("2026-11-30T23:15:00Z", "on"),
+        ]})
+        self.s.history_service = hist_mod.BoundedHistoryService(
+            provider, self.s.policy.config, timezone_name="Europe/Berlin"
+        )
+        for aggregation in ("last_occurrence", "state_at", "transitions"):
+            out = await self.call("get_history", entity_id=entity, period="today",
+                                  start="2026-12-01T00:00:00Z", aggregation=aggregation)
+            self.assertEqual(out["field"], "start", out)
+            self.assertEqual(out["next_action"], "correct_parameters")
+            self.assertIn("omit start", out["hint"])
+        self.assertFalse(provider.calls)
+        args = dict(entity_id=entity, aggregation="last_occurrence", state="on", period="today")
+        out = await self.call("get_history", **args)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(provider.calls[0][1], self.now - timedelta(hours=13))
+        self.assertEqual(out["entities"][0]["last_occurrence"]["at"], "2026-11-30T23:15:00+00:00")
+        provider.data.clear()
+        out = await self.call("get_history", **args)
+        self.assertEqual(out["error"], "no_history")
+        self.assertIn("unavailable", out["hint"])
+
+    async def test_history_error_fields_come_from_history_only(self):
+        for args, field in [
+            (dict(aggregation="duration"), "state"),
+            (dict(aggregation="state_at", period="today"), "at"),
+            (dict(aggregation="transitions", end="2026-12-01T00:00:00Z"), "end"),
+            (dict(aggregation="summary", compare_end="2026-12-01T00:00:00Z"), "compare_start"),
+            (dict(aggregation="overview"), "aggregation"),
+            (dict(aggregation="last_occurrence", hours=-1), "hours"),
+        ]:
+            out = await self.call("get_history", entity_id="light.desk_lamp", **args)
+            self.assertEqual(out["field"], field, out)
+
+    async def test_explicit_occurrence_mismatch_never_schedules(self):
+        for text, count in [
+            ("Das übernächste Mal, wenn das Fenster aufgeht", 2),
+            ("Das nächste Mal danach, also das dritte Mal insgesamt von jetzt an", 3),
+        ]:
+            args = dict(action="turn_on", entity_id="fan.air",
+                        condition=dict(entity_id="switch.plug", state="on",
+                                       trigger="on_crossing", occurrence=count + 1))
+            turn = (str(count), text, None)
+            before = len(self.engine.journal.claims)
+            out = await self.call(turn=turn, **args)
+            self.assertEqual(out["field"], "condition.occurrence", out)
+            self.assertIn(f"occurrence={count}", out["hint"])
+            self.assertEqual(len(self.engine.journal.claims), before)
+            args["condition"]["occurrence"] = count
+            out = await self.call(turn=turn, **args)
+            self.assertEqual(out["status"], "scheduled", out)
+            self.assertEqual(out["occurrence"], count)
+        self.assertFalse(self.calls)
+        event = self.engine.tool_lifecycle_diagnostics()["recent_events"][-1]
+        self.assertGreaterEqual(event["duration_ms"], event["lock_wait_ms"])
+        self.assertGreaterEqual(event["lock_wait_ms"], 0)
+
+    async def test_occurrence_check_leaves_relative_and_negated_references_alone(self):
+        for text in (
+            "Nicht das übernächste Mal, sondern erst danach.",
+            "Beim übernächsten Mal danach.",
+            "Beim zweiten Mal ausschalten und beim dritten Mal insgesamt einschalten.",
+        ):
+            out = await self.call(
+                turn=(str(next(self.ids)), text, None), action="turn_on", entity_id="fan.air",
+                condition=dict(entity_id="switch.plug", state="on", trigger="on_crossing", occurrence=3),
+            )
+            self.assertEqual(out["status"], "scheduled", out)
+            self.assertEqual(out["occurrence"], 3)
 
     async def test_expired_consent_and_revoked_dispatch(self):
         args = dict(entity_id="light.guard", action="turn_off")

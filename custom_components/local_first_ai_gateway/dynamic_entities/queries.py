@@ -126,7 +126,7 @@ async def query(view, name, args):
             )
             if k in args
         }
-        return await view.suite.history_service.query(
+        result = await view.suite.history_service.query(
             view.snap,
             ScopeKind.PRIVATE if view.private else ScopeKind.PUBLIC,
             entity_ids=tuple(r.entity_id for r in rows),
@@ -134,6 +134,9 @@ async def query(view, name, args):
             is_visible=view.visible,
             **options,
         )
+        if result.get("error") in ("no_history", "no_usable_history", "no_statistics"):
+            result["hint"] = "Report that history is unavailable. The query bounds give no evidence of a state or change time."
+        return result
     if args.get("aggregation") == "overview":
         require(not args.keys() & {*LIVE, "sort_by", "group_by", "order", "cursor", "limit"})
         return overview(view, rows)

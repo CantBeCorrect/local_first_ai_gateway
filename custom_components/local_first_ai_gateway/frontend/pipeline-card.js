@@ -2019,7 +2019,7 @@ class GatewayPipelineCard extends HTMLElement {
       row.append(el('td', label), el('td', ms(sample?.p50)), el('td', ms(sample?.p95)), el('td', sample?.count ?? 0));
       table.append(row);
     }
-    panel.append(table, el('p', 'Each interval uses only runs with both timestamps. Listening includes your speech. Responding can precede playback. Intervals overlap. See Technical history for individual turns.', 'muted'));
+    panel.append(table, el('p', 'Each interval uses only runs with both timestamps. Listening includes your speech. Assist can report speech end and the transcript together even when transcription takes time. Responding can precede playback. Intervals overlap. See Technical history for individual turns.', 'muted'));
     return panel;
   }
 
