@@ -377,8 +377,10 @@ class VoiceReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sched["status"], "scheduled")
         self.assertEqual(self.calls, [])
 
-        # Simulate HA restart before window opens -> job persists and still fires once!
+        # Simulate HA restart before window opens -> observe post-restart closed baseline, then open -> fires once!
         await self._restart()
+        await self.advance(1)
+        self.assertEqual(self.calls, [])
         self.set_state("binary_sensor.window_home_office", "on", device_class="window")
         await self.advance(1)
         self.assertEqual(
