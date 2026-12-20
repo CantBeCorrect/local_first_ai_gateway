@@ -16,6 +16,12 @@ from .state_query import finite_number
 
 DAY = 86400
 WAITING = {"waiting_time", "waiting_condition", "waiting_follow_up"}
+_INVERSE_ALREADY_DONE = {
+    "turn_off": frozenset({"off"}),
+    "media_pause": frozenset({"paused", "idle", "off"}),
+    "stop": frozenset({"docked", "idle"}),
+    "close_cover": frozenset({"closed"}),
+}
 
 
 def ha_store(hass, entry_id):
@@ -277,7 +283,7 @@ class Journal:
                 if job["phase"] == "dispatching":
                     job.update(phase="unknown", reason="interrupted_dispatch")
                 if job["phase"] == "waiting_condition":
-                    job.update(since=None, armed=bool(job.get("armed", False)))
+                    job.update(since=None, armed=False)
             for record in self.records.values():
                 for change in record["changes"].values():
                     if change.pop("running", False):
@@ -293,6 +299,9 @@ class Journal:
             if job["phase"] not in WAITING and job["phase"] != "dispatching" and now - job["updated"] > DAY:
                 del self.jobs[key]
         active = {j["operation"] for j in self.jobs.values() if j["phase"] in WAITING}
+        for key, record in list(self.records.items()):
+            if "name" in record and record.get("ephemeral") and now - record["created"] > DAY:
+                del self.records[key]
         autos = sorted(
             (r["created"], k) for k, r in self.records.items() if "name" not in r and k not in active
         )
@@ -519,16 +528,28 @@ class Journal:
         follow = job["phase"] == "waiting_follow_up"
         commands, skipped = [], []
         for cmd in job["commands"]:
-            rec = recheck(view, cmd)
+            try:
+                rec = recheck(view, cmd)
+            except Rejected as exc:
+                if exc.result.get("error") == "state_changed":
+                    skipped.append(dict(entity_id=cmd["eid"], status="skipped", error="state_changed"))
+                    continue
+                raise
             live = view.reader.get_state(rec.entity_id)
             late = now - (job["due"] or now)
             if not live or live.state == "unavailable":
-                raise Rejected()
-            if follow and (
-                capture(rec, live) != cmd["expected"]
-                or (cmd.get("changed") and live.last_changed != cmd["changed"])
-            ):
-                raise Rejected("state_changed")
+                skipped.append(dict(entity_id=rec.entity_id, status="skipped", error="target_unavailable"))
+                continue
+            if follow:
+                if cmd.get("expected") is not None:
+                    if capture(rec, live) != cmd["expected"] or (
+                        cmd.get("changed") and live.last_changed != cmd["changed"]
+                    ):
+                        skipped.append(dict(entity_id=rec.entity_id, status="skipped", error="state_changed"))
+                        continue
+                elif cmd.get("unverified_start") and live.state in _INVERSE_ALREADY_DONE.get(cmd["action"], ()):
+                    skipped.append(dict(entity_id=rec.entity_id, status="skipped", error="state_changed"))
+                    continue
             if late > 300 and not (rec.domain in {"light", "fan"} and cmd["action"] == "turn_off"):
                 skipped.append(dict(entity_id=rec.entity_id, status="skipped", error="expired"))
                 continue
@@ -543,8 +564,10 @@ class Journal:
                 continue
             commands.append(cmd)
         if not commands:
-            job.update(phase="expired", updated=now)
-            return dict(ok=False, status="failed", error="expired", next_action="do_not_retry")
+            all_expired = all(s["error"] == "expired" for s in skipped)
+            reason = "expired" if all_expired else (skipped[0]["error"] if skipped else "no_eligible_targets")
+            job.update(phase="expired" if all_expired else "blocked", reason=reason, updated=now)
+            return dict(ok=False, status="failed", error=reason, next_action="do_not_retry", results=skipped)
         job.update(phase="dispatching", updated=now)
         await self.save()
         result, changes = await dispatch(
@@ -562,8 +585,13 @@ class Journal:
                     action = AUTO_OFF_ACTIONS.get((rec.domain, cmd["action"]), "turn_off")
                     inv = command(view, rec, action, {}, cmd["items"], cmd["explicit"])
                     state = view.reader.get_state(rec.entity_id)
-                    inv["expected"] = capture(rec, state)
-                    inv["changed"] = state.last_changed if state else None
+                    if outcome.get("status") == "accepted_unverified":
+                        inv["expected"] = None
+                        inv["changed"] = None
+                        inv["unverified_start"] = True
+                    else:
+                        inv["expected"] = capture(rec, state)
+                        inv["changed"] = state.last_changed if state else None
                     inverses.append(inv)
             if inverses:
                 job.update(
@@ -635,6 +663,8 @@ class Journal:
             require(changes, "no_eligible_targets")
             self.record(view, operation, changes)
             self.records[operation]["name"] = args["name"]
+            if not view.caller.user_id:
+                self.records[operation]["ephemeral"] = True
             return dict(ok=True, status="completed", snapshot_id=operation, target_count=len(changes))
         if op in ("discard", "restore"):
             key = args["snapshot_id"]

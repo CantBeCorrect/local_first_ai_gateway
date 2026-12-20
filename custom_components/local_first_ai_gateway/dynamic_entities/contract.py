@@ -3,8 +3,17 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class ArrayOf:
+    """Hashable marker for arrays whose items have a specific schema type."""
+
+    item: Any
 
 DESCRIPTIONS = {
     "find_entities": "Discover exposed devices by spoken name, alias, room, or domain. Call immediately when targets are unknown. Use query (never label) for names/aliases. Suggestions are not authorizations.",
@@ -78,8 +87,8 @@ CONDITION_FIELDS = {
     "above": (float, False, "Numeric lower bound (requires unit)."),
     "below": (float, False, "Numeric upper bound (requires unit)."),
     "unit": (str, False, "Exact unit_of_measurement for above/below."),
-    "all": (list, False, "All predicates must hold."),
-    "any": (list, False, "Any predicate must hold."),
+    "all": (ArrayOf(dict), False, "All predicates must hold."),
+    "any": (ArrayOf(dict), False, "Any predicate must hold."),
     "trigger": (("on_crossing", "when_true"), False, "'on_crossing' (wait for next change) or 'when_true' (fire if already true)."),
     "occurrence": (int, False, "Count from now (1-20). Next=1, übernächstes Mal=2, drittes Mal insgesamt=3. Never add previous schedules."),
     "after": (str, False, "Future ISO 8601 timestamp with UTC offset; ignore crossings before this time."),
@@ -113,6 +122,30 @@ def contract():
         for child in node.get("allOf", []) + node.get("oneOf", []):
             yield from fields(child)
 
+    def _extract_string_enum(node):
+        node = resolve(node)
+        if "enum" in node and isinstance(node["enum"], list) and node["enum"] and all(
+            isinstance(o, str) for o in node["enum"]
+        ):
+            return tuple(node["enum"])
+        if "const" in node and isinstance(node["const"], str):
+            return (node["const"],)
+        if "anyOf" in node:
+            values = []
+            for branch in node["anyOf"]:
+                opts = _extract_string_enum(branch)
+                if not opts:
+                    return ()
+                values.extend(opts)
+            return tuple(dict.fromkeys(values))
+        return ()
+
+    def _is_object_schema(node):
+        node = resolve(node)
+        if node.get("type") == "object" or "properties" in node:
+            return True
+        return any(_is_object_schema(c) for c in node.get("allOf", ()) + node.get("oneOf", ()))
+
     types = {"number": float, "integer": int, "array": list, "object": dict, "boolean": bool}
     specs = {}
     for name in DESCRIPTIONS:
@@ -121,7 +154,7 @@ def contract():
         for key, raw in fields(definitions[name]):
             prop = resolve(raw)
             kind = prop.get("type", "string")
-            options = prop.get("enum", [])
+            options = _extract_string_enum(prop)
             if compact and key in _COMPACT_SHARED_HINTS:
                 hint = _COMPACT_SHARED_HINTS[key]
             else:
@@ -140,8 +173,10 @@ def contract():
                 field_type: Any = op_choices
             elif name == "control" and key == "condition":
                 field_type = CONDITION_FIELDS
-            elif options and all(isinstance(o, str) for o in options):
-                field_type = tuple(options)
+            elif options:
+                field_type = options
+            elif kind == "array" and "items" in prop and _is_object_schema(prop["items"]):
+                field_type = ArrayOf(dict)
             else:
                 field_type = types.get(kind, str) if isinstance(kind, str) else object
             spec[key] = (

@@ -96,12 +96,22 @@ def _load_probatio():
 
 
 _SCHEMA_CACHE: dict[tuple[Any, ...], Any] = {}
+_PASSTHROUGH_SCHEMA_CACHE: dict[tuple[Any, ...], Any] = {}
+_PASSTHROUGH_SCHEMA_CLASSES: dict[type, type | None] = {}
 INDEX_REFRESH_TTL_SECONDS = 300.0
+
+
+def _spec_type_key(typ: Any) -> Any:
+    if isinstance(typ, dict):
+        return _spec_cache_key(typ)
+    if hasattr(typ, "item"):
+        return (type(typ).__name__, _spec_type_key(typ.item))
+    return typ
 
 
 def _spec_cache_key(spec: dict[str, tuple[Any, bool, str]]) -> tuple[Any, ...]:
     return tuple(
-        (name, _spec_cache_key(typ) if isinstance(typ, dict) else typ, req, desc)
+        (name, _spec_type_key(typ), req, desc)
         for name, (typ, req, desc) in spec.items()
     )
 
@@ -112,6 +122,9 @@ def _build_fields(lib: Any, spec: dict[str, tuple[Any, bool, str]]) -> Any:
         key = lib.Required(name, description=desc) if req else lib.Optional(name, description=desc)
         if isinstance(typ, dict):
             fields[key] = _build_fields(lib, typ)
+        elif hasattr(typ, "item"):
+            item_schema = _build_fields(lib, typ.item) if isinstance(typ.item, dict) else typ.item
+            fields[key] = [item_schema]
         elif isinstance(typ, tuple):
             fields[key] = lib.In(list(typ)) if hasattr(lib, "In") else str
         elif typ is object:
@@ -123,22 +136,55 @@ def _build_fields(lib: Any, spec: dict[str, tuple[Any, bool, str]]) -> Any:
     return lib.Schema(fields)
 
 
-def _build_schema(spec: dict[str, tuple[Any, bool, str]], *, metrics: Any = None):
+def _passthrough_schema(lib: Any, base: Any) -> Any:
+    """Wrap a compiled Schema so OpenAPI stays strict while dict args pass through to contract.validate()."""
+    base_cls = lib.Schema
+    if base_cls not in _PASSTHROUGH_SCHEMA_CLASSES:
+        try:
+            class _PassthroughSchema(base_cls):
+                def __call__(self, data: Any) -> Any:
+                    if isinstance(data, dict):
+                        return data
+                    return super().__call__(data)
+
+            probe = _PassthroughSchema(base.schema)
+            if hasattr(lib, "to_openapi"):
+                lib.to_openapi(probe, openapi_version="3.1.0")
+            _PASSTHROUGH_SCHEMA_CLASSES[base_cls] = _PassthroughSchema
+        except Exception:  # noqa: BLE001 - fall back if schema library rejects subclasses
+            _PASSTHROUGH_SCHEMA_CLASSES[base_cls] = None
+    cls = _PASSTHROUGH_SCHEMA_CLASSES[base_cls]
+    if cls is None:
+        return base
+    return cls(base.schema)
+
+
+def _build_schema(
+    spec: dict[str, tuple[Any, bool, str]],
+    *,
+    metrics: Any = None,
+    passthrough_dicts: bool = False,
+):
     """Build and cache probatio.Schema (>=2026.10) or voluptuous.Schema (<=2026.8)."""
     cache_key = _spec_cache_key(spec)
-    cached = _SCHEMA_CACHE.get(cache_key)
+    cache = _PASSTHROUGH_SCHEMA_CACHE if passthrough_dicts else _SCHEMA_CACHE
+    cached = cache.get(cache_key)
     if cached is not None:
         if metrics is not None and hasattr(metrics, "schema_cache_hits"):
             metrics.schema_cache_hits += 1
         return cached
     prob = _load_probatio()
     if prob is not None:
-        schema = _build_fields(prob, spec)
-        _SCHEMA_CACHE[cache_key] = schema
-        return schema
-    import voluptuous as vol  # type: ignore[import-not-found]
-    schema = _build_fields(vol, spec)
-    _SCHEMA_CACHE[cache_key] = schema
+        lib = prob
+    else:
+        import voluptuous as vol  # type: ignore[import-not-found]
+        lib = vol
+    base = _SCHEMA_CACHE.get(cache_key)
+    if base is None:
+        base = _build_fields(lib, spec)
+        _SCHEMA_CACHE[cache_key] = base
+    schema = _passthrough_schema(lib, base) if passthrough_dicts else base
+    cache[cache_key] = schema
     return schema
 
 
@@ -1249,6 +1295,7 @@ if HA_AVAILABLE:
                         _build_schema(
                             _v2_scoped_control_spec(specs[name], v2_controllable_domains) if name == "control" else specs[name],
                             metrics=self._suite.metrics,
+                            passthrough_dicts=True,
                         ),
                         read_only=name not in WRITES,
                     )

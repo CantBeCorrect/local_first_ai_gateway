@@ -644,6 +644,332 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         _, hint_after = self.engine.context(self.caller, "office", False, lambda _r: True)
         self.assertIn("pending_schedules: 1", hint_after)
 
+    async def test_per_leaf_schedule_and_follow_up_recovery(self):
+        # 1) Multi-target scheduled batch continues when one leaf goes unavailable
+        stable_lights = [device("light.s1", "bedroom"), device("light.s2", "bedroom")]
+        base_records = list(self.s.index.snapshot.sorted_records)
+        self.s.index = idx_mod.EntityMetadataIndex(lambda: base_records + stable_lights)
+        self.s.index.rebuild_sync()
+        for eid in ("light.s1", "light.s2"):
+            self.reader.exposed.add(eid)
+            self.set(eid, "on")
+        sched = await self.call(
+            entity_ids=["light.s1", "light.s2"], action="turn_off", delay_seconds=60
+        )
+        self.assertEqual(sched["status"], "scheduled", sched)
+        self.set("light.s2", "unavailable")
+        await self.advance(61)
+        self.assertEqual([c[0] for c in self.calls], ["light.s1"])
+        job = self.engine.journal.jobs[sched["job_id"]]
+        self.assertEqual(job["phase"], "partial")
+        self.assertEqual(job["counts"]["skipped"], 1)
+
+        # 2) Multi-target auto-off continues for unchanged leaves when one is manually turned off
+        self.calls.clear()
+        self.set("light.s1", "off")
+        self.set("light.s2", "off")
+        hold = await self.call(
+            entity_ids=["light.s1", "light.s2"], action="turn_on", off_after_seconds=60
+        )
+        self.assertEqual(hold["status"], "completed", hold)
+        self.calls.clear()
+        self.set("light.s2", "off")
+        await self.advance(61)
+        self.assertEqual([(c[0], c[1]) for c in self.calls], [("light.s1", "turn_off")])
+        self.assertEqual(self.engine.journal.jobs[hold["job_id"]]["phase"], "partial")
+
+        # 3) Slow device (accepted_unverified) auto-off still executes once device flips on
+        self.calls.clear()
+        self.set("fan.air", "off")
+
+        async def slow_exec(eid, domain, action, params, *, user_id=None):
+            self.calls.append((eid, action, params))
+            return act_mod.ActionInvocationOutcome(True, False, "off")
+
+        self.executor.execute = slow_exec
+        slow = await self.call(entity_id="fan.air", action="turn_on", off_after_seconds=60)
+        self.assertEqual(slow["status"], "accepted_unverified", slow)
+        self.executor.execute = self.execute
+        self.calls.clear()
+        self.set("fan.air", "on", last_changed="2026-12-01T00:05:00+00:00")
+        await self.advance(61)
+        self.assertEqual([(c[0], c[1]) for c in self.calls], [("fan.air", "turn_off")])
+        self.assertEqual(self.engine.journal.jobs[slow["job_id"]]["phase"], "completed")
+
+        # 4) Slow device (accepted_unverified) auto-off skips if device actually stayed off
+        self.calls.clear()
+        self.set("fan.air", "off")
+        self.executor.execute = slow_exec
+        slow_stay_off = await self.call(entity_id="fan.air", action="turn_on", off_after_seconds=60)
+        self.assertEqual(slow_stay_off["status"], "accepted_unverified", slow_stay_off)
+        self.executor.execute = self.execute
+        self.calls.clear()
+        await self.advance(61)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.engine.journal.jobs[slow_stay_off["job_id"]]["phase"], "blocked")
+        self.assertEqual(self.engine.journal.jobs[slow_stay_off["job_id"]]["reason"], "state_changed")
+
+    async def test_hybrid_session_continuity_and_route_check_gating(self):
+        from unittest.mock import AsyncMock
+
+        # Home with zero private entities skips route_checker completely
+        no_priv_suite, no_priv_reader, _, *_ = make_fixture(
+            {"dynamic_tool_schema": "extended", "dynamic_entity_api_enabled": True, "dynamic_private_entities": []},
+            now=lambda: self.now,
+            extra=[device("switch.plug"), device("fan.air")],
+        )
+        no_priv_suite.route_checker = AsyncMock()
+        no_priv_suite.route_checker.check_tool_route.return_value = "local"
+        no_priv_engine = EntityAPI(no_priv_suite, storage=Store())
+        await no_priv_engine.open()
+        pub_records = [r for r in no_priv_suite.index.snapshot.sorted_records if "priv" not in r.entity_id]
+        no_priv_suite.index = idx_mod.EntityMetadataIndex(lambda: pub_records)
+        no_priv_suite.index.rebuild_sync()
+        out = await no_priv_suite.call_tool("find_entities", {"domain": "light"}, self.caller, invocation_id="np1")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(no_priv_suite.metrics.route_checks, 0)
+
+        # Hybrid caller: local public turn keeps prompt hint & cloud fallback reference
+        self.s.route_checker = AsyncMock()
+        self.s.route_checker.check_tool_route.return_value = "local"
+        res_pub = await self.call("get_states", entity_id="light.desk_lamp")
+        self.assertTrue(res_pub["ok"], res_pub)
+        # Explicit public non-climate entity_id does not trigger HTTP route_checker
+        self.assertEqual(self.s.metrics.route_checks, 0)
+        # Broad local public read triggers route_checker once and stores public session
+        res_broad = await self.call("find_entities", domain="switch")
+        self.assertTrue(res_broad["ok"], res_broad)
+        self.assertEqual(self.s.metrics.route_checks, 1)
+        _, hint = self.engine.context(self.caller, "office", False, lambda _r: True)
+        self.assertIn("reference=last_selection", hint)
+        self.assertIn("switch.plug", hint)
+        self.s.route_checker.check_tool_route.return_value = "cloud"
+        res_cloud = await self.call("control", reference="last_entity", action="turn_on")
+        self.assertTrue(res_cloud["ok"], res_cloud)
+        self.assertEqual(self.calls[-1][0], "switch.plug")
+
+        # Private local turn isolates session: cloud context/call sees no private data and no stale public ref
+        self.s.route_checker.check_tool_route.return_value = "local"
+        res_priv = await self.call("get_states", entity_id="light.priv_member")
+        self.assertEqual(res_priv[TAINT_KEY], "local_only")
+        _, priv_cloud_hint = self.engine.context(self.caller, "office", False, lambda _r: True)
+        self.assertNotIn("priv_member", priv_cloud_hint)
+        self.assertNotIn("switch.plug", priv_cloud_hint)
+        self.s.route_checker.check_tool_route.return_value = "cloud"
+        res_priv_ref = await self.call("control", reference="last_entity", action="turn_off")
+        self.assertFalse(res_priv_ref["ok"])
+        self.assertEqual(res_priv_ref["error"], "reference_unavailable")
+
+    async def test_native_light_intent_v2_schedule_and_errors(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import sys
+
+        # Provide minimal homeassistant.helpers.intent stub when running outside HA Core
+        injected = {}
+        if "homeassistant" not in sys.modules:
+            intent_mod = SimpleNamespace(
+                IntentHandler=object,
+                IntentResponseErrorCode=SimpleNamespace(FAILED_TO_HANDLE="failed_to_handle"),
+            )
+            helpers_mod = SimpleNamespace(intent=intent_mod)
+            ha_mod = SimpleNamespace(helpers=helpers_mod)
+            for mod_name, mod_obj in (
+                ("homeassistant", ha_mod),
+                ("homeassistant.helpers", helpers_mod),
+                ("homeassistant.helpers.intent", intent_mod),
+            ):
+                injected[mod_name] = mod_obj
+                sys.modules[mod_name] = mod_obj
+        try:
+            from local_first_ai_gateway.dynamic_entities.light_intent import GatewayLightIntent
+
+            async def _warm(_user_id):
+                return None
+
+            self.reader.async_warm_user = _warm
+            sat_lamp = device("light.sat_lamp", "bath")
+            base_records = list(self.s.index.snapshot.sorted_records)
+            self.s.index = idx_mod.EntityMetadataIndex(lambda: base_records + [sat_lamp])
+            self.s.index.rebuild_sync()
+            self.reader.exposed.add("light.sat_lamp")
+            self.set("light.sat_lamp", "off")
+            handler = GatewayLightIntent(self.s)
+
+            def make_intent(slots, *, device_id="dev-office", ctx_id="ctx-1"):
+                resp = SimpleNamespace(
+                    async_set_speech=Mock(),
+                    async_set_error=Mock(),
+                )
+                return SimpleNamespace(
+                    platform="conversation",
+                    assistant="conversation",
+                    context=SimpleNamespace(user_id=None, id=ctx_id),
+                    device_id=device_id,
+                    slots={k: {"value": v} for k, v in slots.items()},
+                    create_response=lambda: resp,
+                ), resp
+
+            # Delayed light intent from anonymous voice satellite succeeds in v2
+            intent_obj, resp = make_intent(
+                {"action": "turn_on", "area": "bath", "delay_amount": 5, "delay_unit": 60}
+            )
+            await handler.async_handle(intent_obj)
+            resp.async_set_error.assert_not_called()
+            resp.async_set_speech.assert_called_once_with("Light change scheduled.")
+
+            # Missing location maps v2 location_required
+            intent_obj, resp = make_intent({"action": "turn_on"}, device_id=None, ctx_id="ctx-2")
+            await handler.async_handle(intent_obj)
+            resp.async_set_error.assert_called_once()
+            self.assertEqual(resp.async_set_error.call_args.args[1], "Which light or room?")
+
+            # Nested per-entity error (no_active_light_program) is not masked by top-level "failed"
+            from local_first_ai_gateway.dynamic_entities.lights import LightPrograms
+
+            programs = LightPrograms(self.executor, self.reader.get_state, lambda k, v: tuple(v), lambda c, n: None)
+            self.s.action_controller = act_mod.ActionController(self.executor, light_programs=programs)
+            intent_obj, resp = make_intent(
+                {"action": "stop_light_effect", "name": "sat_lamp", "area": "bath"},
+                ctx_id="ctx-3",
+            )
+            await handler.async_handle(intent_obj)
+            resp.async_set_error.assert_called_once()
+            self.assertIn("no timer, fade, or color cycle", resp.async_set_error.call_args.args[1])
+        finally:
+            for mod_name in injected:
+                sys.modules.pop(mod_name, None)
+
+    async def test_v2_schema_array_types_compare_to_enum_and_passthrough(self):
+        from local_first_ai_gateway.dynamic_entities.contract import ArrayOf
+        from local_first_ai_gateway.dynamic_entities.ha_adapter import _build_schema
+
+        specs = contract()[1]
+        # compare_to carries the full period enum + previous_period
+        self.assertEqual(
+            specs["get_history"]["compare_to"][0],
+            ("today", "yesterday", "this_week", "last_week", "this_month", "last_month", "previous_period"),
+        )
+        # Object arrays use ArrayOf(dict), while string arrays remain plain list
+        self.assertEqual(specs["control"]["actions"][0], ArrayOf(dict))
+        self.assertEqual(specs["control"]["condition"][0]["all"][0], ArrayOf(dict))
+        self.assertEqual(specs["control"]["condition"][0]["any"][0], ArrayOf(dict))
+        self.assertIs(specs["control"]["entity_ids"][0], list)
+
+        if find_spec("voluptuous") and find_spec("voluptuous_openapi"):
+            import voluptuous_openapi
+
+            control_schema = _build_schema(specs["control"], passthrough_dicts=True)
+            oa = voluptuous_openapi.convert(control_schema)
+            self.assertEqual(oa["properties"]["actions"]["items"]["type"], "object")
+            self.assertEqual(oa["properties"]["condition"]["properties"]["all"]["items"]["type"], "object")
+            self.assertEqual(oa["properties"]["condition"]["properties"]["any"]["items"]["type"], "object")
+            self.assertEqual(oa["properties"]["entity_ids"]["items"]["type"], "string")
+
+            # Invalid dict passes through tool.parameters so contract.validate() returns hints
+            history_schema = _build_schema(specs["get_history"], passthrough_dicts=True)
+            bad = {"entity_id": "sensor.heat", "period": "last_decade"}
+            self.assertEqual(history_schema(bad), bad)
+            oa_hist = voluptuous_openapi.convert(history_schema)
+            self.assertIn("previous_period", oa_hist["properties"]["compare_to"]["enum"])
+
+    async def test_ephemeral_voice_snapshot_pruning_and_scoped_schedule_cue(self):
+        # Anonymous voice-satellite snapshot is marked ephemeral and pruned after 24h
+        anon = scope_mod.CallerInfo(
+            platform="ollama",
+            assistant="conversation",
+            agent_id="a",
+            user_id=None,
+            device_id="dev-office",
+            conversation_id="sat-1",
+        )
+        snap_anon = await self.s.call_tool(
+            "undo",
+            {"operation": "capture", "name": "Movie", "target": {"entity_id": "fan.air"}},
+            anon,
+            invocation_id="snap-anon-1",
+        )
+        self.assertTrue(snap_anon["ok"], snap_anon)
+        snap_id = snap_anon["snapshot_id"]
+        self.assertTrue(self.engine.journal.records[snap_id]["ephemeral"])
+        # Still accessible within the same conversation before 24h
+        listed = await self.s.call_tool("undo", {"operation": "list"}, anon, invocation_id="snap-list-1")
+        self.assertEqual([r["snapshot_id"] for r in listed["records"]], [snap_id])
+
+        # Schedule on sat-1 must NOT show up in pending_schedules cue for another owner or expired sat-2
+        sched = await self.s.call_tool(
+            "control",
+            {"entity_id": "fan.air", "action": "turn_on", "delay_seconds": 600},
+            anon,
+            invocation_id="sched-anon-1",
+        )
+        self.assertTrue(sched["ok"], sched)
+        _, hint_owner = self.engine.context(anon, "office", False, lambda _r: True)
+        self.assertIn("pending_schedules: 1", hint_owner)
+        anon_next = replace(anon, conversation_id="sat-2")
+        _, hint_other_conv = self.engine.context(anon_next, "office", False, lambda _r: True)
+        self.assertNotIn("pending_schedules", hint_other_conv)
+        _, hint_other_user = self.engine.context(self.caller, "office", False, lambda _r: True)
+        self.assertNotIn("pending_schedules", hint_other_user)
+        # Hidden dependency also suppresses the cue for the owner
+        _, hint_hidden = self.engine.context(anon, "office", False, lambda r: r.entity_id != "fan.air")
+        self.assertNotIn("pending_schedules", hint_hidden)
+
+        # Authenticated snapshot persists >24h while ephemeral voice snapshot is pruned
+        snap_user = await self.call("undo", operation="capture", name="UserScene", target=dict(entity_id="fan.air"))
+        self.assertTrue(snap_user["ok"], snap_user)
+        self.assertFalse(self.engine.journal.records[snap_user["snapshot_id"]].get("ephemeral", False))
+        self.now += timedelta(hours=25)
+        self.engine.journal.prune()
+        self.assertNotIn(snap_id, self.engine.journal.records)
+        self.assertIn(snap_user["snapshot_id"], self.engine.journal.records)
+
+    async def test_confirmation_canonicalizes_selector_and_requires_fresh_for_timing(self):
+        # Turn 1 uses query='guard'; Turn 2 uses canonical entity_id='light.guard' after user says 'Yes'
+        pending = await self.call(query="guard", action="turn_off", turn=("c0", "Turn off guard", None))
+        self.assertEqual(pending["status"], "pending_confirmation", pending)
+        approved = await self.call(entity_id="light.guard", action="turn_off", turn=("c1", "Yes", "c0"))
+        self.assertTrue(approved["ok"], approved)
+        self.assertEqual([(c[0], c[1]) for c in self.calls], [("light.guard", "turn_off")])
+
+        # Changing timing still invalidates pending confirmation
+        self.calls.clear()
+        pending2 = await self.call(
+            query="guard", action="turn_on", delay_seconds=60, turn=("c2", "Turn on guard in 1m", "c1")
+        )
+        self.assertEqual(pending2["status"], "pending_confirmation", pending2)
+        changed = await self.call(
+            entity_id="light.guard", action="turn_on", delay_seconds=120, turn=("c3", "Yes", "c2")
+        )
+        self.assertEqual(changed["status"], "pending_confirmation", changed)
+        self.assertFalse(self.calls)
+
+    async def test_on_crossing_rearms_after_restart(self):
+        self.set("sensor.heat", "20", unit_of_measurement="°C")
+        sched = await self.call(
+            action="close_cover",
+            entity_id="cover.blind",
+            condition={"entity_id": "sensor.heat", "above": 25, "unit": "°C", "trigger": "on_crossing"},
+        )
+        self.assertEqual(sched["status"], "scheduled", sched)
+        # Before restart, sensor is below threshold -> job is armed=True
+        await self.advance(1)
+        self.assertTrue(self.engine.journal.jobs[sched["job_id"]]["armed"])
+        # Simulate restart during which sensor crossed above threshold
+        await self.engine.journal.save()
+        self.set("sensor.heat", "28", unit_of_measurement="°C")
+        await self.restart()
+        self.assertFalse(self.engine.journal.jobs[sched["job_id"]]["armed"])
+        await self.advance(5)
+        self.assertFalse(self.calls)
+        # After returning below threshold and crossing again, the job fires
+        self.set("sensor.heat", "20", unit_of_measurement="°C")
+        await self.advance(5)
+        self.assertTrue(self.engine.journal.jobs[sched["job_id"]]["armed"])
+        self.set("sensor.heat", "28", unit_of_measurement="°C")
+        await self.advance(5)
+        self.assertEqual(len(self.calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -393,6 +393,10 @@ public static class VoiceNarrationClassifier
         "get_states",
         "get_entity_states",
         "summarize_states",
+        "get_history",
+        "get_entity_history",
+        "get_todo_items",
+        "get_calendar_events",
         "get_weather_forecast",
         "search_web"
     };

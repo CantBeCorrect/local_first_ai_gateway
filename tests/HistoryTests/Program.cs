@@ -285,6 +285,15 @@ try {
     var v1ControlMsg=v1ControlNudge["messages"]!.AsArray().Last()!["content"]!.GetValue<string>();
     if(!v1ControlMsg.Contains("control_entities") || !v1ControlMsg.Contains("search_entities") || v1ControlMsg.Contains("find_entities"))
         throw new Exception($"V1 control nudge must reference control_entities and search_entities: {v1ControlMsg}");
+    var readToolsInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Was war heute auf dem Kalender und im Verlauf?"}],"tools":[{"type":"function","function":{"name":"find_entities"}},{"type":"function","function":{"name":"get_history"}},{"type":"function","function":{"name":"get_entity_history"}},{"type":"function","function":{"name":"get_todo_items"}},{"type":"function","function":{"name":"get_calendar_events"}},{"type":"function","function":{"name":"control"}}]}""")!.AsObject();
+    if(!VoiceNarrationClassifier.TryBuildReadOnlyNudge(readToolsInput,"Ich schaue kurz im Verlauf nach.",out var readOnlyAllNudge) || readOnlyAllNudge is null)
+        throw new Exception("Expected read-only nudge to build for history/calendar/todo tools");
+    var keptReadTools=readOnlyAllNudge["tools"]!.AsArray().Select(t=>t!["function"]!["name"]!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
+    foreach(var expected in new[]{"find_entities","get_history","get_entity_history","get_todo_items","get_calendar_events"})
+        if(!keptReadTools.Contains(expected))
+            throw new Exception($"Read-only nudge stripped {expected}");
+    if(keptReadTools.Contains("control"))
+        throw new Exception("Read-only nudge must never keep mutating control tool");
     var holdScanner=new NativeChatStreamScanner(allowTools:true, adaptiveBuffering:true, holdTextUntilTerminal:true);
     var holdLine=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"I'll turn on the Hue Go light now."}}""");
     if(holdScanner.FeedLine(holdLine) is not null || holdScanner.OutboundLength!=0)

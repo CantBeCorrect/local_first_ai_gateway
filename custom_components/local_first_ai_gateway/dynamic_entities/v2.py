@@ -164,25 +164,49 @@ class EntityAPI:
     def binding(self, c):
         return digest([c.agent_id, c.user_id, c.device_id, self.cfg.policy_generation])
 
-    def session(self, c, local):
-        if not (c.user_id or c.device_id) or not c.conversation_id:
-            return {}
-        now = self.now()
-        key = (self.binding(c), local, c.conversation_id)
+    def _prune_sessions(self, now):
+        limit = self.cfg.reference_minutes * 60
         for k, m in list(self.sessions.items()):
-            if now - m["time"] >= self.cfg.reference_minutes * 60:
+            if now - m["time"] >= limit:
                 del self.sessions[k]
-        if key not in self.sessions:
-            prior = [k for k in self.sessions if k[:2] == key[:2]]
-            memory = {"time": now}
-            if len(prior) == 1 and self.sessions[prior[0]].get("idle"):
-                memory = self.sessions.pop(prior[0])
-                for name in ("choices", "remaining_candidates", "continuation", "idle"):
-                    memory.pop(name, None)
-            if len(self.sessions) >= 512:
-                del self.sessions[min(self.sessions, key=lambda k: self.sessions[k]["time"])]
-            self.sessions[key] = memory
-        return self.sessions[key]
+
+    def _lookup_session(self, c, local):
+        if not (c.user_id or c.device_id) or not c.conversation_id:
+            return {}, False, None
+        self._prune_sessions(self.now())
+        actor = self.binding(c)
+        priv_key = (actor, True, c.conversation_id)
+        pub_key = (actor, False, c.conversation_id)
+        if priv_key in self.sessions:
+            if not local:
+                return {}, False, None
+            return deepcopy(self.sessions[priv_key]), True, None
+        if pub_key in self.sessions:
+            return deepcopy(self.sessions[pub_key]), False, None
+        prior = [k for k in self.sessions if k[0] == actor]
+        if len(prior) == 1 and self.sessions[prior[0]].get("idle") and (local or not prior[0][1]):
+            memory = deepcopy(self.sessions[prior[0]])
+            for name in ("choices", "remaining_candidates", "continuation", "idle"):
+                memory.pop(name, None)
+            return memory, bool(prior[0][1]), prior[0]
+        return {}, False, None
+
+    def _save_session(self, c, memory, private, resumed_key=None):
+        if not (c.user_id or c.device_id) or not c.conversation_id:
+            return
+        actor = self.binding(c)
+        if resumed_key is not None:
+            self.sessions.pop(resumed_key, None)
+        key = (actor, bool(private), c.conversation_id)
+        if private:
+            self.sessions.pop((actor, False, c.conversation_id), None)
+        if key not in self.sessions and len(self.sessions) >= 512:
+            del self.sessions[min(self.sessions, key=lambda k: self.sessions[k]["time"])]
+        self.sessions[key] = memory
+
+    def session(self, c, local):
+        memory, _, _ = self._lookup_session(c, local)
+        return memory
 
     def expire(self, conversation):
         for key, memory in self.sessions.items():
@@ -205,14 +229,7 @@ class EntityAPI:
 
     def context(self, c, area, local, visible):
         actor = self.binding(c)
-        memory = self.sessions.get((actor, local, c.conversation_id))
-        if memory is None:
-            prior = [
-                m
-                for k, m in self.sessions.items()
-                if k[:2] == (actor, local) and self.now() - m["time"] < self.cfg.reference_minutes * 60
-            ]
-            memory = prior[0] if len(prior) == 1 and prior[0].get("idle") else {}
+        memory, _, _ = self._lookup_session(c, local)
         if self.now() - memory.get("time", 0) >= self.cfg.reference_minutes * 60:
             memory = {}
         snap = self.suite.index.snapshot
@@ -229,10 +246,18 @@ class EntityAPI:
         hint_parts = []
         if recent:
             hint_parts.append(f"reference=last_selection ({len(recent)}): " + ", ".join(list(recent)[:3]))
+        caller_owner = owner(c)
         pending_schedules = sum(
             1
             for job in self.journal.jobs.values()
-            if job.get("phase") in WAITING and (local or not job.get("private"))
+            if job.get("phase") in WAITING
+            and job.get("owner") == caller_owner
+            and job.get("generation") == self.cfg.policy_generation
+            and (local or not job.get("private"))
+            and all(
+                (dep := snap.records_by_id.get(eid)) is not None and visible(dep)
+                for eid in job.get("dependencies", ())
+            )
         )
         if pending_schedules:
             hint_parts.append(f"pending_schedules: {pending_schedules}")
@@ -247,7 +272,20 @@ class EntityAPI:
             raise Rejected("confirmation_unavailable")
         turn_id, speech, previous_turn = self.turn
         self.pending = {k: v for k, v in self.pending.items() if v[2] > self.now()}
-        fingerprint = digest([self.binding(c), args, commands, view.private])
+        plan_fields = {
+            k: args[k]
+            for k in (
+                "operation",
+                "delay_seconds",
+                "execute_at",
+                "off_after_seconds",
+                "condition",
+                "for_seconds",
+                "expires_in_seconds",
+            )
+            if k in args
+        }
+        fingerprint = digest([self.binding(c), plan_fields, commands, view.private])
         pending = self.pending.pop(key, None)
         if (
             pending
@@ -288,12 +326,55 @@ class EntityAPI:
             targets=[c["eid"] for c in commands],
         )
 
+    def _may_touch_private(self, caller, name, args):
+        if not (self.cfg.private_entities or self.cfg.quarantined_entity_ids or self.cfg.private_label):
+            return False
+        snap = self.suite.index.snapshot
+        if snap is None:
+            return True
+        policy = self.suite.policy
+        if name == "manage_schedules":
+            return any(job.get("private") for job in self.journal.jobs.values())
+        actor = self.binding(caller)
+        has_priv_session = any(k[0] == actor and k[1] for k in self.sessions)
+        def _is_priv_rec(rec):
+            return policy.is_private_entity(
+                rec.entity_id,
+                registry_id=rec.registry_id,
+                unique_id=rec.unique_id,
+                labels=rec.labels,
+            )
+        any_priv_in_index = any(_is_priv_rec(rec) for rec in snap.sorted_records)
+        if name == "undo":
+            if any(rec.get("private") for rec in self.journal.records.values()):
+                return True
+            if args.get("operation") == "capture":
+                return any_priv_in_index or has_priv_session
+            return False
+        if not any_priv_in_index and not has_priv_session:
+            explicit_ids = list(args.get("entity_ids") or ())
+            if isinstance(args.get("entity_id"), str):
+                explicit_ids.append(args["entity_id"])
+            if not any(policy.is_private_entity(eid) for eid in explicit_ids):
+                return False
+        if (
+            not has_priv_session
+            and isinstance(args.get("entity_id"), str)
+            and not (args.keys() & {"entity_ids", "query", "reference", "exclude", "actions", "condition", "include_related"})
+        ):
+            rec = snap.records_by_id.get(args["entity_id"])
+            if (
+                rec is not None
+                and not (name == "control" and rec.domain == "climate")
+                and snap.all_members_match(rec, lambda r: not _is_priv_rec(r))
+            ):
+                return False
+        return True
+
     async def local_route(self, caller, name, args):
         if self.suite.scope == ScopeKind.PRIVATE or self.suite.policy.is_strict_local_caller(caller):
             return True
-        if self.suite.route_checker and (
-            self.cfg.private_entities or self.cfg.quarantined_entity_ids or self.cfg.private_label
-        ):
+        if self.suite.route_checker and self._may_touch_private(caller, name, args):
             self.suite.metrics.route_checks += 1
             try:
                 result = await self.suite.route_checker.check_tool_route(tool_call_fingerprint(name, args))
@@ -316,14 +397,16 @@ class EntityAPI:
                 acquired = perf_counter()
                 view = None
                 memory = {}
+                started_private = False
+                resumed_key = None
                 try:
                     require(not self.closed, "disabled")
                     require(name in self.names(), "tool_unavailable")
                     validate(name, args)
-                    local = native or await self.local_route(caller, name, args)
                     await self.refresh()
+                    local = native or await self.local_route(caller, name, args)
                     await self.warm(caller)
-                    memory = self.session(caller, local)
+                    memory, started_private, resumed_key = self._lookup_session(caller, local)
                     view = View(self.suite, caller, local, deepcopy(memory))
                     self.turn = turn
                     if name in WRITES:
@@ -338,15 +421,18 @@ class EntityAPI:
                             result = page(view, name, args, result)
                         memory.clear()
                         memory.update(view.memory, time=self.now())
+                        self._save_session(caller, memory, bool(view.private or started_private), resumed_key)
                 except Rejected as exc:
                     result = exc.result
                     if view and result.get("candidates") and view.current():
+                        memory.setdefault("time", self.now())
                         memory.update(
                             choices={
                                 r["entity_id"]: identity(view.records[r["entity_id"]])
                                 for r in result["candidates"]
                             }
                         )
+                        self._save_session(caller, memory, bool(view.private or started_private), resumed_key)
                 except (TypeError, KeyError, ValueError, OverflowError):
                     result = dict(ok=False, error="invalid_arguments", next_action="do_not_retry")
                 except asyncio.CancelledError:

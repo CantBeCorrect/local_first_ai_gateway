@@ -24,11 +24,15 @@ class GatewayLightIntent(intent.IntentHandler):
             return response
 
         suite = self._suite
+        conv_id = getattr(intent_obj, "conversation_id", None) or (
+            f"intent:{intent_obj.context.id}" if getattr(intent_obj.context, "id", None) else None
+        )
         caller = CallerInfo(
             platform="conversation",
             assistant="conversation",
             user_id=intent_obj.context.user_id,
             device_id=intent_obj.device_id,
+            conversation_id=conv_id,
         )
         await suite.state_reader.async_warm_user(caller.user_id)
         snapshot = suite.index.snapshot
@@ -99,15 +103,25 @@ class GatewayLightIntent(intent.IntentHandler):
 
         results = result.get("results", ())
         if not result["ok"]:
-            error = result.get("error") or (results[0].get("error") if results else None)
+            error = result.get("error")
+            if error in (None, "failed", "partial") and results:
+                error = next((row.get("error") for row in results if row.get("error")), error)
             speech = {
                 "missing_target_selector": "Which light or room?",
+                "location_required": "Which light or room?",
                 "not_found_or_unauthorized": "I couldn't find that light.",
+                "no_eligible_targets": "I couldn't find a matching light.",
                 "ambiguous_clarification_required": "I found several matches. Which light did you mean?",
+                "ambiguous_target": "I found several matches. Which light did you mean?",
                 "light_dimming_unsupported": "That light does not support dimming.",
                 "light_brightness_unknown": "I couldn't read the current brightness.",
                 "light_color_unsupported": "That light does not support color changes.",
+                "light_color_temperature_unsupported": "That light does not support color temperature changes.",
                 "no_active_light_program": "There is no timer, fade, or color cycle running for that light.",
+                "owner_required": "I can't schedule that without a room satellite or signed-in user.",
+                "confirmation_required": "That light requires confirmation in chat.",
+                "confirmation_unavailable": "That light requires confirmation in chat.",
+                "explicit_target_required": "Please name that light directly.",
             }.get(error, "I couldn't complete the light command.")
             if accepted:
                 speech = f"The fade is scheduled. {speech}"
