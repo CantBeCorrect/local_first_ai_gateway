@@ -286,9 +286,17 @@ def validate(name, args):
             choices = [str(v) for v in error.validator_value]
             if choices:
                 diag_hint = "Choose one of " + ", ".join(choices) + "."
-        elif not diag_hint and error.validator == "additionalProperties" and isinstance(error.instance, dict):
-            allowed_props = set((error.schema.get("properties") or {}).keys())
-            extras = sorted(set(error.instance.keys()) - allowed_props)
+        elif (
+            not diag_hint
+            and error.validator in ("additionalProperties", "unevaluatedProperties")
+            and isinstance(error.instance, dict)
+        ):
+            allowed_props = (
+                set(contract()[1].get(name, {}).keys())
+                if field == "arguments"
+                else set((error.schema.get("properties") or {}).keys())
+            )
+            extras = sorted(set(error.instance.keys()) - allowed_props) if allowed_props else []
             if extras:
                 diag_hint = "Unsupported argument(s): " + ", ".join(extras[:4]) + "."
         if diag_hint:
