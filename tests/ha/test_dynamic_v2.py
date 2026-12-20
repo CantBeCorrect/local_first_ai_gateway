@@ -625,18 +625,14 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("target:{...}", bad_batch.get("hint", ""))
 
         # Natural voice confirmation phrases succeed while caveats/negations remain rejected
-        self.turn = ("t1", "Turn off safe switch", None)
-        pending = await self.call(action="turn_off", entity_id="switch.safe")
+        pending = await self.call(action="turn_off", entity_id="light.guard", turn=("t1", "Turn off guard light", None))
         self.assertEqual(pending.get("status"), "pending_confirmation")
-        self.turn = ("t2", "Ja, mach das!", "t1")
-        approved = await self.call(action="turn_off", entity_id="switch.safe")
-        self.assertTrue(approved["ok"])
+        approved = await self.call(action="turn_off", entity_id="light.guard", turn=("t2", "Ja, mach das!", "t1"))
+        self.assertTrue(approved["ok"], approved)
 
-        self.turn = ("t3", "Turn on safe switch", "t2")
-        pending2 = await self.call(action="turn_on", entity_id="switch.safe")
+        pending2 = await self.call(action="turn_on", entity_id="light.guard", turn=("t3", "Turn on guard light", "t2"))
         self.assertEqual(pending2.get("status"), "pending_confirmation")
-        self.turn = ("t4", "Ja, aber mach es nicht", "t3")
-        rejected = await self.call(action="turn_on", entity_id="switch.safe")
+        rejected = await self.call(action="turn_on", entity_id="light.guard", turn=("t4", "Ja, aber mach es nicht", "t3"))
         self.assertFalse(rejected["ok"])
         self.assertEqual(rejected["error"], "confirmation_cancelled")
 
