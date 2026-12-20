@@ -112,6 +112,8 @@ def _build_fields(lib: Any, spec: dict[str, tuple[Any, bool, str]]) -> Any:
         key = lib.Required(name, description=desc) if req else lib.Optional(name, description=desc)
         if isinstance(typ, dict):
             fields[key] = _build_fields(lib, typ)
+        elif isinstance(typ, tuple):
+            fields[key] = lib.In(list(typ)) if hasattr(lib, "In") else str
         elif typ is object:
             fields[key] = lib.Any(str, bool, int, float)
         elif typ is float:
@@ -927,6 +929,26 @@ def _v1_control_tool_spec(
     return desc, spec
 
 
+def _v2_scoped_control_spec(
+    base_spec: dict[str, tuple[Any, bool, str]],
+    visible_domains: set[str] | frozenset[str],
+) -> dict[str, tuple[Any, bool, str]]:
+    """Return a copy of v2's control spec with action/params hints scoped to visible domains."""
+    domains = set(visible_domains)
+    if not domains:
+        return base_spec
+    action_parts = [hint for doms, hint in _V1_DOMAIN_ACTION_HINTS if domains.intersection(doms)]
+    param_parts = [std_hint for doms, _simple, std_hint in _V1_DOMAIN_PARAM_HINTS if domains.intersection(doms)]
+    scoped = dict(base_spec)
+    if "action" in scoped and action_parts:
+        typ, req, _ = scoped["action"]
+        scoped["action"] = (typ, req, f"HA action ({', '.join(action_parts)}).")
+    if "params" in scoped and param_parts:
+        typ, req, _ = scoped["params"]
+        scoped["params"] = (typ, req, "Extra action fields (not delay_seconds/off_after_seconds). " + " ".join(param_parts))
+    return scoped
+
+
 if HA_AVAILABLE:
 
     def _history_tag(hass: HomeAssistant, caller: CallerInfo) -> str:
@@ -1211,16 +1233,29 @@ if HA_AVAILABLE:
             if engine := self._suite.v2:
                 from .contract import DESCRIPTIONS, WRITES, contract
                 specs = contract()[1]
+                v2_controllable_domains = {
+                    rec.domain
+                    for rec in snap.sorted_records
+                    if rec.domain in ALLOWED_ACTIONS
+                    and _visible(rec)
+                    and self._suite.state_reader.can_control(caller.user_id, rec.entity_id)
+                    and engine.policies.get(rec.entity_id, 0) < 3
+                }
                 tools = [
-                    _DynamicTool(self._suite, name, DESCRIPTIONS[name], _build_schema(specs[name], metrics=self._suite.metrics),
-                                 read_only=name not in WRITES)
+                    _DynamicTool(
+                        self._suite,
+                        name,
+                        DESCRIPTIONS[name],
+                        _build_schema(
+                            _v2_scoped_control_spec(specs[name], v2_controllable_domains) if name == "control" else specs[name],
+                            metrics=self._suite.metrics,
+                        ),
+                        read_only=name not in WRITES,
+                    )
                     for name in engine.names()
                     if (name != "get_history" or (cfg.history_enabled_private if prompt_scope is ScopeKind.PRIVATE
                                                   else cfg.history_enabled_public))
-                    and (name != "control" or any(
-                        rec.domain in ALLOWED_ACTIONS and _visible(rec)
-                        and self._suite.state_reader.can_control(caller.user_id, rec.entity_id)
-                        and engine.policies.get(rec.entity_id, 0) < 3 for rec in snap.sorted_records))
+                    and (name != "control" or bool(v2_controllable_domains))
                 ]
             else:
                 simple_schema = cfg.tool_schema == "simple"

@@ -226,10 +226,17 @@ class EntityAPI:
         def priority(r):
             return (not (area and area == r.area_id), r.entity_id not in recent, -self.score(actor, r))
 
-        hint = ""
+        hint_parts = []
         if recent:
-            hint = f"reference=last_selection ({len(recent)}): " + ", ".join(list(recent)[:3])
-        return priority, hint
+            hint_parts.append(f"reference=last_selection ({len(recent)}): " + ", ".join(list(recent)[:3]))
+        pending_schedules = sum(
+            1
+            for job in self.journal.jobs.values()
+            if job.get("phase") in WAITING and (local or not job.get("private"))
+        )
+        if pending_schedules:
+            hint_parts.append(f"pending_schedules: {pending_schedules}")
+        return priority, "\n".join(hint_parts)
 
     def confirm(self, view, args, commands, force=False):
         if not force and not any(c["policy"] == Policy.PROTECTED for c in commands):
@@ -249,13 +256,27 @@ class EntityAPI:
             and pending[1] != turn_id
             and pending[2] > self.now()
         ):
-            if speech.strip(" .!?").casefold() in (
+            normalized_speech = " ".join(speech.replace(",", " ").strip(" .!?").casefold().split())
+            if normalized_speech in (
                 "yes",
                 "yes please",
                 "confirm",
+                "confirmed",
+                "ok",
+                "okay",
+                "sure",
+                "go ahead",
+                "do it",
                 "ja",
                 "ja bitte",
+                "ja gerne",
+                "ja mach das",
+                "mach das",
                 "bestätigen",
+                "bestätigt",
+                "genau",
+                "stimmt",
+                "einverstanden",
             ):
                 return
             raise Rejected("confirmation_cancelled")

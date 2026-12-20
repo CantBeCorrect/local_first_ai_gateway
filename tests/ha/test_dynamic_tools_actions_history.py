@@ -1756,6 +1756,27 @@ class ToolSchemaModeTests(unittest.TestCase):
         self.assertLess(len(scoped_desc_de), 260)
         self.assertIn("Control exposed devices", all_desc_en)
 
+        # Verify v2 control spec domain-scoping and _build_fields enum handling
+        base_v2_spec = {
+            "action": (str, True, "HA action"),
+            "params": (dict, False, "Extra params"),
+            "scope": (("current_area", "home"), False, "Scope"),
+        }
+        scoped_v2 = adapter_mod._v2_scoped_control_spec(base_v2_spec, {"light"})
+        self.assertIn("Light:", scoped_v2["params"][2])
+        self.assertNotIn("Todo:", scoped_v2["params"][2])
+        self.assertEqual(base_v2_spec["params"][2], "Extra params")
+
+        class _FakeLib:
+            Required = staticmethod(lambda name, description="": ("req", name, description))
+            Optional = staticmethod(lambda name, description="": ("opt", name, description))
+            In = staticmethod(lambda choices: ("in", tuple(choices)))
+            Any = staticmethod(lambda *types: ("any", types))
+            Schema = staticmethod(lambda fields: fields)
+
+        built = adapter_mod._build_fields(_FakeLib, base_v2_spec)
+        self.assertEqual(built[("opt", "scope", "Scope")], ("in", ("current_area", "home")))
+
         snap = asyncio.run(idx_mod.EntityMetadataIndex(lambda: [
             idx_mod.EntityRecord("light.desk", "light", "Desk Light", area_id="office", area_name="Office"),
         ]).async_rebuild_now())

@@ -80,7 +80,7 @@ CONDITION_FIELDS = {
     "unit": (str, False, "Exact unit_of_measurement for above/below."),
     "all": (list, False, "All predicates must hold."),
     "any": (list, False, "Any predicate must hold."),
-    "trigger": (str, False, "'on_crossing' (wait for next change) or 'when_true' (fire if already true)."),
+    "trigger": (("on_crossing", "when_true"), False, "'on_crossing' (wait for next change) or 'when_true' (fire if already true)."),
     "occurrence": (int, False, "Count from now (1-20). Next=1, übernächstes Mal=2, drittes Mal insgesamt=3. Never add previous schedules."),
     "after": (str, False, "Future ISO 8601 timestamp with UTC offset; ignore crossings before this time."),
 }
@@ -131,15 +131,21 @@ def contract():
             if key == "query" and name == "control":
                 hint = "Exact entity name or alias; call find_entities first when unsure."
             if key == "operation":
-                hint = (
-                    "list, get, cancel, reschedule"
+                op_choices = (
+                    ("list", "get", "cancel", "reschedule")
                     if name == "manage_schedules"
-                    else "revert, capture, restore, discard, list"
+                    else ("revert", "capture", "restore", "discard", "list")
                 )
+                hint = ", ".join(op_choices)
+                field_type: Any = op_choices
+            elif name == "control" and key == "condition":
+                field_type = CONDITION_FIELDS
+            elif options and all(isinstance(o, str) for o in options):
+                field_type = tuple(options)
+            else:
+                field_type = types.get(kind, str) if isinstance(kind, str) else object
             spec[key] = (
-                CONDITION_FIELDS
-                if (name == "control" and key == "condition")
-                else (types.get(kind, str) if isinstance(kind, str) else object),
+                field_type,
                 key == "operation" or (name == "summarize_states" and key == "aggregation"),
                 hint,
             )
@@ -216,6 +222,20 @@ def _diagnose_argument_error(name: str, args: dict) -> tuple[str | None, str | N
                 "actions",
                 "Do not combine top-level target/reference/action with actions[]; for a single target pass entity_id, action, and light params at top level without actions[].",
             )
+        raw_actions = args.get("actions")
+        if isinstance(raw_actions, list):
+            for idx, item in enumerate(raw_actions):
+                if not isinstance(item, dict):
+                    return f"actions.{idx}", "Each actions[] item must be an object: {target:{...}, action, params?}."
+                if "target" not in item:
+                    if item.keys() & {"entity_id", "entity_ids", "query", "reference", "area", "floor", "scope", "domain"}:
+                        return (
+                            f"actions.{idx}.target",
+                            "Put target selectors (entity_id, area, domain, etc.) inside target:{...} on each actions[] item.",
+                        )
+                    return f"actions.{idx}.target", "Each actions[] item requires target:{...} and action."
+                if not item.get("action"):
+                    return f"actions.{idx}.action", "Each actions[] item requires action."
     if name == "control" and "actions" not in args:
         target_keys = {
             "entity_id", "entity_ids", "query", "reference",
@@ -262,8 +282,15 @@ def validate(name, args):
             path_parts = path_parts[1:]
         field = diag_field or (".".join(path_parts) if path_parts and path_parts != ["name"] else "arguments")
         details = {"field": field}
-        if not diag_hint and error.validator == "enum" and field == "aggregation":
-            diag_hint = "Choose one of " + ", ".join(error.validator_value) + "."
+        if not diag_hint and error.validator == "enum" and isinstance(error.validator_value, list):
+            choices = [str(v) for v in error.validator_value]
+            if choices:
+                diag_hint = "Choose one of " + ", ".join(choices) + "."
+        elif not diag_hint and error.validator == "additionalProperties" and isinstance(error.instance, dict):
+            allowed_props = set((error.schema.get("properties") or {}).keys())
+            extras = sorted(set(error.instance.keys()) - allowed_props)
+            if extras:
+                diag_hint = "Unsupported argument(s): " + ", ".join(extras[:4]) + "."
         if diag_hint:
             details["hint"] = diag_hint
         raise Rejected("invalid_arguments", "correct_parameters", **details)

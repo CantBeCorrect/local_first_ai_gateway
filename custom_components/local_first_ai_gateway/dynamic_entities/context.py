@@ -168,7 +168,18 @@ def build_static_instructions(
     if not has_entities:
         return "\n".join(static_parts) + "\nNo entities are currently available in this scope.", False
     if any(rec.domain == "light" and is_visible(rec) for rec in snapshot.sorted_records):
-        if german:
+        if config.v2:
+            if german:
+                static_parts.append(
+                    "Licht/Timer via control (Sekunden): „in/nach“=delay_seconds, „über/innerhalb“=transition, "
+                    "„für X anlassen“=off_after_seconds, „pro Durchlauf“=cycle_seconds; relative_brightness_pct (±) vs brightness_pct."
+                )
+            else:
+                static_parts.append(
+                    "Lights/timers via control (seconds): 'in/after'=delay_seconds, 'over'=transition, 'for X'=off_after_seconds; "
+                    "relative_brightness_pct (±) vs brightness_pct."
+                )
+        elif german:
             static_parts.append(
                 "Licht/Timer via control_entities (Zeiten in Sekunden): „In/nach“ setzt delay_seconds, „über/innerhalb“ transition, "
                 "„für X anlassen“ off_after_seconds, „pro Durchlauf“ cycle_seconds. "

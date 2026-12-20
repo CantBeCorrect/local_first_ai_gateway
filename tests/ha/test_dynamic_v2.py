@@ -120,6 +120,12 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
                         cond_props = doc["properties"]["condition"]["properties"]
                         for key in ("entity_id", "state", "trigger", "occurrence", "after"):
                             self.assertIn(key, cond_props)
+                        self.assertEqual(set(cond_props["trigger"].get("enum", ())), {"on_crossing", "when_true"})
+                    if tool_name == "manage_schedules":
+                        self.assertEqual(
+                            set(doc["properties"]["operation"].get("enum", ())),
+                            {"list", "get", "cancel", "reschedule"},
+                        )
 
     async def test_resolution_and_counts(self):
         self.assertEqual(
@@ -595,6 +601,52 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
                     counts.append(prompt.count(".synthetic_"))
                 self.assertEqual(counts, sorted(counts))
                 self.assertGreater(counts[-1], 70)
+
+
+    async def test_v2_enum_specs_validation_hints_confirmation_and_schedule_cue(self):
+        specs = contract()[1]
+        self.assertIsInstance(specs["manage_schedules"]["operation"][0], tuple)
+        self.assertIsInstance(specs["undo"]["operation"][0], tuple)
+        self.assertIsInstance(specs["summarize_states"]["aggregation"][0], tuple)
+        self.assertIsInstance(specs["get_history"]["period"][0], tuple)
+        self.assertEqual(specs["control"]["condition"][0]["trigger"][0], ("on_crossing", "when_true"))
+
+        # Broadened validation diagnostics for enum, additionalProperties, and actions[] shape
+        bad_period = await self.call("get_history", entity_id="sensor.heat", period="last_decade")
+        self.assertFalse(bad_period["ok"])
+        self.assertIn("Choose one of", bad_period.get("hint", ""))
+
+        bad_extra = await self.call("find_entities", query="Fan", bogus_field="nope")
+        self.assertFalse(bad_extra["ok"])
+        self.assertIn("bogus_field", bad_extra.get("hint", ""))
+
+        bad_batch = await self.call("control", actions=[{"entity_id": "fan.air", "action": "turn_on"}])
+        self.assertFalse(bad_batch["ok"])
+        self.assertIn("target:{...}", bad_batch.get("hint", ""))
+
+        # Natural voice confirmation phrases succeed while caveats/negations remain rejected
+        self.turn = ("t1", "Turn off safe switch", None)
+        pending = await self.call(action="turn_off", entity_id="switch.safe")
+        self.assertEqual(pending.get("status"), "pending_confirmation")
+        self.turn = ("t2", "Ja, mach das!", "t1")
+        approved = await self.call(action="turn_off", entity_id="switch.safe")
+        self.assertTrue(approved["ok"])
+
+        self.turn = ("t3", "Turn on safe switch", "t2")
+        pending2 = await self.call(action="turn_on", entity_id="switch.safe")
+        self.assertEqual(pending2.get("status"), "pending_confirmation")
+        self.turn = ("t4", "Ja, aber mach es nicht", "t3")
+        rejected = await self.call(action="turn_on", entity_id="switch.safe")
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(rejected["error"], "confirmation_cancelled")
+
+        # Active schedule count appears in context() hint when pending schedules exist
+        _, hint_before = self.engine.context(self.caller, "office", False, lambda _r: True)
+        self.assertNotIn("pending_schedules", hint_before)
+        sched = await self.call(action="turn_on", entity_id="fan.air", delay_seconds=120)
+        self.assertTrue(sched["ok"])
+        _, hint_after = self.engine.context(self.caller, "office", False, lambda _r: True)
+        self.assertIn("pending_schedules: 1", hint_after)
 
 
 if __name__ == "__main__":
