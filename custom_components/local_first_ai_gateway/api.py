@@ -309,7 +309,7 @@ class GatewayApi:
         if variant not in ("unprocessed", "processed"):
             raise GatewayError("invalid_value")
         rid = self.deferred_id(request_id)
-        headers = {"Authorization": f"Bearer {self._token}", "Accept": "audio/wav"}
+        headers = {"Authorization": f"Bearer {self._token}", "Accept": "audio/flac, audio/wav"}
         try:
             async with self.session.get(
                 f"{self.url}/gateway/manage/history/{rid}/audio/{variant}",
@@ -322,16 +322,17 @@ class GatewayApi:
                                         403: "forbidden", 404: "not_found",
                                         503: "unavailable"}.get(response.status, "http_error"))
                 ctype = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                if ctype != "audio/wav":
+                if ctype not in ("audio/flac", "audio/wav"):
                     raise GatewayError("invalid_response")
                 payload = await response.read()
-                if not 44 <= len(payload) <= 2 * 1024 * 1024 or payload[:4] != b"RIFF":
+                valid_magic = (ctype == "audio/flac" and payload[:4] == b"fLaC") or (ctype == "audio/wav" and payload[:4] == b"RIFF")
+                if not 42 <= len(payload) <= 6 * 1024 * 1024 or not valid_magic:
                     raise GatewayError("invalid_response")
                 import base64
                 return {
                     "id": rid,
                     "variant": variant,
-                    "contentType": "audio/wav",
+                    "contentType": ctype,
                     "bytes": len(payload),
                     "audioBase64": base64.b64encode(payload).decode("ascii"),
                 }

@@ -564,6 +564,10 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `number.local_first_ai_gateway_audio_upstream_stt_timeout_seconds`
 - `select.local_first_ai_gateway_audio_speaker_anchor_mode`
 - `text.local_first_ai_gateway_audio_upstream_stt_endpoint`
+- `switch.local_first_ai_gateway_audio_clip_retention_enabled`
+- `number.local_first_ai_gateway_audio_clip_retention_days`
+- `number.local_first_ai_gateway_audio_clip_max_count`
+- `number.local_first_ai_gateway_audio_clip_max_seconds`
 - `binary_sensor.local_first_ai_gateway_audio_gpu_tse_active`
 - `sensor.local_first_ai_gateway_audio_last_endpoint_reason`
 - `sensor.local_first_ai_gateway_audio_last_endpoint_latency_ms`

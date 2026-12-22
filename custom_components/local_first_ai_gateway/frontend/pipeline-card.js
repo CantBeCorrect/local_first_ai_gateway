@@ -262,6 +262,10 @@ const ALL_SEARCHABLE_GROUPS = [
       [`number.${PFX}audio_gpu_tse_timeout_ms`, 'GPU TSE per-chunk timeout'],
       [`number.${PFX}audio_gpu_tse_min_free_vram_mib`, 'GPU TSE min free VRAM'],
       [`number.${PFX}audio_upstream_stt_timeout_seconds`, 'Upstream STT timeout'],
+      [`switch.${PFX}audio_clip_retention_enabled`, 'Retain voice audio clips (FLAC)'],
+      [`number.${PFX}audio_clip_retention_days`, 'Audio clip retention period'],
+      [`number.${PFX}audio_clip_max_count`, 'Max retained audio clips'],
+      [`number.${PFX}audio_clip_max_seconds`, 'Max audio clip duration'],
     ],
   },
   {
@@ -356,6 +360,10 @@ const ALL_SEARCHABLE_GROUPS = [
 const DEFAULTS = {
   "adaptive_first_content_enabled": false,
   "adaptive_first_content_max_milliseconds": 10000,
+  "audio_clip_max_count": 100,
+  "audio_clip_max_seconds": 32,
+  "audio_clip_retention_days": 14,
+  "audio_clip_retention_enabled": false,
   "audio_gpu_tse_enabled": true,
   "audio_gpu_tse_min_free_vram_mib": 1536,
   "audio_gpu_tse_timeout_ms": 150,
@@ -675,6 +683,9 @@ const PARENT_GATE_BY_KEY = new Map([
   ['audio_gpu_tse_timeout_ms', [`switch.${PFX}audio_pipeline_enabled`]],
   ['audio_gpu_tse_min_free_vram_mib', [`switch.${PFX}audio_pipeline_enabled`]],
   ['audio_upstream_stt_timeout_seconds', [`switch.${PFX}audio_pipeline_enabled`]],
+  ['audio_clip_retention_days', [`switch.${PFX}audio_clip_retention_enabled`]],
+  ['audio_clip_max_count', [`switch.${PFX}audio_clip_retention_enabled`]],
+  ['audio_clip_max_seconds', [`switch.${PFX}audio_clip_retention_enabled`]],
   ['external_gpu_threshold_percent', [`switch.${PFX}desktop_protection_enabled`]],
   ['desktop_recovery_seconds', [`switch.${PFX}desktop_protection_enabled`]],
   ['gaming_model_eviction_enabled', [`switch.${PFX}desktop_protection_enabled`]],
@@ -799,6 +810,10 @@ const HELP = {
   audio_gpu_tse_timeout_ms: 'Per-chunk timeout for Windows GPU TSE; falls back to raw PCM on the same open Wyoming stream if exceeded.',
   audio_gpu_tse_min_free_vram_mib: 'Minimum free GPU VRAM required on Windows before enabling Stage 4 GPU TSE.',
   audio_upstream_stt_timeout_seconds: 'Timeout for upstream Wyoming faster-whisper transcription.',
+  audio_clip_retention_enabled: 'Retain voice turn audio as lossless 16 kHz mono FLAC for History card playback and offline tuning datasets (both Stages 1–3 original and Stage 4 processed when active).',
+  audio_clip_retention_days: 'Discard retained voice audio clips older than this many days.',
+  audio_clip_max_count: 'Maximum number of voice turns with retained audio clips kept on disk.',
+  audio_clip_max_seconds: 'Maximum audio duration per clip before truncating (defaults to 32 seconds).',
   desktop_protection_enabled: 'Restrict local inference when other applications need the GPU.',
   external_gpu_threshold_percent: 'GPU usage by other applications that triggers desktop protection.',
   desktop_recovery_seconds: 'Wait this long after GPU load subsides before resuming local work.',
@@ -2238,6 +2253,18 @@ class GatewayPipelineCard extends HTMLElement {
         [`number.${PFX}audio_upstream_stt_timeout_seconds`, 'Upstream STT timeout'],
       ], true));
     }
+    const clipOn = this._enabled(`switch.${PFX}audio_clip_retention_enabled`);
+    const clipWrap = el('div', null, 'fields-grid');
+    clipWrap.style.marginTop = '10px';
+    clipWrap.append(this._renderField(`switch.${PFX}audio_clip_retention_enabled`, 'Retain voice audio clips (FLAC)'));
+    if (clipOn) {
+      clipWrap.append(
+        this._renderField(`number.${PFX}audio_clip_retention_days`, 'Audio clip retention period'),
+        this._renderField(`number.${PFX}audio_clip_max_count`, 'Max retained audio clips'),
+        this._renderField(`number.${PFX}audio_clip_max_seconds`, 'Max audio clip duration'),
+      );
+    }
+    audioPanel.append(clipWrap);
     if (hass.user?.is_admin && stObj(hass, `button.${PFX}audio_download_models`)) {
       const dlRow = el('div', null, 'toolbar');
       dlRow.style.marginTop = '10px';

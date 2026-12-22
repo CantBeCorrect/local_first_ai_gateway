@@ -165,8 +165,8 @@ audioPipeline = new AudioPipelineCoordinator(
     log,
     telemetry => {
         var cfg = CurrentSettings();
-        bool hasUnprocessed = cfg.HistoryContentEnabled && telemetry.UnprocessedPcm is { Length: >= 2 };
-        bool hasProcessed = cfg.HistoryContentEnabled && telemetry.ProcessedPcm is { Length: >= 2 };
+        bool hasUnprocessed = cfg.AudioClipRetentionEnabled && telemetry.UnprocessedPcm is { Length: >= 2 };
+        bool hasProcessed = cfg.AudioClipRetentionEnabled && telemetry.ProcessedPcm is { Length: >= 2 };
         var runKey = voiceRuns.RecordAudioTurn(
             telemetry.SatelliteEntity,
             telemetry.VoiceRunId,
@@ -183,8 +183,8 @@ audioPipeline = new AudioPipelineCoordinator(
             telemetry.VoiceSessionId,
             hasUnprocessed,
             hasProcessed);
-        if (cfg.HistoryContentEnabled && !string.IsNullOrWhiteSpace(runKey) && (hasUnprocessed || hasProcessed))
-            voiceAudioClips.Save(runKey, telemetry.UnprocessedPcm, telemetry.ProcessedPcm, cfg.HistoryRetentionDays, cfg.HistoryMaxRows);
+        if (cfg.AudioClipRetentionEnabled && !string.IsNullOrWhiteSpace(runKey) && (hasUnprocessed || hasProcessed))
+            voiceAudioClips.Save(runKey, telemetry.UnprocessedPcm, telemetry.ProcessedPcm, cfg.AudioClipRetentionDays, cfg.AudioClipMaxCount, cfg.AudioClipMaxSeconds);
     });
 var inference = new HashSet<string>(EndpointPolicy.InferencePaths,StringComparer.Ordinal);
 var discovery = new HashSet<string>(StringComparer.Ordinal) {
@@ -393,10 +393,10 @@ app.MapGet("/gateway/manage/voice/runs/{runKey}/audio/{variant}", (HttpContext c
     if (variant is not ("unprocessed" or "processed"))
         return Results.BadRequest(new { error = "Audio variant must be 'unprocessed' or 'processed'." });
     var cfg = CurrentSettings();
-    var pcm = voiceAudioClips.TryGetClip(runKey, variant, cfg.HistoryRetentionDays, cfg.HistoryMaxRows);
-    if (pcm is null || pcm.Length < 2) return Results.NotFound(new { error = "Audio clip not found." });
+    var clip = voiceAudioClips.TryGetAudioClip(runKey, variant, cfg.AudioClipRetentionDays, cfg.AudioClipMaxCount);
+    if (clip is null) return Results.NotFound(new { error = "Audio clip not found." });
     ctx.Response.Headers.CacheControl = "no-store";
-    return Results.Bytes(AudioDsp.WrapPcm16AsWav(pcm), "audio/wav");
+    return Results.Bytes(clip.Bytes, clip.ContentType);
 });
 app.MapDelete("/gateway/manage/voice/runs", (bool? confirm) => {
     if (confirm != true) return Results.BadRequest(new { error = "Explicit confirmation required." });
@@ -822,7 +822,7 @@ app.MapGet("/gateway/manage/history", (int? limit,int? offset,string? conversati
     try {
         var page = history.List(limit ?? 50, offset ?? 0, conversation, source, route, outcome,
             cfg.HistoryRetentionDays, cfg.HistoryMaxRows, exchangeRates.View(cfg));
-        voiceRuns.AttachPlayback(page.Requests, cfg.VoiceTelemetryRetentionDays, cfg.VoiceTelemetryMaxRows, voiceAudioClips, cfg.HistoryRetentionDays, cfg.HistoryMaxRows);
+        voiceRuns.AttachPlayback(page.Requests, cfg.VoiceTelemetryRetentionDays, cfg.VoiceTelemetryMaxRows, voiceAudioClips, cfg.AudioClipRetentionDays, cfg.AudioClipMaxCount);
         return Results.Json(page);
     }
     catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException or JsonException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
@@ -838,10 +838,10 @@ app.MapGet("/gateway/manage/history/{id:guid}/audio/{variant}", (HttpContext ctx
         var cfg = CurrentSettings();
         var runKey = history.GetVoiceRunKey(id);
         if (string.IsNullOrWhiteSpace(runKey)) return Results.NotFound(new { error = "Audio clip not found." });
-        var pcm = voiceAudioClips.TryGetClip(runKey, variant, cfg.HistoryRetentionDays, cfg.HistoryMaxRows);
-        if (pcm is null || pcm.Length < 2) return Results.NotFound(new { error = "Audio clip not found." });
+        var clip = voiceAudioClips.TryGetAudioClip(runKey, variant, cfg.AudioClipRetentionDays, cfg.AudioClipMaxCount);
+        if (clip is null) return Results.NotFound(new { error = "Audio clip not found." });
         ctx.Response.Headers.CacheControl = "no-store";
-        return Results.Bytes(AudioDsp.WrapPcm16AsWav(pcm), "audio/wav");
+        return Results.Bytes(clip.Bytes, clip.ContentType);
     }
     catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException) { return Results.Json(new { error = "Audio clip unavailable." }, statusCode: 503); }
 });
@@ -1617,7 +1617,7 @@ async Task HistoryLoopAsync(CancellationToken stopping) {
     try { while(!stopping.IsCancellationRequested) {
         var cfg=CurrentSettings(); history.Sweep(cfg.HistoryRetentionDays,cfg.HistoryMaxRows);
         voiceRuns.Sweep(cfg.VoiceTelemetryRetentionDays,cfg.VoiceTelemetryMaxRows);
-        voiceAudioClips.Sweep(cfg.HistoryRetentionDays,cfg.HistoryMaxRows);
+        voiceAudioClips.Sweep(cfg.AudioClipRetentionDays,cfg.AudioClipMaxCount);
         await Task.Delay(TimeSpan.FromMinutes(15),stopping);
     } } catch(OperationCanceledException) when(stopping.IsCancellationRequested) { }
 }

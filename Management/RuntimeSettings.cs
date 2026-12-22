@@ -54,6 +54,10 @@ public sealed record RuntimeSettings
     public int AudioUpstreamSttTimeoutSeconds { get; init; } = 10;
     public string AudioSpeakerAnchorMode { get; init; } = "onset_only";
     public string AudioUpstreamSttEndpoint { get; init; } = "";
+    public bool AudioClipRetentionEnabled { get; init; } = false;
+    public int AudioClipRetentionDays { get; init; } = 14;
+    public int AudioClipMaxCount { get; init; } = 100;
+    public int AudioClipMaxSeconds { get; init; } = 32;
     public bool PreemptBufferedForInstant { get; init; } = false;
     public int InstantQueueReserve { get; init; } = 3;
     public int BufferedPreemptionRetryLimit { get; init; } = 3;
@@ -233,6 +237,9 @@ public sealed record RuntimeSettings
         Range(s.AudioGpuTseTimeoutMs,30,1000,nameof(s.AudioGpuTseTimeoutMs));
         Range(s.AudioGpuTseMinFreeVramMiB,512,16384,nameof(s.AudioGpuTseMinFreeVramMiB));
         Range(s.AudioUpstreamSttTimeoutSeconds,2,30,nameof(s.AudioUpstreamSttTimeoutSeconds));
+        Range(s.AudioClipRetentionDays,1,365,nameof(s.AudioClipRetentionDays));
+        Range(s.AudioClipMaxCount,10,5000,nameof(s.AudioClipMaxCount));
+        Range(s.AudioClipMaxSeconds,5,120,nameof(s.AudioClipMaxSeconds));
         if(s.AudioSpeakerAnchorMode is not ("onset_only" or "enrolled_preferred" or "enrolled_only")) throw new SettingsException("Audio speaker anchor mode must be onset_only, enrolled_preferred or enrolled_only.");
         if(s.AudioUpstreamSttEndpoint is null || s.AudioUpstreamSttEndpoint.Length>255) throw new SettingsException("Invalid audio upstream STT endpoint.");
         if(s.AudioUpstreamSttEndpoint.Length>0) {

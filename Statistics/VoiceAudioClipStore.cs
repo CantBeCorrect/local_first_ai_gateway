@@ -1,18 +1,26 @@
+using LocalFirstAiGateway.Audio;
 using Microsoft.Data.Sqlite;
 
 namespace LocalFirstAiGateway.Statistics;
 
+public sealed record RetainedAudioClip(byte[] Bytes, string ContentType);
+
 /// <summary>
-/// Bounded, opt-in SQLite store for retained voice turn audio clips (only populated when HistoryContentEnabled is true).
-/// Stores up to two 16 kHz 16-bit mono PCM clips per voice run:
+/// Bounded, opt-in SQLite store for retained voice turn audio clips (only populated when AudioClipRetentionEnabled is true).
+/// Stores up to two lossless 16 kHz 16-bit mono FLAC clips per voice run (transparently serving legacy PCM16 clips as WAV):
 ///   - unprocessed: audio that passed Stages 1-3 (endpointed/trimmed, unmutated PCM)
 ///   - processed: audio mutated by Stage 4 GPU Target Speaker Extraction (only stored when Stage 4 ran)
 /// Uses PRAGMA journal_mode=DELETE and PRAGMA secure_delete=ON so deleted/pruned audio is zeroed on disk.
 /// </summary>
 public sealed class VoiceAudioClipStore
 {
-    public const int MaxClipBytes = 1_048_576; // ~32.7 seconds at 16 kHz 16-bit mono
-    public const int MaxRetainedClips = 100;
+    public const int DefaultRetentionDays = 14;
+    public const int DefaultMaxClips = 100;
+    public const int DefaultMaxClipSeconds = 32;
+    public const int MinMaxClips = 10;
+    public const int MaxAllowedClips = 5000;
+    public const int MinClipSeconds = 5;
+    public const int MaxAllowedClipSeconds = 120;
 
     private readonly object gate = new();
     private readonly string path;
@@ -57,34 +65,33 @@ public sealed class VoiceAudioClipStore
     private static bool StorageError(Exception e) =>
         e is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException or TypeInitializationException or DllNotFoundException;
 
-    private static byte[]? ClampPcm(byte[]? pcm)
+    private static byte[]? EncodeBoundedFlac(byte[]? pcm, int maxClipSeconds)
     {
         if (pcm is null || pcm.Length < 2) return null;
-        int len = Math.Min(pcm.Length, MaxClipBytes);
+        int maxBytes = Math.Clamp(maxClipSeconds, MinClipSeconds, MaxAllowedClipSeconds) * AudioConstants.BytesPerSecond;
+        int len = Math.Min(pcm.Length, maxBytes);
         len -= len % 2;
-        if (len <= 0) return null;
-        if (len == pcm.Length) return pcm;
-        var copy = new byte[len];
-        Buffer.BlockCopy(pcm, 0, copy, 0, len);
-        return copy;
+        if (len < 2) return null;
+        return FlacCodec.EncodePcm16Mono(pcm.AsSpan(0, len), AudioConstants.SampleRate);
     }
 
-    private void Prune(SqliteConnection connection, int days, int maxRows)
+    private void Prune(SqliteConnection connection, int days, int maxClips)
     {
-        int cappedMax = Math.Clamp(maxRows, 1, MaxRetainedClips);
+        int clampedDays = Math.Clamp(days, 1, 365);
+        int clampedMax = Math.Clamp(maxClips, 1, MaxAllowedClips);
         using var cmd = connection.CreateCommand();
         cmd.CommandText = "DELETE FROM voice_audio_clips WHERE updated_at < $cutoff; DELETE FROM voice_audio_clips WHERE run_key IN (SELECT run_key FROM voice_audio_clips ORDER BY updated_at DESC, run_key DESC LIMIT -1 OFFSET $max);";
-        Param(cmd, "$cutoff", clock.GetUtcNow().AddDays(-days).ToUnixTimeMilliseconds());
-        Param(cmd, "$max", cappedMax);
+        Param(cmd, "$cutoff", clock.GetUtcNow().AddDays(-clampedDays).ToUnixTimeMilliseconds());
+        Param(cmd, "$max", clampedMax);
         cmd.ExecuteNonQuery();
     }
 
-    public void Save(string runKey, byte[]? unprocessedPcm, byte[]? processedPcm, int days, int maxRows)
+    public void Save(string runKey, byte[]? unprocessedPcm, byte[]? processedPcm, int days, int maxClips, int maxClipSeconds = DefaultMaxClipSeconds)
     {
         if (string.IsNullOrWhiteSpace(runKey)) return;
-        var raw = ClampPcm(unprocessedPcm);
-        var proc = ClampPcm(processedPcm);
-        if (raw is null && proc is null) return;
+        byte[]? rawFlac = EncodeBoundedFlac(unprocessedPcm, maxClipSeconds);
+        byte[]? procFlac = EncodeBoundedFlac(processedPcm, maxClipSeconds);
+        if (rawFlac is null && procFlac is null) return;
 
         lock (gate) try
         {
@@ -94,10 +101,10 @@ public sealed class VoiceAudioClipStore
                 "ON CONFLICT(run_key) DO UPDATE SET updated_at=$updated, unprocessed_pcm=$raw, processed_pcm=$proc";
             Param(cmd, "$key", runKey);
             Param(cmd, "$updated", clock.GetUtcNow().ToUnixTimeMilliseconds());
-            Param(cmd, "$raw", raw);
-            Param(cmd, "$proc", proc);
+            Param(cmd, "$raw", rawFlac);
+            Param(cmd, "$proc", procFlac);
             cmd.ExecuteNonQuery();
-            Prune(connection, days, maxRows);
+            Prune(connection, days, maxClips);
         }
         catch (Exception e) when (StorageError(e))
         {
@@ -105,7 +112,7 @@ public sealed class VoiceAudioClipStore
         }
     }
 
-    public Dictionary<string, (bool HasUnprocessed, bool HasProcessed)> HasClips(IEnumerable<string> runKeys, int days, int maxRows)
+    public Dictionary<string, (bool HasUnprocessed, bool HasProcessed)> HasClips(IEnumerable<string> runKeys, int days, int maxClips)
     {
         var result = new Dictionary<string, (bool, bool)>(StringComparer.Ordinal);
         var distinct = runKeys.Where(k => !string.IsNullOrWhiteSpace(k)).Distinct(StringComparer.Ordinal).ToArray();
@@ -115,7 +122,7 @@ public sealed class VoiceAudioClipStore
         {
             if (!File.Exists(path)) return result;
             using var connection = Open();
-            Prune(connection, days, maxRows);
+            Prune(connection, days, maxClips);
             using var cmd = connection.CreateCommand();
             cmd.CommandText = "SELECT CASE WHEN length(unprocessed_pcm) > 0 THEN 1 ELSE 0 END, CASE WHEN length(processed_pcm) > 0 THEN 1 ELSE 0 END FROM voice_audio_clips WHERE run_key=$key";
             var keyParam = cmd.Parameters.Add("$key", SqliteType.Text);
@@ -134,7 +141,7 @@ public sealed class VoiceAudioClipStore
         return result;
     }
 
-    public byte[]? TryGetClip(string runKey, string variant, int days, int maxRows)
+    public RetainedAudioClip? TryGetAudioClip(string runKey, string variant, int days, int maxClips)
     {
         if (string.IsNullOrWhiteSpace(runKey)) return null;
         string? column = variant switch
@@ -149,11 +156,14 @@ public sealed class VoiceAudioClipStore
         {
             if (!File.Exists(path)) return null;
             using var connection = Open();
-            Prune(connection, days, maxRows);
+            Prune(connection, days, maxClips);
             using var cmd = connection.CreateCommand();
             cmd.CommandText = $"SELECT {column} FROM voice_audio_clips WHERE run_key=$key";
             Param(cmd, "$key", runKey);
-            return cmd.ExecuteScalar() as byte[];
+            if (cmd.ExecuteScalar() is not byte[] blob || blob.Length < 2) return null;
+            if (FlacCodec.IsFlac(blob))
+                return new RetainedAudioClip(blob, "audio/flac");
+            return new RetainedAudioClip(AudioDsp.WrapPcm16AsWav(blob), "audio/wav");
         }
         catch (Exception e) when (StorageError(e))
         {
@@ -176,13 +186,13 @@ public sealed class VoiceAudioClipStore
         catch (Exception e) when (StorageError(e)) { return 0; }
     }
 
-    public void Sweep(int days, int maxRows)
+    public void Sweep(int days, int maxClips)
     {
         lock (gate) try
         {
             if (!File.Exists(path)) return;
             using var connection = Open();
-            Prune(connection, days, maxRows);
+            Prune(connection, days, maxClips);
         }
         catch (Exception e) when (StorageError(e))
         {

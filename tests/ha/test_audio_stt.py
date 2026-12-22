@@ -55,11 +55,18 @@ async def validate_smart_stt_and_audio_entities():
         "audio_upstream_stt_timeout_seconds",
         "audio_speaker_anchor_mode",
         "audio_upstream_stt_endpoint",
+        "audio_clip_retention_enabled",
+        "audio_clip_retention_days",
+        "audio_clip_max_count",
+        "audio_clip_max_seconds",
     }
     assert set(audio_settings) == expected_keys, set(audio_settings) ^ expected_keys
     assert audio_settings["audio_speaker_anchor_mode"].choices == ("onset_only", "enrolled_preferred", "enrolled_only")
     assert (audio_settings["audio_max_listen_seconds"].minimum, audio_settings["audio_max_listen_seconds"].maximum) == (3, 60)
     assert (audio_settings["audio_gpu_tse_min_free_vram_mib"].minimum, audio_settings["audio_gpu_tse_min_free_vram_mib"].maximum) == (512, 16384)
+    assert (audio_settings["audio_clip_retention_days"].minimum, audio_settings["audio_clip_retention_days"].maximum) == (1, 365)
+    assert (audio_settings["audio_clip_max_count"].minimum, audio_settings["audio_clip_max_count"].maximum) == (10, 5000)
+    assert (audio_settings["audio_clip_max_seconds"].minimum, audio_settings["audio_clip_max_seconds"].maximum) == (5, 120)
 
     # 2. Spin up mock gateway HTTP server for /gateway/audio/stt/stream, /gateway/manage/audio/models/download, and /gateway/status.
     received_headers = {}
@@ -111,8 +118,12 @@ async def validate_smart_stt_and_audio_entities():
     async def handle_audio_clip(request):
         assert request.headers.get("Authorization") == "Bearer test-token-12345678901234567890123456"
         variant = request.match_info["variant"]
-        # Minimal valid 44-byte RIFF/WAVE header + 4 bytes of PCM
-        wav = b"RIFF\x28\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00" + (b"\x01\x02\x03\x04" if variant == "unprocessed" else b"\x05\x06\x07\x08")
+        if variant == "unprocessed":
+            # Minimal valid FLAC marker + STREAMINFO header (42 bytes)
+            flac = b"fLaC\x80\x00\x00\x22" + (b"\x00" * 34) + b"\xff\xf8\x00\x00"
+            return web.Response(body=flac, content_type="audio/flac")
+        # Legacy WAV fallback test
+        wav = b"RIFF\x28\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00\x05\x06\x07\x08"
         return web.Response(body=wav, content_type="audio/wav")
 
     app.router.add_get("/gateway/manage/history/{rid}/audio/{variant}", handle_audio_clip)
@@ -188,11 +199,11 @@ async def validate_smart_stt_and_audio_entities():
         assert len(received_audio) == 2048
         assert entity.extra_state_attributes["endpoint_reason"] == "smart_turn"
 
-        # Verify GatewayApi.history_audio WAV retrieval for both variants
+        # Verify GatewayApi.history_audio FLAC and legacy WAV retrieval
         clip_raw = await api.history_audio("11111111-1111-1111-1111-111111111111", "unprocessed")
-        assert clip_raw["variant"] == "unprocessed" and clip_raw["contentType"] == "audio/wav" and clip_raw["bytes"] == 48
+        assert clip_raw["variant"] == "unprocessed" and clip_raw["contentType"] == "audio/flac" and clip_raw["bytes"] == 46
         clip_proc = await api.history_audio("11111111-1111-1111-1111-111111111111", "processed")
-        assert clip_proc["variant"] == "processed" and clip_proc["audioBase64"] != clip_raw["audioBase64"]
+        assert clip_proc["variant"] == "processed" and clip_proc["contentType"] == "audio/wav" and clip_proc["audioBase64"] != clip_raw["audioBase64"]
 
         # Verify diagnostic sensors, binary_sensor, and button
         sensors = []

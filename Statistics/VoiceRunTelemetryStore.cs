@@ -567,7 +567,7 @@ public sealed class VoiceRunTelemetryStore
     }
 
     // Playback often finishes after the request is stored. Read only the runs on this page.
-    public void AttachPlayback(HistoryRow[] page, int days, int maxRows, VoiceAudioClipStore? clipStore = null, int clipDays = 14, int clipMaxRows = VoiceAudioClipStore.MaxRetainedClips)
+    public void AttachPlayback(HistoryRow[] page, int days, int maxRows, VoiceAudioClipStore? clipStore = null, int clipDays = VoiceAudioClipStore.DefaultRetentionDays, int clipMaxRows = VoiceAudioClipStore.DefaultMaxClips)
     {
         if (!page.Any(row => row.VoiceRunKey != null) || !File.Exists(path)) return;
         var clipAvailability = clipStore?.HasClips(page.Select(r => r.VoiceRunKey).Where(k => k != null)!, clipDays, clipMaxRows);

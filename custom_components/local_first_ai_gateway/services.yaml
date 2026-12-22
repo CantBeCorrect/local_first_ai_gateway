@@ -159,7 +159,7 @@ delete_history:
         text:
 get_history_audio:
   name: Get retained voice audio clip
-  description: Return retained WAV audio (base64-encoded) for one voice turn when history content retention is enabled. Supports 'unprocessed' (after Stages 1-3 without Stage 4 mutation) and 'processed' (after Stage 4 GPU TSE, if available). Administrator confirmation required.
+  description: Return retained lossless FLAC (or legacy WAV) audio (base64-encoded) for one voice turn when audio clip retention is enabled. Supports 'unprocessed' (after Stages 1-3 without Stage 4 mutation) and 'processed' (after Stage 4 GPU TSE, if available). Administrator confirmation required.
   fields:
     request_id:
       required: true

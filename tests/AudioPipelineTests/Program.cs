@@ -458,11 +458,11 @@ try
         Check(key1 == "run:run-audio-1", $"Expected run:run-audio-1, got {key1}");
         var rawSample = MakeTonePcm(200, 0.3f, 440);
         var procSample = MakeTonePcm(200, 0.2f, 880);
-        clipStore.Save(key1!, rawSample, procSample, 14, 100);
+        clipStore.Save(key1!, rawSample, procSample, 14, 100, 32);
 
         var key2 = store.RecordAudioTurn(satHash, null, EndpointReasons.SileroSilence, 900.0, 220.0, null, null, false, "vram_insufficient", 95.0, 14, 5000, "sess-2", true, false);
         Check(key2 == $"sess:{satHash}:sess-2", $"Expected sess key correlation, got {key2}");
-        clipStore.Save(key2!, rawSample, null, 14, 100);
+        clipStore.Save(key2!, rawSample, null, 14, 100, 32);
 
         var listed = store.List(10, 0, null, null, null, null, 14, 5000);
         var json = System.Text.Json.JsonSerializer.Serialize(listed);
@@ -480,16 +480,78 @@ try
         Check(page[1].Playback?.AudioGpuTseSkipReason == "vram_insufficient", "AttachPlayback must include AudioGpuTseSkipReason");
         Check(page[1].Playback?.AudioHasUnprocessedClip == true && page[1].Playback?.AudioHasProcessedClip == false, "AttachPlayback must report only unprocessed clip for CPU-only run");
 
-        var loadedRaw = clipStore.TryGetClip(key1!, "unprocessed", 14, 100);
-        var loadedProc = clipStore.TryGetClip(key1!, "processed", 14, 100);
-        Check(loadedRaw is not null && loadedRaw.SequenceEqual(rawSample), "Unprocessed clip round-trip failed");
-        Check(loadedProc is not null && loadedProc.SequenceEqual(procSample), "Processed clip round-trip failed");
-        var wav = AudioDsp.WrapPcm16AsWav(loadedRaw!);
+        var loadedRaw = clipStore.TryGetAudioClip(key1!, "unprocessed", 14, 100);
+        var loadedProc = clipStore.TryGetAudioClip(key1!, "processed", 14, 100);
+        Check(loadedRaw is not null && loadedRaw.ContentType == "audio/flac" && FlacCodec.IsFlac(loadedRaw.Bytes), "Saved audio clips must be lossless FLAC");
+        Check(loadedProc is not null && loadedProc.ContentType == "audio/flac" && FlacCodec.IsFlac(loadedProc.Bytes), "Saved Stage 4 audio clips must be lossless FLAC");
+        Check(FlacCodec.DecodePcm16Mono(loadedRaw!.Bytes).SequenceEqual(rawSample), "Unprocessed FLAC clip must round-trip bit-exact");
+        Check(FlacCodec.DecodePcm16Mono(loadedProc!.Bytes).SequenceEqual(procSample), "Processed FLAC clip must round-trip bit-exact");
+        Check(loadedRaw.Bytes.Length < rawSample.Length, $"FLAC should compress tonal audio smaller than raw PCM ({loadedRaw.Bytes.Length} vs {rawSample.Length})");
+        var wav = AudioDsp.WrapPcm16AsWav(rawSample);
         Check(wav.Length == 44 + rawSample.Length && wav[0] == (byte)'R' && wav[8] == (byte)'W' && wav[36] == (byte)'d', "WAV header wrapping invalid");
-        Check(clipStore.Delete(key1!) == 1 && clipStore.TryGetClip(key1!, "unprocessed", 14, 100) is null, "Single clip deletion failed");
-        Check(clipStore.Delete(null) == 1 && clipStore.TryGetClip(key2!, "unprocessed", 14, 100) is null, "Full clip deletion failed");
 
-        // 9b. AudioPipelineCoordinator clip capture gated by HistoryContentEnabled (both unprocessed + Stage 4 processed).
+        // Verify single clip deletion before cap pruning test evicts older keys
+        Check(clipStore.Delete(key1!) == 1 && clipStore.TryGetAudioClip(key1!, "unprocessed", 14, 100) is null, "Single clip deletion failed");
+
+        // Verify configurable maxClipSeconds truncation (5s cap on 7s clip -> exact 5s decoded)
+        var sevenSecPcm = MakeTonePcm(7000, 0.3f, 350);
+        clipStore.Save("run:trunc-test", sevenSecPcm, null, 14, 100, maxClipSeconds: 5);
+        var truncClip = clipStore.TryGetAudioClip("run:trunc-test", "unprocessed", 14, 100);
+        Check(truncClip is not null && FlacCodec.DecodePcm16Mono(truncClip.Bytes).Length == 5 * AudioConstants.BytesPerSecond, "maxClipSeconds must truncate clips accurately");
+
+        // Verify configurable maxClips pruning (save 12 clips with maxClips=10 -> retains 10)
+        for (int i = 0; i < 12; i++)
+            clipStore.Save($"run:cap-{i:D2}", rawSample, null, 14, maxClips: 10, maxClipSeconds: 32);
+        var capMap = clipStore.HasClips(Enumerable.Range(0, 12).Select(i => $"run:cap-{i:D2}"), 14, 10);
+        Check(capMap.Count == 10, $"Expected maxClips=10 to retain 10 clips, got {capMap.Count}");
+        Check(clipStore.Delete(null) == 10 && clipStore.TryGetAudioClip("run:cap-11", "unprocessed", 14, 10) is null, "Full clip deletion failed");
+
+        // Verify pure-C# FLAC codec across silence, speech-like, extreme alternating spikes, edge lengths, and corruption detection
+        {
+            var silence = MakeSilencePcm(1000);
+            var silenceFlac = FlacCodec.EncodePcm16Mono(silence);
+            Check(silenceFlac.Length < 256, $"Pure silence FLAC should use CONSTANT subframes (<256 bytes), got {silenceFlac.Length}");
+            Check(FlacCodec.DecodePcm16Mono(silenceFlac).SequenceEqual(silence), "Silence FLAC round-trip failed");
+
+            // Extreme alternating min/max short spikes (overflow + verbatim/5-bit Rice stress test)
+            var spikes = new byte[4097 * 2];
+            for (int i = 0; i < 4097; i++)
+            {
+                short v = (i % 2 == 0) ? short.MinValue : short.MaxValue;
+                System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(spikes.AsSpan(i * 2, 2), v);
+            }
+            var spikesFlac = FlacCodec.EncodePcm16Mono(spikes);
+            Check(FlacCodec.DecodePcm16Mono(spikesFlac).SequenceEqual(spikes), "Extreme spike FLAC round-trip failed");
+
+            // Speech-like composite signal across edge lengths
+            var rng = new Random(42);
+            foreach (int sampleCount in new[] { 1, 15, 16, 255, 256, 4095, 4096, 4097, 24000 })
+            {
+                var buf = new byte[sampleCount * 2];
+                for (int i = 0; i < sampleCount; i++)
+                {
+                    double t = i / 16000.0;
+                    double sig = 0.35 * Math.Sin(2 * Math.PI * 220 * t) + 0.2 * Math.Sin(2 * Math.PI * 660 * t) + 0.003 * (rng.NextDouble() * 2 - 1);
+                    short s = (short)Math.Clamp(Math.Round(sig * 32767), short.MinValue, short.MaxValue);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(i * 2, 2), s);
+                }
+                var flac = FlacCodec.EncodePcm16Mono(buf);
+                var decoded = FlacCodec.DecodePcm16Mono(flac);
+                Check(decoded.SequenceEqual(buf), $"FLAC round-trip failed for sampleCount={sampleCount}");
+                if (sampleCount >= 16000)
+                    Check(flac.Length < buf.Length * 0.65, $"Expected strong FLAC compression on speech-like signal ({flac.Length} vs {buf.Length})");
+            }
+
+            // Tampered FLAC byte must fail CRC/MD5 verification
+            var tampered = (byte[])silenceFlac.Clone();
+            tampered[^1] ^= 0xFF;
+            bool caughtCorrupt = false;
+            try { _ = FlacCodec.DecodePcm16Mono(tampered); }
+            catch (InvalidDataException) { caughtCorrupt = true; }
+            Check(caughtCorrupt, "Tampered FLAC stream must fail CRC/MD5 verification");
+        }
+
+        // 9b. AudioPipelineCoordinator clip capture gated independently by AudioClipRetentionEnabled (not HistoryContentEnabled).
         {
             var pcmClip = Concat(MakeTonePcm(1500, 0.4f, 300), MakeSilencePcm(450));
             AudioTelemetryRecord? capturedOff = null;
@@ -505,9 +567,9 @@ try
                 smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]),
                 speakerEngineFactory: () => new FrequencySpeakerEngine()))
             {
-                await coordOff.ProcessAudioStreamAsync(new MemoryStream(pcmClip), new AudioStreamRequest("en", 16000, satHash, null, "run-off", null, "s-off"), DefaultAudioSettings() with { AudioGpuTseEnabled = true, HistoryContentEnabled = false }, CancellationToken.None);
+                await coordOff.ProcessAudioStreamAsync(new MemoryStream(pcmClip), new AudioStreamRequest("en", 16000, satHash, null, "run-off", null, "s-off"), DefaultAudioSettings() with { AudioGpuTseEnabled = true, HistoryContentEnabled = true, AudioClipRetentionEnabled = false }, CancellationToken.None);
             }
-            Check(capturedOff is not null && capturedOff.UnprocessedPcm is null && capturedOff.ProcessedPcm is null, "Audio clips must NOT be captured when HistoryContentEnabled is false");
+            Check(capturedOff is not null && capturedOff.UnprocessedPcm is null && capturedOff.ProcessedPcm is null, "Audio clips must NOT be captured when AudioClipRetentionEnabled is false (even if HistoryContentEnabled is true)");
 
             using (var coordOn = new AudioPipelineCoordinator(
                 modelMgr,
@@ -520,9 +582,9 @@ try
                 smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]),
                 speakerEngineFactory: () => new FrequencySpeakerEngine()))
             {
-                await coordOn.ProcessAudioStreamAsync(new MemoryStream(pcmClip), new AudioStreamRequest("en", 16000, satHash, null, "run-on", null, "s-on"), DefaultAudioSettings() with { AudioGpuTseEnabled = true, HistoryContentEnabled = true }, CancellationToken.None);
+                await coordOn.ProcessAudioStreamAsync(new MemoryStream(pcmClip), new AudioStreamRequest("en", 16000, satHash, null, "run-on", null, "s-on"), DefaultAudioSettings() with { AudioGpuTseEnabled = true, HistoryContentEnabled = false, AudioClipRetentionEnabled = true }, CancellationToken.None);
             }
-            Check(capturedOn is not null && capturedOn.UnprocessedPcm is { Length: > 0 } && capturedOn.ProcessedPcm is { Length: > 0 }, "Both unprocessed and Stage 4 processed clips must be captured when HistoryContentEnabled is true");
+            Check(capturedOn is not null && capturedOn.UnprocessedPcm is { Length: > 0 } && capturedOn.ProcessedPcm is { Length: > 0 }, "Both unprocessed and Stage 4 processed clips must be captured when AudioClipRetentionEnabled is true");
             Check(capturedOn!.UnprocessedPcm!.Length == capturedOn.ProcessedPcm!.Length, "Unprocessed and Stage 4 processed clips should align in length");
             Check(!capturedOn.UnprocessedPcm.SequenceEqual(capturedOn.ProcessedPcm), "Processed clip must reflect Stage 4 mutation while unprocessed retains original PCM");
         }
@@ -547,7 +609,11 @@ try
             DefaultAudioSettings() with { AudioSmartTurnTimeoutMs = 10 },
             DefaultAudioSettings() with { AudioGpuTseMinFreeVramMiB = 128 },
             DefaultAudioSettings() with { AudioSpeakerAnchorMode = "invalid" },
-            DefaultAudioSettings() with { AudioUpstreamSttEndpoint = "http://not-tcp:10300" }
+            DefaultAudioSettings() with { AudioUpstreamSttEndpoint = "http://not-tcp:10300" },
+            DefaultAudioSettings() with { AudioClipRetentionDays = 0 },
+            DefaultAudioSettings() with { AudioClipMaxCount = 5 },
+            DefaultAudioSettings() with { AudioClipMaxSeconds = 2 },
+            DefaultAudioSettings() with { AudioClipMaxSeconds = 180 }
         })
         {
             bool threw = false;

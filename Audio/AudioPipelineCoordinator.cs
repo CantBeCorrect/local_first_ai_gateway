@@ -155,7 +155,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         if (!cfg.AudioPipelineEnabled)
         {
             long bytesReceived = 0;
-            using var passthroughRetained = cfg.HistoryContentEnabled ? new MemoryStream() : null;
+            using var passthroughRetained = cfg.AudioClipRetentionEnabled ? new MemoryStream() : null;
             await using var passSession = await sttClient.StartSessionAsync(request.Language, upstreamEndpoint, sttTimeout, ct);
             var buf = new byte[4096];
             while (bytesReceived < maxBytes)
@@ -236,7 +236,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
 
         IUpstreamSttSession? sttSession = null;
         var rollingTail = new List<byte>(Math.Max(4096, cpuTailBudgetBytes + 4096));
-        bool captureAudio = cfg.HistoryContentEnabled;
+        bool captureAudio = cfg.AudioClipRetentionEnabled;
         var unprocessedRollingTail = captureAudio ? new List<byte>(Math.Max(4096, cpuTailBudgetBytes + 4096)) : null;
         using var retainedUnprocessed = captureAudio ? new MemoryStream() : null;
         using var retainedProcessed = captureAudio ? new MemoryStream() : null;

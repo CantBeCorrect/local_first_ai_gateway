@@ -805,6 +805,10 @@ def extract_integration_diagnostics(
         "audioGpuTseEnabled": settings_doc.get("audioGpuTseEnabled"),
         "audioSpeakerAnchorMode": settings_doc.get("audioSpeakerAnchorMode"),
         "audioUpstreamSttEndpoint": settings_doc.get("audioUpstreamSttEndpoint"),
+        "audioClipRetentionEnabled": settings_doc.get("audioClipRetentionEnabled"),
+        "audioClipRetentionDays": settings_doc.get("audioClipRetentionDays"),
+        "audioClipMaxCount": settings_doc.get("audioClipMaxCount"),
+        "audioClipMaxSeconds": settings_doc.get("audioClipMaxSeconds"),
     })
     audio_status = status_data.get("audio")
     smart_stt_attrs = None
