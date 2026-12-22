@@ -1025,12 +1025,12 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         engine_floor = EntityAPI(s_floor)
         await engine_floor.open()
         floor_annotated = await s_floor.call_tool(
-            "find_entities", {"area": "Bedroom (Second)", "domain": "light"}, self.caller, local=True
+            "find_entities", {"area": "Bedroom (Second)", "domain": "light"}, self.caller
         )
         self.assertTrue(floor_annotated["ok"], floor_annotated)
         self.assertEqual([e["entity_id"] for e in floor_annotated["entities"]], ["light.bedroom_lamp"], floor_annotated)
         wrong_floor = await s_floor.call_tool(
-            "find_entities", {"area": "Bedroom (First)", "domain": "light"}, self.caller, local=True
+            "find_entities", {"area": "Bedroom (First)", "domain": "light"}, self.caller
         )
         self.assertFalse(wrong_floor["ok"], wrong_floor)
         self.assertEqual(wrong_floor["error"], "location_required", wrong_floor)
