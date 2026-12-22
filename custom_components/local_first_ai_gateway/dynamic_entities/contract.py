@@ -396,6 +396,13 @@ def _normalize_selector_block(obj: dict) -> dict:
             continue
         out[k] = v
 
+    # Map common LLM alias 'type' -> 'domain' when 'domain' is not already set and value is a known HA domain.
+    if "type" in out and "domain" not in out and isinstance(out["type"], str):
+        cand = out["type"].strip().lower()
+        if cand in _KNOWN_HA_DOMAINS or cand in ("binary_sensor", "sensor", "person", "device_tracker", "weather", "calendar", "todo"):
+            out.pop("type")
+            out["domain"] = cand
+
     # Normalize entity_id <-> entity_ids and deduplicate entity_ids.
     ent_id = out.get("entity_id")
     if isinstance(ent_id, list):

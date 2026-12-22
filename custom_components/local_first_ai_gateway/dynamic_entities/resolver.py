@@ -329,6 +329,31 @@ class View:
                     candidates = [describe(self.use(r)) for r in rows[: self.cfg.search_limit]]
                     raise Rejected("ambiguous_target", "ask_user", candidates=candidates)
                 if not rows:
+                    if not area and not floor and not a.get("scope"):
+                        try:
+                            matched_area_id = self.location("area", a["query"])
+                        except Rejected:
+                            matched_area_id = None
+                        if matched_area_id:
+                            area_label = next(
+                                (
+                                    r.area_name
+                                    for r in self.records.values()
+                                    if r.area_id == matched_area_id and r.area_name
+                                ),
+                                matched_area_id,
+                            )
+                            raise Rejected(
+                                "invalid_arguments",
+                                "correct_parameters",
+                                field="query",
+                                suggested_parameter="area",
+                                suggested_area=area_label,
+                                hint=(
+                                    f"'{a['query']}' matches area '{area_label}', not an entity name. "
+                                    f"Retry with area='{area_label}' (and domain='light' for lights, or the desired domain) instead of query."
+                                ),
+                            )
                     raise Rejected()
                 self.explicit.add(rows[0].entity_id)
         if write:

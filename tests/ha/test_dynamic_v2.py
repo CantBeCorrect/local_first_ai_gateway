@@ -1004,6 +1004,18 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ok["status"], "scheduled", ok)
         self.assertEqual(ok["occurrence"], 2)
 
+        # 3. query matching an area name returns a safe corrective hint (never silently broadens),
+        #    and 'type' maps cleanly to 'domain'.
+        area_miss = await self.call(action="turn_on", query="office")
+        self.assertFalse(area_miss["ok"], area_miss)
+        self.assertEqual(area_miss["next_action"], "correct_parameters", area_miss)
+        self.assertEqual(area_miss["suggested_parameter"], "area", area_miss)
+        self.assertIn("area=", area_miss.get("hint", ""), area_miss)
+
+        typed = await self.call("find_entities", area="office", type="Light")
+        self.assertTrue(typed["ok"], typed)
+        self.assertTrue(all(e["domain"] == "light" for e in typed["entities"]), typed)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
