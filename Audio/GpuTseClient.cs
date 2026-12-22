@@ -5,6 +5,15 @@ using System.Text.Json;
 
 namespace LocalFirstAiGateway.Audio;
 
+public sealed record TseModelDownloadResult(
+    bool Ready,
+    bool Verified,
+    long SizeBytes,
+    string? Sha256,
+    string? Error,
+    bool ModelLoaded = false,
+    string? Provider = null);
+
 public interface IGpuTseClient
 {
     Task<string?> StartSessionAsync(
@@ -30,6 +39,12 @@ public interface IGpuTseClient
         string? bearerToken,
         TimeSpan timeout,
         CancellationToken ct);
+
+    Task<TseModelDownloadResult?> DownloadModelAsync(
+        string endpointUrl,
+        string? bearerToken,
+        TimeSpan timeout,
+        CancellationToken ct) => Task.FromResult<TseModelDownloadResult?>(null);
 }
 
 /// <summary>
@@ -66,6 +81,7 @@ public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
             if (!string.IsNullOrEmpty(bearerToken))
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
             req.Headers.TryAddWithoutValidation("X-Tse-Min-Free-Vram-MiB", minFreeVramMiB.ToString());
+            req.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", Math.Clamp((int)timeout.TotalMilliseconds, 30, 1000).ToString());
 
             using var resp = await http.SendAsync(req, cts.Token);
             if (!resp.IsSuccessStatusCode) return null;
@@ -103,6 +119,7 @@ public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
             req.Headers.TryAddWithoutValidation("X-Tse-Session-Id", sessionId);
             req.Headers.TryAddWithoutValidation("X-Tse-Min-Free-Vram-MiB", minFreeVramMiB.ToString());
+            req.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", Math.Clamp((int)timeout.TotalMilliseconds, 30, 1000).ToString());
 
             using var resp = await http.SendAsync(req, cts.Token);
             if (resp.StatusCode == HttpStatusCode.ServiceUnavailable)
@@ -112,6 +129,10 @@ public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
                     return (null, "vram_insufficient");
                 if (body.Contains("desktop_protected", StringComparison.OrdinalIgnoreCase))
                     return (null, "desktop_protected");
+                if (body.Contains("tse_model_unavailable", StringComparison.OrdinalIgnoreCase))
+                    return (null, "tse_model_missing");
+                if (body.Contains("tse_warming", StringComparison.OrdinalIgnoreCase))
+                    return (null, "tse_warming");
                 return (null, "tse_unavailable");
             }
             if (!resp.IsSuccessStatusCode)
@@ -150,6 +171,47 @@ public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
         catch
         {
             // Best-effort unload; never block Ollama model swaps.
+        }
+    }
+
+    public async Task<TseModelDownloadResult?> DownloadModelAsync(
+        string endpointUrl,
+        string? bearerToken,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpointUrl.TrimEnd('/') + "/models/download")
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrEmpty(bearerToken))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+            using var resp = await http.SendAsync(req, cts.Token);
+            var text = await resp.Content.ReadAsStringAsync(cts.Token);
+            if (!resp.IsSuccessStatusCode)
+                return new TseModelDownloadResult(false, false, 0, null, $"http_{(int)resp.StatusCode}");
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            bool ready = root.TryGetProperty("ready", out var r) && r.ValueKind == JsonValueKind.True;
+            bool verified = root.TryGetProperty("verified", out var v) && v.ValueKind == JsonValueKind.True;
+            long size = root.TryGetProperty("sizeBytes", out var s) && s.TryGetInt64(out var sb) ? sb : 0;
+            string? sha = root.TryGetProperty("sha256", out var h) && h.ValueKind == JsonValueKind.String ? h.GetString() : null;
+            string? err = root.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null;
+            bool loaded = root.TryGetProperty("modelLoaded", out var ml) && ml.ValueKind == JsonValueKind.True;
+            string? prov = root.TryGetProperty("provider", out var pv) && pv.ValueKind == JsonValueKind.String ? pv.GetString() : null;
+            return new TseModelDownloadResult(ready, verified, size, sha, err, loaded, prov);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new TseModelDownloadResult(false, false, 0, null, "timeout");
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            return new TseModelDownloadResult(false, false, 0, null, ex.GetType().Name);
         }
     }
 }

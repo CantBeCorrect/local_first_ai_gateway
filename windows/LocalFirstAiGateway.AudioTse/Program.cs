@@ -93,6 +93,29 @@ app.MapGet("/health", () =>
     });
 });
 
+app.MapPost("/models/download", async (HttpContext ctx) =>
+{
+    logger.LogInformation("AudioTse model download/verification requested.");
+    var status = await modelManager.EnsureDownloadedAsync(ctx.RequestAborted);
+    if (status.Ready && status.Verified && !engine.IsModelLoaded)
+    {
+        if (engine.TryLoad(status.FilePath, allowCpuFallback))
+            logger.LogInformation("AudioTse model loaded after download via provider={Provider}", engine.Provider);
+        else
+            logger.LogWarning("AudioTse model downloaded but load failed (provider={Provider})", engine.Provider);
+    }
+    return Results.Json(new
+    {
+        ready = status.Ready,
+        verified = status.Verified,
+        sizeBytes = status.SizeBytes,
+        sha256 = status.Sha256,
+        error = status.Error,
+        modelLoaded = engine.IsModelLoaded,
+        provider = engine.Provider
+    });
+});
+
 app.MapPost("/tse/session", async (HttpContext ctx) =>
 {
     var size = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();

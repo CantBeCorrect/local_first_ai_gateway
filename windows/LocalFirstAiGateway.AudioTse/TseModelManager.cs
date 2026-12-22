@@ -11,13 +11,14 @@ public sealed record TseModelStatus(
     string? Error);
 
 /// <summary>
-/// Manages the pinned WeSep / MossFormer2-TSE ONNX model in
+/// Manages the pinned USEF-TFGridNet (WHAMR! noisy+reverberant) Target Speaker Extraction ONNX model in
 /// C:\ProgramData\LocalFirstAiGateway\audio-models\ with SHA-256 verification.
 /// </summary>
 public sealed class TseModelManager
 {
-    public const string DefaultFileName = "wesep_tse.onnx";
-    public const string DefaultDownloadUrl = "https://huggingface.co/Wespeaker/wesep-bsrnn-voxceleb/resolve/main/bsrnn_tse.onnx";
+    public const string DefaultFileName = "usef_tse_tfgridnet_whamr.onnx";
+    public const string DefaultDownloadUrl = "https://huggingface.co/bitsydarel/usef-tse-onnx/resolve/main/usef_tse_tfgridnet_whamr.onnx";
+    public const string DefaultExpectedSha256 = "caf517c3db772bf91003f290fdfbb32a90f52b88c567dcb6d41c420f0fd949cc";
     private const long MaxModelBytes = 256L * 1024 * 1024;
 
     private readonly string modelsDir;
@@ -33,8 +34,11 @@ public sealed class TseModelManager
         modelsDir = string.IsNullOrWhiteSpace(modelsDirectory)
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "LocalFirstAiGateway", "audio-models")
             : modelsDirectory;
-        this.downloadUrl = string.IsNullOrWhiteSpace(downloadUrl) ? DefaultDownloadUrl : downloadUrl;
-        this.expectedSha256 = string.IsNullOrWhiteSpace(expectedSha256) ? null : expectedSha256.Trim().ToLowerInvariant();
+        bool useDefaultUrl = string.IsNullOrWhiteSpace(downloadUrl);
+        this.downloadUrl = useDefaultUrl ? DefaultDownloadUrl : downloadUrl!;
+        this.expectedSha256 = !string.IsNullOrWhiteSpace(expectedSha256)
+            ? expectedSha256.Trim().ToLowerInvariant()
+            : (useDefaultUrl ? DefaultExpectedSha256 : null);
         http = httpClient ?? new HttpClient(new SocketsHttpHandler
         {
             AllowAutoRedirect = true,

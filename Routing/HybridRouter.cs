@@ -138,6 +138,7 @@ public sealed class HybridRouter
         lock(sync) EnsureModelStateLocked(key).LastContext = context;
     }
     public bool LatestReady { get { lock(sync) return ReadyFor(LocalModelCanonical, DefaultStateLocked()?.LastContext?.Effective ?? DefaultContext(LocalModelCanonical)); } }
+    public bool HasAnyResidentModel { get { lock(sync) return modelStates.Values.Any(IsStateReadyLocked); } }
     private int? DefaultContext(string? model = null) => SelectContext(new JsonObject(), model).Effective;
     public ContextSelection SelectContext(JsonObject input) => SelectContext(input, LocalModelCanonical);
     public ContextSelection SelectContext(JsonObject input, string? model) {

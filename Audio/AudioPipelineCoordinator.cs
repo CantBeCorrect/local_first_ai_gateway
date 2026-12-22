@@ -132,6 +132,27 @@ public sealed class AudioPipelineCoordinator : IDisposable
         await tseClient.UnloadAsync(endpoint, eligibility.BearerToken, TimeSpan.FromMilliseconds(200), ct);
     }
 
+    public async Task<TseModelDownloadResult?> DownloadWindowsTseModelAsync(
+        string? explicitEndpoint,
+        string? bearerToken,
+        CancellationToken ct = default)
+    {
+        var (online, agentEndpoint, report) = AgentTseState();
+        var endpoint = !string.IsNullOrWhiteSpace(explicitEndpoint) ? explicitEndpoint : (online ? agentEndpoint : null);
+        if (string.IsNullOrWhiteSpace(endpoint))
+            return new TseModelDownloadResult(false, false, 0, null, "pc_asleep_or_tse_offline");
+
+        log.LogInformation("Requesting Windows GPU TSE model download/verification at {Endpoint}", endpoint);
+        var result = await tseClient.DownloadModelAsync(endpoint, bearerToken, TimeSpan.FromMinutes(3), ct);
+        if (result is { Ready: true, Verified: true } && report is not null && agentEndpoint is not null)
+        {
+            ReportAgentTseStatus(
+                report with { ModelReady = true, Provider = result.Provider ?? report.Provider },
+                agentEndpoint);
+        }
+        return result;
+    }
+
     public async Task<AudioPipelineResult> ProcessAudioStreamAsync(
         Stream pcmStream,
         AudioStreamRequest request,

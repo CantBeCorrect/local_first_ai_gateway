@@ -149,7 +149,7 @@ AudioGpuTseEligibility EvaluateGpuTseEligibility(RuntimeSettings cfg) {
     }
     if (!hasExplicitOverride && !agentOnline) return new(false, "pc_asleep", null, null, null);
     if (observedRouter.Warming) return new(false, "llm_warming", null, null, null);
-    if (!observedRouter.LatestReady) return new(false, "llm_not_resident", null, null, null);
+    if (!observedRouter.LatestReady && !observedRouter.HasAnyResidentModel) return new(false, "llm_not_resident", null, null, null);
     if (prot.BlockLocal) return new(false, "desktop_protected", null, null, null);
     var (tseOnline, agentEndpoint, agentReport) = audioPipeline?.AgentTseState() ?? (false, null, null);
     long? freeVramMiB = null;
@@ -164,6 +164,8 @@ AudioGpuTseEligibility EvaluateGpuTseEligibility(RuntimeSettings cfg) {
     var endpoint = hasExplicitOverride ? configuredAudioTseEndpoint : (tseOnline ? agentEndpoint : null);
     if (string.IsNullOrWhiteSpace(endpoint))
         return new(false, "tse_unavailable", null, null, freeVramMiB);
+    if (!hasExplicitOverride && agentReport is { ModelReady: false })
+        return new(false, "tse_model_missing", endpoint, agentToken, freeVramMiB);
     return new(true, null, endpoint, agentToken, freeVramMiB);
 }
 audioPipeline = new AudioPipelineCoordinator(
@@ -979,7 +981,8 @@ app.MapPost("/gateway/agent/audio-tse", (HttpContext ctx, AgentAudioTseReport re
 app.MapGet("/gateway/manage/audio/status", () => Results.Json(audioPipeline.Status(CurrentSettings())));
 app.MapPost("/gateway/manage/audio/models/download", async (CancellationToken ct) => {
     var modelsResult = await audioModelManager.EnsureModelsDownloadedAsync(ct);
-    return Results.Json(new { models = modelsResult, status = audioPipeline.Status(CurrentSettings()) });
+    var winTseModel = await audioPipeline.DownloadWindowsTseModelAsync(configuredAudioTseEndpoint, agentToken, ct);
+    return Results.Json(new { models = modelsResult, windowsTseModel = winTseModel, status = audioPipeline.Status(CurrentSettings()) });
 });
 app.MapPost("/gateway/audio/stt/stream", async (HttpContext ctx) => {
     var cfg = CurrentSettings();

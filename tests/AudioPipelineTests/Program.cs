@@ -623,6 +623,24 @@ try
         }
     }
 
+    // 13. DownloadWindowsTseModelAsync updates cached AgentAudioTseReport ModelReady flag.
+    {
+        var fakeTse = new FakeGpuTseClient();
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("ok"),
+            fakeTse,
+            _ => new AudioGpuTseEligibility(false, "tse_model_missing", null, null, null),
+            NullLogger.Instance);
+        coord.ReportAgentTseStatus(new AgentAudioTseReport(true, 11435, ModelReady: false, SidecarRunning: false, FreeVramMiB: 8192), "http://10.0.0.5:11435");
+        var before = coord.AgentTseState();
+        Check(before.Online && before.Report is { ModelReady: false }, "Initial agent TSE report should have ModelReady=false");
+        var dl = await coord.DownloadWindowsTseModelAsync(null, "tok", CancellationToken.None);
+        Check(dl is { Ready: true, Verified: true } && fakeTse.DownloadCalls == 1, "DownloadWindowsTseModelAsync should invoke client and succeed");
+        var after = coord.AgentTseState();
+        Check(after.Report is { ModelReady: true, Provider: "DirectML" }, "Agent TSE report should flip to ModelReady=true after download");
+    }
+
     Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel GPU TSE, SHA-256, telemetry, and settings tests passed.");
 }
 finally
@@ -743,6 +761,7 @@ sealed class FakeGpuTseClient(int delayMs = 0, byte? markerByte = null) : IGpuTs
     public int SessionCalls { get; private set; }
     public int ChunkCalls { get; private set; }
     public int UnloadCalls { get; private set; }
+    public int DownloadCalls { get; private set; }
 
     public async Task<string?> StartSessionAsync(string endpointUrl, string? bearerToken, ReadOnlyMemory<byte> anchorPcm16, float[]? anchorEmbedding, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
     {
@@ -776,6 +795,12 @@ sealed class FakeGpuTseClient(int delayMs = 0, byte? markerByte = null) : IGpuTs
     {
         UnloadCalls++;
         return Task.CompletedTask;
+    }
+
+    public Task<TseModelDownloadResult?> DownloadModelAsync(string endpointUrl, string? bearerToken, TimeSpan timeout, CancellationToken ct)
+    {
+        DownloadCalls++;
+        return Task.FromResult<TseModelDownloadResult?>(new TseModelDownloadResult(true, true, 63113499, "caf517", null, true, "DirectML"));
     }
 }
 

@@ -203,10 +203,12 @@ internal sealed class AudioTseManager : IDisposable
     private readonly ITseSidecarRuntime sidecar;
     private readonly Func<bool> isDesktopProtected;
     private readonly Func<bool> isOllamaWarming;
+    private readonly Func<bool> isModelReady;
     private readonly HttpClient sidecarHttp;
     private readonly Action<string> log;
     private readonly RateLimitedErrorLogger proxyErrors;
     private readonly TimeSpan sidecarProxyTimeout;
+    private readonly TimeSpan modelDownloadTimeout;
 
     private TcpListener? listener;
     private CancellationTokenSource? serverCts;
@@ -215,6 +217,25 @@ internal sealed class AudioTseManager : IDisposable
 
     public int BoundPort => boundPort;
     public bool SidecarRunning => sidecar.IsRunning;
+
+    public static bool HasVerifiedDefaultTseModelOnDisk()
+    {
+        try
+        {
+            var path = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "LocalFirstAiGateway",
+                "audio-models",
+                "usef_tse_tfgridnet_whamr.onnx");
+            if (!File.Exists(path)) return false;
+            var info = new FileInfo(path);
+            return info.Length > 0 && info.Length <= 256L * 1024 * 1024;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public AudioTseManager(
         IPAddress listenIp,
@@ -226,7 +247,9 @@ internal sealed class AudioTseManager : IDisposable
         Func<bool>? isOllamaWarming = null,
         HttpClient? sidecarHttp = null,
         TimeSpan? sidecarProxyTimeout = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<bool>? isModelReady = null,
+        TimeSpan? modelDownloadTimeout = null)
     {
         this.listenIp = listenIp;
         requestedPort = port;
@@ -236,6 +259,7 @@ internal sealed class AudioTseManager : IDisposable
         this.sidecar = sidecar;
         this.isDesktopProtected = isDesktopProtected ?? (() => false);
         this.isOllamaWarming = isOllamaWarming ?? (() => false);
+        this.isModelReady = isModelReady ?? HasVerifiedDefaultTseModelOnDisk;
         this.sidecarHttp = sidecarHttp ?? new HttpClient(new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
@@ -244,6 +268,7 @@ internal sealed class AudioTseManager : IDisposable
         })
         { Timeout = Timeout.InfiniteTimeSpan };
         this.sidecarProxyTimeout = sidecarProxyTimeout ?? TimeSpan.FromMilliseconds(150);
+        this.modelDownloadTimeout = modelDownloadTimeout ?? TimeSpan.FromMinutes(3);
         this.log = log ?? (_ => { });
         proxyErrors = new RateLimitedErrorLogger(this.log);
     }
@@ -295,7 +320,7 @@ internal sealed class AudioTseManager : IDisposable
                     {
                         available = boundPort > 0 && !isDesktopProtected(),
                         port = boundPort,
-                        modelReady = true,
+                        modelReady = isModelReady(),
                         sidecarRunning = sidecar.IsRunning,
                         freeVramMiB = freeVram,
                         provider = "DirectML"
@@ -362,10 +387,28 @@ internal sealed class AudioTseManager : IDisposable
                     {
                         status = "ok",
                         sidecarRunning = sidecar.IsRunning,
+                        modelReady = isModelReady(),
                         freeVramMiB = vramProvider.GetFreeVramMiB(),
                         desktopProtected = isDesktopProtected(),
                         ollamaWarming = isOllamaWarming()
                     }, ct);
+                    return;
+                }
+
+                if (req.Method == "POST" && req.Path == "/models/download")
+                {
+                    bool wasRunning = sidecar.IsRunning;
+                    if (!sidecar.TryEnsureStarted(bearerToken, out var startErr))
+                    {
+                        proxyErrors.RecordError("tse_guard", startErr ?? "sidecar_unavailable",
+                            $"AudioTse rejected {req.Path}: {startErr ?? "sidecar_unavailable"}.");
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
+                            new { error = startErr ?? "sidecar_unavailable" }, ct);
+                        return;
+                    }
+                    if (!wasRunning)
+                        await WaitForSidecarReadyAsync(TimeSpan.FromSeconds(10), ct);
+                    await ProxyToSidecarAsync(stream, req, modelDownloadTimeout, freshlyStarted: false, ct);
                     return;
                 }
 
@@ -401,6 +444,14 @@ internal sealed class AudioTseManager : IDisposable
                         minVram = parsedMin;
                     }
 
+                    var effectiveTimeout = sidecarProxyTimeout;
+                    if (req.Headers.TryGetValue("x-tse-timeout-ms", out var timeoutHdr) &&
+                        int.TryParse(timeoutHdr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedTimeout) &&
+                        parsedTimeout is >= 30 and <= 1000)
+                    {
+                        effectiveTimeout = TimeSpan.FromMilliseconds(parsedTimeout);
+                    }
+
                     var freeVram = vramProvider.GetFreeVramMiB();
                     if (freeVram is not long free || free < minVram)
                     {
@@ -411,6 +462,7 @@ internal sealed class AudioTseManager : IDisposable
                         return;
                     }
 
+                    bool wasRunning = sidecar.IsRunning;
                     if (!sidecar.TryEnsureStarted(bearerToken, out var startErr))
                     {
                         proxyErrors.RecordError("tse_guard", startErr ?? "sidecar_unavailable",
@@ -420,7 +472,7 @@ internal sealed class AudioTseManager : IDisposable
                         return;
                     }
 
-                    await ProxyToSidecarAsync(stream, req, ct);
+                    await ProxyToSidecarAsync(stream, req, effectiveTimeout, freshlyStarted: !wasRunning, ct);
                     return;
                 }
 
@@ -433,10 +485,29 @@ internal sealed class AudioTseManager : IDisposable
         }
     }
 
-    private async Task ProxyToSidecarAsync(Stream clientStream, RawHttpRequest incoming, CancellationToken ct)
+    private async Task WaitForSidecarReadyAsync(TimeSpan maxWait, CancellationToken ct)
+    {
+        var deadline = DateTimeOffset.UtcNow + maxWait;
+        while (DateTimeOffset.UtcNow < deadline && !ct.IsCancellationRequested && sidecar.IsRunning)
+        {
+            try
+            {
+                using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                probeCts.CancelAfter(TimeSpan.FromMilliseconds(250));
+                using var msg = new HttpRequestMessage(HttpMethod.Get, sidecar.EndpointUrl.TrimEnd('/') + "/health");
+                msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+                using var resp = await sidecarHttp.SendAsync(msg, probeCts.Token);
+                if (resp.IsSuccessStatusCode) return;
+            }
+            catch { }
+            try { await Task.Delay(100, ct); } catch { break; }
+        }
+    }
+
+    private async Task ProxyToSidecarAsync(Stream clientStream, RawHttpRequest incoming, TimeSpan timeout, bool freshlyStarted, CancellationToken ct)
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(sidecarProxyTimeout);
+        timeoutCts.CancelAfter(timeout);
 
         try
         {
@@ -468,8 +539,12 @@ internal sealed class AudioTseManager : IDisposable
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             proxyErrors.RecordError("tse_proxy", "tse_timeout",
-                $"AudioTse proxy timeout on {incoming.Path} (>{sidecarProxyTimeout.TotalMilliseconds:F0}ms).");
+                $"AudioTse proxy timeout on {incoming.Path} (>{timeout.TotalMilliseconds:F0}ms).");
             await WriteJsonResponseAsync(clientStream, 504, "Gateway Timeout", new { error = "tse_timeout" }, ct);
+        }
+        catch (HttpRequestException) when (freshlyStarted && !ct.IsCancellationRequested)
+        {
+            await WriteJsonResponseAsync(clientStream, 503, "Service Unavailable", new { error = "tse_warming" }, ct);
         }
         catch (Exception ex)
         {

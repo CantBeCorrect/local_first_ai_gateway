@@ -225,7 +225,24 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
         Check(tseLogs.Any(l => l.Contains("desktop_protected")), "AudioTseManager must log desktop_protected rejections");
     }
 
-    // 7h. LogFileTailer parses audio_tse sidecar logs.
+    // 7h. /models/download starts sidecar, forwards with extended timeout, and returns model status;
+    //     X-Tse-Timeout-Ms overrides default 80ms proxy timeout.
+    desktopProtected = false;
+    var dlResp = await client.PostAsync("/models/download", new StringContent("{}", Encoding.UTF8, "application/json"));
+    var dlBody = await dlResp.Content.ReadAsStringAsync();
+    Check(dlResp.StatusCode == HttpStatusCode.OK && dlBody.Contains("\"verified\":true"),
+        $"POST /models/download should succeed, got {(int)dlResp.StatusCode}: {dlBody}");
+
+    sidecarHandler.DelayMs = 130;
+    var customTimeoutReq = new HttpRequestMessage(HttpMethod.Post, "/tse/chunk") { Content = new ByteArrayContent([1, 2, 3, 4]) };
+    customTimeoutReq.Headers.TryAddWithoutValidation("X-Tse-Session-Id", "sess-1");
+    customTimeoutReq.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", "300");
+    var customTimeoutResp = await client.SendAsync(customTimeoutReq);
+    Check(customTimeoutResp.StatusCode == HttpStatusCode.OK,
+        $"X-Tse-Timeout-Ms=300 must override 80ms default timeout, got {(int)customTimeoutResp.StatusCode}");
+    sidecarHandler.DelayMs = 0;
+
+    // 7i. LogFileTailer parses audio_tse sidecar logs.
     var parsedTse = LogFileTailer.ParseLine("audio_tse", "2026-12-22T12:00:00.0000000+00:00 [stderr] AudioTse DirectML load failed");
     Check(parsedTse.Source == "audio_tse" && parsedTse.Level == "error", "audio_tse error lines must be parsed with level=error");
 }
@@ -282,6 +299,16 @@ sealed class FakeSidecarHttpHandler : HttpMessageHandler
         if (DelayMs > 0)
             await Task.Delay(DelayMs, cancellationToken);
         var path = request.RequestUri?.AbsolutePath ?? "";
+        if (path == "/health")
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"status\":\"ok\",\"modelLoaded\":true,\"modelReady\":true}", Encoding.UTF8, "application/json")
+            };
+        if (path == "/models/download")
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"ready\":true,\"verified\":true,\"sizeBytes\":63113499,\"sha256\":\"abc\",\"modelLoaded\":true,\"provider\":\"DirectML\"}", Encoding.UTF8, "application/json")
+            };
         if (path == "/tse/session")
             return new HttpResponseMessage(HttpStatusCode.OK)
             {

@@ -4,16 +4,38 @@ using Microsoft.ML.OnnxRuntime.Tensors;
 
 namespace LocalFirstAiGateway.AudioTse;
 
-public sealed record TseSessionInfo(string SessionId, float[] AnchorAudio, float[]? AnchorEmbedding, DateTimeOffset CreatedUtc);
+public sealed class TseSessionInfo(
+    string sessionId,
+    float[] anchorAudio16k,
+    float[]? anchorEmbedding,
+    float[] enrollment8k,
+    float[] mixtureWindow8k,
+    DateTimeOffset createdUtc)
+{
+    public string SessionId { get; } = sessionId;
+    public float[] AnchorAudio { get; } = anchorAudio16k;
+    public float[]? AnchorEmbedding { get; } = anchorEmbedding;
+    public float[] Enrollment8k { get; } = enrollment8k;
+    public float[] MixtureWindow8k { get; } = mixtureWindow8k;
+    public float LastOutput8kSample { get; set; }
+    public bool HasOutput8kSample { get; set; }
+    public DateTimeOffset CreatedUtc { get; } = createdUtc;
+}
 
 /// <summary>
 /// DirectML GPU-accelerated Target Speaker Extraction ONNX inference engine.
+/// Supports both fixed-window 8 kHz USEF-TFGridNet models ([1, 16000] mixture, [1, 64000] enrollment)
+/// via anti-aliased 16 kHz <-> 8 kHz causal rolling-window resampling, and generic dynamic-shape 16 kHz models.
 /// Disposing or calling Unload() immediately releases the ONNX DirectML session so VRAM is freed.
 /// </summary>
 public sealed class TseEngine : IDisposable
 {
+    private const int UsefMixtureSamples8k = 16000;    // 2.0 s @ 8 kHz
+    private const int UsefEnrollmentSamples8k = 64000; // 8.0 s @ 8 kHz
+
     private readonly object gate = new();
     private InferenceSession? session;
+    private bool isFixed8kUsefModel;
     private string provider = "unloaded";
     private TseSessionInfo? activeSession;
     private bool disposed;
@@ -39,6 +61,8 @@ public sealed class TseEngine : IDisposable
                 };
                 dmlOpts.AppendExecutionProvider_DML(0);
                 session = new InferenceSession(modelPath, dmlOpts);
+                isFixed8kUsefModel = DetectFixed8kUsefModel(session);
+                WarmupDirectMlLocked(session, isFixed8kUsefModel);
                 provider = "DirectML";
                 return true;
             }
@@ -58,6 +82,7 @@ public sealed class TseEngine : IDisposable
                         GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL
                     };
                     session = new InferenceSession(modelPath, cpuOpts);
+                    isFixed8kUsefModel = DetectFixed8kUsefModel(session);
                     provider = "CPU";
                     return true;
                 }
@@ -74,10 +99,23 @@ public sealed class TseEngine : IDisposable
     public string StartSession(byte[] anchorPcm16, float[]? anchorEmbedding)
     {
         var id = Guid.NewGuid().ToString("N");
-        var floats = Pcm16ToFloat32(anchorPcm16);
+        var floats16k = Pcm16ToFloat32(anchorPcm16);
+        var anchor8k = Downsample16kTo8k(floats16k);
+
+        var enrollment8k = new float[UsefEnrollmentSamples8k];
+        int copyEnroll = Math.Min(anchor8k.Length, enrollment8k.Length);
+        if (copyEnroll > 0)
+            Array.Copy(anchor8k, 0, enrollment8k, 0, copyEnroll);
+
+        // Seed the 2.0s causal mixture ring buffer with the trailing anchor audio so the first chunk has full context.
+        var mixtureWindow8k = new float[UsefMixtureSamples8k];
+        int copyCtx = Math.Min(anchor8k.Length, mixtureWindow8k.Length);
+        if (copyCtx > 0)
+            Array.Copy(anchor8k, anchor8k.Length - copyCtx, mixtureWindow8k, mixtureWindow8k.Length - copyCtx, copyCtx);
+
         lock (gate)
         {
-            activeSession = new TseSessionInfo(id, floats, anchorEmbedding, DateTimeOffset.UtcNow);
+            activeSession = new TseSessionInfo(id, floats16k, anchorEmbedding, enrollment8k, mixtureWindow8k, DateTimeOffset.UtcNow);
         }
         return id;
     }
@@ -93,14 +131,17 @@ public sealed class TseEngine : IDisposable
             if (session is null)
                 return null;
 
-            var mixture = Pcm16ToFloat32(mixedPcm16);
-            var inputs = BuildInputs(session, mixture, activeSession.AnchorAudio, activeSession.AnchorEmbedding);
+            var mixture16k = Pcm16ToFloat32(mixedPcm16);
+            if (isFixed8kUsefModel)
+                return ProcessFixed8kUsefChunkLocked(session, activeSession, mixture16k);
+
+            var inputs = BuildInputs(session, mixture16k, activeSession.AnchorAudio, activeSession.AnchorEmbedding);
             using var results = session.Run(inputs);
             var separated = results.First().AsEnumerable<float>().ToArray();
             if (separated.Length == 0) return null;
 
             // Match output sample length to input chunk length.
-            var aligned = new float[mixture.Length];
+            var aligned = new float[mixture16k.Length];
             Array.Copy(separated, aligned, Math.Min(separated.Length, aligned.Length));
             return Float32ToPcm16(aligned);
         }
@@ -111,6 +152,7 @@ public sealed class TseEngine : IDisposable
         lock (gate)
         {
             activeSession = null;
+            isFixed8kUsefModel = false;
             if (session is not null)
             {
                 try { session.Dispose(); } catch { }
@@ -118,6 +160,124 @@ public sealed class TseEngine : IDisposable
             }
             provider = "unloaded";
         }
+    }
+
+    private static bool DetectFixed8kUsefModel(InferenceSession s)
+    {
+        if (s.InputMetadata.Count < 2) return false;
+        var metas = s.InputMetadata.Values.ToArray();
+        int d0 = metas[0].Dimensions.Length >= 2 ? metas[0].Dimensions[^1] : -1;
+        int d1 = metas[1].Dimensions.Length >= 2 ? metas[1].Dimensions[^1] : -1;
+        return d0 == UsefMixtureSamples8k && d1 == UsefEnrollmentSamples8k;
+    }
+
+    private static void WarmupDirectMlLocked(InferenceSession s, bool fixed8kUsef)
+    {
+        if (!fixed8kUsef) return;
+        try
+        {
+            var metaList = s.InputMetadata.ToArray();
+            var inputs = new List<NamedOnnxValue>(2)
+            {
+                NamedOnnxValue.CreateFromTensor(metaList[0].Key, new DenseTensor<float>(new float[UsefMixtureSamples8k], [1, UsefMixtureSamples8k])),
+                NamedOnnxValue.CreateFromTensor(metaList[1].Key, new DenseTensor<float>(new float[UsefEnrollmentSamples8k], [1, UsefEnrollmentSamples8k]))
+            };
+            using var _ = s.Run(inputs);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"AudioTse DirectML warmup warning ({ex.GetType().Name}): {ex.Message}");
+        }
+    }
+
+    private static byte[]? ProcessFixed8kUsefChunkLocked(InferenceSession s, TseSessionInfo sess, float[] mixture16k)
+    {
+        var chunk8k = Downsample16kTo8k(mixture16k);
+        if (chunk8k.Length == 0) return Float32ToPcm16(new float[mixture16k.Length]);
+
+        var output8k = new float[chunk8k.Length];
+        int offset = 0;
+        var window = sess.MixtureWindow8k;
+        var metaList = s.InputMetadata.ToArray();
+        string mixName = metaList[0].Key;
+        string enrollName = metaList[1].Key;
+        var enrollTensor = new DenseTensor<float>(sess.Enrollment8k, [1, UsefEnrollmentSamples8k]);
+
+        while (offset < chunk8k.Length)
+        {
+            int take = Math.Min(UsefMixtureSamples8k, chunk8k.Length - offset);
+            if (take < UsefMixtureSamples8k)
+            {
+                Array.Copy(window, take, window, 0, UsefMixtureSamples8k - take);
+                Array.Copy(chunk8k, offset, window, UsefMixtureSamples8k - take, take);
+            }
+            else
+            {
+                Array.Copy(chunk8k, offset, window, 0, UsefMixtureSamples8k);
+            }
+
+            var mixTensor = new DenseTensor<float>(window, [1, UsefMixtureSamples8k]);
+            var inputs = new List<NamedOnnxValue>(2)
+            {
+                NamedOnnxValue.CreateFromTensor(mixName, mixTensor),
+                NamedOnnxValue.CreateFromTensor(enrollName, enrollTensor)
+            };
+            using var results = s.Run(inputs);
+            var extracted = results.First().AsEnumerable<float>().ToArray();
+            if (extracted.Length < take) return null;
+
+            int srcStart = Math.Max(0, extracted.Length - take);
+            Array.Copy(extracted, srcStart, output8k, offset, take);
+            offset += take;
+        }
+
+        var upsampled16k = Upsample8kTo16k(output8k, mixture16k.Length, sess);
+        return Float32ToPcm16(upsampled16k);
+    }
+
+    /// <summary>Anti-aliased 5-tap symmetric low-pass FIR downsample by 2x (16 kHz -> 8 kHz).</summary>
+    public static float[] Downsample16kTo8k(ReadOnlySpan<float> input16k)
+    {
+        int n8 = input16k.Length / 2;
+        if (n8 == 0) return [];
+        var out8 = new float[n8];
+        int last = input16k.Length - 1;
+        for (int i = 0; i < n8; i++)
+        {
+            int c = i * 2;
+            float xm2 = input16k[Math.Max(0, c - 2)];
+            float xm1 = input16k[Math.Max(0, c - 1)];
+            float x0 = input16k[c];
+            float xp1 = input16k[Math.Min(last, c + 1)];
+            float xp2 = input16k[Math.Min(last, c + 2)];
+            out8[i] = 0.0625f * xm2 + 0.25f * xm1 + 0.375f * x0 + 0.25f * xp1 + 0.0625f * xp2;
+        }
+        return out8;
+    }
+
+    /// <summary>Seamless linear-interpolation upsample by 2x (8 kHz -> 16 kHz) with boundary continuity.</summary>
+    public static float[] Upsample8kTo16k(ReadOnlySpan<float> input8k, int targetLength16k, TseSessionInfo? sess = null)
+    {
+        var out16 = new float[targetLength16k];
+        if (input8k.Length == 0 || targetLength16k == 0) return out16;
+        float prev = sess is { HasOutput8kSample: true } ? sess.LastOutput8kSample : input8k[0];
+        int outIdx = 0;
+        for (int i = 0; i < input8k.Length && outIdx < targetLength16k; i++)
+        {
+            float curr = input8k[i];
+            out16[outIdx++] = 0.5f * (prev + curr);
+            if (outIdx < targetLength16k)
+                out16[outIdx++] = curr;
+            prev = curr;
+        }
+        while (outIdx < targetLength16k)
+            out16[outIdx++] = prev;
+        if (sess is not null)
+        {
+            sess.LastOutput8kSample = input8k[^1];
+            sess.HasOutput8kSample = true;
+        }
+        return out16;
     }
 
     private static List<NamedOnnxValue> BuildInputs(
