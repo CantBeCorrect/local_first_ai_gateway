@@ -144,7 +144,19 @@ def plan(view, args):
                 previous["items"].append(i)
             else:
                 commands[eid] = cmd
-    require(commands, "no_eligible_targets")
+    if not commands:
+        unavail = [s["entity_id"] for s in skipped if s.get("error") == "target_unavailable"]
+        if unavail:
+            raise Rejected(
+                "no_eligible_targets",
+                "correct_parameters",
+                unavailable_entities=unavail[:8],
+                hint=(
+                    f"Target entity {', '.join(unavail[:4])} is currently unavailable in Home Assistant and was NOT executed/scheduled. "
+                    "Do NOT claim it succeeded; either target available room lights via area + domain='light' or tell the user it is unavailable."
+                ),
+            )
+        require(commands, "no_eligible_targets")
     check_count(view, len(commands.keys() | {r["entity_id"] for r in skipped}))
     return list(commands.values()), skipped
 

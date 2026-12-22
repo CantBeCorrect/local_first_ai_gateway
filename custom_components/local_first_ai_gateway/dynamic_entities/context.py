@@ -197,13 +197,13 @@ def build_static_instructions(
             "Never retry actions automatically.", "Never retry dispatched actions.")
                         for part in static_parts]
         v2_line = (
-            "find_entities=discover (batch multiple calls in parallel), get_states=read, summarize_states=totals. "
+            "find_entities=discover (batch in parallel), get_states=read, summarize_states=totals. "
             "After find_entities, call control immediately—never narrate/confirm without it. "
-            "control: domain=light for room lights, scope=home for whole-house (all off omits domain); batch multi-action turns in actions:[{target:{...},action:...}]. "
-            "A little/etwas, normal, much/viel = relative ±10/25/50%. "
+            "control: for room lights use area+domain='light' (never a single ceiling_1); for all lights use scope='home'+domain='light' (all devices off omits domain); batch multi-action turns in actions:[{target:{...},action:...}]. "
+            "A little/etwas, normal, much/viel = ±10/25/50%. "
             "reference: last_entity, last_controlled/last_results, remaining_candidates. "
             "Conditional ('when/wenn X, do Y'): resolve targets first, "
-            "call control with condition (window/door open='on', closed='off', trigger='on_crossing', occurrence: 1=next/nächstes Mal, 2=übernächstes Mal, 3=drittes Mal, after=ISO); confirm only after ok. "
+            "call control with condition (window/door open='on', closed='off', trigger='on_crossing', occurrence: 1=next/nächstes Mal, 2=übernächstes Mal, 3=drittes Mal, after=ISO); confirm only ok=true calls—never claim an ok=false call succeeded. "
             "Recurring needs HA automations. Correct entity_id once only if dispatched=false. "
             "pending_confirmation: ask exact plan and wait. Mention observations after execution."
         )

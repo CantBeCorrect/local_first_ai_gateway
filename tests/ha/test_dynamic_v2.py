@@ -1016,6 +1016,14 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(typed["ok"], typed)
         self.assertTrue(all(e["domain"] == "light" for e in typed["entities"]), typed)
 
+        # 4. Unavailable target returns explicit unavailable_entities + corrective hint.
+        self.set("fan.air", "unavailable")
+        unavail = await self.call(action="turn_on", entity_id="fan.air")
+        self.assertFalse(unavail["ok"], unavail)
+        self.assertEqual(unavail["error"], "no_eligible_targets", unavail)
+        self.assertEqual(unavail.get("unavailable_entities"), ["fan.air"], unavail)
+        self.assertIn("unavailable", unavail.get("hint", "").lower(), unavail)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
