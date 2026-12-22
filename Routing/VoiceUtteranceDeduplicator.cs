@@ -12,7 +12,10 @@ public sealed class VoiceUtteranceDeduplicator(TimeProvider? timeProvider = null
     private readonly byte[] key = RandomNumberGenerator.GetBytes(32);
     private readonly object gate = new();
     private readonly List<Entry> recent = [];
+    private readonly List<Entry> recentResponses = [];
     private const int Capacity = 64;
+    private const int MinEchoTokens = 4;
+    private const int DefaultEchoWindowMs = 20_000;
 
     private sealed record Entry(
         string ConversationKey,
@@ -57,6 +60,34 @@ public sealed class VoiceUtteranceDeduplicator(TimeProvider? timeProvider = null
     public bool TryCheckAndRecord(JsonObject? input, string conversationKey, int windowMilliseconds, out string? matchReason)
         => TryCheckAndRecord(input, conversationKey, windowMilliseconds, out matchReason, null, null, out _, out _);
 
+    public void RecordAssistantSpeech(string? conversationKey, JsonObject? assistant, Guid? requestId = null, string? satellite = null)
+    {
+        if (assistant?["content"] is not JsonValue cv || !cv.TryGetValue<string>(out var text) || string.IsNullOrWhiteSpace(text))
+            return;
+        RecordAssistantSpeechText(conversationKey, text, requestId, satellite);
+    }
+
+    public void RecordAssistantSpeechText(string? conversationKey, string? text, Guid? requestId = null, string? satellite = null)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        var tokens = Tokenize(text);
+        if (tokens.Count < MinEchoTokens) return;
+
+        var fullDigest = Hash("u:" + string.Join(' ', tokens));
+        var tokenDigests = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var tok in tokens)
+            tokenDigests.Add(Hash("t:" + tok));
+
+        var now = clock.GetTimestamp();
+        lock (gate)
+        {
+            PruneListLocked(recentResponses, now, TimeSpan.FromMilliseconds(DefaultEchoWindowMs));
+            if (recentResponses.Count >= Capacity)
+                recentResponses.RemoveAt(0);
+            recentResponses.Add(new Entry(conversationKey ?? "", fullDigest, tokenDigests, now, requestId, satellite));
+        }
+    }
+
     public bool TryCheckAndRecord(JsonObject? input, string conversationKey, int windowMilliseconds,
         out string? matchReason, Guid? requestId, string? satellite, out Guid? original, out double? elapsedMs)
     {
@@ -78,10 +109,28 @@ public sealed class VoiceUtteranceDeduplicator(TimeProvider? timeProvider = null
 
         var now = clock.GetTimestamp();
         var window = TimeSpan.FromMilliseconds(windowMilliseconds);
+        var echoWindow = TimeSpan.FromMilliseconds(Math.Max(windowMilliseconds, DefaultEchoWindowMs));
 
         lock (gate)
         {
-            PruneLocked(now, window);
+            PruneListLocked(recent, now, window);
+            PruneListLocked(recentResponses, now, echoWindow);
+
+            // Suppress cross-satellite (or immediate) TTS self-echoes where a satellite transcribes
+            // the assistant's own spoken confirmation as a new user utterance.
+            if (tokens.Count >= MinEchoTokens)
+            {
+                for (int i = recentResponses.Count - 1; i >= 0; i--)
+                {
+                    var resp = recentResponses[i];
+                    var echoReason = Match(resp, fullDigest, tokenDigests);
+                    if (echoReason is null) continue;
+                    matchReason = "tts_echo";
+                    original = resp.RequestId;
+                    elapsedMs = Math.Round(clock.GetElapsedTime(resp.Timestamp, now).TotalMilliseconds, 2);
+                    return true;
+                }
+            }
 
             for (int i = recent.Count - 1; i >= 0; i--)
             {
@@ -117,12 +166,12 @@ public sealed class VoiceUtteranceDeduplicator(TimeProvider? timeProvider = null
         return shorter >= 2 && (double)intersection / shorter >= 0.80 ? "containment" : null;
     }
 
-    private void PruneLocked(long now, TimeSpan window)
+    private void PruneListLocked(List<Entry> list, long now, TimeSpan window)
     {
         int removeCount = 0;
-        while (removeCount < recent.Count && clock.GetElapsedTime(recent[removeCount].Timestamp, now) > window)
+        while (removeCount < list.Count && clock.GetElapsedTime(list[removeCount].Timestamp, now) > window)
             removeCount++;
         if (removeCount > 0)
-            recent.RemoveRange(0, removeCount);
+            list.RemoveRange(0, removeCount);
     }
 }

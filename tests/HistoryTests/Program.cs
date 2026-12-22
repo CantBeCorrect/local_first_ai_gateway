@@ -272,6 +272,23 @@ try {
     if(!VoiceNarrationClassifier.HasPostDiscoveryZeroWriteContext(priorTurnControlInput))
         throw new Exception("Control call in an earlier user turn must not block control nudge on a new discovery turn");
 
+    // Safe post-failed-control correction nudge: fires when ALL control calls failed with correct_parameters
+    // and model gives up with a false confirmation (including inverted German clause '..., schalte ich ...').
+    var failedControlInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Beim übernächsten Mal, wenn ich das Fenster öffne, mach das Licht an"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"control","arguments":{"action":"turn_on","area":"Kitchen"}}}]},{"role":"tool","tool_name":"control","content":"{\"data\":{\"ok\":false,\"error\":\"invalid_arguments\",\"next_action\":\"correct_parameters\",\"field\":\"condition.occurrence\",\"hint\":\"Use occurrence=2.\"},\"error\":false}"}],"tools":[{"type":"function","function":{"name":"find_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control","parameters":{"type":"object"}}}]}""")!.AsObject();
+    var falseScheduledReply="Alles klar, beim übernächsten Mal, wenn du das Fenster im Home Office öffnest, schalte ich das Licht in der Küche an und den Fernseher aus.";
+    if(!VoiceNarrationClassifier.IsUnexecutedActionPromise(failedControlInput,falseScheduledReply))
+        throw new Exception("Expected inverted German false confirmation after failed control to be detected");
+    if(!VoiceNarrationClassifier.TryBuildActionNudge(failedControlInput,falseScheduledReply,out var failedNudge) || failedNudge is null)
+        throw new Exception("Expected failed-control correction nudge to build");
+    var failedNudgeMsg=failedNudge["messages"]!.AsArray().Last()!["content"]!.GetValue<string>();
+    if(!failedNudgeMsg.Contains("occurrence=2") || !failedNudgeMsg.Contains("NOTHING was executed"))
+        throw new Exception($"Failed-control correction nudge missing hint or warning: {failedNudgeMsg}");
+    if(VoiceNarrationClassifier.TryBuildActionNudge(failedControlInput,"Das konnte ich leider nicht einrichten.",out _))
+        throw new Exception("Honest failure admission after failed control must not trigger nudge");
+    var doNotRetryControlInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Turn on light"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"control","arguments":{}}}]},{"role":"tool","tool_name":"control","content":"{\"data\":{\"ok\":false,\"error\":\"operation_uncertain\",\"next_action\":\"do_not_retry\"},\"error\":false}"}],"tools":[{"type":"function","function":{"name":"control","parameters":{"type":"object"}}}]}""")!.AsObject();
+    if(VoiceNarrationClassifier.HasFailedControlZeroSuccessContext(doNotRetryControlInput,out _))
+        throw new Exception("do_not_retry / uncertain control result must NEVER trigger correction nudge");
+
     // V1 tool schemas (search_entities + control_entities) receive tool-name-accurate nudges.
     var v1ToolsInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Mach Hue Go an"}],"tools":[{"type":"function","function":{"name":"search_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control_entities","parameters":{"type":"object"}}}]}""")!.AsObject();
     if(!VoiceNarrationClassifier.TryBuildReadOnlyNudge(v1ToolsInput,"Ich suche die passenden Lichter für deinen Wunsch.",out var v1ReadOnlyNudge) || v1ReadOnlyNudge is null)

@@ -159,6 +159,18 @@ public static class VoiceNarrationClassifier
         "jetzt mache ich",
         "jetzt stelle ich",
         "nun schalte ich",
+        "schalte ich ",
+        "mache ich ",
+        "stelle ich ",
+        "dimme ich ",
+        "werde ich ",
+        "plane ich ",
+        "aktiviere ich ",
+        "deaktiviere ich ",
+        "öffne ich ",
+        "oeffne ich ",
+        "schließe ich ",
+        "schliesse ich ",
         "lass mich ",
         "i will ",
         "i'll ",
@@ -540,6 +552,7 @@ public static class VoiceNarrationClassifier
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
         if (HasPostDiscoveryZeroWriteContext(input) && IsUnexecutedControlPromise(text)) return true;
+        if (HasFailedControlZeroSuccessContext(input, out _) && IsUnexecutedControlPromise(text)) return true;
         return IsUnexecutedActionPromise(text);
     }
 
@@ -687,11 +700,146 @@ public static class VoiceNarrationClassifier
         return true;
     }
 
+    /// <summary>Returns true strictly when the current turn attempted one or more control calls,
+    /// ZERO control calls succeeded, and the last control call failed with next_action="correct_parameters".
+    /// Never fires if any write tool succeeded or had uncertain status.</summary>
+    public static bool HasFailedControlZeroSuccessContext(JsonObject input, out string? lastHint)
+    {
+        lastHint = null;
+        if (input["tools"] is not JsonArray tools || tools.Count == 0) return false;
+        bool hasControlTool = false;
+        foreach (var tool in tools)
+        {
+            var name = tool?["function"]?["name"]?.GetValue<string>();
+            if (name is not null && ControlWriteTools.Contains(name))
+            {
+                hasControlTool = true;
+                break;
+            }
+        }
+        if (!hasControlTool) return false;
+
+        if (input["messages"] is not JsonArray messages || messages.Count == 0) return false;
+        int lastUserIndex = -1;
+        for (int i = messages.Count - 1; i >= 0; i--)
+        {
+            if (messages[i] is JsonObject m && string.Equals(m["role"]?.ToString(), "user", StringComparison.OrdinalIgnoreCase))
+            {
+                lastUserIndex = i;
+                break;
+            }
+        }
+        if (lastUserIndex < 0 || lastUserIndex >= messages.Count - 1) return false;
+
+        bool sawFailedControl = false;
+        bool lastControlCorrectable = false;
+        string? pendingSingleTool = null;
+
+        for (int i = lastUserIndex + 1; i < messages.Count; i++)
+        {
+            if (messages[i] is not JsonObject msg) continue;
+            var role = msg["role"]?.ToString();
+            if (string.Equals(role, "assistant", StringComparison.OrdinalIgnoreCase))
+            {
+                pendingSingleTool = null;
+                if (msg["tool_calls"] is JsonArray calls && calls.Count == 1)
+                {
+                    pendingSingleTool = (calls[0] as JsonObject)?["function"]?["name"]?.GetValue<string>();
+                }
+            }
+            else if (string.Equals(role, "tool", StringComparison.OrdinalIgnoreCase))
+            {
+                var toolName = msg["tool_name"]?.GetValue<string>() ?? msg["name"]?.GetValue<string>() ?? pendingSingleTool;
+                if (toolName is null || !ControlWriteTools.Contains(toolName)) continue;
+
+                var content = msg["content"] is JsonValue cv && cv.TryGetValue<string>(out var s) ? s : msg["content"]?.ToJsonString();
+                if (!TryParseCorrectableControlFailure(content, out var hint))
+                {
+                    // Any successful, partial, uncertain, or non-correctable write aborts the nudge for safety.
+                    lastHint = null;
+                    return false;
+                }
+                sawFailedControl = true;
+                lastControlCorrectable = true;
+                lastHint = hint;
+            }
+        }
+
+        return sawFailedControl && lastControlCorrectable;
+    }
+
+    private static bool TryParseCorrectableControlFailure(string? content, out string? hint)
+    {
+        hint = null;
+        if (string.IsNullOrWhiteSpace(content)) return false;
+        try
+        {
+            if (JsonNode.Parse(content) is not JsonObject obj) return false;
+            var payload = obj["data"] as JsonObject ?? obj;
+            if (payload["ok"] is not JsonValue ok || !ok.TryGetValue<bool>(out var isOk) || isOk) return false;
+            var nextAction = payload["next_action"]?.GetValue<string>();
+            if (!string.Equals(nextAction, "correct_parameters", StringComparison.OrdinalIgnoreCase)) return false;
+            var field = payload["field"]?.GetValue<string>();
+            var rawHint = payload["hint"]?.GetValue<string>();
+            hint = !string.IsNullOrWhiteSpace(rawHint)
+                ? (string.IsNullOrWhiteSpace(field) ? rawHint : $"{field}: {rawHint}")
+                : (string.IsNullOrWhiteSpace(field) ? null : $"Fix invalid field '{field}'.");
+            return true;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Build a bounded single-attempt correction nudge when all control tool calls in the
+    /// current turn failed with correct_parameters and the model gave up with a false confirmation.</summary>
+    public static bool TryBuildFailedControlCorrectionNudge(JsonObject input, string assistantText, out JsonObject? nudgedInput)
+    {
+        nudgedInput = null;
+        if (!HasFailedControlZeroSuccessContext(input, out var lastHint)) return false;
+        if (!IsUnexecutedControlPromise(assistantText)) return false;
+        if (input["tools"] is not JsonArray tools || tools.Count == 0) return false;
+        if (input["messages"] is not JsonArray messages || messages.Count == 0) return false;
+
+        var controlTools = new JsonArray();
+        foreach (var tool in tools)
+        {
+            var name = tool?["function"]?["name"]?.GetValue<string>();
+            if (name is not null && ControlWriteTools.Contains(name))
+                controlTools.Add(tool!.DeepClone());
+        }
+        if (controlTools.Count == 0) return false;
+
+        var controlName = controlTools
+            .Select(t => t?["function"]?["name"]?.GetValue<string>())
+            .FirstOrDefault(n => !string.IsNullOrEmpty(n)) ?? "control";
+
+        var hintClause = string.IsNullOrWhiteSpace(lastHint) ? "" : $" Tool error hint: {lastHint}";
+        var cloned = (JsonObject)input.DeepClone();
+        cloned["tools"] = controlTools;
+        var clonedMessages = cloned["messages"]!.AsArray();
+        clonedMessages.Add(new JsonObject
+        {
+            ["role"] = "assistant",
+            ["content"] = assistantText
+        });
+        clonedMessages.Add(new JsonObject
+        {
+            ["role"] = "user",
+            ["content"] = $"STOP: Do NOT claim success or say you scheduled/executed the action. Your previous {controlName} call FAILED with invalid_arguments, so NOTHING was executed or scheduled.{hintClause} Fix the parameters and call {controlName} now (for multiple different actions, use actions:[{{target:{{...}}, action:...}}, ...]). If you cannot make a valid tool call, tell the user honestly that it failed. In German always use informal 'du', never formal 'Sie'."
+        });
+        nudgedInput = cloned;
+        return true;
+    }
+
     /// <summary>Try the safe post-discovery control nudge first (when zero writes have occurred after
-    /// entity discovery), otherwise fall back to the read-only discovery nudge.</summary>
+    /// entity discovery), then the safe failed-control correction nudge, otherwise fall back to the read-only discovery nudge.</summary>
     public static bool TryBuildActionNudge(JsonObject input, string assistantText, out JsonObject? nudgedInput)
     {
         if (TryBuildPostDiscoveryControlNudge(input, assistantText, out nudgedInput))
+            return true;
+        if (TryBuildFailedControlCorrectionNudge(input, assistantText, out nudgedInput))
             return true;
         return TryBuildReadOnlyNudge(input, assistantText, out nudgedInput);
     }

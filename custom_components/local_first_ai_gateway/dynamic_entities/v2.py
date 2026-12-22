@@ -9,7 +9,7 @@ import re
 from time import perf_counter
 from uuid import uuid4
 
-from .contract import DESCRIPTIONS, WRITES, Rejected, contract, require, validate
+from .contract import DESCRIPTIONS, WRITES, Rejected, canonicalize_arguments, contract, require, validate
 from .durable import (
     WAITING,
     Journal,
@@ -402,9 +402,11 @@ class EntityAPI:
                 try:
                     require(not self.closed, "disabled")
                     require(name in self.names(), "tool_unavailable")
+                    raw_args = args
+                    args = canonicalize_arguments(name, args)
                     validate(name, args)
                     await self.refresh()
-                    local = native or await self.local_route(caller, name, args)
+                    local = native or await self.local_route(caller, name, raw_args)
                     await self.warm(caller)
                     memory, started_private, resumed_key = self._lookup_session(caller, local)
                     view = View(self.suite, caller, local, deepcopy(memory))

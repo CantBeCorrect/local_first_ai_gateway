@@ -422,6 +422,15 @@ Check(!dedup.TryCheckAndRecord(toolTurn, "conv-tool", 4000, out _), "tool follow
 dedupClock.Advance(TimeSpan.FromMilliseconds(4500));
 Check(!dedup.TryCheckAndRecord(Chat(("user", "Schalte das Licht im Wohnzimmer ein")), "conv-c", 4000, out _), "utterance after window expiration admitted");
 
+// Cross-satellite TTS self-echo suppression (e.g. Satellite B picks up Satellite A's spoken confirmation 10s later)
+dedupClock.Advance(TimeSpan.FromSeconds(30));
+dedup.RecordAssistantSpeechText("conv-sat-a", "Alles klar, ich habe die Lichter in der Küche ausgeschaltet.", Guid.NewGuid(), "sat-a");
+dedupClock.Advance(TimeSpan.FromSeconds(10));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Alles klar. Ich habe die Lichter in der Küche ausgeschaltet.")), "conv-sat-b", 4000, out var echoMatch, Guid.NewGuid(), "sat-b", out _, out _) && echoMatch == "tts_echo", "cross-satellite TTS self-echo suppressed at 10s");
+Check(!dedup.TryCheckAndRecord(Chat(("user", "Mach das Licht im Treppenhaus auch aus.")), "conv-sat-b", 4000, out _), "unrelated real follow-up is not suppressed by TTS echo filter");
+dedup.RecordAssistantSpeechText("conv-sat-a", "Alles klar.", Guid.NewGuid(), "sat-a");
+Check(!dedup.TryCheckAndRecord(Chat(("user", "Alles klar.")), "conv-sat-b", 4000, out _), "short <4-token replies are not suppressed as TTS echo");
+
 // Pre-tool narration stripping for instant/voice /api/chat tool batches
 var streamWithPreamble = string.Join("\n", new[] {
     """{"model":"qwen3.5:9b","message":{"role":"assistant","content":"Ich werde das Licht einschalten."},"done":false}""",

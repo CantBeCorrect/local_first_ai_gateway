@@ -2283,6 +2283,8 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
                 observed.AffinityDecision=localWon?(observed.CanTrackAffinity?"local_success":"untrackable_conversation"):!affinity?"not_pinned":keep && fallbackTrigger?.StartsWith("desktop_",StringComparison.Ordinal)==true?"retained_desktop_protected":keep && residentPool is not null?"retained_resident_pool":router.ConfirmedUnavailableFor(targetModel)?"model_unloaded":!cfg.RetainAffinityOnCloudWin?"retention_disabled":!keep?"failure_limit":failed?"transient_failure":"retained_after_cloud_win";
             }
             observed?.ObserveAnswer(answer.Assistant);
+            if (observed?.Profile is "voice" or "voice-private" || observed?.SatelliteKey is not null)
+                utteranceDeduplicator.RecordAssistantSpeech(observed?.ConversationId, answer.Assistant, observed?.Id, observed?.SatelliteKey);
             accepted=true;
         });
         // The entire selected response was written and flushed by DeliverAsync.
@@ -2668,6 +2670,8 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
                 }
             }
             observation?.ObserveToolCalls("local", candidate.Assistant);
+            if (observation?.Profile is "voice" or "voice-private" || observation?.SatelliteKey is not null)
+                utteranceDeduplicator.RecordAssistantSpeech(observation?.ConversationId, candidate.Assistant, observation?.Id, observation?.SatelliteKey);
             if(nudgedRecovered) {
                 var frame=JsonNode.Parse(candidate.Body.Span)!.AsObject();
                 frame["done"]=true;

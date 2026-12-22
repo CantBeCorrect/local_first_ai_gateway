@@ -297,6 +297,255 @@ def _diagnose_argument_error(name: str, args: dict) -> tuple[str | None, str | N
     return None, None
 
 
+_SELECTOR_KEYS = frozenset({
+    "entity_id", "entity_ids", "query", "reference",
+    "area", "floor", "scope", "domain", "device_class", "label",
+    "exclude", "exclude_groups",
+})
+_EXTRA_PARAM_KEYS = frozenset({
+    "color_temp_kelvin", "temperature", "position", "volume_level",
+    "percentage", "option",
+})
+_INT_FIELDS = frozenset({
+    "occurrence", "delay_seconds", "for_seconds", "expires_in_seconds",
+    "off_after_seconds", "brightness_pct", "relative_brightness_pct",
+    "color_temp_kelvin", "position", "percentage", "limit",
+})
+_FLOAT_FIELDS = frozenset({"transition", "cycle_seconds", "temperature", "volume_level", "hours", "above", "below"})
+_BOOL_FIELDS = frozenset({"exclude_groups", "include_related", "include_capabilities", "compact"})
+_LOWER_ENUM_FIELDS = frozenset({
+    "order", "scope", "trigger", "period", "aggregation",
+    "group_by", "sort_by", "source", "operation", "reference",
+})
+_ISO_FIELDS = frozenset({"execute_at", "after", "start", "end", "at", "compare_start", "compare_end"})
+_JSON_CONTAINER_FIELDS = frozenset({"condition", "actions", "params", "target", "exclude", "entity_ids"})
+_REQUIRED_TEXT_FIELDS = frozenset({"action", "operation", "aggregation"})
+_KNOWN_HA_DOMAINS = frozenset({
+    "light", "switch", "cover", "climate", "media_player", "fan",
+    "vacuum", "scene", "script", "input_boolean", "lock", "humidifier",
+    "water_heater", "valve", "siren", "button", "number", "select",
+})
+_BINARY_STATE_ALIASES = {
+    "open": "on", "opened": "on", "offen": "on", "geöffnet": "on", "geoeffnet": "on",
+    "closed": "off", "close": "off", "zu": "off", "geschlossen": "off",
+}
+
+
+def _maybe_parse_json(key: str, value: Any) -> Any:
+    if key not in _JSON_CONTAINER_FIELDS or not isinstance(value, str):
+        return value
+    s = value.strip()
+    if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, (dict, list)):
+                return parsed
+        except ValueError:
+            pass
+    return value
+
+
+def _coerce_scalar(key: str, value: Any) -> Any:
+    if isinstance(value, str):
+        s = value.strip()
+        if key in _BOOL_FIELDS:
+            low = s.casefold()
+            if low == "true":
+                return True
+            if low == "false":
+                return False
+        if key in _LOWER_ENUM_FIELDS and s:
+            return s.casefold()
+        if key == "entity_id" and s:
+            return s.lower()
+        if key in _ISO_FIELDS and len(s) >= 19 and s[10] == " " and s[4] == "-" and s[7] == "-":
+            return s[:10] + "T" + s[11:]
+        if key in _INT_FIELDS and s and s.lstrip("+-").isdigit():
+            try:
+                return int(s)
+            except ValueError:
+                pass
+        if key in _FLOAT_FIELDS and s:
+            try:
+                return float(s)
+            except ValueError:
+                pass
+        return value
+    return value
+
+
+def _normalize_action_name(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    s = value.strip()
+    if "." in s:
+        dom, svc = s.split(".", 1)
+        if dom.lower() in _KNOWN_HA_DOMAINS and svc:
+            return svc
+    return s
+
+
+def _normalize_selector_block(obj: dict) -> dict:
+    """Clean a dict containing selector fields (top-level args, target, or exclude)."""
+    out: dict[str, Any] = {}
+    for k, raw_v in obj.items():
+        if raw_v is None:
+            continue
+        v = _coerce_scalar(k, _maybe_parse_json(k, raw_v))
+        if isinstance(v, str) and not v.strip() and k not in _REQUIRED_TEXT_FIELDS:
+            continue
+        out[k] = v
+
+    # Normalize entity_id <-> entity_ids and deduplicate entity_ids.
+    ent_id = out.get("entity_id")
+    if isinstance(ent_id, list):
+        cleaned_ids = list(dict.fromkeys(str(x).strip().lower() for x in ent_id if isinstance(x, str) and x.strip()))
+        if len(cleaned_ids) == 1:
+            out["entity_id"] = cleaned_ids[0]
+        elif len(cleaned_ids) > 1 and "entity_ids" not in out:
+            out.pop("entity_id")
+            out["entity_ids"] = cleaned_ids
+
+    ent_ids = out.get("entity_ids")
+    if isinstance(ent_ids, str):
+        s = ent_ids.strip().lower()
+        if s and "entity_id" not in out:
+            out.pop("entity_ids")
+            out["entity_id"] = s
+    elif isinstance(ent_ids, list):
+        cleaned_ids = list(dict.fromkeys(str(x).strip().lower() for x in ent_ids if isinstance(x, str) and x.strip()))
+        if cleaned_ids:
+            out["entity_ids"] = cleaned_ids
+        else:
+            out.pop("entity_ids")
+
+    # Drop empty exclude:{} (violates minProperties: 1) or recursively normalize exclude.
+    if "exclude" in out:
+        if isinstance(out["exclude"], dict):
+            norm_ex = _normalize_selector_block(out["exclude"])
+            if norm_ex:
+                out["exclude"] = norm_ex
+            else:
+                out.pop("exclude")
+
+    # Normalize open/closed state words when clearly targeting a binary_sensor or window/door.
+    st = out.get("state")
+    if isinstance(st, str):
+        ent = out.get("entity_id")
+        dc = str(out.get("device_class") or "").casefold()
+        if (isinstance(ent, str) and ent.startswith("binary_sensor.")) or dc in ("window", "door", "opening", "garage_door"):
+            mapped = _BINARY_STATE_ALIASES.get(st.strip().casefold())
+            if mapped:
+                out["state"] = mapped
+
+    return out
+
+
+def _canonicalize_condition(cond: Any) -> Any:
+    cond = _maybe_parse_json("condition", cond)
+    if not isinstance(cond, dict):
+        return cond
+    out = {k: v for k, v in cond.items() if v is not None}
+
+    # Unwrap nested condition.trigger / condition.predicate / condition.when objects when unambiguous.
+    for wrapper in ("trigger", "predicate", "when"):
+        inner = _maybe_parse_json("condition", out.get(wrapper))
+        if isinstance(inner, dict) and not (out.keys() & {"entity_id", "all", "any"}):
+            out.pop(wrapper)
+            for ik, iv in inner.items():
+                if iv is None:
+                    continue
+                if ik not in out:
+                    out[ik] = iv
+            break
+
+    # Coerce scalars and strip empty optional strings.
+    cleaned: dict[str, Any] = {}
+    for k, v in out.items():
+        cv = _coerce_scalar(k, v)
+        if isinstance(cv, str) and not cv.strip():
+            continue
+        cleaned[k] = cv
+    out = cleaned
+
+    # Normalize open/closed German & English state words for binary_sensor triggers.
+    ent = out.get("entity_id")
+    st = out.get("state")
+    if isinstance(ent, str) and ent.startswith("binary_sensor.") and isinstance(st, str):
+        mapped = _BINARY_STATE_ALIASES.get(st.strip().casefold())
+        if mapped:
+            out["state"] = mapped
+
+    # Recurse into all[] / any[] predicates.
+    for group in ("all", "any"):
+        if isinstance(out.get(group), dict):
+            out[group] = [_canonicalize_condition(out[group])]
+        elif isinstance(out.get(group), list):
+            out[group] = [_canonicalize_condition(item) for item in out[group]]
+
+    return out
+
+
+def canonicalize_arguments(name: str, args: Any) -> Any:
+    """Leniently normalize unambiguous structural wrappers without altering user intent."""
+    if not isinstance(args, dict):
+        return args
+    out = _normalize_selector_block(args)
+
+    if name == "control":
+        if "action" in out:
+            out["action"] = _normalize_action_name(out["action"])
+
+        # Flatten top-level target:{...} on single-target control calls when unambiguous.
+        if "actions" not in out and isinstance(out.get("target"), dict) and not (out.keys() & _SELECTOR_KEYS):
+            target = _normalize_selector_block(out.pop("target"))
+            for tk, tv in target.items():
+                if tk not in out:
+                    out[tk] = tv
+
+        # Move non-light extra action params (e.g. temperature, position, volume_level) into params:{...}.
+        if "actions" not in out:
+            extra_top = [k for k in list(out.keys()) if k in _EXTRA_PARAM_KEYS]
+            if extra_top:
+                params_obj = dict(out.get("params")) if isinstance(out.get("params"), dict) else {}
+                for k in extra_top:
+                    params_obj.setdefault(k, out.pop(k))
+                out["params"] = params_obj
+
+        # Canonicalize condition object.
+        if "condition" in out:
+            out["condition"] = _canonicalize_condition(out["condition"])
+
+        # Normalize actions[] items: wrap flat selector keys into target:{...}, normalize action, move extra params.
+        if isinstance(out.get("actions"), list):
+            norm_actions = []
+            for item in out["actions"]:
+                if not isinstance(item, dict):
+                    norm_actions.append(item)
+                    continue
+                cleaned = _normalize_selector_block(item)
+                if "action" in cleaned:
+                    cleaned["action"] = _normalize_action_name(cleaned["action"])
+                if isinstance(cleaned.get("target"), dict):
+                    cleaned["target"] = _normalize_selector_block(cleaned["target"])
+                elif cleaned.keys() & _SELECTOR_KEYS:
+                    target_obj = {}
+                    for k in list(cleaned.keys()):
+                        if k in _SELECTOR_KEYS:
+                            target_obj[k] = cleaned.pop(k)
+                    cleaned["target"] = target_obj
+                extra_item = [k for k in list(cleaned.keys()) if k in _EXTRA_PARAM_KEYS]
+                if extra_item:
+                    params_obj = dict(cleaned.get("params")) if isinstance(cleaned.get("params"), dict) else {}
+                    for k in extra_item:
+                        params_obj.setdefault(k, cleaned.pop(k))
+                    cleaned["params"] = params_obj
+                norm_actions.append(cleaned)
+            out["actions"] = norm_actions
+
+    return out
+
+
 def validate(name, args):
     try:
         # Reject NaN and infinity even inside untyped native service parameters.

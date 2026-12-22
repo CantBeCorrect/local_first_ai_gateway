@@ -970,6 +970,40 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         await self.advance(5)
         self.assertEqual(len(self.calls), 1)
 
+    async def test_lenient_canonicalization_and_uebernaechste_occurrence(self):
+        self.set("binary_sensor.win", "off")
+        # 1. Nested condition.trigger wrapper + English state 'open' is canonicalized so
+        #    _check_occurrence catches 'übernächsten Mal' with occurrence=3 -> hint occurrence=2.
+        wrong_occ = await self.call(
+            action="turn_on",
+            entity_id="light.a",
+            condition={
+                "occurrence": 3,
+                "trigger": {
+                    "entity_id": "binary_sensor.win",
+                    "state": "open",
+                    "trigger": "on_crossing",
+                },
+            },
+            turn=("u1", "Beim übernächsten Mal, wenn ich das Fenster öffne, mach das Licht an", None),
+        )
+        self.assertFalse(wrong_occ["ok"], wrong_occ)
+        self.assertEqual(wrong_occ["field"], "condition.occurrence", wrong_occ)
+        self.assertIn("occurrence=2", wrong_occ.get("hint", ""), wrong_occ)
+
+        # 2. Nested condition.trigger + string occurrence='2' + flat actions[] items (without target:{})
+        #    + domain-prefixed action + double-encoded JSON + null/empty optional fields all canonicalize cleanly.
+        ok = await self.call(
+            actions=[
+                {"action": "light.turn_on", "entity_id": ["Light.A"], "brightness_pct": "50"},
+                {"action": "light.turn_off", "entity_ids": "light.b", "area": "", "exclude": {}},
+            ],
+            condition='{"occurrence": "2", "after": null, "trigger": {"entity_id": "Binary_Sensor.Win", "state": "geöffnet", "trigger": "ON_CROSSING"}}',
+            turn=("u2", "Beim übernächsten Mal, wenn ich das Fenster öffne, mach Licht A an und Licht B aus", None),
+        )
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(ok["status"], "scheduled", ok)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
