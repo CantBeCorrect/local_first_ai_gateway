@@ -16,14 +16,14 @@ class ArrayOf:
     item: Any
 
 DESCRIPTIONS = {
-    "find_entities": "Discover exposed devices by spoken name, alias, room, or domain. Call immediately when targets are unknown. Use query (never label) for names/aliases. Suggestions are not authorizations.",
+    "find_entities": "Discover exposed devices by spoken name, alias, room, or domain. Call immediately when targets are unknown (call in parallel for multiple devices/rooms in one turn). Use query (never label) for names/aliases. Suggestions are not authorizations.",
     "get_states": "Read live states (window/door 'on'=open, 'off'=closed).",
     "summarize_states": "Compute totals over matching entities (aggregation='overview' for home status).",
     "get_history": (
         "Past states in home time. Never combine period, hours, start (+ optional end), or at. "
         "For 'when last switched on today' use aggregation='last_occurrence', state='on', period='today' without start."
     ),
-    "control": "Execute or schedule one-time commands. For single target pass entity_id, action, and light params at top level (omit actions[]). For conditional commands pass condition with trigger='on_crossing' or 'when_true'.",
+    "control": "Execute or schedule one-time commands. For single target pass entity_id, action, and light params at top level (omit actions[]). For multiple distinct actions (especially under one condition), batch them in actions:[{target:{...}, action, params?}]. For conditional commands pass condition with trigger='on_crossing' or 'when_true'.",
     "manage_schedules": "List, inspect, cancel, or reschedule pending one-time schedules.",
     "undo": "Revert actions/timers, or capture, list, restore, and discard snapshots.",
 }
