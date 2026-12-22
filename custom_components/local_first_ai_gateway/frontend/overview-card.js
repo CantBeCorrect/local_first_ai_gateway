@@ -289,6 +289,9 @@ const DEFAULT_DIAG_GROUPS = {
     ['Voice runs total', `sensor.${PFX}voice_runs_total`],
     ['Voice p50 gateway ms', `sensor.${PFX}voice_p50_gateway_ms`],
     ['Voice p95 gateway ms', `sensor.${PFX}voice_p95_gateway_ms`],
+    ['Audio GPU TSE active', `binary_sensor.${PFX}audio_gpu_tse_active`],
+    ['Audio last endpoint reason', `sensor.${PFX}audio_last_endpoint_reason`],
+    ['Audio last endpoint latency', `sensor.${PFX}audio_last_endpoint_latency_ms`],
     ['Config revision', `sensor.${PFX}configuration_revision`],
     ['Providers', `sensor.${PFX}providers`],
     ['Cloud models', `sensor.${PFX}cloud_models`],
@@ -556,6 +559,9 @@ class GatewayOverviewCard extends HTMLElement {
       `sensor.${PFX}voice_hold_remaining_seconds`,
       `sensor.${PFX}voice_preparation_state`,
       `sensor.${PFX}voice_p50_gateway_ms`,
+      `binary_sensor.${PFX}audio_gpu_tse_active`,
+      `sensor.${PFX}audio_last_endpoint_reason`,
+      `sensor.${PFX}audio_last_endpoint_latency_ms`,
       `sensor.${PFX}power_manual_block_reason`,
       `sensor.${PFX}power_restore_eligible_action`,
       `sensor.${PFX}power_restore_countdown_seconds`,
@@ -831,11 +837,23 @@ class GatewayOverviewCard extends HTMLElement {
     const voiceSessions = numVal(hass, `sensor.${PFX}voice_session_count`) ?? 0;
     const voiceP50 = numVal(hass, `sensor.${PFX}voice_p50_gateway_ms`);
     const deferredWaiting = numVal(hass, `sensor.${PFX}deferred_waiting`) ?? 0;
+    const lastEndpoint = stVal(hass, `sensor.${PFX}audio_last_endpoint_reason`);
+    const lastEndpointLatency = numVal(hass, `sensor.${PFX}audio_last_endpoint_latency_ms`);
+    const gpuTseOn = isOn(hass, `binary_sensor.${PFX}audio_gpu_tse_active`);
     s1Meta.append(
       el('span', `Voice sessions: ${voiceSessions}`),
       el('span', voiceP50 !== null ? `Voice gateway p50: ${Math.round(voiceP50)} ms` : 'Voice gateway p50: —'),
       el('span', `Deferred: ${deferredWaiting}`),
     );
+    if (stObj(hass, `binary_sensor.${PFX}audio_gpu_tse_active`) || (lastEndpoint && lastEndpoint !== 'unknown' && lastEndpoint !== 'unavailable')) {
+      const epTxt = lastEndpoint && lastEndpoint !== 'unknown' && lastEndpoint !== 'unavailable'
+        ? `${lastEndpoint}${lastEndpointLatency !== null ? ` (${Math.round(lastEndpointLatency)} ms)` : ''}`
+        : '—';
+      s1Meta.append(
+        el('span', `Smart STT: ${epTxt}`),
+        el('span', `GPU TSE: ${gpuTseOn ? 'warm' : 'standby'}`),
+      );
+    }
     s1.append(s1Meta);
     flow.append(s1, el('div', '›', 'flow-arrow'));
 
@@ -1020,6 +1038,9 @@ class GatewayOverviewCard extends HTMLElement {
     }
     addBtn('Check Linux update', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}check_update` }), 'Check for a release and install it automatically when idle?');
     addBtn('Check Windows update', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}check_windows_update` }));
+    if (stObj(hass, `button.${PFX}audio_download_models`)) {
+      addBtn('Download audio models', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}audio_download_models` }));
+    }
     ctrlBox.append(bar);
     if (this.statusMessage) {
       const sl = el('div', this.statusMessage, 'status-line');

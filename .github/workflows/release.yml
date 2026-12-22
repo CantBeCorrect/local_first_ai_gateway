@@ -37,6 +37,9 @@ jobs:
         run: dotnet run --project tests/HandoverTests/HandoverTests.csproj -c Release
       - name: Model library and encrypted settings regression tests
         run: dotnet run --project tests/ModelLibraryTests/ModelLibraryTests.csproj -c Release
+      - name: Audio endpointing and speaker-isolation pipeline tests
+        timeout-minutes: 2
+        run: dotnet run --project tests/AudioPipelineTests/AudioPipelineTests.csproj -c Release
       - name: Build and publish
         id: gateway_publish
         run: |
@@ -118,6 +121,7 @@ jobs:
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_conversation_debug.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_v16_ha_integration.py
           docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_voice_reliability_regressions.py
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo ghcr.io/home-assistant/home-assistant@sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630 tests/ha/test_audio_stt.py
   frontend:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-validation/v1.5.0'
     runs-on: ubuntu-latest
@@ -157,6 +161,8 @@ jobs:
           New-Item -ItemType Directory -Path $root | Out-Null
           dotnet publish windows/LocalFirstAiGateway.Agent/LocalFirstAiGateway.Agent.csproj -c Release -r win-x64 --self-contained true -o (Join-Path $root 'agent')
           if ($LASTEXITCODE -ne 0) { throw 'Windows agent publish failed' }
+          dotnet publish windows/LocalFirstAiGateway.AudioTse/LocalFirstAiGateway.AudioTse.csproj -c Release -r win-x64 --self-contained true -o (Join-Path $root 'agent\audio-tse')
+          if ($LASTEXITCODE -ne 0) { throw 'Windows AudioTse sidecar publish failed' }
           dotnet run --project tests/WindowsAgentTests/WindowsAgentTests.csproj -c Release
           if ($LASTEXITCODE -ne 0) { throw 'Windows agent unit tests failed' }
           foreach ($script in @('install-agent.ps1','upgrade-agent.ps1','uninstall-agent.ps1','enable-auto-update.ps1','auto-update-agent.ps1','updater-common.ps1','release-signature.ps1','update-worker.ps1','updater-task.ps1')) {

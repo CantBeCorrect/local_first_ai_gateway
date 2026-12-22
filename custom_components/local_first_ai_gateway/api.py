@@ -134,10 +134,72 @@ class GatewayApi:
 
     async def manage_action(self, action):
         paths = {"refresh_prices": "pricing/refresh", "maintenance_start": "maintenance/start",
-                 "maintenance_stop": "maintenance/stop", "check_update": "deployment/check", "check_windows_update": "windows-update/check", "clear_queue": "queue/clear", "revalidate_metadata": "metadata/revalidate"}
+                 "maintenance_stop": "maintenance/stop", "check_update": "deployment/check", "check_windows_update": "windows-update/check", "clear_queue": "queue/clear", "revalidate_metadata": "metadata/revalidate", "audio_download_models": "audio/models/download"}
         if action not in paths:
             raise GatewayError("invalid_value")
-        return await self.request("/gateway/manage/" + paths[action], method="POST", timeout=50 if action == "refresh_prices" else 10)
+        timeout = 120 if action == "audio_download_models" else (50 if action == "refresh_prices" else 10)
+        return await self.request("/gateway/manage/" + paths[action], method="POST", timeout=timeout)
+
+    async def stream_audio_stt(
+        self,
+        pcm_stream,
+        *,
+        language=None,
+        sample_rate=16000,
+        satellite_entity=None,
+        conversation_id=None,
+        voice_run_id=None,
+        upstream_stt_endpoint=None,
+        timeout=30,
+    ):
+        """Stream raw 16 kHz PCM chunks to Linux Gateway's 4-stage smart STT endpoint."""
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/octet-stream",
+            "Authorization": f"Bearer {self._token}",
+            "X-Audio-Sample-Rate": str(int(sample_rate)),
+        }
+        if language:
+            headers["X-Audio-Language"] = str(language)
+        if satellite_entity:
+            headers["X-Satellite-Entity"] = str(satellite_entity)
+        if conversation_id:
+            headers["X-Conversation-Id"] = str(conversation_id)
+        if voice_run_id:
+            headers["X-Voice-Run-Id"] = str(voice_run_id)
+        if upstream_stt_endpoint:
+            headers["X-Audio-Upstream-Stt"] = str(upstream_stt_endpoint)
+
+        async def _iter_chunks():
+            async for chunk in pcm_stream:
+                if chunk:
+                    yield bytes(chunk)
+
+        try:
+            async with self.session.post(
+                self.url + "/gateway/audio/stt/stream",
+                headers=headers,
+                data=_iter_chunks(),
+                timeout=aiohttp.ClientTimeout(total=timeout),
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise GatewayError({400: "invalid_settings", 401: "invalid_auth",
+                                        403: "forbidden", 404: "unsupported_version",
+                                        503: "unavailable"}.get(response.status, "http_error"))
+                import json
+                payload = await response.read()
+                if len(payload) > 1024 * 1024:
+                    raise GatewayError("invalid_response")
+                try:
+                    doc = json.loads(payload)
+                except (ValueError, UnicodeError):
+                    raise GatewayError("invalid_response") from None
+                if not isinstance(doc, dict) or not isinstance(doc.get("text"), str):
+                    raise GatewayError("invalid_response")
+                return doc
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            raise GatewayError("cannot_connect") from None
 
     async def queue_action(self, request_id, operation):
         try:
@@ -295,7 +357,9 @@ class GatewayApi:
                       "gatewayPreDispatchMs", "gatewayQueueWaitMs", "gatewayReadyWaitMs",
                       "gatewayLoadMs", "gatewayPromptEvalMs", "gatewayEvalMs", "gatewayFirstByteMs",
                       "gatewayFirstContentMs", "gatewayTotalMs", "inputTokens", "outputTokens", "promptCachedTokens",
-                      "estimatedApiCostUsd", "gatewayOutcome")
+                      "estimatedApiCostUsd", "gatewayOutcome",
+                      "audioEndpointReason", "audioListenMs", "audioEndpointLatencyMs", "audioSmartTurnMs",
+                      "audioSpeakerGateMs", "audioGpuTseUsed", "audioGpuTseSkipReason", "audioUpstreamSttMs")
         safe_runs = [{k: row[k] for k in run_fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
                      for row in result["runs"] if isinstance(row, dict)]
         summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
@@ -441,4 +505,5 @@ class GatewayApi:
         raw_vt = doc.get("voiceTelemetry")
         voice_telemetry = fields(raw_vt, ("totalRuns", "warmRuns", "coldRuns", "unknownWarmthRuns", "localRuns", "cloudRuns", "nativeFastPathRuns", "suppressedOrRejectedRuns", "failedRuns", "totalEstimatedCostUsd")) if isinstance(raw_vt, dict) else {}
         voice_telemetry.update(voice_timing_summary(raw_vt))
-        return {k: doc.get(k) for k in ("ollamaReachable", "assistContextV1", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "exchangeRate": fields(doc.get("exchangeRate"), ("displayCurrency", "usdToDisplay", "usdToEur", "source", "fixingDate", "fetchedAt", "stale")), "runnerContext": runner_ctx, "gamingEviction": fields(doc.get("gamingEviction"), ("state", "evictedCount", "model", "reason")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": model_health, "localModels": local_models, "voicePreparation": voice_prep, "voiceTelemetry": voice_telemetry, "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "unidentifiedPercent", "protectedPercent", "attributionVersion", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}
+        audio = fields(doc.get("audio"), ("pipelineEnabled", "gpuTseActive", "gpuTseSkipReason", "lastEndpointReason", "lastEndpointLatencyMs", "lastTurnUtc", "modelsReady", "modelsTotal"))
+        return {k: doc.get(k) for k in ("ollamaReachable", "assistContextV1", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "exchangeRate": fields(doc.get("exchangeRate"), ("displayCurrency", "usdToDisplay", "usdToEur", "source", "fixingDate", "fetchedAt", "stale")), "runnerContext": runner_ctx, "gamingEviction": fields(doc.get("gamingEviction"), ("state", "evictedCount", "model", "reason")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": model_health, "localModels": local_models, "voicePreparation": voice_prep, "voiceTelemetry": voice_telemetry, "audio": audio, "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "unidentifiedPercent", "protectedPercent", "attributionVersion", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}

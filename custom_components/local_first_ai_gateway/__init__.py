@@ -21,7 +21,7 @@ from .entity_lists import entity_ids
 from .coordinator import GatewayCoordinator
 from .entities import effective_arbitration_mode
 
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.NUMBER, Platform.SWITCH, Platform.SELECT, Platform.TEXT, Platform.BUTTON]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.NUMBER, Platform.SWITCH, Platform.SELECT, Platform.TEXT, Platform.BUTTON, Platform.STT]
 
 
 @dataclass

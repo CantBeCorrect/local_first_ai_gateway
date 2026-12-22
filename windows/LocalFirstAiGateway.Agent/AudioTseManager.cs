@@ -1,0 +1,505 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+internal interface IVramHeadroomProvider : IDisposable
+{
+    long? GetFreeVramMiB();
+}
+
+internal sealed class NvmlVramHeadroomProvider : IVramHeadroomProvider
+{
+    private readonly NvmlGpuReader nvml = new();
+
+    public long? GetFreeVramMiB()
+    {
+        if (!nvml.TryQuery(out var gpus)) return null;
+        if (HardwareReporter.SelectSingleGpuVram(gpus) is not { } vram) return null;
+        return Math.Max(0L, (vram.Total - vram.Used) / 1_048_576L);
+    }
+
+    public void Dispose() => nvml.Dispose();
+}
+
+internal interface ITseSidecarRuntime : IDisposable
+{
+    bool IsRunning { get; }
+    string EndpointUrl { get; }
+    bool TryEnsureStarted(string bearerToken, out string? error);
+    void StopImmediate();
+}
+
+internal sealed class ProcessTseSidecarRuntime : ITseSidecarRuntime
+{
+    private readonly string exePath;
+    private readonly int localPort;
+    private readonly Action<string> log;
+    private readonly object gate = new();
+    private Process? process;
+
+    public string EndpointUrl => $"http://127.0.0.1:{localPort}";
+
+    public bool IsRunning
+    {
+        get
+        {
+            lock (gate) return process is not null && !process.HasExited;
+        }
+    }
+
+    public ProcessTseSidecarRuntime(string? executablePath = null, int localPort = 11436, Action<string>? log = null)
+    {
+        this.localPort = localPort;
+        this.log = log ?? (_ => { });
+        if (!string.IsNullOrWhiteSpace(executablePath))
+        {
+            exePath = executablePath;
+        }
+        else
+        {
+            var nested = Path.Combine(AppContext.BaseDirectory, "audio-tse", "LocalFirstAiGateway.AudioTse.exe");
+            exePath = File.Exists(nested)
+                ? nested
+                : Path.Combine(AppContext.BaseDirectory, "LocalFirstAiGateway.AudioTse.exe");
+        }
+    }
+
+    public bool TryEnsureStarted(string bearerToken, out string? error)
+    {
+        error = null;
+        lock (gate)
+        {
+            if (process is not null && !process.HasExited) return true;
+            if (!File.Exists(exePath))
+            {
+                error = "sidecar_binary_missing";
+                return false;
+            }
+
+            try
+            {
+                var psi = new ProcessStartInfo(exePath)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory
+                };
+                psi.ArgumentList.Add("--port");
+                psi.ArgumentList.Add(localPort.ToString(CultureInfo.InvariantCulture));
+                // Pass shared secret via environment only, never command line arguments.
+                psi.Environment["LFAG_TSE_TOKEN"] = bearerToken;
+
+                var started = Process.Start(psi);
+                if (started is null)
+                {
+                    error = "sidecar_start_failed";
+                    return false;
+                }
+                process = started;
+                log($"Started AudioTse sidecar (pid={started.Id}, port={localPort}).");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.GetType().Name;
+                log($"AudioTse sidecar launch failed: {ex.GetType().Name}");
+                return false;
+            }
+        }
+    }
+
+    public void StopImmediate()
+    {
+        Process? toStop;
+        lock (gate)
+        {
+            toStop = process;
+            process = null;
+        }
+        if (toStop is null) return;
+        try
+        {
+            if (!toStop.HasExited)
+            {
+                if (!toStop.WaitForExit(150))
+                    toStop.Kill(entireProcessTree: true);
+            }
+            log("Stopped AudioTse sidecar (VRAM released).");
+        }
+        catch { }
+        finally
+        {
+            toStop.Dispose();
+        }
+    }
+
+    public void Dispose() => StopImmediate();
+}
+
+/// <summary>
+/// Manages the optional Stage 4 DirectML GPU Target Speaker Extraction sidecar on Windows.
+/// Enforces strict non-interference guarantees:
+///  - Never runs while Ollama is warming/loading or when Desktop Protection is active.
+///  - Checks live NVML free VRAM before spawning/accepting a session; returns 503 vram_insufficient if below floor.
+///  - Terminates the sidecar immediately on /tse/unload (before Ollama model swaps) or desktop protection / sleep.
+/// </summary>
+internal sealed class AudioTseManager : IDisposable
+{
+    public const int DefaultProxyPort = 11435;
+    private const int DefaultMinFreeVramMiB = 1536;
+    private const int MaxBodyBytes = 2 * 1024 * 1024;
+
+    private readonly IPAddress listenIp;
+    private readonly int requestedPort;
+    private readonly string bearerToken;
+    private readonly byte[] tokenHash;
+    private readonly IVramHeadroomProvider vramProvider;
+    private readonly ITseSidecarRuntime sidecar;
+    private readonly Func<bool> isDesktopProtected;
+    private readonly Func<bool> isOllamaWarming;
+    private readonly HttpClient sidecarHttp;
+    private readonly Action<string> log;
+    private readonly TimeSpan sidecarProxyTimeout;
+
+    private TcpListener? listener;
+    private CancellationTokenSource? serverCts;
+    private Task? acceptLoop;
+    private int boundPort;
+
+    public int BoundPort => boundPort;
+    public bool SidecarRunning => sidecar.IsRunning;
+
+    public AudioTseManager(
+        IPAddress listenIp,
+        int port,
+        string bearerToken,
+        IVramHeadroomProvider vramProvider,
+        ITseSidecarRuntime sidecar,
+        Func<bool>? isDesktopProtected = null,
+        Func<bool>? isOllamaWarming = null,
+        HttpClient? sidecarHttp = null,
+        TimeSpan? sidecarProxyTimeout = null,
+        Action<string>? log = null)
+    {
+        this.listenIp = listenIp;
+        requestedPort = port;
+        this.bearerToken = bearerToken;
+        tokenHash = SHA256.HashData(Encoding.UTF8.GetBytes(bearerToken));
+        this.vramProvider = vramProvider;
+        this.sidecar = sidecar;
+        this.isDesktopProtected = isDesktopProtected ?? (() => false);
+        this.isOllamaWarming = isOllamaWarming ?? (() => false);
+        this.sidecarHttp = sidecarHttp ?? new HttpClient(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseProxy = false,
+            UseCookies = false
+        })
+        { Timeout = Timeout.InfiniteTimeSpan };
+        this.sidecarProxyTimeout = sidecarProxyTimeout ?? TimeSpan.FromMilliseconds(150);
+        this.log = log ?? (_ => { });
+    }
+
+    public void Start()
+    {
+        if (listener is not null) return;
+        serverCts = new CancellationTokenSource();
+        listener = new TcpListener(listenIp, requestedPort);
+        listener.Start();
+        boundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        acceptLoop = Task.Run(() => AcceptLoopAsync(serverCts.Token));
+        log($"AudioTse proxy listening on {listenIp}:{boundPort}.");
+    }
+
+    public async Task UnloadNowAsync(string reason, CancellationToken ct = default)
+    {
+        if (!sidecar.IsRunning) return;
+        log($"Unloading AudioTse sidecar ({reason}).");
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromMilliseconds(120));
+            using var req = new HttpRequestMessage(HttpMethod.Post, sidecar.EndpointUrl.TrimEnd('/') + "/tse/unload");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+            using var _ = await sidecarHttp.SendAsync(req, cts.Token);
+        }
+        catch { }
+        sidecar.StopImmediate();
+    }
+
+    public async Task ReportLoopAsync(AgentConfig cfg, CancellationToken stopping)
+    {
+        using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false })
+        { Timeout = TimeSpan.FromSeconds(3) };
+        var errors = new RateLimitedErrorLogger(log);
+
+        try
+        {
+            while (!stopping.IsCancellationRequested)
+            {
+                try
+                {
+                    if (isDesktopProtected() && sidecar.IsRunning)
+                        await UnloadNowAsync("desktop_protection_active", stopping);
+
+                    var freeVram = vramProvider.GetFreeVramMiB();
+                    var report = new
+                    {
+                        available = boundPort > 0 && !isDesktopProtected(),
+                        port = boundPort,
+                        modelReady = true,
+                        sidecarRunning = sidecar.IsRunning,
+                        freeVramMiB = freeVram,
+                        provider = "DirectML"
+                    };
+                    using var req = new HttpRequestMessage(HttpMethod.Post, cfg.GatewayUrl.TrimEnd('/') + "/gateway/agent/audio-tse")
+                    {
+                        Content = JsonContent.Create(report)
+                    };
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfg.Token);
+                    using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, stopping);
+                    if (resp.IsSuccessStatusCode) errors.RecordSuccess("audio_tse", "Audio TSE status reporting restored.");
+                    else if (resp.StatusCode != HttpStatusCode.NotFound)
+                        errors.RecordError("audio_tse", $"http_{(int)resp.StatusCode}", $"Audio TSE status rejected: HTTP {(int)resp.StatusCode}.");
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !stopping.IsCancellationRequested)
+                {
+                    errors.RecordError("audio_tse", ex.GetType().Name, $"Audio TSE status error: {ex.GetType().Name}.");
+                }
+                await Task.Delay(TimeSpan.FromSeconds(10), stopping);
+            }
+        }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+    }
+
+    private async Task AcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && listener is not null)
+        {
+            TcpClient? client = null;
+            try
+            {
+                client = await listener.AcceptTcpClientAsync(ct);
+                _ = Task.Run(() => HandleClientAsync(client, ct), ct);
+            }
+            catch (OperationCanceledException) { break; }
+            catch (ObjectDisposedException) { break; }
+            catch (SocketException) { if (ct.IsCancellationRequested) break; }
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
+    {
+        using (client)
+        {
+            try
+            {
+                client.NoDelay = true;
+                await using var stream = client.GetStream();
+                using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                reqCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+                var req = await ReadHttpRequestAsync(stream, reqCts.Token);
+                if (req is null) return;
+
+                if (!ValidateBearer(req.Headers))
+                {
+                    await WriteJsonResponseAsync(stream, 401, "Unauthorized", new { error = "authentication_required" }, ct);
+                    return;
+                }
+
+                if (req.Method == "GET" && req.Path == "/health")
+                {
+                    await WriteJsonResponseAsync(stream, 200, "OK", new
+                    {
+                        status = "ok",
+                        sidecarRunning = sidecar.IsRunning,
+                        freeVramMiB = vramProvider.GetFreeVramMiB(),
+                        desktopProtected = isDesktopProtected(),
+                        ollamaWarming = isOllamaWarming()
+                    }, ct);
+                    return;
+                }
+
+                if (req.Method == "POST" && req.Path == "/tse/unload")
+                {
+                    await UnloadNowAsync("gateway_requested_unload", ct);
+                    await WriteJsonResponseAsync(stream, 200, "OK", new { unloaded = true }, ct);
+                    return;
+                }
+
+                if (req.Method == "POST" && (req.Path == "/tse/session" || req.Path == "/tse/chunk"))
+                {
+                    // Strict non-interference checks before touching GPU or sidecar.
+                    if (isDesktopProtected())
+                    {
+                        await UnloadNowAsync("desktop_protected", ct);
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "desktop_protected" }, ct);
+                        return;
+                    }
+                    if (isOllamaWarming())
+                    {
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "ollama_warming" }, ct);
+                        return;
+                    }
+
+                    int minVram = DefaultMinFreeVramMiB;
+                    if (req.Headers.TryGetValue("x-tse-min-free-vram-mib", out var vramHdr) &&
+                        int.TryParse(vramHdr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedMin) &&
+                        parsedMin is >= 512 and <= 16384)
+                    {
+                        minVram = parsedMin;
+                    }
+
+                    var freeVram = vramProvider.GetFreeVramMiB();
+                    if (freeVram is not long free || free < minVram)
+                    {
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
+                            new { error = "vram_insufficient", freeVramMiB = freeVram, minFreeVramMiB = minVram }, ct);
+                        return;
+                    }
+
+                    if (!sidecar.TryEnsureStarted(bearerToken, out var startErr))
+                    {
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
+                            new { error = startErr ?? "sidecar_unavailable" }, ct);
+                        return;
+                    }
+
+                    await ProxyToSidecarAsync(stream, req, ct);
+                    return;
+                }
+
+                await WriteJsonResponseAsync(stream, 404, "Not Found", new { error = "not_found" }, ct);
+            }
+            catch
+            {
+                // Best-effort client disconnect handling.
+            }
+        }
+    }
+
+    private async Task ProxyToSidecarAsync(Stream clientStream, RawHttpRequest incoming, CancellationToken ct)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(sidecarProxyTimeout);
+
+        try
+        {
+            using var msg = new HttpRequestMessage(HttpMethod.Post, sidecar.EndpointUrl.TrimEnd('/') + incoming.Path)
+            {
+                Content = new ByteArrayContent(incoming.Body)
+            };
+            if (incoming.Headers.TryGetValue("content-type", out var ctHeader))
+                msg.Content.Headers.TryAddWithoutValidation("Content-Type", ctHeader);
+            if (incoming.Headers.TryGetValue("x-tse-session-id", out var sid))
+                msg.Headers.TryAddWithoutValidation("X-Tse-Session-Id", sid);
+            msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+
+            using var resp = await sidecarHttp.SendAsync(msg, timeoutCts.Token);
+            var bodyBytes = await resp.Content.ReadAsByteArrayAsync(timeoutCts.Token);
+            var respContentType = resp.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
+            await WriteRawResponseAsync(clientStream, (int)resp.StatusCode, resp.ReasonPhrase ?? "OK", respContentType, bodyBytes, ct);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            await WriteJsonResponseAsync(clientStream, 504, "Gateway Timeout", new { error = "tse_timeout" }, ct);
+        }
+        catch (Exception)
+        {
+            await WriteJsonResponseAsync(clientStream, 503, "Service Unavailable", new { error = "tse_sidecar_error" }, ct);
+        }
+    }
+
+    private bool ValidateBearer(Dictionary<string, string> headers)
+    {
+        if (!headers.TryGetValue("authorization", out var value)) return false;
+        if (!value.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) return false;
+        var candidate = SHA256.HashData(Encoding.UTF8.GetBytes(value[7..]));
+        return CryptographicOperations.FixedTimeEquals(tokenHash, candidate);
+    }
+
+    private sealed record RawHttpRequest(string Method, string Path, Dictionary<string, string> Headers, byte[] Body);
+
+    private static async Task<RawHttpRequest?> ReadHttpRequestAsync(Stream stream, CancellationToken ct)
+    {
+        var headerBuf = new List<byte>(1024);
+        var single = new byte[1];
+        while (headerBuf.Count < 16384)
+        {
+            int n = await stream.ReadAsync(single, ct);
+            if (n == 0) return null;
+            headerBuf.Add(single[0]);
+            int c = headerBuf.Count;
+            if (c >= 4 && headerBuf[c - 4] == '\r' && headerBuf[c - 3] == '\n' && headerBuf[c - 2] == '\r' && headerBuf[c - 1] == '\n')
+                break;
+        }
+
+        var headerText = Encoding.ASCII.GetString(headerBuf.ToArray());
+        var lines = headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0) return null;
+        var reqLine = lines[0].Split(' ');
+        if (reqLine.Length < 2) return null;
+
+        var method = reqLine[0].ToUpperInvariant();
+        var path = reqLine[1].Split('?', 2)[0];
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            int colon = lines[i].IndexOf(':');
+            if (colon > 0)
+                headers[lines[i][..colon].Trim().ToLowerInvariant()] = lines[i][(colon + 1)..].Trim();
+        }
+
+        int contentLength = 0;
+        if (headers.TryGetValue("content-length", out var lenStr) &&
+            int.TryParse(lenStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedLen))
+        {
+            if (parsedLen < 0 || parsedLen > MaxBodyBytes) return null;
+            contentLength = parsedLen;
+        }
+
+        var body = new byte[contentLength];
+        int offset = 0;
+        while (offset < contentLength)
+        {
+            int n = await stream.ReadAsync(body.AsMemory(offset, contentLength - offset), ct);
+            if (n == 0) return null;
+            offset += n;
+        }
+        return new RawHttpRequest(method, path, headers, body);
+    }
+
+    private static Task WriteJsonResponseAsync(Stream stream, int code, string reason, object payload, CancellationToken ct) =>
+        WriteRawResponseAsync(stream, code, reason, "application/json", JsonSerializer.SerializeToUtf8Bytes(payload), ct);
+
+    private static async Task WriteRawResponseAsync(Stream stream, int code, string reason, string contentType, byte[] body, CancellationToken ct)
+    {
+        var head = Encoding.ASCII.GetBytes(
+            $"HTTP/1.1 {code} {reason}\r\n" +
+            $"Content-Type: {contentType}\r\n" +
+            $"Content-Length: {body.Length}\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "Connection: close\r\n\r\n");
+        await stream.WriteAsync(head, ct);
+        if (body.Length > 0)
+            await stream.WriteAsync(body, ct);
+        await stream.FlushAsync(ct);
+    }
+
+    public void Dispose()
+    {
+        try { serverCts?.Cancel(); } catch { }
+        try { listener?.Stop(); } catch { }
+        try { acceptLoop?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        sidecar.Dispose();
+        vramProvider.Dispose();
+        serverCts?.Dispose();
+    }
+}

@@ -90,8 +90,9 @@ Run-Native 'icacls.exe' @($ollamaData,'/grant',"${virtual}:(OI)(CI)RX")
 Run-Native 'icacls.exe' @((Join-Path $ollamaData 'logs'),'/grant',"${virtual}:(OI)(CI)M")
 Run-Native 'icacls.exe' @($ModelsDirectory,'/grant',"${virtual}:(OI)(CI)M")
 New-Service -Name $agentName -DisplayName 'Local First AI Gateway - Power Agent' -BinaryPathName ('"'+$agentExe+'"') -StartupType Manual | Out-Null
-# Add a narrow inbound allow rule. Review pre-existing broad port rules separately.
+# Add narrow inbound allow rules. Review pre-existing broad port rules separately.
 New-NetFirewallRule -Name 'LocalFirstAiGatewayOllama' -DisplayName 'Local First AI Gateway - Ollama' -Direction Inbound -Action Allow -Protocol TCP -LocalAddress $ListenAddress -LocalPort 11434 -RemoteAddress $GatewayIp -Program $ollamaExe -Profile Any | Out-Null
+New-NetFirewallRule -Name 'LocalFirstAiGatewayAudioTse' -DisplayName 'Local First AI Gateway - Audio TSE' -Direction Inbound -Action Allow -Protocol TCP -LocalAddress $ListenAddress -LocalPort 11435 -RemoteAddress $GatewayIp -Program $agentExe -Profile Any | Out-Null
 foreach ($name in @($ollamaName,$agentName)) {
   Run-Native 'sc.exe' @('failure',$name,'reset=','86400','actions=','restart/5000/restart/15000/restart/60000')
   Set-Service -Name $name -StartupType Manual

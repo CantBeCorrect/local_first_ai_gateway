@@ -59,6 +59,37 @@ function Stop-Both {
   }
   if (Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction SilentlyContinue) { throw 'Port 11434 is still occupied; not terminating unrelated processes.' }
 }
+function Ensure-AudioTseFirewallRule {
+  if (Get-NetFirewallRule -Name 'LocalFirstAiGatewayAudioTse' -ErrorAction SilentlyContinue) { return }
+  $gatewayIp = $null
+  $ollamaRule = Get-NetFirewallRule -Name 'LocalFirstAiGatewayOllama' -ErrorAction SilentlyContinue
+  if ($ollamaRule) {
+    $addrFilter = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $ollamaRule -ErrorAction SilentlyContinue
+    if ($addrFilter -and $addrFilter.RemoteAddress) {
+      $candidate = @($addrFilter.RemoteAddress)[0]
+      $parsed = $null
+      if ($candidate -and [Net.IPAddress]::TryParse($candidate, [ref]$parsed) -and $parsed.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) {
+        $gatewayIp = $parsed.IPAddressToString
+      }
+    }
+  }
+  if (!$gatewayIp) {
+    $agentCfgPath = Join-Path $env:ProgramData 'LocalFirstAiGatewayAgent\agent.json'
+    if (Test-Path -LiteralPath $agentCfgPath -PathType Leaf) {
+      $agentCfg = Get-Content -LiteralPath $agentCfgPath -Raw | ConvertFrom-Json
+      $gwUri = [Uri]$agentCfg.gatewayUrl
+      $parsed = $null
+      if ([Net.IPAddress]::TryParse($gwUri.Host, [ref]$parsed) -and $parsed.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) {
+        $gatewayIp = $parsed.IPAddressToString
+      }
+    }
+  }
+  if ($gatewayIp) {
+    New-NetFirewallRule -Name 'LocalFirstAiGatewayAudioTse' -DisplayName 'Local First AI Gateway - Audio TSE' -Direction Inbound -Action Allow -Protocol TCP -LocalAddress $listen.IPAddressToString -LocalPort 11435 -RemoteAddress $gatewayIp -Program $exe -Profile Any | Out-Null
+  } else {
+    Write-Warning 'Could not determine gateway IPv4 address for LocalFirstAiGatewayAudioTse firewall rule (TCP 11435). Add it manually if using Stage 4 Windows GPU TSE.'
+  }
+}
 function Start-And-Verify {
   Start-Service -Name $ollamaName
   $verified=$false; $lastError=$null
@@ -66,6 +97,7 @@ function Start-And-Verify {
     try { Test-Ollama; $verified=$true; break } catch { $lastError=$_; Start-Sleep -Seconds 1 }
   }
   if (!$verified) { throw "Ollama validation failed: $lastError" }
+  Ensure-AudioTseFirewallRule
   Start-Service -Name $agentName
   (Get-Service -Name $agentName).WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(30))
   if ($PostStartValidation) { & $PostStartValidation }

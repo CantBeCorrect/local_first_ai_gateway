@@ -30,4 +30,5 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewayButton(entry, "maintenance_stop", "Maintenance stop", "deployment"),
         GatewayButton(entry, "check_update", "Check update", "deployment"),
         GatewayButton(entry, "check_windows_update", "Check Windows update", "deployment"),
+        GatewayButton(entry, "audio_download_models", "Audio download models", "audio"),
     ])

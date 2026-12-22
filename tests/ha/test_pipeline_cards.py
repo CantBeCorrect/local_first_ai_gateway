@@ -84,6 +84,30 @@ def main():
               speechEndToSttFinalMs: {count:8, p50:0, p95:704.4},
             }}),
             ['sensor.' + P + 'voice_p50_gateway_ms']: mk('420', { unit_of_measurement: 'ms' }),
+            ['binary_sensor.' + P + 'audio_gpu_tse_active']: mk('on'),
+            ['sensor.' + P + 'audio_last_endpoint_reason']: mk('smart_turn'),
+            ['sensor.' + P + 'audio_last_endpoint_latency_ms']: mk('365', { unit_of_measurement: 'ms' }),
+            ['button.' + P + 'audio_download_models']: mk('unknown'),
+            ['switch.' + P + 'audio_pipeline_enabled']: mk('on'),
+            ['switch.' + P + 'audio_silero_vad_enabled']: mk('on'),
+            ['switch.' + P + 'audio_smart_turn_enabled']: mk('on'),
+            ['switch.' + P + 'audio_speaker_gate_enabled']: mk('on'),
+            ['switch.' + P + 'audio_gpu_tse_enabled']: mk('on'),
+            ['select.' + P + 'audio_speaker_anchor_mode']: mk('onset_only', { options: ['onset_only', 'enrolled_preferred', 'enrolled_only'] }),
+            ['text.' + P + 'audio_upstream_stt_endpoint']: mk(''),
+            ['number.' + P + 'audio_max_listen_seconds']: mk('15', { min: 3, max: 60, unit_of_measurement: 's' }),
+            ['number.' + P + 'audio_silero_threshold_percent']: mk('50', { min: 10, max: 95, unit_of_measurement: '%' }),
+            ['number.' + P + 'audio_silero_min_silence_ms']: mk('350', { min: 100, max: 2000, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'audio_smart_turn_threshold_percent']: mk('65', { min: 20, max: 95, unit_of_measurement: '%' }),
+            ['number.' + P + 'audio_smart_turn_max_wait_ms']: mk('1500', { min: 200, max: 5000, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'audio_smart_turn_timeout_ms']: mk('150', { min: 30, max: 1000, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'audio_speaker_gate_threshold_percent']: mk('55', { min: 20, max: 90, unit_of_measurement: '%' }),
+            ['number.' + P + 'audio_speaker_gate_anchor_ms']: mk('800', { min: 400, max: 2000, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'audio_speaker_gate_mismatch_ms']: mk('600', { min: 200, max: 2000, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'audio_speaker_gate_timeout_ms']: mk('150', { min: 30, max: 1000, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'audio_gpu_tse_timeout_ms']: mk('150', { min: 30, max: 1000, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'audio_gpu_tse_min_free_vram_mib']: mk('1536', { min: 512, max: 16384, unit_of_measurement: 'MiB' }),
+            ['number.' + P + 'audio_upstream_stt_timeout_seconds']: mk('10', { min: 2, max: 30, unit_of_measurement: 's' }),
             ['sensor.' + P + 'deferred_waiting']: mk('0'),
             ['sensor.' + P + 'power_manual_block_reason']: mk('eligible'),
             ['sensor.' + P + 'power_restore_eligible_action']: mk('sleep'),
@@ -351,6 +375,8 @@ def main():
         assert page.evaluate("serviceCalls.some(c => c.domain==='select' && c.data.option==='awake_only')")
         page.get_by_text("Satellite Arbitration", exact=True).wait_for()
         page.get_by_text("Voice Progress Cue", exact=True).wait_for()
+        page.get_by_text("Smart Audio Endpointing & Speaker Isolation (4-Stage STT)", exact=True).wait_for()
+        page.get_by_role("button", name="Download / verify ONNX audio models").wait_for()
 
         page.get_by_role("button", name="Home Control").click()
         page.get_by_text("Dynamic Tool Schema & Protections", exact=True).wait_for()

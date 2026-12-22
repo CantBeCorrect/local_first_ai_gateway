@@ -39,6 +39,7 @@ sealed class DesktopService : ServiceBase
     private readonly object logSync=new();
     private Thread? worker;
     private Task? hardwareWorker;
+    private AudioTseManager? audioTse;
     private AgentConfig cfg = null!;
     private string? releaseVersion;
     private long? lastUpdateTrigger;
@@ -77,7 +78,27 @@ sealed class DesktopService : ServiceBase
         } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { disarmed = true; }
         Log($"Agent started; previous={previous}; transition={transition}");
         worker = new Thread(Loop) { IsBackground = true, Name = "Gateway power lease" }; worker.Start();
-        hardwareWorker=Task.WhenAll(Task.Run(()=>HardwareReporter.Run(cfg,cancellation.Token,Log)),Task.Run(()=>HardwareReporter.RunAttribution(cfg,cancellation.Token,Log)),Task.Run(()=>LogShipper.Run(cfg,cancellation.Token,Log)));
+        try {
+            audioTse = new AudioTseManager(
+                ip,
+                AudioTseManager.DefaultProxyPort,
+                cfg.Token,
+                new NvmlVramHeadroomProvider(),
+                new ProcessTseSidecarRuntime(log: Log),
+                isDesktopProtected: () => suspended,
+                isOllamaWarming: () => !ollamaReachable,
+                log: Log);
+            audioTse.Start();
+        } catch (Exception ex) {
+            Log("AudioTse proxy startup skipped: " + ex.GetType().Name);
+            audioTse?.Dispose();
+            audioTse = null;
+        }
+        hardwareWorker=Task.WhenAll(
+            Task.Run(()=>HardwareReporter.Run(cfg,cancellation.Token,Log)),
+            Task.Run(()=>HardwareReporter.RunAttribution(cfg,cancellation.Token,Log)),
+            Task.Run(()=>LogShipper.Run(cfg,cancellation.Token,Log)),
+            audioTse is not null ? Task.Run(()=>audioTse.ReportLoopAsync(cfg,cancellation.Token)) : Task.CompletedTask);
     }
     protected override void OnStop() => StopWorker();
     protected override void OnShutdown() {
@@ -88,6 +109,7 @@ sealed class DesktopService : ServiceBase
     private void StopWorker() {
         stop.Set(); cancellation.Cancel(); worker?.Join(TimeSpan.FromSeconds(10));
         try { hardwareWorker?.Wait(TimeSpan.FromSeconds(5)); } catch(AggregateException) { }
+        try { audioTse?.Dispose(); audioTse = null; } catch { }
         cancellation.Dispose();
         stop.Dispose();
     }
@@ -98,7 +120,7 @@ sealed class DesktopService : ServiceBase
     protected override bool OnPowerEvent(PowerBroadcastStatus status) {
         lock(sync) {
             Log($"Windows power event: {status}; transition={transition}");
-            if(status==PowerBroadcastStatus.Suspend) { activityRevision++; suspended=true; Disarm("suspended"); }
+            if(status==PowerBroadcastStatus.Suspend) { activityRevision++; suspended=true; Disarm("suspended"); _ = audioTse?.UnloadNowAsync("windows_suspend"); }
             else if(status is PowerBroadcastStatus.ResumeAutomatic or PowerBroadcastStatus.ResumeSuspend or PowerBroadcastStatus.ResumeCritical) {
                 if(suspended) {
                     activityRevision++; transition=Guid.NewGuid(); previous="sleep"; transitionAt=Stopwatch.GetTimestamp(); initialAge=0;
@@ -194,6 +216,7 @@ sealed class DesktopService : ServiceBase
                                 activityRevision++; Disarm("action_authorized");
                             }
                             SetInhibition(false); leaseStart=0;
+                            try { audioTse?.UnloadNowAsync("power_restore_" + authorized.Action).GetAwaiter().GetResult(); } catch { }
                             Log("Broker authorized "+authorized.Action+".");
                             if(authorized.Action is "sleep" or "manual_sleep") {
                                 if(!WindowsPower.TrySleep()) Log("Windows refused sleep.");

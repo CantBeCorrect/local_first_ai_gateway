@@ -152,6 +152,15 @@ public sealed record VoiceRunRecord
     public long? PromptCachedTokens { get; init; }
     public decimal? EstimatedApiCostUsd { get; init; }
     public string? GatewayOutcome { get; init; }
+    // Audio endpointing & speaker-isolation metrics (no audio or transcripts stored).
+    public string? AudioEndpointReason { get; init; }
+    public double? AudioListenMs { get; init; }
+    public double? AudioEndpointLatencyMs { get; init; }
+    public double? AudioSmartTurnMs { get; init; }
+    public double? AudioSpeakerGateMs { get; init; }
+    public bool? AudioGpuTseUsed { get; init; }
+    public string? AudioGpuTseSkipReason { get; init; }
+    public double? AudioUpstreamSttMs { get; init; }
 
     private static double? DeltaMs(double? start, double? end)
     {
@@ -399,6 +408,76 @@ public sealed class VoiceRunTelemetryStore
         }
     }
 
+    public void RecordAudioTurn(
+        string? satellite,
+        string? voiceRunId,
+        string? endpointReason,
+        double listenMs,
+        double endpointLatencyMs,
+        double? smartTurnMs,
+        double? speakerGateMs,
+        bool gpuTseUsed,
+        string? gpuTseSkipReason,
+        double upstreamSttMs,
+        int days,
+        int maxRows)
+    {
+        var now = clock.GetUtcNow();
+        lock (gate) try
+        {
+            using var connection = Open();
+            string? targetKey = null;
+            if (!string.IsNullOrWhiteSpace(voiceRunId) && VoiceSessions.ValidId(voiceRunId))
+            {
+                targetKey = $"run:{voiceRunId}";
+            }
+            else if (!string.IsNullOrWhiteSpace(satellite))
+            {
+                using var findCmd = connection.CreateCommand();
+                findCmd.CommandText = "SELECT run_key FROM voice_runs WHERE satellite=$sat AND updated_at >= $cutoff ORDER BY updated_at DESC LIMIT 1";
+                Param(findCmd, "$sat", satellite);
+                Param(findCmd, "$cutoff", now.AddSeconds(-30).ToUnixTimeMilliseconds());
+                targetKey = findCmd.ExecuteScalar() as string;
+            }
+
+            if (targetKey is null)
+            {
+                var sat = !string.IsNullOrWhiteSpace(satellite) && VoiceSessions.ValidId(satellite) ? satellite : "smart_stt";
+                var sid = "audio-" + Guid.NewGuid().ToString("N")[..12];
+                targetKey = $"audio:{sat}:{sid}";
+            }
+
+            var existing = ReadRecord(connection, targetKey);
+            var record = (existing ?? new VoiceRunRecord
+            {
+                RunKey = targetKey,
+                SatelliteKey = !string.IsNullOrWhiteSpace(satellite) ? satellite : "smart_stt",
+                SessionId = targetKey,
+                RunId = voiceRunId,
+                Phase = "processing",
+                Quality = "measured",
+                CreatedAt = now
+            }) with
+            {
+                UpdatedAt = now,
+                AudioEndpointReason = endpointReason,
+                AudioListenMs = Math.Round(listenMs, 2),
+                AudioEndpointLatencyMs = Math.Round(endpointLatencyMs, 2),
+                AudioSmartTurnMs = smartTurnMs.HasValue ? Math.Round(smartTurnMs.Value, 2) : null,
+                AudioSpeakerGateMs = speakerGateMs.HasValue ? Math.Round(speakerGateMs.Value, 2) : null,
+                AudioGpuTseUsed = gpuTseUsed,
+                AudioGpuTseSkipReason = gpuTseSkipReason,
+                AudioUpstreamSttMs = Math.Round(upstreamSttMs, 2)
+            };
+            Upsert(connection, record);
+            Prune(connection, days, maxRows);
+        }
+        catch (Exception e) when (StorageError(e) || e is JsonException)
+        {
+            log.LogWarning("Voice run audio telemetry write failed ({Type})", e.GetType().Name);
+        }
+    }
+
     public string? FindLatestRunKeyForSession(string satellite, string session)
     {
         lock (gate) try
@@ -605,7 +684,12 @@ public sealed class VoiceRunTelemetryStore
                 gatewayTotalMs = Percentiles(runs.Select(r => r.GatewayTotalMs)),
                 gatewayFirstByteMs = Percentiles(runs.Select(r => r.GatewayFirstByteMs)),
                 gatewayFirstContentMs = Percentiles(runs.Select(r => r.GatewayFirstContentMs)),
-                gatewayLoadMs = Percentiles(runs.Select(r => r.GatewayLoadMs))
+                gatewayLoadMs = Percentiles(runs.Select(r => r.GatewayLoadMs)),
+                audioListenMs = Percentiles(runs.Select(r => r.AudioListenMs)),
+                audioEndpointLatencyMs = Percentiles(runs.Select(r => r.AudioEndpointLatencyMs)),
+                audioSmartTurnMs = Percentiles(runs.Select(r => r.AudioSmartTurnMs)),
+                audioSpeakerGateMs = Percentiles(runs.Select(r => r.AudioSpeakerGateMs)),
+                audioUpstreamSttMs = Percentiles(runs.Select(r => r.AudioUpstreamSttMs))
             },
             missingStageCounts = new
             {

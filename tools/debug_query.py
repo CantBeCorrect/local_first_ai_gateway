@@ -940,6 +940,21 @@ def cmd_perf(args: argparse.Namespace, gw: GatewayClient, ha: HaClient) -> int:
                 "endToEndSpeechEndToAudioMs",
             )
         },
+        "audioPipeline": {
+            "stageMs": {
+                k: metric_summary(vr_list, k)
+                for k in (
+                    "audioListenMs",
+                    "audioEndpointLatencyMs",
+                    "audioSmartTurnMs",
+                    "audioSpeakerGateMs",
+                    "audioUpstreamSttMs",
+                )
+            },
+            "endpointReasons": dict(Counter(v["audioEndpointReason"] for v in vr_list if v.get("audioEndpointReason"))),
+            "gpuTseUsed": sum(1 for v in vr_list if v.get("audioGpuTseUsed") is True),
+            "gpuTseSkipped": dict(Counter(v["audioGpuTseSkipReason"] for v in vr_list if v.get("audioGpuTseUsed") is False and v.get("audioGpuTseSkipReason"))),
+        },
         "qualitySignals": {
             "unexecutedPromiseDetected": sum(1 for r in rows if r.get("unexecutedPromiseDetected") is True),
             "preambleSuppressed": sum(1 for r in rows if r.get("preambleSuppressed") is True),
@@ -969,6 +984,12 @@ def cmd_perf(args: argparse.Namespace, gw: GatewayClient, ha: HaClient) -> int:
     for k, v in report["voiceStageMs"].items():
         if v["n"] > 0:
             print(f"  {k}: p50={v['p50']}ms p95={v['p95']}ms (n={v['n']})")
+    ap = report["audioPipeline"]
+    if ap["endpointReasons"] or any(v["n"] > 0 for v in ap["stageMs"].values()):
+        print(f"Audio pipeline: reasons={ap['endpointReasons']} gpuTseUsed={ap['gpuTseUsed']} gpuTseSkipped={ap['gpuTseSkipped']}")
+        for k, v in ap["stageMs"].items():
+            if v["n"] > 0:
+                print(f"  {k}: p50={v['p50']}ms p95={v['p95']}ms (n={v['n']})")
     q = report["qualitySignals"]
     print(
         f"Quality signals: unexecutedPromise={q['unexecutedPromiseDetected']} "
@@ -1047,9 +1068,25 @@ def build_trace(
     if ha_note:
         log_notes.append(ha_note)
 
+    audio_runs: list[dict[str, Any]] = []
+    if gw.http.configured:
+        vcode, vdoc, _ = gw.voice_runs(limit=50)
+        if vcode == 200 and isinstance(vdoc, dict):
+            req_id_set = {r.get("id") for r in target_reqs if r.get("id")}
+            for vr in vdoc.get("runs") or []:
+                if not isinstance(vr, dict) or not vr.get("audioEndpointReason"):
+                    continue
+                if vr.get("gatewayRequestId") in req_id_set:
+                    audio_runs.append(vr)
+                elif valid_times:
+                    vr_ts = parse_utc(vr.get("updatedAt") or vr.get("createdAt"))
+                    if vr_ts is not None and (min(valid_times) - timedelta(seconds=window_pad)) <= vr_ts <= (max(valid_times) + timedelta(seconds=window_pad)):
+                        audio_runs.append(vr)
+
     return {
         "requests": target_reqs,
         "contents": contents,
+        "audioRuns": audio_runs,
         "haDebugBundle": ha_bundle,
         "logs": logs,
         "notes": log_notes,
@@ -1078,6 +1115,16 @@ def cmd_trace(args: argparse.Namespace, gw: GatewayClient, ha: HaClient) -> int:
             f"load={r.get('reportedLoadSeconds')}s prompt={r.get('reportedPromptEvalSeconds')}s "
             f"cached={r.get('promptEvalCachedCount')} eval={r.get('reportedEvalSeconds')}s"
         )
+    if bundle.get("audioRuns"):
+        print("Audio endpointing stages:")
+        for ar in bundle["audioRuns"]:
+            print(
+                f"  - run={ar.get('runKey')} reason={ar.get('audioEndpointReason')} "
+                f"listen={ar.get('audioListenMs')}ms endpointLatency={ar.get('audioEndpointLatencyMs')}ms "
+                f"smartTurn={ar.get('audioSmartTurnMs')}ms speakerGate={ar.get('audioSpeakerGateMs')}ms "
+                f"gpuTse={ar.get('audioGpuTseUsed')} skip={ar.get('audioGpuTseSkipReason')} "
+                f"stt={ar.get('audioUpstreamSttMs')}ms"
+            )
     if bundle["logs"]:
         print("Correlated logs:")
         for e in bundle["logs"]:

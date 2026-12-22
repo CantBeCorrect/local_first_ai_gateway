@@ -31,6 +31,7 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
     private string lastAction = "none", ownershipReason = "no_wake_intent";
     private string ownershipState = "unclaimed";
     public bool Configured => configured;
+    public bool AgentOnline(RuntimeSettings s) => configured && Fresh(s);
     private double Age(long timestamp) => time.GetElapsedTime(timestamp).TotalSeconds;
     private bool Fresh(RuntimeSettings s) => lastHeartbeat is long t && Age(t) <= Math.Max(10, s.PowerAgentPollSeconds * 3 + 2);
     public bool Pending => pendingAt is long t && Age(t) < pendingSeconds;

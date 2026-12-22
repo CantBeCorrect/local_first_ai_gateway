@@ -51,6 +51,7 @@ public sealed class HybridRouter
     private readonly RunnerContext? runnerContext;
     private readonly Func<CancellationToken,Task<bool>>? probeDesktop;
     private readonly Action<string>? onModelInvalidated;
+    private readonly Func<CancellationToken,Task>? beforeModelLoad;
     private readonly Dictionary<string, ModelState> modelStates = new(StringComparer.Ordinal);
     private long probeSequence;
     private long appliedProbeSequence;
@@ -263,11 +264,12 @@ public sealed class HybridRouter
     public HybridRouter(RuntimeSettings cfg, HttpClient client, Uri upstream, SemaphoreSlim localGate,
         Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log, UsageLedger usage, PriceCatalog pricing, Func<CancellationToken,Task>? beforeWarmup = null, Func<bool>? allowWake=null, Func<CancellationToken,Task<bool>>? allowLoad=null, Func<IDisposable?>? enterGpuWork=null, Action? localStateChanged=null,
         Func<string,CancellationToken,Task<ModelLibrary.Model?>>? captureColdLoad=null, Func<ModelLibrary.Model?,CancellationToken,Task>? confirmColdLoad=null, RunnerContext? runnerContext=null, Action? noteCancelledGpuWork=null,
-        ResidentModelManager? residentModels=null, DesktopProtection? desktopProtection=null, Func<CancellationToken,Task<bool>>? probeDesktop=null, Action<string>? onModelInvalidated=null)
+        ResidentModelManager? residentModels=null, DesktopProtection? desktopProtection=null, Func<CancellationToken,Task<bool>>? probeDesktop=null, Action<string>? onModelInvalidated=null, Func<CancellationToken,Task>? beforeModelLoad=null)
     {
         this.usage = usage; this.pricing = pricing; this.cfg = cfg; this.client = client; this.upstream = upstream; this.localGate = localGate;
         this.noteCancelledGpuWork=noteCancelledGpuWork??(()=>{}); this.runnerContext=runnerContext; this.captureColdLoad=captureColdLoad; this.confirmColdLoad=confirmColdLoad;
         this.residentModels=residentModels; this.desktopProtection=desktopProtection; this.probeDesktop=probeDesktop; this.onModelInvalidated=onModelInvalidated;
+        this.beforeModelLoad=beforeModelLoad;
         this.wake = wake; this.stopping = stopping; this.log = log; this.localStateChanged=localStateChanged;
         this.beforeWarmup = beforeWarmup ?? (_ => Task.CompletedTask);
         this.allowWake=allowWake??(()=>true); this.allowLoad=allowLoad??(_=>Task.FromResult(true)); this.enterGpuWork=enterGpuWork??(()=>null);
@@ -483,6 +485,7 @@ public sealed class HybridRouter
                 before = captureColdLoad is null ? null : await captureColdLoad(canonicalModel,ct);
             }
             if(!await allowLoad(ct)) { RecordStage("desktop_protected_failed"); return false; }
+            if(beforeModelLoad is not null) { try { await beforeModelLoad(ct); } catch { } }
             using var gpuWork=enterGpuWork();
             lock(sync) {
                 var state = EnsureModelStateLocked(canonicalModel);

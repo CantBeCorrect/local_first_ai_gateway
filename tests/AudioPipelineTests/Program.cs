@@ -1,0 +1,655 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json.Nodes;
+using LocalFirstAiGateway.Audio;
+using LocalFirstAiGateway.Management;
+using LocalFirstAiGateway.Statistics;
+using Microsoft.Extensions.Logging.Abstractions;
+
+static void Check(bool condition, string message)
+{
+    if (!condition) throw new Exception("AudioPipelineTests failed: " + message);
+}
+
+static byte[] MakeTonePcm(double durationMs, float amplitude, double freqHz)
+{
+    int samples = (int)(durationMs * AudioConstants.SampleRate / 1000.0);
+    var pcm = new byte[samples * 2];
+    for (int i = 0; i < samples; i++)
+    {
+        double t = (double)i / AudioConstants.SampleRate;
+        short v = (short)Math.Round(Math.Clamp(amplitude * Math.Sin(2.0 * Math.PI * freqHz * t), -1.0, 1.0) * 32767.0);
+        BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(i * 2, 2), v);
+    }
+    return pcm;
+}
+
+static byte[] MakeSilencePcm(double durationMs) =>
+    new byte[(int)(durationMs * AudioConstants.SampleRate / 1000.0) * 2];
+
+static byte[] Concat(params byte[][] chunks)
+{
+    int total = chunks.Sum(c => c.Length);
+    var result = new byte[total];
+    int offset = 0;
+    foreach (var c in chunks)
+    {
+        Buffer.BlockCopy(c, 0, result, offset, c.Length);
+        offset += c.Length;
+    }
+    return result;
+}
+
+static RuntimeSettings DefaultAudioSettings() => new()
+{
+    AudioPipelineEnabled = true,
+    AudioSileroVadEnabled = true,
+    AudioSmartTurnEnabled = true,
+    AudioSpeakerGateEnabled = true,
+    AudioGpuTseEnabled = false,
+    AudioMaxListenSeconds = 15,
+    AudioSileroThresholdPercent = 50,
+    AudioSileroMinSilenceMs = 350,
+    AudioSmartTurnThresholdPercent = 65,
+    AudioSmartTurnMaxWaitMs = 1500,
+    AudioSmartTurnTimeoutMs = 150,
+    AudioSpeakerGateThresholdPercent = 55,
+    AudioSpeakerGateAnchorMs = 800,
+    AudioSpeakerGateMismatchMs = 600,
+    AudioSpeakerGateTimeoutMs = 150,
+    AudioGpuTseTimeoutMs = 150,
+    AudioGpuTseMinFreeVramMiB = 1536,
+    AudioUpstreamSttTimeoutSeconds = 10,
+    AudioSpeakerAnchorMode = "onset_only",
+    AudioUpstreamSttEndpoint = "tcp://127.0.0.1:10300"
+};
+
+var tempDir = Path.Combine(Path.GetTempPath(), "lfag-audio-tests-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(tempDir);
+
+try
+{
+    using var dummyHttp = new HttpClient();
+    var modelMgr = new AudioModelManager(Path.Combine(tempDir, "models"), dummyHttp, NullLogger.Instance);
+
+    // -----------------------------------------------------------------------
+    // 1. Addendum 1 (a): Live chunk streaming with rolling tail flush on smart_turn.
+    //    Clean single-speaker command with mid-sentence pause:
+    //    - Wyoming session opens early on speech onset and receives live chunks while speaking.
+    //    - Smart Turn holds through first pause (0.20 = Incomplete), then stops on end (0.92 = Complete).
+    //    - On normal smart_turn stop, remaining 600ms rolling tail is flushed so all speech reaches Whisper!
+    // -----------------------------------------------------------------------
+    {
+        var pcm = Concat(
+            MakeTonePcm(900, 0.4f, 300),   // Part 1 of command
+            MakeSilencePcm(500),           // Mid-sentence pause (>= 350ms)
+            MakeTonePcm(800, 0.4f, 300),   // Part 2 of command
+            MakeSilencePcm(450),           // Final silence (>= 350ms)
+            MakeSilencePcm(2000));         // Trailing silence that must NEVER be consumed
+
+        var stt = new FakeUpstreamStt("schalte bitte alle lichter im wohnzimmer aus");
+        var smartTurn = new QueueSmartTurnEngine([0.20f, 0.92f]);
+        var speaker = new FrequencySpeakerEngine();
+
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            stt,
+            new FakeGpuTseClient(),
+            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => smartTurn,
+            speakerEngineFactory: () => speaker);
+
+        var res = await coord.ProcessAudioStreamAsync(
+            new MemoryStream(pcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.living_room", "conv-1", "run-1", null),
+            DefaultAudioSettings(),
+            CancellationToken.None);
+
+        Check(res.EndpointReason == EndpointReasons.SmartTurn, $"Expected smart_turn, got {res.EndpointReason}");
+        Check(smartTurn.Calls == 2, $"Smart Turn should run twice (mid-pause hold + end stop), got {smartTurn.Calls}");
+        Check(res.Text == "schalte bitte alle lichter im wohnzimmer aus", "Transcript mismatch");
+        Check(stt.SessionsStarted == 1, $"Expected exactly 1 live Wyoming session, got {stt.SessionsStarted}");
+        Check(stt.ChunkSendCalls > 5, $"Expected live chunk streaming (>5 SendChunkAsync calls), got {stt.ChunkSendCalls}");
+        Check(res.AudioBytesSentToStt == res.AudioBytesReceived, $"Normal smart_turn must flush entire rolling tail (sent={res.AudioBytesSentToStt}, received={res.AudioBytesReceived})");
+        Check(res.AudioBytesReceived < pcm.Length - 20_000, "Stream should stop promptly without reading trailing 2s silence");
+        Check(res.StagesExecuted.Contains("silero_vad") && res.StagesExecuted.Contains("smart_turn"), "Expected Stage 1 & Stage 2 executed");
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Addendum 1 (b): Rolling tail discard on speaker_change (CPU-only Stage 3).
+    //    Speaker A followed immediately by Speaker B / TV audio (ZERO silence gap):
+    //    - Audio streams live behind a 600ms rolling tail buffer.
+    //    - Stage 3 triggers speaker_change within mismatch_ms and DISCARDS the 600ms tail
+    //      before sending audio-stop so interrupting Speaker B audio never reaches Whisper!
+    // -----------------------------------------------------------------------
+    {
+        var speakerA = MakeTonePcm(1200, 0.45f, 300);  // Low frequency -> speaker A embedding [1, 0, 0, 0]
+        var speakerB = MakeTonePcm(3000, 0.45f, 1800); // High frequency -> speaker B embedding [0, 1, 0, 0]
+        var pcm = Concat(speakerA, speakerB);
+
+        var stt = new FakeUpstreamStt("licht an");
+        var smartTurn = new QueueSmartTurnEngine([0.95f]);
+        var speaker = new FrequencySpeakerEngine();
+
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            stt,
+            new FakeGpuTseClient(),
+            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => smartTurn,
+            speakerEngineFactory: () => speaker);
+
+        var cfg = DefaultAudioSettings() with
+        {
+            AudioSpeakerGateAnchorMs = 800,
+            AudioSpeakerGateMismatchMs = 600,
+            AudioSpeakerGateThresholdPercent = 55
+        };
+
+        var res = await coord.ProcessAudioStreamAsync(
+            new MemoryStream(pcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.living_room", "conv-2", "run-2", null),
+            cfg,
+            CancellationToken.None);
+
+        int expectedTailBytes = 600 * AudioConstants.BytesPerSecond / 1000;
+        Check(res.EndpointReason == EndpointReasons.SpeakerChange, $"Expected speaker_change, got {res.EndpointReason}");
+        Check(res.StagesExecuted.Contains("speaker_gate"), "Expected speaker_gate stage executed");
+        Check(stt.SessionsStarted == 1 && stt.ChunkSendCalls >= 1, "Expected live streaming on single Wyoming session");
+        Check(res.AudioBytesReceived - res.AudioBytesSentToStt >= expectedTailBytes - 2048,
+            $"600ms rolling tail must be discarded on speaker_change (received={res.AudioBytesReceived}, sent={res.AudioBytesSentToStt}, expectedDiscard>={expectedTailBytes})");
+        Check(res.AudioBytesReceived < pcm.Length, "Must cut off early instead of waiting for EOF");
+        Check(stt.LastReceivedPcm.Length == res.AudioBytesSentToStt, "STT should receive only non-discarded live chunks");
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Addendum 1 (c): Parallel GPU TSE feeding Silero VAD & Smart Turn +
+    //    mid-utterance single GPU chunk timeout falling back to raw PCM on the SAME open Wyoming stream!
+    // -----------------------------------------------------------------------
+    {
+        // 850ms target speaker onset + 500ms overlapping loud background (where GPU TSE outputs silence for chunks 3+,
+        // proving Silero VAD sees the GPU-cleaned silence and stops cleanly even though raw audio stays loud!).
+        // Chunk #2 intentionally times out -> raw PCM sent on SAME open Wyoming TCP stream without reconnecting!
+        var onset = MakeTonePcm(850, 0.45f, 300);
+        var loudOverlap1 = MakeTonePcm(250, 0.45f, 300); // TSE chunk 1: cleaned (marked 0x42, active speech)
+        var loudOverlap2 = MakeTonePcm(250, 0.45f, 300); // TSE chunk 2: times out -> falls back to raw PCM on SAME Wyoming stream!
+        var loudBg3 = MakeTonePcm(250, 0.45f, 1800);     // TSE chunk 3: GPU strips background -> returns silence to Silero!
+        var loudBg4 = MakeTonePcm(250, 0.45f, 1800);     // TSE chunk 4: GPU strips background -> returns silence -> Silero reaches 350ms pause -> Smart Turn stops!
+        var loudBgTail = MakeTonePcm(2000, 0.45f, 1800); // Would keep raw Silero open forever if not using GPU-cleaned audio!
+        var pcm = Concat(onset, loudOverlap1, loudOverlap2, loudBg3, loudBg4, loudBgTail);
+
+        var stt = new FakeUpstreamStt("mach das wohnzimmer licht an");
+        var tse = new ScriptedGpuTseClient(chunkNum => chunkNum switch
+        {
+            1 => (MakeTonePcm(250, 0.45f, 300).Tap(b => b[0] = 0x42), null, 0),
+            2 => (null, "timeout", 250), // Mid-utterance single-chunk timeout (> 60ms timeout)
+            _ => (MakeSilencePcm(250), null, 0) // Background stripped -> target speaker is silent!
+        });
+
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            stt,
+            tse,
+            _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.93f]),
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+
+        var cfg = DefaultAudioSettings() with
+        {
+            AudioGpuTseEnabled = true,
+            AudioGpuTseTimeoutMs = 60,
+            AudioSpeakerGateAnchorMs = 800,
+            AudioSileroMinSilenceMs = 350
+        };
+
+        var res = await coord.ProcessAudioStreamAsync(
+            new MemoryStream(pcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.living_room", "conv-tse", "run-tse", null),
+            cfg,
+            CancellationToken.None);
+
+        Check(stt.SessionsStarted == 1, $"Mid-utterance GPU timeout must keep SAME open Wyoming session (got {stt.SessionsStarted})");
+        Check(res.GpuTseUsed, "GPU TSE must be marked used when cleaned chunks succeeded");
+        Check(res.EndpointReason == EndpointReasons.SmartTurn,
+            $"Silero + Smart Turn must run on GPU-cleaned audio and stop on stripped background (got {res.EndpointReason})");
+        Check(res.AudioBytesReceived < pcm.Length - 20_000, "Must stop early on GPU-cleaned silence despite loud raw background tail");
+        Check(stt.LastReceivedPcm.Contains((byte)0x42), "Cleaned GPU chunk must have been streamed to Wyoming STT");
+        Check(tse.ChunkCalls >= 4, $"Expected at least 4 GPU TSE chunk calls (including timed-out chunk 2), got {tse.ChunkCalls}");
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Stage timeout simulation (Smart Turn + Speaker Gate + full GPU TSE session timeout).
+    // -----------------------------------------------------------------------
+    {
+        var pcm = Concat(MakeTonePcm(1000, 0.4f, 300), MakeSilencePcm(600));
+        var stt = new FakeUpstreamStt("wie wird das wetter");
+        var slowSmartTurn = new SlowSmartTurnEngine(delayMs: 500);
+
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            stt,
+            new FakeGpuTseClient(),
+            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => slowSmartTurn,
+            speakerEngineFactory: () => new SlowSpeakerEngine(delayMs: 500));
+
+        var cfg = DefaultAudioSettings() with
+        {
+            AudioSmartTurnTimeoutMs = 50,
+            AudioSpeakerGateTimeoutMs = 50
+        };
+
+        var res = await coord.ProcessAudioStreamAsync(
+            new MemoryStream(pcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.study", null, null, null),
+            cfg,
+            CancellationToken.None);
+
+        Check(res.EndpointReason == EndpointReasons.SileroSilence, $"Smart Turn timeout must fail open to silero_silence, got {res.EndpointReason}");
+        Check(res.Text == "wie wird das wetter", "Transcript must survive stage timeouts");
+    }
+
+    {
+        var pcm = Concat(MakeTonePcm(1400, 0.4f, 300), MakeSilencePcm(500));
+        var stt = new FakeUpstreamStt("mach das licht an");
+        var slowTse = new FakeGpuTseClient(delayMs: 400);
+
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            stt,
+            slowTse,
+            _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "secret-token-12345678901234567890123456", 6000),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.9f]),
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+
+        var cfg = DefaultAudioSettings() with { AudioGpuTseEnabled = true, AudioGpuTseTimeoutMs = 50 };
+        var res = await coord.ProcessAudioStreamAsync(
+            new MemoryStream(pcm),
+            new AudioStreamRequest("de", 16000, null, null, null, null),
+            cfg,
+            CancellationToken.None);
+
+        Check(!res.GpuTseUsed, "Timed out GPU TSE session must not be marked used");
+        Check(res.GpuTseSkipReason is "session_init_failed" or "timeout", $"Expected TSE fail-open reason, got {res.GpuTseSkipReason}");
+        Check(res.Text == "mach das licht an", "Raw PCM fallback must still deliver transcript");
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Individual stage switches toggled off -> verify complete bypass.
+    // -----------------------------------------------------------------------
+    {
+        var pcm = Concat(MakeTonePcm(1200, 0.4f, 300), MakeTonePcm(1200, 0.4f, 1800), MakeSilencePcm(500));
+        var stt = new FakeUpstreamStt("full passthrough");
+        var smartTurn = new QueueSmartTurnEngine([0.95f]);
+        var speaker = new FrequencySpeakerEngine();
+
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            stt,
+            new FakeGpuTseClient(),
+            _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "tok", 8192),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => smartTurn,
+            speakerEngineFactory: () => speaker);
+
+        var onlyVadCfg = DefaultAudioSettings() with
+        {
+            AudioSmartTurnEnabled = false,
+            AudioSpeakerGateEnabled = false,
+            AudioGpuTseEnabled = false
+        };
+        var r1 = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("en", 16000, null, null, null, null), onlyVadCfg, CancellationToken.None);
+        Check(r1.EndpointReason == EndpointReasons.SileroSilence, $"Expected silero_silence, got {r1.EndpointReason}");
+        Check(smartTurn.Calls == 0 && speaker.Calls == 0, "Disabled Stage 2 and Stage 3 must never be called");
+        Check(!r1.GpuTseUsed && r1.GpuTseSkipReason == "disabled", "Disabled Stage 4 must report skipReason=disabled");
+
+        var disabledCfg = DefaultAudioSettings() with { AudioPipelineEnabled = false };
+        var r2 = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("en", 16000, null, null, null, null), disabledCfg, CancellationToken.None);
+        Check(r2.EndpointReason == EndpointReasons.DisabledPassthrough, $"Expected disabled_passthrough, got {r2.EndpointReason}");
+        Check(r2.AudioBytesSentToStt == pcm.Length, "Disabled pipeline should pass through all PCM bytes");
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Stage 4 residency / VRAM / protection gating + unload notification.
+    // -----------------------------------------------------------------------
+    {
+        var pcm = Concat(MakeTonePcm(1500, 0.4f, 300), MakeSilencePcm(450));
+        foreach (var skipReason in new[] { "pc_asleep", "llm_not_resident", "llm_warming", "desktop_protected", "vram_insufficient" })
+        {
+            var tse = new FakeGpuTseClient();
+            using var coord = new AudioPipelineCoordinator(
+                modelMgr,
+                new FakeUpstreamStt("ok"),
+                tse,
+                _ => new AudioGpuTseEligibility(false, skipReason, null, null, skipReason == "vram_insufficient" ? 512 : null),
+                NullLogger.Instance,
+                vadEngineFactory: () => new EnergyVadEngine(),
+                smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.9f]),
+                speakerEngineFactory: () => new FrequencySpeakerEngine());
+
+            var cfg = DefaultAudioSettings() with { AudioGpuTseEnabled = true };
+            var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("en", 16000, null, null, null, null), cfg, CancellationToken.None);
+            Check(!res.GpuTseUsed && res.GpuTseSkipReason == skipReason, $"Expected GPU TSE skipped with {skipReason}, got used={res.GpuTseUsed} reason={res.GpuTseSkipReason}");
+            Check(tse.SessionCalls == 0 && tse.ChunkCalls == 0, $"Ineligible GPU TSE ({skipReason}) must never receive HTTP traffic");
+        }
+
+        var activeTse = new FakeGpuTseClient(markerByte: 0x42);
+        using (var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("clean transcript"),
+            activeTse,
+            _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.9f]),
+            speakerEngineFactory: () => new FrequencySpeakerEngine()))
+        {
+            var cfg = DefaultAudioSettings() with { AudioGpuTseEnabled = true };
+            await coord.NotifyModelLoadStartingAsync(cfg, "ollama_model_swap");
+            Check(activeTse.UnloadCalls == 1, "Model swap notification must call /tse/unload");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. AudioModelManager SHA-256 verification (valid + tampered).
+    // -----------------------------------------------------------------------
+    {
+        var mDir = Path.Combine(tempDir, "sha-models");
+        Directory.CreateDirectory(mDir);
+        var fakeModel = Path.Combine(mDir, "silero_vad.onnx");
+        await File.WriteAllBytesAsync(fakeModel, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 });
+        var goodHash = AudioModelManager.ComputeSha256(fakeModel);
+
+        var specs = new[] { new AudioModelSpec(AudioModelManager.SileroVadKey, "silero_vad.onnx", "https://example.invalid/s.onnx", goodHash, 1024) };
+        var mgr = new AudioModelManager(mDir, dummyHttp, NullLogger.Instance, customSpecs: specs);
+        Check(mgr.TryGetVerifiedModelPath(AudioModelManager.SileroVadKey, out var resolved) && resolved == fakeModel, "Valid SHA-256 model should verify");
+
+        await File.WriteAllBytesAsync(fakeModel, new byte[] { 9, 9, 9, 9 });
+        mgr.RefreshStatusFromDisk();
+        Check(!mgr.TryGetVerifiedModelPath(AudioModelManager.SileroVadKey, out _), "Tampered model must fail SHA-256 verification");
+        Check(mgr.GetStatuses().Single().Error == "sha256_mismatch", "Expected sha256_mismatch error");
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Live streaming WyomingSttClient against a real local mock Wyoming TCP server.
+    // -----------------------------------------------------------------------
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        string? observedLang = null;
+        int receivedAudioBytes = 0;
+        int receivedChunkPackets = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            while (true)
+            {
+                var evt = await WyomingSttClient.ReadEventAsync(stream, CancellationToken.None);
+                if (evt is null) break;
+                if (evt.Type == "transcribe")
+                    observedLang = evt.Data?["language"]?.GetValue<string>();
+                else if (evt.Type == "audio-chunk")
+                {
+                    receivedChunkPackets++;
+                    receivedAudioBytes += evt.Payload.Length;
+                }
+                else if (evt.Type == "audio-stop")
+                {
+                    await WyomingSttClient.WriteEventAsync(
+                        stream,
+                        "transcript",
+                        new JsonObject { ["text"] = "schalte das licht im buero ein" },
+                        ReadOnlyMemory<byte>.Empty,
+                        CancellationToken.None);
+                    await stream.FlushAsync();
+                    break;
+                }
+            }
+        });
+
+        try
+        {
+            var wyoming = new WyomingSttClient();
+            var part1 = MakeTonePcm(250, 0.3f, 440);
+            var part2 = MakeTonePcm(250, 0.3f, 440);
+            await using var session = await wyoming.StartSessionAsync("de", $"tcp://127.0.0.1:{port}", TimeSpan.FromSeconds(5), CancellationToken.None);
+            await session.SendChunkAsync(part1, CancellationToken.None);
+            await session.SendChunkAsync(part2, CancellationToken.None);
+            var text = await session.FinishAsync(CancellationToken.None);
+            await serverTask;
+            Check(text == "schalte das licht im buero ein", $"Wyoming transcript mismatch: '{text}'");
+            Check(observedLang == "de", $"Expected language 'de', got '{observedLang}'");
+            Check(receivedAudioBytes == part1.Length + part2.Length && receivedChunkPackets >= 4,
+                $"Expected live streamed chunks ({part1.Length + part2.Length} bytes, >=4 packets), got {receivedAudioBytes} bytes / {receivedChunkPackets} packets");
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. VoiceRunTelemetryStore audio metrics + RuntimeSettings validation.
+    // -----------------------------------------------------------------------
+    {
+        var dbPath = Path.Combine(tempDir, "voice-runs.sqlite3");
+        var store = new VoiceRunTelemetryStore(dbPath, NullLogger.Instance);
+        store.RecordAudioTurn("assist_satellite.study", "run-audio-1", EndpointReasons.SmartTurn, 1520.4, 368.0, 24.5, 19.2, false, "llm_not_resident", 132.8, 14, 5000);
+        var listed = store.List(10, 0, null, null, null, null, 14, 5000);
+        var json = System.Text.Json.JsonSerializer.Serialize(listed);
+        Check(json.Contains("smart_turn") && json.Contains("llm_not_resident") && json.Contains("1520.4"), "VoiceRunTelemetryStore must persist audio stage telemetry");
+
+        RuntimeSettings.Validate(DefaultAudioSettings());
+        RuntimeSettings.Validate(DefaultAudioSettings() with { AudioUpstreamSttEndpoint = "" });
+        foreach (var bad in new[]
+        {
+            DefaultAudioSettings() with { AudioMaxListenSeconds = 2 },
+            DefaultAudioSettings() with { AudioSileroThresholdPercent = 99 },
+            DefaultAudioSettings() with { AudioSmartTurnTimeoutMs = 10 },
+            DefaultAudioSettings() with { AudioGpuTseMinFreeVramMiB = 128 },
+            DefaultAudioSettings() with { AudioSpeakerAnchorMode = "invalid" },
+            DefaultAudioSettings() with { AudioUpstreamSttEndpoint = "http://not-tcp:10300" }
+        })
+        {
+            bool threw = false;
+            try { RuntimeSettings.Validate(bad); }
+            catch (SettingsException) { threw = true; }
+            Check(threw, "Invalid audio RuntimeSettings must fail validation");
+        }
+    }
+
+    Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel GPU TSE, SHA-256, telemetry, and settings tests passed.");
+}
+finally
+{
+    try { Directory.Delete(tempDir, true); } catch { }
+}
+
+static class ByteArrayExtensions
+{
+    public static byte[] Tap(this byte[] arr, Action<byte[]> fn) { fn(arr); return arr; }
+}
+
+sealed class EnergyVadEngine : IVadInferenceEngine
+{
+    public bool IsAvailable => true;
+    public float EvaluateFrame(ReadOnlySpan<float> frame512) => AudioDsp.ComputeRms(frame512) > 0.05f ? 0.95f : 0.02f;
+    public void Reset() { }
+    public void Dispose() { }
+}
+
+sealed class QueueSmartTurnEngine(float[] probs) : ISmartTurnInferenceEngine
+{
+    private int idx;
+    public int Calls => idx;
+    public bool IsAvailable => true;
+    public Task<float> PredictEndOfTurnAsync(ReadOnlyMemory<float> trailingAudio16k, CancellationToken ct)
+    {
+        float p = probs[Math.Min(idx, probs.Length - 1)];
+        idx++;
+        return Task.FromResult(p);
+    }
+}
+
+sealed class SlowSmartTurnEngine(int delayMs) : ISmartTurnInferenceEngine
+{
+    public bool IsAvailable => true;
+    public async Task<float> PredictEndOfTurnAsync(ReadOnlyMemory<float> trailingAudio16k, CancellationToken ct)
+    {
+        await Task.Delay(delayMs, ct);
+        return 0.1f;
+    }
+}
+
+sealed class FrequencySpeakerEngine : ISpeakerEmbeddingEngine
+{
+    public int Calls { get; private set; }
+    public bool IsAvailable => true;
+
+    public Task<float[]?> ExtractEmbeddingAsync(ReadOnlyMemory<float> audio16k, CancellationToken ct)
+    {
+        Calls++;
+        var span = audio16k.Span;
+        int crossings = 0;
+        for (int i = 1; i < span.Length; i++)
+            if ((span[i - 1] < 0 && span[i] >= 0) || (span[i - 1] >= 0 && span[i] < 0)) crossings++;
+        double estHz = crossings * AudioConstants.SampleRate / (2.0 * Math.Max(1, span.Length));
+        float[] emb = estHz < 900.0 ? [1f, 0f, 0f, 0f] : [0f, 1f, 0f, 0f];
+        return Task.FromResult<float[]?>(emb);
+    }
+}
+
+sealed class SlowSpeakerEngine(int delayMs) : ISpeakerEmbeddingEngine
+{
+    public bool IsAvailable => true;
+    public async Task<float[]?> ExtractEmbeddingAsync(ReadOnlyMemory<float> audio16k, CancellationToken ct)
+    {
+        await Task.Delay(delayMs, ct);
+        return [1f, 0f, 0f, 0f];
+    }
+}
+
+sealed class FakeUpstreamStt(string transcript) : IUpstreamSttClient
+{
+    public int SessionsStarted { get; private set; }
+    public int ChunkSendCalls { get; private set; }
+    public byte[] LastReceivedPcm { get; private set; } = [];
+
+    public Task<IUpstreamSttSession> StartSessionAsync(string? language, string wyomingEndpoint, TimeSpan timeout, CancellationToken ct)
+    {
+        SessionsStarted++;
+        return Task.FromResult<IUpstreamSttSession>(new FakeSession(this, transcript));
+    }
+
+    public async Task<string> TranscribeAsync(ReadOnlyMemory<byte> pcm16Mono16k, string? language, string wyomingEndpoint, TimeSpan timeout, CancellationToken ct)
+    {
+        await using var s = await StartSessionAsync(language, wyomingEndpoint, timeout, ct);
+        await s.SendChunkAsync(pcm16Mono16k, ct);
+        return await s.FinishAsync(ct);
+    }
+
+    private sealed class FakeSession(FakeUpstreamStt owner, string transcript) : IUpstreamSttSession
+    {
+        private readonly MemoryStream buffer = new();
+
+        public Task SendChunkAsync(ReadOnlyMemory<byte> pcm16Mono16k, CancellationToken ct)
+        {
+            owner.ChunkSendCalls++;
+            buffer.Write(pcm16Mono16k.Span);
+            return Task.CompletedTask;
+        }
+
+        public Task<string> FinishAsync(CancellationToken ct)
+        {
+            owner.LastReceivedPcm = buffer.ToArray();
+            return Task.FromResult(transcript);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            buffer.Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
+}
+
+sealed class FakeGpuTseClient(int delayMs = 0, byte? markerByte = null) : IGpuTseClient
+{
+    public int SessionCalls { get; private set; }
+    public int ChunkCalls { get; private set; }
+    public int UnloadCalls { get; private set; }
+
+    public async Task<string?> StartSessionAsync(string endpointUrl, string? bearerToken, ReadOnlyMemory<byte> anchorPcm16, float[]? anchorEmbedding, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
+    {
+        SessionCalls++;
+        if (delayMs > 0)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+            try { await Task.Delay(delayMs, cts.Token); }
+            catch (OperationCanceledException) { return null; }
+        }
+        return "tse-sess-1";
+    }
+
+    public async Task<(byte[]? CleanedPcm16, string? FailReason)> ProcessChunkAsync(string endpointUrl, string? bearerToken, string sessionId, ReadOnlyMemory<byte> mixedPcm16, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
+    {
+        ChunkCalls++;
+        if (delayMs > 0)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+            try { await Task.Delay(delayMs, cts.Token); }
+            catch (OperationCanceledException) { return (null, "timeout"); }
+        }
+        var outBuf = mixedPcm16.ToArray();
+        if (markerByte is byte m && outBuf.Length > 0) outBuf[0] = m;
+        return (outBuf, null);
+    }
+
+    public Task UnloadAsync(string endpointUrl, string? bearerToken, TimeSpan timeout, CancellationToken ct)
+    {
+        UnloadCalls++;
+        return Task.CompletedTask;
+    }
+}
+
+sealed class ScriptedGpuTseClient(Func<int, (byte[]? Cleaned, string? FailReason, int DelayMs)> handler) : IGpuTseClient
+{
+    public int ChunkCalls { get; private set; }
+
+    public Task<string?> StartSessionAsync(string endpointUrl, string? bearerToken, ReadOnlyMemory<byte> anchorPcm16, float[]? anchorEmbedding, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
+        => Task.FromResult<string?>("scripted-tse-sess");
+
+    public async Task<(byte[]? CleanedPcm16, string? FailReason)> ProcessChunkAsync(string endpointUrl, string? bearerToken, string sessionId, ReadOnlyMemory<byte> mixedPcm16, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
+    {
+        int n = ++ChunkCalls;
+        var (cleaned, fail, delay) = handler(n);
+        if (delay > 0)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+            try { await Task.Delay(delay, cts.Token); }
+            catch (OperationCanceledException) { return (null, "timeout"); }
+        }
+        return (cleaned, fail);
+    }
+
+    public Task UnloadAsync(string endpointUrl, string? bearerToken, TimeSpan timeout, CancellationToken ct)
+        => Task.CompletedTask;
+}

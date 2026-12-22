@@ -125,6 +125,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "status", "voice_runs_total", "Voice runs total", lambda d: d.get("voiceTelemetry", {}).get("totalRuns"), lambda d: d.get("voiceTelemetry", {}), precision=0, icon="mdi:microphone-message"),
         GatewaySensor(entry, "status", "voice_p50_gateway_ms", "Voice p50 gateway ms", lambda d: d.get("voiceTelemetry", {}).get("percentiles", {}).get("gatewayTotalMs", {}).get("p50"), unit="ms", precision=0, icon="mdi:speedometer-medium"),
         GatewaySensor(entry, "status", "voice_p95_gateway_ms", "Voice p95 gateway ms", lambda d: d.get("voiceTelemetry", {}).get("percentiles", {}).get("gatewayTotalMs", {}).get("p95"), unit="ms", precision=0, icon="mdi:speedometer"),
+        GatewaySensor(entry, "status", "audio_last_endpoint_reason", "Audio last endpoint reason", lambda d: d.get("audio", {}).get("lastEndpointReason"), lambda d: d.get("audio", {}), icon="mdi:waveform"),
+        GatewaySensor(entry, "status", "audio_last_endpoint_latency_ms", "Audio last endpoint latency ms", lambda d: d.get("audio", {}).get("lastEndpointLatencyMs"), unit="ms", precision=0, icon="mdi:timer-outline"),
         GatewaySensor(entry, "status", "runner_cancellation_evidence", "Runner cancellation evidence", lambda d: d.get("cancellationEvidence", {}).get("state"), lambda d: d.get("cancellationEvidence", {})),
         GatewaySensor(entry, "queue", "queue_capacity", "Queue capacity", lambda d: d["queueLimit"], precision=0),
         GatewaySensor(entry, "queue", "cloud_active", "Cloud active", lambda d: d["cloudActive"], precision=0, icon="mdi:cloud-sync-outline"),

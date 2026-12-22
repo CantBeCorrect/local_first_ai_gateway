@@ -1,0 +1,196 @@
+"""Home Assistant Smart STT entity and audio configuration entity tests."""
+import asyncio
+import importlib
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+PREFIX = "custom_components.local_first_ai_gateway"
+
+
+async def validate_smart_stt_and_audio_entities():
+    from homeassistant.components.stt import (
+        AudioBitRates,
+        AudioChannels,
+        AudioCodecs,
+        AudioFormats,
+        AudioSampleRates,
+        SpeechMetadata,
+        SpeechResultState,
+    )
+
+    api_mod = importlib.import_module(PREFIX + ".api")
+    entities_mod = importlib.import_module(PREFIX + ".entities")
+    stt_mod = importlib.import_module(PREFIX + ".stt")
+    sensor_mod = importlib.import_module(PREFIX + ".sensor")
+    binary_mod = importlib.import_module(PREFIX + ".binary_sensor")
+    button_mod = importlib.import_module(PREFIX + ".button")
+
+    # 1. Verify all 20 audio SETTINGS exist with expected kinds, ranges, and choices.
+    audio_settings = {s.key: s for s in entities_mod.SETTINGS if s.key.startswith("audio_")}
+    expected_keys = {
+        "audio_pipeline_enabled",
+        "audio_silero_vad_enabled",
+        "audio_smart_turn_enabled",
+        "audio_speaker_gate_enabled",
+        "audio_gpu_tse_enabled",
+        "audio_max_listen_seconds",
+        "audio_silero_threshold_percent",
+        "audio_silero_min_silence_ms",
+        "audio_smart_turn_threshold_percent",
+        "audio_smart_turn_max_wait_ms",
+        "audio_smart_turn_timeout_ms",
+        "audio_speaker_gate_threshold_percent",
+        "audio_speaker_gate_anchor_ms",
+        "audio_speaker_gate_mismatch_ms",
+        "audio_speaker_gate_timeout_ms",
+        "audio_gpu_tse_timeout_ms",
+        "audio_gpu_tse_min_free_vram_mib",
+        "audio_upstream_stt_timeout_seconds",
+        "audio_speaker_anchor_mode",
+        "audio_upstream_stt_endpoint",
+    }
+    assert set(audio_settings) == expected_keys, set(audio_settings) ^ expected_keys
+    assert audio_settings["audio_speaker_anchor_mode"].choices == ("onset_only", "enrolled_preferred", "enrolled_only")
+    assert (audio_settings["audio_max_listen_seconds"].minimum, audio_settings["audio_max_listen_seconds"].maximum) == (3, 60)
+    assert (audio_settings["audio_gpu_tse_min_free_vram_mib"].minimum, audio_settings["audio_gpu_tse_min_free_vram_mib"].maximum) == (512, 16384)
+
+    # 2. Spin up mock gateway HTTP server for /gateway/audio/stt/stream, /gateway/manage/audio/models/download, and /gateway/status.
+    received_headers = {}
+    received_audio = bytearray()
+    download_called = False
+
+    async def handle_stream(request):
+        assert request.headers.get("Authorization") == "Bearer test-token-12345678901234567890123456"
+        received_headers.update(dict(request.headers))
+        async for chunk in request.content.iter_any():
+            received_audio.extend(chunk)
+        return web.json_response({
+            "text": "schalte das licht im wohnzimmer an",
+            "endpointReason": "smart_turn",
+            "listenMs": 1420.5,
+            "endpointLatencyMs": 365.0,
+            "smartTurnMs": 21.3,
+            "speakerGateMs": 17.8,
+            "gpuTseUsed": False,
+            "gpuTseSkipReason": "llm_not_resident",
+            "upstreamSttMs": 124.0,
+        })
+
+    async def handle_download(request):
+        nonlocal download_called
+        assert request.headers.get("Authorization") == "Bearer test-token-12345678901234567890123456"
+        download_called = True
+        return web.json_response({"models": [], "status": {"modelsReady": 3, "modelsTotal": 3}})
+
+    async def handle_status(request):
+        return web.json_response({
+            "ollamaReachable": True,
+            "audio": {
+                "pipelineEnabled": True,
+                "gpuTseActive": True,
+                "gpuTseSkipReason": None,
+                "lastEndpointReason": "speaker_change",
+                "lastEndpointLatencyMs": 412.0,
+                "modelsReady": 3,
+                "modelsTotal": 3,
+            },
+        })
+
+    app = web.Application()
+    app.router.add_post("/gateway/audio/stt/stream", handle_stream)
+    app.router.add_post("/gateway/manage/audio/models/download", handle_download)
+    app.router.add_get("/gateway/status", handle_status)
+
+    async with TestServer(app) as server, ClientSession() as session:
+        api = api_mod.GatewayApi(session, str(server.make_url("/")), "test-token-12345678901234567890123456")
+
+        # Test status audio parsing
+        st = await api.status()
+        assert st["audio"]["gpuTseActive"] is True
+        assert st["audio"]["lastEndpointReason"] == "speaker_change"
+        assert st["audio"]["lastEndpointLatencyMs"] == 412.0
+
+        # Test audio_download_models button action
+        await api.manage_action("audio_download_models")
+        assert download_called is True
+
+        # Test GatewaySmartSttEntity registration & audio streaming
+        settings_coord = SimpleNamespace(
+            api=api,
+            data={"settings": {"audioMaxListenSeconds": 15, "audioUpstreamSttTimeoutSeconds": 10, "audioUpstreamSttEndpoint": ""}},
+            last_update_success=True,
+            async_request_refresh=AsyncMock(),
+        )
+        status_coord = SimpleNamespace(api=api, data=st, last_update_success=True, async_request_refresh=AsyncMock())
+        queue_coord = SimpleNamespace(api=api, data={"queue": 0, "queueLimit": 16, "active": False, "activeRequest": None, "waiting": [], "cloudActive": 0, "cloudRequests": [], "localModelReady": True, "warmupStage": "idle"}, last_update_success=True)
+        voice_sessions = SimpleNamespace(sessions={"assist_satellite.study": ("sess-1",)})
+        entry = SimpleNamespace(
+            entry_id="entry-audio",
+            runtime_data=SimpleNamespace(settings=settings_coord, status=status_coord, queue=queue_coord, voice_sessions=voice_sessions, progress_cue=None),
+        )
+
+        stt_entities = []
+        await stt_mod.async_setup_entry(None, entry, stt_entities.extend)
+        assert len(stt_entities) == 1
+        entity = stt_entities[0]
+        entity.hass = SimpleNamespace(config=SimpleNamespace(internal_url="http://192.168.1.50:8123", external_url=None, api=None))
+
+        assert entity.unique_id == "entry-audio_smart_stt"
+        assert entity.name == "Smart STT"
+        assert AudioFormats.WAV in entity.supported_formats
+        assert AudioCodecs.PCM in entity.supported_codecs
+        assert AudioSampleRates.SAMPLERATE_16000 in entity.supported_sample_rates
+        assert AudioBitRates.BITRATE_16 in entity.supported_bit_rates
+        assert AudioChannels.CHANNEL_MONO in entity.supported_channels
+        assert "de" in entity.supported_languages and "en" in entity.supported_languages
+
+        async def pcm_gen():
+            yield b"\x01\x02" * 512
+            yield b"\x03\x04" * 512
+
+        meta = SpeechMetadata(
+            language="de-DE",
+            format=AudioFormats.WAV,
+            codec=AudioCodecs.PCM,
+            bit_rate=AudioBitRates.BITRATE_16,
+            sample_rate=AudioSampleRates.SAMPLERATE_16000,
+            channel=AudioChannels.CHANNEL_MONO,
+        )
+        result = await entity.async_process_audio_stream(meta, pcm_gen())
+        assert result.result is SpeechResultState.SUCCESS
+        assert result.text == "schalte das licht im wohnzimmer an"
+        assert received_headers["X-Audio-Language"] == "de"
+        assert received_headers["X-Audio-Sample-Rate"] == "16000"
+        assert received_headers["X-Satellite-Entity"] == "assist_satellite.study"
+        assert received_headers["X-Audio-Upstream-Stt"] == "tcp://192.168.1.50:10300"
+        assert len(received_audio) == 2048
+        assert entity.extra_state_attributes["endpoint_reason"] == "smart_turn"
+
+        # Verify diagnostic sensors, binary_sensor, and button
+        sensors = []
+        await sensor_mod.async_setup_entry(None, entry, sensors.extend)
+        by_uid = {e.unique_id: e for e in sensors}
+        assert by_uid["entry-audio_audio_last_endpoint_reason"].native_value == "speaker_change"
+        assert by_uid["entry-audio_audio_last_endpoint_latency_ms"].native_value == 412.0
+
+        binaries = []
+        await binary_mod.async_setup_entry(None, entry, binaries.extend)
+        b_uid = {e.unique_id: e for e in binaries}
+        assert b_uid["entry-audio_audio_gpu_tse_active"].is_on is True
+
+        buttons = []
+        await button_mod.async_setup_entry(None, entry, buttons.extend)
+        btn_uid = {e.unique_id: e for e in buttons}
+        assert "entry-audio_audio_download_models" in btn_uid
+        assert btn_uid["entry-audio_audio_download_models"].available is True
+
+
+asyncio.run(validate_smart_stt_and_audio_entities())
+print("Home Assistant Smart STT and audio configuration/diagnostic entity tests passed.")

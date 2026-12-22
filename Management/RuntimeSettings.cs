@@ -34,6 +34,26 @@ public sealed record RuntimeSettings
     public int VoicePreparationCooldownSeconds { get; init; } = 15;
     public int VoiceTelemetryRetentionDays { get; init; } = 14;
     public int VoiceTelemetryMaxRows { get; init; } = 5000;
+    public bool AudioPipelineEnabled { get; init; } = true;
+    public bool AudioSileroVadEnabled { get; init; } = true;
+    public bool AudioSmartTurnEnabled { get; init; } = true;
+    public bool AudioSpeakerGateEnabled { get; init; } = true;
+    public bool AudioGpuTseEnabled { get; init; } = true;
+    public int AudioMaxListenSeconds { get; init; } = 15;
+    public int AudioSileroThresholdPercent { get; init; } = 50;
+    public int AudioSileroMinSilenceMs { get; init; } = 350;
+    public int AudioSmartTurnThresholdPercent { get; init; } = 65;
+    public int AudioSmartTurnMaxWaitMs { get; init; } = 1500;
+    public int AudioSmartTurnTimeoutMs { get; init; } = 150;
+    public int AudioSpeakerGateThresholdPercent { get; init; } = 55;
+    public int AudioSpeakerGateAnchorMs { get; init; } = 800;
+    public int AudioSpeakerGateMismatchMs { get; init; } = 600;
+    public int AudioSpeakerGateTimeoutMs { get; init; } = 150;
+    public int AudioGpuTseTimeoutMs { get; init; } = 150;
+    public int AudioGpuTseMinFreeVramMiB { get; init; } = 1536;
+    public int AudioUpstreamSttTimeoutSeconds { get; init; } = 10;
+    public string AudioSpeakerAnchorMode { get; init; } = "onset_only";
+    public string AudioUpstreamSttEndpoint { get; init; } = "";
     public bool PreemptBufferedForInstant { get; init; } = false;
     public int InstantQueueReserve { get; init; } = 3;
     public int BufferedPreemptionRetryLimit { get; init; } = 3;
@@ -200,6 +220,28 @@ public sealed record RuntimeSettings
         Range(s.VoicePreparationCooldownSeconds,0,600,nameof(s.VoicePreparationCooldownSeconds));
         Range(s.VoiceTelemetryRetentionDays,1,365,nameof(s.VoiceTelemetryRetentionDays));
         Range(s.VoiceTelemetryMaxRows,100,100000,nameof(s.VoiceTelemetryMaxRows));
+        Range(s.AudioMaxListenSeconds,3,60,nameof(s.AudioMaxListenSeconds));
+        Range(s.AudioSileroThresholdPercent,10,95,nameof(s.AudioSileroThresholdPercent));
+        Range(s.AudioSileroMinSilenceMs,100,2000,nameof(s.AudioSileroMinSilenceMs));
+        Range(s.AudioSmartTurnThresholdPercent,20,95,nameof(s.AudioSmartTurnThresholdPercent));
+        Range(s.AudioSmartTurnMaxWaitMs,200,5000,nameof(s.AudioSmartTurnMaxWaitMs));
+        Range(s.AudioSmartTurnTimeoutMs,30,1000,nameof(s.AudioSmartTurnTimeoutMs));
+        Range(s.AudioSpeakerGateThresholdPercent,20,90,nameof(s.AudioSpeakerGateThresholdPercent));
+        Range(s.AudioSpeakerGateAnchorMs,400,2000,nameof(s.AudioSpeakerGateAnchorMs));
+        Range(s.AudioSpeakerGateMismatchMs,200,2000,nameof(s.AudioSpeakerGateMismatchMs));
+        Range(s.AudioSpeakerGateTimeoutMs,30,1000,nameof(s.AudioSpeakerGateTimeoutMs));
+        Range(s.AudioGpuTseTimeoutMs,30,1000,nameof(s.AudioGpuTseTimeoutMs));
+        Range(s.AudioGpuTseMinFreeVramMiB,512,16384,nameof(s.AudioGpuTseMinFreeVramMiB));
+        Range(s.AudioUpstreamSttTimeoutSeconds,2,30,nameof(s.AudioUpstreamSttTimeoutSeconds));
+        if(s.AudioSpeakerAnchorMode is not ("onset_only" or "enrolled_preferred" or "enrolled_only")) throw new SettingsException("Audio speaker anchor mode must be onset_only, enrolled_preferred or enrolled_only.");
+        if(s.AudioUpstreamSttEndpoint is null || s.AudioUpstreamSttEndpoint.Length>255) throw new SettingsException("Invalid audio upstream STT endpoint.");
+        if(s.AudioUpstreamSttEndpoint.Length>0) {
+            if(s.AudioUpstreamSttEndpoint.Any(char.IsWhiteSpace) || s.AudioUpstreamSttEndpoint.Any(char.IsControl) ||
+               !Uri.TryCreate(s.AudioUpstreamSttEndpoint,UriKind.Absolute,out var sttUri) ||
+               sttUri.Scheme!="tcp" || string.IsNullOrEmpty(sttUri.Host) || sttUri.Port is <1 or >65535 ||
+               sttUri.UserInfo.Length>0 || sttUri.AbsolutePath is not ("" or "/") || sttUri.Query.Length>0 || sttUri.Fragment.Length>0)
+                throw new SettingsException("Audio upstream STT endpoint must be empty or tcp://host:port.");
+        }
         _ = ColdLoadPlan.Parse(s.LocalPoolColdLoadPlans);
         if(s.LocalPoolIdleEvictionEnabled && !s.ExclusiveOllamaModelManagement) throw new SettingsException("Idle eviction requires exclusive Ollama model management.");
         if(s.GamingModelEvictionEnabled && (!s.ExclusiveOllamaModelManagement || !s.DesktopProtectionEnabled)) throw new SettingsException("Gaming eviction requires exclusive Ollama management and desktop protection.");

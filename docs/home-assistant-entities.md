@@ -542,6 +542,34 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `number.local_first_ai_gateway_voice_private_local_fallback_milliseconds`
 - `switch.local_first_ai_gateway_voice_private_queue_first`
 
+### Audio endpointing & speaker-isolation pipeline entities
+
+- `switch.local_first_ai_gateway_audio_pipeline_enabled`
+- `switch.local_first_ai_gateway_audio_silero_vad_enabled`
+- `switch.local_first_ai_gateway_audio_smart_turn_enabled`
+- `switch.local_first_ai_gateway_audio_speaker_gate_enabled`
+- `switch.local_first_ai_gateway_audio_gpu_tse_enabled`
+- `number.local_first_ai_gateway_audio_max_listen_seconds`
+- `number.local_first_ai_gateway_audio_silero_threshold_percent`
+- `number.local_first_ai_gateway_audio_silero_min_silence_ms`
+- `number.local_first_ai_gateway_audio_smart_turn_threshold_percent`
+- `number.local_first_ai_gateway_audio_smart_turn_max_wait_ms`
+- `number.local_first_ai_gateway_audio_smart_turn_timeout_ms`
+- `number.local_first_ai_gateway_audio_speaker_gate_threshold_percent`
+- `number.local_first_ai_gateway_audio_speaker_gate_anchor_ms`
+- `number.local_first_ai_gateway_audio_speaker_gate_mismatch_ms`
+- `number.local_first_ai_gateway_audio_speaker_gate_timeout_ms`
+- `number.local_first_ai_gateway_audio_gpu_tse_timeout_ms`
+- `number.local_first_ai_gateway_audio_gpu_tse_min_free_vram_mib`
+- `number.local_first_ai_gateway_audio_upstream_stt_timeout_seconds`
+- `select.local_first_ai_gateway_audio_speaker_anchor_mode`
+- `text.local_first_ai_gateway_audio_upstream_stt_endpoint`
+- `binary_sensor.local_first_ai_gateway_audio_gpu_tse_active`
+- `sensor.local_first_ai_gateway_audio_last_endpoint_reason`
+- `sensor.local_first_ai_gateway_audio_last_endpoint_latency_ms`
+- `button.local_first_ai_gateway_audio_download_models`
+- `stt.local_first_ai_gateway_smart_stt` (Assist Pipeline Speech-to-Text entity)
+
 
 ### Home Assistant configuration entities
 

@@ -115,10 +115,20 @@ def make_handler(state: MockState):
                         "runs": [
                             {
                                 "runKey": "run:1",
+                                "gatewayRequestId": "req-1",
                                 "createdAt": now_iso,
+                                "updatedAt": now_iso,
                                 "speechEndToSttFinalMs": 320.0,
                                 "haContextBuildMs": 12.5,
                                 "ttsToFirstAudioMs": 210.0,
+                                "audioEndpointReason": "smart_turn",
+                                "audioListenMs": 1650.0,
+                                "audioEndpointLatencyMs": 384.0,
+                                "audioSmartTurnMs": 22.4,
+                                "audioSpeakerGateMs": 19.1,
+                                "audioGpuTseUsed": False,
+                                "audioGpuTseSkipReason": "llm_not_resident",
+                                "audioUpstreamSttMs": 140.0,
                             }
                         ]
                     },
@@ -255,6 +265,9 @@ class DebugQueryTests(unittest.TestCase):
         perf = json.loads(out)
         self.assertEqual(perf["routing"]["kvCacheHitPctP50"], 80.0)
         self.assertEqual(perf["voiceStageMs"]["haContextBuildMs"]["p50"], 12.5)
+        self.assertEqual(perf["audioPipeline"]["endpointReasons"], {"smart_turn": 1})
+        self.assertEqual(perf["audioPipeline"]["gpuTseSkipped"], {"llm_not_resident": 1})
+        self.assertEqual(perf["audioPipeline"]["stageMs"]["audioSmartTurnMs"]["p50"], 22.4)
 
         code, out, _ = self._run_cli("logs", "--source", "all", "--since", "24h", "--level", "info", "--json")
         self.assertEqual(code, 0)
@@ -275,6 +288,8 @@ class DebugQueryTests(unittest.TestCase):
         self.assertEqual(code, 0)
         tr = json.loads(out)
         self.assertEqual(len(tr["requests"]), 1)
+        self.assertEqual(len(tr["audioRuns"]), 1)
+        self.assertEqual(tr["audioRuns"][0]["audioEndpointReason"], "smart_turn")
         self.assertIsNotNone(tr["haDebugBundle"])
 
         code, out, _ = self._run_cli("config")

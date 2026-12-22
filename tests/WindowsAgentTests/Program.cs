@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -139,6 +141,83 @@ finally
 
 Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH parser, NVML ABI, and GPU CSV tests passed.");
 
+// 7. AudioTseManager: Bearer auth, NVML VRAM gating, Desktop Protection gating, /tse/unload cleanup, and sidecar timeout.
+{
+    const string testToken = "agent-test-token-123456789012345678901234567890";
+    var fakeVram = new FakeVramProvider { FreeVramMiB = 512 };
+    var fakeSidecar = new FakeSidecarRuntime();
+    bool desktopProtected = false;
+    bool ollamaWarming = false;
+    var sidecarHandler = new FakeSidecarHttpHandler();
+    using var sidecarHttp = new HttpClient(sidecarHandler);
+
+    using var mgr = new AudioTseManager(
+        IPAddress.Loopback,
+        0,
+        testToken,
+        fakeVram,
+        fakeSidecar,
+        isDesktopProtected: () => desktopProtected,
+        isOllamaWarming: () => ollamaWarming,
+        sidecarHttp: sidecarHttp,
+        sidecarProxyTimeout: TimeSpan.FromMilliseconds(80));
+    mgr.Start();
+
+    using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{mgr.BoundPort}") };
+
+    // 7a. Unauthenticated request must return 401.
+    var unauthResp = await client.GetAsync("/health");
+    Check(unauthResp.StatusCode == HttpStatusCode.Unauthorized, "Unauthenticated AudioTse request must return 401");
+
+    client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", testToken);
+
+    // 7b. Low VRAM (< 1536 MiB) must return 503 vram_insufficient without spawning sidecar.
+    var lowVramReq = new HttpRequestMessage(HttpMethod.Post, "/tse/session")
+    {
+        Content = new StringContent("{\"sampleRate\":16000,\"anchorPcmBase64\":\"AAAA\"}", Encoding.UTF8, "application/json")
+    };
+    lowVramReq.Headers.TryAddWithoutValidation("X-Tse-Min-Free-Vram-MiB", "1536");
+    var lowVramResp = await client.SendAsync(lowVramReq);
+    var lowVramBody = await lowVramResp.Content.ReadAsStringAsync();
+    Check(lowVramResp.StatusCode == HttpStatusCode.ServiceUnavailable && lowVramBody.Contains("vram_insufficient"),
+        $"Low VRAM must return 503 vram_insufficient, got {(int)lowVramResp.StatusCode}: {lowVramBody}");
+    Check(!fakeSidecar.IsRunning && fakeSidecar.StartCalls == 0, "Sidecar must NOT spawn when VRAM is insufficient");
+
+    // 7c. Sufficient VRAM -> /tse/session and /tse/chunk succeed.
+    fakeVram.FreeVramMiB = 4096;
+    var okSessResp = await client.PostAsync("/tse/session",
+        new StringContent("{\"sampleRate\":16000,\"anchorPcmBase64\":\"AAAA\"}", Encoding.UTF8, "application/json"));
+    Check(okSessResp.StatusCode == HttpStatusCode.OK && fakeSidecar.IsRunning, "Sufficient VRAM should start sidecar and proxy /tse/session");
+
+    var chunkReq = new HttpRequestMessage(HttpMethod.Post, "/tse/chunk") { Content = new ByteArrayContent([1, 2, 3, 4]) };
+    chunkReq.Headers.TryAddWithoutValidation("X-Tse-Session-Id", "sess-1");
+    var chunkResp = await client.SendAsync(chunkReq);
+    var cleaned = await chunkResp.Content.ReadAsByteArrayAsync();
+    Check(chunkResp.StatusCode == HttpStatusCode.OK && cleaned.SequenceEqual(new byte[] { 9, 8, 7, 6 }), "Chunk proxy should return cleaned PCM bytes");
+
+    // 7d. Sidecar timeout -> 504 tse_timeout within proxy timeout.
+    sidecarHandler.DelayMs = 300;
+    var slowChunkReq = new HttpRequestMessage(HttpMethod.Post, "/tse/chunk") { Content = new ByteArrayContent([1, 2, 3, 4]) };
+    slowChunkReq.Headers.TryAddWithoutValidation("X-Tse-Session-Id", "sess-1");
+    var slowResp = await client.SendAsync(slowChunkReq);
+    Check(slowResp.StatusCode == HttpStatusCode.GatewayTimeout, $"Slow sidecar must return 504, got {(int)slowResp.StatusCode}");
+    sidecarHandler.DelayMs = 0;
+
+    // 7e. /tse/unload terminates sidecar immediately to release 100% of VRAM.
+    var unloadResp = await client.PostAsync("/tse/unload", new StringContent(""));
+    Check(unloadResp.StatusCode == HttpStatusCode.OK && !fakeSidecar.IsRunning && fakeSidecar.StopCalls >= 1,
+        "/tse/unload must immediately terminate sidecar");
+
+    // 7f. Desktop protection blocks TSE with 503 desktop_protected.
+    desktopProtected = true;
+    var protResp = await client.PostAsync("/tse/session",
+        new StringContent("{\"sampleRate\":16000,\"anchorPcmBase64\":\"AAAA\"}", Encoding.UTF8, "application/json"));
+    Check(protResp.StatusCode == HttpStatusCode.ServiceUnavailable && (await protResp.Content.ReadAsStringAsync()).Contains("desktop_protected"),
+        "Desktop protection must reject TSE with 503 desktop_protected");
+}
+
+Console.WriteLine("Windows AudioTseManager VRAM gating, unload cleanup, desktop protection, and timeout tests passed.");
+
 sealed record AgentConfig(string GatewayUrl, string Token, string ListenAddress);
 
 sealed class FakeClock : TimeProvider
@@ -147,4 +226,63 @@ sealed class FakeClock : TimeProvider
     public override long TimestampFrequency => TimeSpan.TicksPerSecond;
     public override long GetTimestamp() => ticks;
     public void Advance(TimeSpan delta) => ticks += delta.Ticks;
+}
+
+sealed class FakeVramProvider : IVramHeadroomProvider
+{
+    public long? FreeVramMiB { get; set; }
+    public long? GetFreeVramMiB() => FreeVramMiB;
+    public void Dispose() { }
+}
+
+sealed class FakeSidecarRuntime : ITseSidecarRuntime
+{
+    public bool IsRunning { get; private set; }
+    public int StartCalls { get; private set; }
+    public int StopCalls { get; private set; }
+    public string EndpointUrl => "http://127.0.0.1:19999";
+
+    public bool TryEnsureStarted(string bearerToken, out string? error)
+    {
+        StartCalls++;
+        IsRunning = true;
+        error = null;
+        return true;
+    }
+
+    public void StopImmediate()
+    {
+        StopCalls++;
+        IsRunning = false;
+    }
+
+    public void Dispose() => StopImmediate();
+}
+
+sealed class FakeSidecarHttpHandler : HttpMessageHandler
+{
+    public int DelayMs { get; set; }
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (DelayMs > 0)
+            await Task.Delay(DelayMs, cancellationToken);
+        var path = request.RequestUri?.AbsolutePath ?? "";
+        if (path == "/tse/session")
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"sessionId\":\"sess-1\",\"ready\":true}", Encoding.UTF8, "application/json")
+            };
+        if (path == "/tse/chunk")
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent([9, 8, 7, 6])
+            };
+        if (path == "/tse/unload")
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"unloaded\":true}", Encoding.UTF8, "application/json")
+            };
+        return new HttpResponseMessage(HttpStatusCode.NotFound);
+    }
 }

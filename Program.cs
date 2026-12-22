@@ -1,3 +1,4 @@
+using LocalFirstAiGateway.Audio;
 using LocalFirstAiGateway.Deferred;
 using LocalFirstAiGateway.Statistics;
 using LocalFirstAiGateway.Pricing;
@@ -112,10 +113,71 @@ var exchangePoll=exchangeRates.RunAsync(CurrentSettings,app.Lifetime.Application
 using var localGate = new SemaphoreSlim(1);
 var pollLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
 void OnModelInvalidated(string model) { localLatency.InvalidateModel(model); voiceLatency.InvalidateModel(model); conversations.InvalidateModel(model); }
+var configuredAudioModelsDir = config["AudioModelsDirectory"] ?? Path.Combine(cacheDir, "audio-models");
+var configuredAudioTseEndpoint = config["AudioTseEndpoint"];
+var audioModelManager = new AudioModelManager(configuredAudioModelsDir, client, log);
+var wyomingStt = new WyomingSttClient();
+var gpuTseHttpClient = new HttpGpuTseClient(client);
+AudioPipelineCoordinator? audioPipeline = null;
+Task BeforeOllamaModelLoad(CancellationToken ct) =>
+    audioPipeline is null ? Task.CompletedTask : audioPipeline.NotifyModelLoadStartingAsync(CurrentSettings(), "ollama_model_load", ct);
 var router = new HybridRouter(settings, client, upstream, localGate,
-    ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,residentModels,desktopProtection,Probe,OnModelInvalidated);
+    ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,residentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad);
 var readinessPoll = router.PollAsync();
 (RuntimeSettings Settings, HybridRouter Router) CurrentSnapshot() { lock(admission) return (settings, router); }
+AudioGpuTseEligibility EvaluateGpuTseEligibility(RuntimeSettings cfg) {
+    if (!cfg.AudioPipelineEnabled) return new(false, "pipeline_disabled", null, null, null);
+    if (!cfg.AudioGpuTseEnabled) return new(false, "disabled", null, null, null);
+    bool hasExplicitOverride = !string.IsNullOrWhiteSpace(configuredAudioTseEndpoint);
+    HybridRouter observedRouter;
+    bool agentOnline;
+    DesktopProtectionStatus prot;
+    lock (admission) {
+        observedRouter = router;
+        agentOnline = power.AgentOnline(cfg);
+        prot = ProtectionStatus();
+    }
+    if (!hasExplicitOverride && !agentOnline) return new(false, "pc_asleep", null, null, null);
+    if (observedRouter.Warming) return new(false, "llm_warming", null, null, null);
+    if (!observedRouter.LatestReady) return new(false, "llm_not_resident", null, null, null);
+    if (prot.BlockLocal) return new(false, "desktop_protected", null, null, null);
+    var (tseOnline, agentEndpoint, agentReport) = audioPipeline?.AgentTseState() ?? (false, null, null);
+    long? freeVramMiB = null;
+    if (desktopProtection.Memory(cfg.GpuAttributionMaxAgeSeconds) is { } mem)
+        freeVramMiB = Math.Max(0, (mem.Total - mem.Used) / 1_048_576L);
+    else if (agentReport?.FreeVramMiB is long reportedFree)
+        freeVramMiB = reportedFree;
+    if (freeVramMiB is long free && free < cfg.AudioGpuTseMinFreeVramMiB)
+        return new(false, "vram_insufficient", null, null, free);
+    if (freeVramMiB is null && cfg.DesktopProtectionEnabled)
+        return new(false, "vram_unknown", null, null, null);
+    var endpoint = hasExplicitOverride ? configuredAudioTseEndpoint : (tseOnline ? agentEndpoint : null);
+    if (string.IsNullOrWhiteSpace(endpoint))
+        return new(false, "tse_unavailable", null, null, freeVramMiB);
+    return new(true, null, endpoint, agentToken, freeVramMiB);
+}
+audioPipeline = new AudioPipelineCoordinator(
+    audioModelManager,
+    wyomingStt,
+    gpuTseHttpClient,
+    EvaluateGpuTseEligibility,
+    log,
+    telemetry => {
+        var cfg = CurrentSettings();
+        voiceRuns.RecordAudioTurn(
+            telemetry.SatelliteEntity,
+            telemetry.VoiceRunId,
+            telemetry.EndpointReason,
+            telemetry.ListenMs,
+            telemetry.EndpointLatencyMs,
+            telemetry.SmartTurnMs,
+            telemetry.SpeakerGateMs,
+            telemetry.GpuTseUsed,
+            telemetry.GpuTseSkipReason,
+            telemetry.UpstreamSttMs,
+            cfg.VoiceTelemetryRetentionDays,
+            cfg.VoiceTelemetryMaxRows);
+    });
 var inference = new HashSet<string>(EndpointPolicy.InferencePaths,StringComparer.Ordinal);
 var discovery = new HashSet<string>(StringComparer.Ordinal) {
     "/api/tags", "/api/version", "/v1/models"
@@ -154,7 +216,7 @@ app.Use(async (ctx, next) => {
 });
 // Management is opt-in. Never expose the bearer token or API keys in responses.
 app.Use(async (ctx, next) => {
-    if (ctx.Request.Path.StartsWithSegments("/gateway/manage")) {
+    if (ctx.Request.Path.StartsWithSegments("/gateway/manage") || ctx.Request.Path.StartsWithSegments("/gateway/audio")) {
         ctx.Response.Headers.CacheControl = "no-store";
         if (tokenHash is null) { await Error(ctx, 503, "Management API is disabled."); return; }
         var auth = ctx.Request.Headers.Authorization;
@@ -384,7 +446,7 @@ IResult ApplySettings(SettingsDocument submitted) {
         catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
         var nextLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
         var nextResidentModels = new ResidentModelManager(models,desktopProtection);
-        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,nextResidentModels,desktopProtection,Probe,OnModelInvalidated);
+        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,nextResidentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad);
         var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds), preemptDeferredForInstant:updated.Settings.PreemptDeferredForInstant,preemptBufferedForInstant:updated.Settings.PreemptBufferedForInstant,instantQueueReserve:updated.Settings.InstantQueueReserve,voiceHoldSeconds:updated.Settings.VoiceConversationHoldSeconds,voiceSessionMaxSeconds:updated.Settings.VoiceSessionMaxSeconds);
         try { store.Commit(updated); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
@@ -616,6 +678,7 @@ app.MapPost("/gateway/manage/models/load", async (ModelLoadRequest request, Canc
                 before=await CaptureGamingColdLoad(canonical,token);
             }
             if(ProtectionStatus().BlockLocal) return Results.Conflict(new {error="Desktop GPU is currently protected.",evicted=evicted.ToArray()});
+            await audioPipeline.NotifyModelLoadStartingAsync(cfg, "manual_model_load", token);
             using(var work=gpuWork.Enter()) await models.ChangeResidency(canonical,effectiveContext,keepAlive,token);
             if(before is not null) await ConfirmGamingColdLoad(before,token);
         } else if(request.KeepAliveSeconds is not null) {
@@ -843,14 +906,68 @@ app.MapPost("/gateway/agent/gpu-attribution", (GpuAttribution sample) => {
     if(!desktopProtection.Report(sample,gpuWork.OverlappedRecentWork(TimeSpan.FromMilliseconds(Math.Clamp(sample.ObservationWindowMilliseconds,0,15000)+Math.Clamp(sample.CollectionMilliseconds,0,10000)+2000),cfg.ExclusiveOllamaModelManagement),cfg.ExternalGpuThresholdPercent,cfg.GpuAttributionMaxAgeSeconds)) return Results.BadRequest(new {error="Invalid GPU attribution sample."});
     if(sample.Reliable && sample.EffectiveProtectedPercent is <=10 && sample.CollectionMilliseconds<=cfg.GpuAttributionMaxAgeSeconds*1000 && sample.ManagedOllamaPercent is double managed) runnerCancellation.ObserveSample(System.Diagnostics.Stopwatch.GetTimestamp(),managed,sample.ObservationWindowMilliseconds,sample.CollectionMilliseconds);
     else runnerCancellation.InvalidateSamples();
+    bool externalBusy = false;
     lock(admission) {
         deferredLocalSignal.Pulse();
         if(ProtectionStatus().State=="external_busy") {
+            externalBusy = true;
             router.CancelWarmupForExternalActivity();
             if(losingLocalWarmup is {} work) { work.Cancel("external_gpu_activity"); losingLocalWarmup=null; }
         }
     }
+    if (externalBusy) _ = audioPipeline.NotifyModelLoadStartingAsync(cfg, "desktop_protection_external_busy", app.Lifetime.ApplicationStopping);
     return Results.Json(new {received=true});
+});
+app.MapPost("/gateway/agent/audio-tse", (HttpContext ctx, AgentAudioTseReport report) => {
+    if (report.Port is < 1024 or > 65535) return Results.BadRequest(new { error = "Invalid audio TSE port." });
+    var remote = ctx.Connection.RemoteIpAddress;
+    if (remote?.IsIPv4MappedToIPv6 == true) remote = remote.MapToIPv4();
+    var host = remote is not null && !IPAddress.IsLoopback(remote) ? remote.ToString() : upstream.Host;
+    var endpointUrl = $"http://{host}:{report.Port}";
+    audioPipeline.ReportAgentTseStatus(report, endpointUrl);
+    return Results.Json(new { received = true, endpointUrl });
+});
+app.MapGet("/gateway/manage/audio/status", () => Results.Json(audioPipeline.Status(CurrentSettings())));
+app.MapPost("/gateway/manage/audio/models/download", async (CancellationToken ct) => {
+    var modelsResult = await audioModelManager.EnsureModelsDownloadedAsync(ct);
+    return Results.Json(new { models = modelsResult, status = audioPipeline.Status(CurrentSettings()) });
+});
+app.MapPost("/gateway/audio/stt/stream", async (HttpContext ctx) => {
+    var cfg = CurrentSettings();
+    var size = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
+    if (size is { IsReadOnly: false }) size.MaxRequestBodySize = 4 * 1024 * 1024;
+    var lang = ctx.Request.Headers["X-Audio-Language"].ToString().Trim();
+    int sampleRate = int.TryParse(ctx.Request.Headers["X-Audio-Sample-Rate"].ToString(), out var sr) && sr > 0 ? sr : AudioConstants.SampleRate;
+    if (sampleRate != AudioConstants.SampleRate)
+        return Results.BadRequest(new { error = "Only 16000 Hz 16-bit mono PCM is supported." });
+    var satellite = ctx.Request.Headers["X-Satellite-Entity"].ToString().Trim();
+    var conversationId = ctx.Request.Headers["X-Conversation-Id"].ToString().Trim();
+    var voiceRunId = ctx.Request.Headers["X-Voice-Run-Id"].ToString().Trim();
+    var upstreamSttHeader = ctx.Request.Headers["X-Audio-Upstream-Stt"].ToString().Trim();
+    if (!string.IsNullOrEmpty(upstreamSttHeader)) {
+        if (upstreamSttHeader.Length > 255 || upstreamSttHeader.Any(char.IsWhiteSpace) || upstreamSttHeader.Any(char.IsControl) ||
+            !Uri.TryCreate(upstreamSttHeader, UriKind.Absolute, out var sttUri) || sttUri.Scheme != "tcp" ||
+            string.IsNullOrEmpty(sttUri.Host) || sttUri.Port is < 1 or > 65535)
+            return Results.BadRequest(new { error = "Invalid X-Audio-Upstream-Stt header." });
+    }
+    var req = new AudioStreamRequest(
+        string.IsNullOrEmpty(lang) ? null : lang,
+        sampleRate,
+        string.IsNullOrEmpty(satellite) ? null : satellite,
+        string.IsNullOrEmpty(conversationId) ? null : conversationId,
+        string.IsNullOrEmpty(voiceRunId) ? null : voiceRunId,
+        string.IsNullOrEmpty(upstreamSttHeader) ? null : upstreamSttHeader);
+    try {
+        var result = await audioPipeline.ProcessAudioStreamAsync(ctx.Request.Body, req, cfg, ctx.RequestAborted);
+        return Results.Json(result);
+    } catch (InvalidOperationException ex) {
+        return Results.BadRequest(new { error = ex.Message });
+    } catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested) {
+        return Results.StatusCode(499);
+    } catch (Exception ex) {
+        log.LogWarning("Audio STT stream failed ({Type}): {Message}", ex.GetType().Name, ex.Message);
+        return Results.Json(new { error = "Audio STT pipeline failed." }, statusCode: 502);
+    }
 });
 app.MapPost("/gateway/agent/logs", (AgentLogBatchRequest batch) => {
     var accepted = logBuffer.IngestAgentBatch(batch, out var error);
@@ -872,7 +989,7 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
     return Results.Json(new { ollamaReachable = reachable, assistContextV1 = observedRouter.Enabled, queue = snapshot.Queue,
         active = workActive || powerPending, desktopWorkActive,
         localModelReady = observedRouter.LatestReady, warmupStage = observedRouter.WarmupStage, runnerContext=observedRouter.RunnerStatus(),
-        cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
+        cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), audio=audioPipeline.Status(observed), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {
