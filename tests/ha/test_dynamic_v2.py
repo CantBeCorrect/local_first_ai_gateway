@@ -620,7 +620,7 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bad_extra["ok"])
         self.assertIn("bogus_field", bad_extra.get("hint", ""))
 
-        bad_batch = await self.call("control", actions=[{"entity_id": "fan.air", "action": "turn_on"}])
+        bad_batch = await self.call("control", actions=[{"action": "turn_on"}])
         self.assertFalse(bad_batch["ok"])
         self.assertIn("target:{...}", bad_batch.get("hint", ""))
 
@@ -971,16 +971,16 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
 
     async def test_lenient_canonicalization_and_uebernaechste_occurrence(self):
-        self.set("binary_sensor.win", "off")
+        self.set("binary_sensor.window_office", "off")
         # 1. Nested condition.trigger wrapper + English state 'open' is canonicalized so
         #    _check_occurrence catches 'übernächsten Mal' with occurrence=3 -> hint occurrence=2.
         wrong_occ = await self.call(
             action="turn_on",
-            entity_id="light.a",
+            entity_id="light.desk_lamp",
             condition={
                 "occurrence": 3,
                 "trigger": {
-                    "entity_id": "binary_sensor.win",
+                    "entity_id": "binary_sensor.window_office",
                     "state": "open",
                     "trigger": "on_crossing",
                 },
@@ -995,10 +995,10 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         #    + domain-prefixed action + double-encoded JSON + null/empty optional fields all canonicalize cleanly.
         ok = await self.call(
             actions=[
-                {"action": "light.turn_on", "entity_id": ["Light.A"], "brightness_pct": "50"},
-                {"action": "light.turn_off", "entity_ids": "light.b", "area": "", "exclude": {}},
+                {"action": "light.turn_on", "entity_id": ["Light.Desk_Lamp"], "brightness_pct": "50"},
+                {"action": "light.turn_off", "entity_ids": "light.living_1", "area": ""},
             ],
-            condition='{"occurrence": "2", "after": null, "trigger": {"entity_id": "Binary_Sensor.Win", "state": "geöffnet", "trigger": "ON_CROSSING"}}',
+            condition='{"occurrence": "2", "after": null, "trigger": {"entity_id": "Binary_Sensor.Window_Office", "state": "geöffnet", "trigger": "ON_CROSSING"}}',
             turn=("u2", "Beim übernächsten Mal, wenn ich das Fenster öffne, mach Licht A an und Licht B aus", None),
         )
         self.assertTrue(ok["ok"], ok)

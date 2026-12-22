@@ -419,14 +419,10 @@ def _normalize_selector_block(obj: dict) -> dict:
         else:
             out.pop("entity_ids")
 
-    # Drop empty exclude:{} (violates minProperties: 1) or recursively normalize exclude.
-    if "exclude" in out:
-        if isinstance(out["exclude"], dict):
-            norm_ex = _normalize_selector_block(out["exclude"])
-            if norm_ex:
-                out["exclude"] = norm_ex
-            else:
-                out.pop("exclude")
+    # Recursively normalize non-empty exclude (never silently drop empty exclude:{},
+    # because omitting a failed exclusion could execute on unintended devices).
+    if "exclude" in out and isinstance(out["exclude"], dict) and out["exclude"]:
+        out["exclude"] = _normalize_selector_block(out["exclude"])
 
     # Normalize open/closed state words when clearly targeting a binary_sensor or window/door.
     st = out.get("state")
