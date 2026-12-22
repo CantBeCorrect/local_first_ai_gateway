@@ -30,16 +30,31 @@ SUPPORTED_LANGUAGES = [
 
 def default_wyoming_endpoint(hass) -> str:
     """Derive tcp://<ha-host>:10300 for the Home Assistant faster-whisper add-on."""
+    # Modern HA stores UI-configured URLs in the network helper (not always in hass.config.internal_url).
+    try:
+        from homeassistant.helpers.network import get_url
+        for allow_external in (False, True):
+            try:
+                raw = get_url(hass, allow_internal=True, allow_external=allow_external, prefer_external=False)
+                if isinstance(raw, str) and raw.strip():
+                    host = urlsplit(raw.strip()).hostname
+                    if host and host not in ("127.0.0.1", "localhost", "::1"):
+                        return f"tcp://{host}:10300"
+            except Exception:
+                continue
+    except Exception:
+        pass
+
     cfg = getattr(hass, "config", None)
     for attr in ("internal_url", "external_url"):
         raw = getattr(cfg, attr, None)
         if isinstance(raw, str) and raw.strip():
             host = urlsplit(raw.strip()).hostname
-            if host:
+            if host and host not in ("127.0.0.1", "localhost", "::1"):
                 return f"tcp://{host}:10300"
     api_cfg = getattr(cfg, "api", None)
     local_ip = getattr(api_cfg, "local_ip", None)
-    if isinstance(local_ip, str) and local_ip.strip():
+    if isinstance(local_ip, str) and local_ip.strip() and local_ip.strip() not in ("127.0.0.1", "localhost", "::1"):
         return f"tcp://{local_ip.strip()}:10300"
     return "tcp://127.0.0.1:10300"
 

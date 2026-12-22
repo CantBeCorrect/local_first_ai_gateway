@@ -116,7 +116,16 @@ var pollLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.
 void OnModelInvalidated(string model) { localLatency.InvalidateModel(model); voiceLatency.InvalidateModel(model); conversations.InvalidateModel(model); }
 var configuredAudioModelsDir = config["AudioModelsDirectory"] ?? Path.Combine(cacheDir, "audio-models");
 var configuredAudioTseEndpoint = config["AudioTseEndpoint"];
-var audioModelManager = new AudioModelManager(configuredAudioModelsDir, client, log);
+var audioModelHttpClient = new HttpClient(new SocketsHttpHandler
+{
+    AllowAutoRedirect = true,
+    MaxAutomaticRedirections = 5,
+    UseProxy = false,
+    UseCookies = false
+})
+{ Timeout = TimeSpan.FromMinutes(3) };
+audioModelHttpClient.DefaultRequestHeaders.UserAgent.ParseAdd("LocalFirstAiGateway");
+var audioModelManager = new AudioModelManager(configuredAudioModelsDir, audioModelHttpClient, log);
 var wyomingStt = new WyomingSttClient();
 var gpuTseHttpClient = new HttpGpuTseClient(client);
 AudioPipelineCoordinator? audioPipeline = null;
@@ -1007,7 +1016,8 @@ app.MapPost("/gateway/audio/stt/stream", async (HttpContext ctx) => {
     } catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested) {
         return Results.StatusCode(499);
     } catch (Exception ex) {
-        log.LogWarning("Audio STT stream failed ({Type}): {Message}", ex.GetType().Name, ex.Message);
+        var resolvedEndpoint = !string.IsNullOrWhiteSpace(cfg.AudioUpstreamSttEndpoint) ? cfg.AudioUpstreamSttEndpoint : req.UpstreamSttEndpointOverride;
+        log.LogWarning("Audio STT stream failed for {Endpoint} ({Type}): {Message}", resolvedEndpoint ?? "(unset)", ex.GetType().Name, ex.Message);
         return Results.Json(new { error = "Audio STT pipeline failed." }, statusCode: 502);
     }
 });

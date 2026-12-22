@@ -27,7 +27,7 @@ public sealed class AudioModelManager
         new(
             SileroVadKey,
             "silero_vad.onnx",
-            "https://github.com/snakers4/silero-vad/raw/v5.1.2/src/silero_vad/data/silero_vad.onnx",
+            "https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/silero_vad.onnx",
             ExpectedSha256: null,
             MaxSizeBytes: 16 * 1024 * 1024),
         new(
@@ -39,7 +39,7 @@ public sealed class AudioModelManager
         new(
             WeSpeakerKey,
             "wespeaker_ecapa.onnx",
-            "https://huggingface.co/Wespeaker/wespeaker-voxceleb-ecapa-tdnn512-LM/resolve/main/voxceleb_ECAPA512_LM.onnx",
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
             ExpectedSha256: null,
             MaxSizeBytes: 64 * 1024 * 1024),
     ];
@@ -218,9 +218,12 @@ public sealed class AudioModelManager
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    log.LogWarning("Audio model download failed for {ModelKey} ({Type})", spec.Key, ex.GetType().Name);
+                    var detail = ex is HttpRequestException hre && hre.StatusCode is { } sc
+                        ? $"HTTP {(int)sc}"
+                        : ex.Message;
+                    log.LogWarning("Audio model download failed for {ModelKey} ({Type}): {Detail}", spec.Key, ex.GetType().Name, detail);
                     lock (statusGate)
-                        statuses[spec.Key] = new(spec.Key, spec.FileName, "error", false, 0, null, ex.GetType().Name);
+                        statuses[spec.Key] = new(spec.Key, spec.FileName, "error", false, 0, null, $"{ex.GetType().Name}: {detail}");
                 }
                 finally
                 {
