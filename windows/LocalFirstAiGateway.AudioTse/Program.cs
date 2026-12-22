@@ -40,13 +40,23 @@ builder.WebHost.ConfigureKestrel(options =>
 });
 
 var app = builder.Build();
+var logger = app.Logger;
 var modelManager = new TseModelManager(modelsDir);
 using var engine = new TseEngine();
 
 // Best-effort preload if model is already verified on disk.
 var initialStatus = modelManager.Inspect();
 if (initialStatus.Ready && initialStatus.Verified)
-    engine.TryLoad(initialStatus.FilePath, allowCpuFallback);
+{
+    if (engine.TryLoad(initialStatus.FilePath, allowCpuFallback))
+        logger.LogInformation("AudioTse model preloaded via provider={Provider}", engine.Provider);
+    else
+        logger.LogWarning("AudioTse model preload failed (provider={Provider})", engine.Provider);
+}
+else
+{
+    logger.LogWarning("AudioTse model not ready at startup: error={Error}", initialStatus.Error ?? "missing");
+}
 
 // Loopback + fixed-time Bearer auth required on every endpoint.
 app.Use(async (ctx, next) =>
@@ -114,10 +124,15 @@ app.MapPost("/tse/session", async (HttpContext ctx) =>
     {
         var model = modelManager.Inspect();
         if (!model.Ready || !model.Verified || !engine.TryLoad(model.FilePath, allowCpuFallback))
+        {
+            logger.LogWarning("AudioTse session rejected: model unavailable (error={ModelError}, provider={Provider})", model.Error ?? "load_failed", engine.Provider);
             return Results.Json(new { error = "tse_model_unavailable", modelError = model.Error }, statusCode: 503);
+        }
+        logger.LogInformation("AudioTse model loaded on demand via provider={Provider}", engine.Provider);
     }
 
     var sessionId = engine.StartSession(anchorBytes, body.AnchorEmbedding);
+    logger.LogInformation("AudioTse session started (provider={Provider}, anchorBytes={AnchorBytes})", engine.Provider, anchorBytes.Length);
     return Results.Json(new { sessionId, ready = true, provider = engine.Provider });
 });
 
@@ -138,6 +153,7 @@ app.MapPost("/tse/chunk", async (HttpContext ctx) =>
 
 app.MapPost("/tse/unload", (IHostApplicationLifetime lifetime) =>
 {
+    logger.LogInformation("AudioTse unload requested; releasing DirectML session and exiting.");
     engine.Unload();
     // Schedule immediate graceful exit after HTTP response flushes so D3D12/DirectML releases 100% of VRAM.
     _ = Task.Run(async () =>

@@ -448,11 +448,95 @@ try
     // -----------------------------------------------------------------------
     {
         var dbPath = Path.Combine(tempDir, "voice-runs.sqlite3");
+        var clipsPath = Path.Combine(tempDir, "voice-audio-clips.sqlite3");
         var store = new VoiceRunTelemetryStore(dbPath, NullLogger.Instance);
-        store.RecordAudioTurn("assist_satellite.study", "run-audio-1", EndpointReasons.SmartTurn, 1520.4, 368.0, 24.5, 19.2, false, "llm_not_resident", 132.8, 14, 5000);
+        var clipStore = new VoiceAudioClipStore(clipsPath, NullLogger.Instance);
+
+        // 9a. Correlation by voiceRunId and by (satellite, voiceSessionId), plus AttachPlayback audio fields & clips.
+        var satHash = "abcdef1234567890abcdef1234567890";
+        var key1 = store.RecordAudioTurn(satHash, "run-audio-1", EndpointReasons.SmartTurn, 1520.4, 368.0, 24.5, 19.2, true, null, 132.8, 14, 5000, "sess-1", true, true);
+        Check(key1 == "run:run-audio-1", $"Expected run:run-audio-1, got {key1}");
+        var rawSample = MakeTonePcm(200, 0.3f, 440);
+        var procSample = MakeTonePcm(200, 0.2f, 880);
+        clipStore.Save(key1!, rawSample, procSample, 14, 100);
+
+        var key2 = store.RecordAudioTurn(satHash, null, EndpointReasons.SileroSilence, 900.0, 220.0, null, null, false, "vram_insufficient", 95.0, 14, 5000, "sess-2", true, false);
+        Check(key2 == $"sess:{satHash}:sess-2", $"Expected sess key correlation, got {key2}");
+        clipStore.Save(key2!, rawSample, null, 14, 100);
+
         var listed = store.List(10, 0, null, null, null, null, 14, 5000);
         var json = System.Text.Json.JsonSerializer.Serialize(listed);
-        Check(json.Contains("smart_turn") && json.Contains("llm_not_resident") && json.Contains("1520.4"), "VoiceRunTelemetryStore must persist audio stage telemetry");
+        Check(json.Contains("smart_turn") && json.Contains("vram_insufficient") && json.Contains("1520.4"), "VoiceRunTelemetryStore must persist audio stage telemetry");
+
+        var page = new[]
+        {
+            new HistoryRow(Guid.NewGuid(), DateTimeOffset.UtcNow, null, DateTimeOffset.UtcNow, "/api/chat", null, null, "voice", "voice", "interactive", true, "local", null, "qwen", "local", 0, 1, 1, 10, 10, 0, 1, 200, "completed", VoiceRunKey: key1, SatelliteKey: satHash),
+            new HistoryRow(Guid.NewGuid(), DateTimeOffset.UtcNow, null, DateTimeOffset.UtcNow, "/api/chat", null, null, "voice", "voice", "interactive", true, "local", null, "qwen", "local", 0, 1, 1, 10, 10, 0, 1, 200, "completed", VoiceRunKey: key2, SatelliteKey: satHash)
+        };
+        store.AttachPlayback(page, 14, 5000, clipStore, 14, 100);
+        Check(page[0].Playback?.AudioEndpointReason == EndpointReasons.SmartTurn, "AttachPlayback must include AudioEndpointReason");
+        Check(page[0].Playback?.AudioGpuTseUsed == true, "AttachPlayback must include AudioGpuTseUsed");
+        Check(page[0].Playback?.AudioHasUnprocessedClip == true && page[0].Playback?.AudioHasProcessedClip == true, "AttachPlayback must report both clips available for Stage 4 run");
+        Check(page[1].Playback?.AudioGpuTseSkipReason == "vram_insufficient", "AttachPlayback must include AudioGpuTseSkipReason");
+        Check(page[1].Playback?.AudioHasUnprocessedClip == true && page[1].Playback?.AudioHasProcessedClip == false, "AttachPlayback must report only unprocessed clip for CPU-only run");
+
+        var loadedRaw = clipStore.TryGetClip(key1!, "unprocessed", 14, 100);
+        var loadedProc = clipStore.TryGetClip(key1!, "processed", 14, 100);
+        Check(loadedRaw is not null && loadedRaw.SequenceEqual(rawSample), "Unprocessed clip round-trip failed");
+        Check(loadedProc is not null && loadedProc.SequenceEqual(procSample), "Processed clip round-trip failed");
+        var wav = AudioDsp.WrapPcm16AsWav(loadedRaw!);
+        Check(wav.Length == 44 + rawSample.Length && wav[0] == (byte)'R' && wav[8] == (byte)'W' && wav[36] == (byte)'d', "WAV header wrapping invalid");
+        Check(clipStore.Delete(key1!) == 1 && clipStore.TryGetClip(key1!, "unprocessed", 14, 100) is null, "Single clip deletion failed");
+        Check(clipStore.Delete(null) == 1 && clipStore.TryGetClip(key2!, "unprocessed", 14, 100) is null, "Full clip deletion failed");
+
+        // 9b. AudioPipelineCoordinator clip capture gated by HistoryContentEnabled (both unprocessed + Stage 4 processed).
+        {
+            var pcmClip = Concat(MakeTonePcm(1500, 0.4f, 300), MakeSilencePcm(450));
+            AudioTelemetryRecord? capturedOff = null;
+            AudioTelemetryRecord? capturedOn = null;
+            using (var coordOff = new AudioPipelineCoordinator(
+                modelMgr,
+                new FakeUpstreamStt("hello"),
+                new FakeGpuTseClient(markerByte: 0x33),
+                _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
+                NullLogger.Instance,
+                telemetrySink: r => capturedOff = r,
+                vadEngineFactory: () => new EnergyVadEngine(),
+                smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]),
+                speakerEngineFactory: () => new FrequencySpeakerEngine()))
+            {
+                await coordOff.ProcessAudioStreamAsync(new MemoryStream(pcmClip), new AudioStreamRequest("en", 16000, satHash, null, "run-off", null, "s-off"), DefaultAudioSettings() with { AudioGpuTseEnabled = true, HistoryContentEnabled = false }, CancellationToken.None);
+            }
+            Check(capturedOff is not null && capturedOff.UnprocessedPcm is null && capturedOff.ProcessedPcm is null, "Audio clips must NOT be captured when HistoryContentEnabled is false");
+
+            using (var coordOn = new AudioPipelineCoordinator(
+                modelMgr,
+                new FakeUpstreamStt("hello"),
+                new FakeGpuTseClient(markerByte: 0x33),
+                _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
+                NullLogger.Instance,
+                telemetrySink: r => capturedOn = r,
+                vadEngineFactory: () => new EnergyVadEngine(),
+                smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]),
+                speakerEngineFactory: () => new FrequencySpeakerEngine()))
+            {
+                await coordOn.ProcessAudioStreamAsync(new MemoryStream(pcmClip), new AudioStreamRequest("en", 16000, satHash, null, "run-on", null, "s-on"), DefaultAudioSettings() with { AudioGpuTseEnabled = true, HistoryContentEnabled = true }, CancellationToken.None);
+            }
+            Check(capturedOn is not null && capturedOn.UnprocessedPcm is { Length: > 0 } && capturedOn.ProcessedPcm is { Length: > 0 }, "Both unprocessed and Stage 4 processed clips must be captured when HistoryContentEnabled is true");
+            Check(capturedOn!.UnprocessedPcm!.Length == capturedOn.ProcessedPcm!.Length, "Unprocessed and Stage 4 processed clips should align in length");
+            Check(!capturedOn.UnprocessedPcm.SequenceEqual(capturedOn.ProcessedPcm), "Processed clip must reflect Stage 4 mutation while unprocessed retains original PCM");
+        }
+
+        // 9c. LogRingBuffer accepts audio_tse source from Windows agent.
+        {
+            var ring = new LogRingBuffer(100);
+            int accepted = ring.IngestAgentBatch(new AgentLogBatchRequest([
+                new AgentLogEntryInput("audio_tse", DateTimeOffset.UtcNow, "info", null, "AudioTse model loaded via provider=DirectML")
+            ]), out var err);
+            Check(accepted == 1 && err is null, $"LogRingBuffer must accept audio_tse source (accepted={accepted}, err={err})");
+            var q = ring.Query(sourcesCsv: "audio_tse");
+            Check(q.Entries.Length == 1 && q.Entries[0].Source == "audio_tse", "LogRingBuffer must query audio_tse logs");
+        }
 
         RuntimeSettings.Validate(DefaultAudioSettings());
         RuntimeSettings.Validate(DefaultAudioSettings() with { AudioUpstreamSttEndpoint = "" });

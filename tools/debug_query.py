@@ -488,7 +488,7 @@ def collect_unified_logs(
     entries: list[dict[str, Any]] = []
     notes: list[str] = []
 
-    gw_sources = sorted(sources & {"gateway", "agent", "ollama_service", "ollama_stdout", "ollama_stderr"})
+    gw_sources = sorted(sources & {"gateway", "agent", "audio_tse", "ollama_service", "ollama_stdout", "ollama_stderr"})
     if gw_sources and gw.http.configured:
         fetch_limit = min(1000, max(limit * 4, 400)) if not include_probes else limit
         code, doc, err = gw.logs(
@@ -575,13 +575,13 @@ def collect_unified_logs(
 
 def expand_sources(raw: str) -> set[str]:
     if not raw or raw.strip().lower() == "all":
-        return {"gateway", "agent", "ollama_service", "ollama_stdout", "ollama_stderr", "ha"}
+        return {"gateway", "agent", "audio_tse", "ollama_service", "ollama_stdout", "ollama_stderr", "ha"}
     out: set[str] = set()
     for part in raw.split(","):
         p = part.strip().lower()
         if p == "ollama":
             out.update({"ollama_service", "ollama_stdout", "ollama_stderr"})
-        elif p in ("gateway", "agent", "ollama_service", "ollama_stdout", "ollama_stderr", "ha"):
+        elif p in ("gateway", "agent", "audio_tse", "ollama_service", "ollama_stdout", "ollama_stderr", "ha"):
             out.add(p)
     return out
 
@@ -1480,7 +1480,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_sum.add_argument("--json", action="store_true")
 
     s_log = sub.add_parser("logs", help="Unified chronologically merged logs across components")
-    s_log.add_argument("--source", default="all", help="all or comma-separated: gateway,agent,ollama,ollama_service,ollama_stdout,ollama_stderr,ha")
+    s_log.add_argument("--source", default="all", help="all or comma-separated: gateway,agent,audio_tse,ollama,ollama_service,ollama_stdout,ollama_stderr,ha")
     s_log.add_argument("--since", default="30m")
     s_log.add_argument("--until")
     s_log.add_argument("--level", default="info", choices=["debug", "info", "warning", "error"])

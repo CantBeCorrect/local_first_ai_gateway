@@ -19,7 +19,12 @@ public sealed record PlaybackDiagnostics(string Phase, string Quality, string? A
     double? ListeningToProcessingMs = null, double? SttFinalToIntentStartMs = null,
     double? IntentFirstProgressMs = null, double? IntentDurationMs = null,
     double? ProcessingToRespondingMs = null, double? ListeningToRespondingMs = null,
-    double? SpeechEndToRespondingMs = null, double? EndToEndSpeechEndToAudioMs = null);
+    double? SpeechEndToRespondingMs = null, double? EndToEndSpeechEndToAudioMs = null,
+    string? AudioEndpointReason = null, double? AudioListenMs = null,
+    double? AudioEndpointLatencyMs = null, double? AudioSmartTurnMs = null,
+    double? AudioSpeakerGateMs = null, bool? AudioGpuTseUsed = null,
+    string? AudioGpuTseSkipReason = null, double? AudioUpstreamSttMs = null,
+    bool? AudioHasUnprocessedClip = null, bool? AudioHasProcessedClip = null);
 
 public sealed record VoiceRunEventInput(
     string Satellite,
@@ -161,6 +166,8 @@ public sealed record VoiceRunRecord
     public bool? AudioGpuTseUsed { get; init; }
     public string? AudioGpuTseSkipReason { get; init; }
     public double? AudioUpstreamSttMs { get; init; }
+    public bool? AudioHasUnprocessedClip { get; init; }
+    public bool? AudioHasProcessedClip { get; init; }
 
     private static double? DeltaMs(double? start, double? end)
     {
@@ -408,7 +415,7 @@ public sealed class VoiceRunTelemetryStore
         }
     }
 
-    public void RecordAudioTurn(
+    public string? RecordAudioTurn(
         string? satellite,
         string? voiceRunId,
         string? endpointReason,
@@ -420,7 +427,10 @@ public sealed class VoiceRunTelemetryStore
         string? gpuTseSkipReason,
         double upstreamSttMs,
         int days,
-        int maxRows)
+        int maxRows,
+        string? voiceSessionId = null,
+        bool? hasUnprocessedClip = null,
+        bool? hasProcessedClip = null)
     {
         var now = clock.GetUtcNow();
         lock (gate) try
@@ -430,6 +440,11 @@ public sealed class VoiceRunTelemetryStore
             if (!string.IsNullOrWhiteSpace(voiceRunId) && VoiceSessions.ValidId(voiceRunId))
             {
                 targetKey = $"run:{voiceRunId}";
+            }
+            else if (!string.IsNullOrWhiteSpace(satellite) && VoiceSessions.ValidId(satellite) &&
+                     !string.IsNullOrWhiteSpace(voiceSessionId) && VoiceSessions.ValidId(voiceSessionId))
+            {
+                targetKey = KeyFor(satellite, voiceSessionId, null);
             }
             else if (!string.IsNullOrWhiteSpace(satellite))
             {
@@ -452,8 +467,8 @@ public sealed class VoiceRunTelemetryStore
             {
                 RunKey = targetKey,
                 SatelliteKey = !string.IsNullOrWhiteSpace(satellite) ? satellite : "smart_stt",
-                SessionId = targetKey,
-                RunId = voiceRunId,
+                SessionId = !string.IsNullOrWhiteSpace(voiceSessionId) ? voiceSessionId : targetKey,
+                RunId = !string.IsNullOrWhiteSpace(voiceRunId) ? voiceRunId : null,
                 Phase = "processing",
                 Quality = "measured",
                 CreatedAt = now
@@ -467,14 +482,18 @@ public sealed class VoiceRunTelemetryStore
                 AudioSpeakerGateMs = speakerGateMs.HasValue ? Math.Round(speakerGateMs.Value, 2) : null,
                 AudioGpuTseUsed = gpuTseUsed,
                 AudioGpuTseSkipReason = gpuTseSkipReason,
-                AudioUpstreamSttMs = Math.Round(upstreamSttMs, 2)
+                AudioUpstreamSttMs = Math.Round(upstreamSttMs, 2),
+                AudioHasUnprocessedClip = hasUnprocessedClip ?? existing?.AudioHasUnprocessedClip,
+                AudioHasProcessedClip = hasProcessedClip ?? existing?.AudioHasProcessedClip
             };
             Upsert(connection, record);
             Prune(connection, days, maxRows);
+            return targetKey;
         }
         catch (Exception e) when (StorageError(e) || e is JsonException)
         {
             log.LogWarning("Voice run audio telemetry write failed ({Type})", e.GetType().Name);
+            return null;
         }
     }
 
@@ -548,9 +567,10 @@ public sealed class VoiceRunTelemetryStore
     }
 
     // Playback often finishes after the request is stored. Read only the runs on this page.
-    public void AttachPlayback(HistoryRow[] page, int days, int maxRows)
+    public void AttachPlayback(HistoryRow[] page, int days, int maxRows, VoiceAudioClipStore? clipStore = null, int clipDays = 14, int clipMaxRows = VoiceAudioClipStore.MaxRetainedClips)
     {
         if (!page.Any(row => row.VoiceRunKey != null) || !File.Exists(path)) return;
+        var clipAvailability = clipStore?.HasClips(page.Select(r => r.VoiceRunKey).Where(k => k != null)!, clipDays, clipMaxRows);
         lock (gate) try
         {
             using var connection = Open();
@@ -572,6 +592,12 @@ public sealed class VoiceRunTelemetryStore
                     ["phononFirstAudio"] = run.HaFirstAudioMonotonic.HasValue ? "measured" : "unavailable",
                     ["satellitePlayback"] = run.HaPlaybackStartMonotonic.HasValue ? "measured" : "unavailable",
                 };
+                bool? hasUnprocessedClip = clipAvailability is not null
+                    ? (clipAvailability.TryGetValue(group.Key, out var flags) && flags.HasUnprocessed)
+                    : run.AudioHasUnprocessedClip;
+                bool? hasProcessedClip = clipAvailability is not null
+                    ? (clipAvailability.TryGetValue(group.Key, out var flags2) && flags2.HasProcessed)
+                    : run.AudioHasProcessedClip;
                 var playback = new PlaybackDiagnostics(run.Phase, run.Quality, run.ArbitrationOutcome,
                     run.Reason, run.ErrorStage, run.RespondingObserved, run.HaTtsStartMonotonic.HasValue, run.HaFirstAudioMonotonic.HasValue,
                     run.HaPlaybackStartMonotonic.HasValue, run.HaPlaybackFinishMonotonic.HasValue,
@@ -582,7 +608,11 @@ public sealed class VoiceRunTelemetryStore
                     run.ListeningToSpeechStartMs, run.ListeningToSpeechEndMs, run.ListeningToProcessingMs,
                     run.SttFinalToIntentStartMs, run.IntentFirstProgressMs, run.IntentDurationMs,
                     run.ProcessingToRespondingMs, run.ListeningToRespondingMs, run.SpeechEndToRespondingMs,
-                    run.EndToEndSpeechEndToAudioMs);
+                    run.EndToEndSpeechEndToAudioMs,
+                    run.AudioEndpointReason, run.AudioListenMs, run.AudioEndpointLatencyMs,
+                    run.AudioSmartTurnMs, run.AudioSpeakerGateMs, run.AudioGpuTseUsed,
+                    run.AudioGpuTseSkipReason, run.AudioUpstreamSttMs,
+                    hasUnprocessedClip, hasProcessedClip);
                 foreach (var (row, i) in group)
                 {
                     if (row.SatelliteKey != null && row.SatelliteKey != run.SatelliteKey) continue;

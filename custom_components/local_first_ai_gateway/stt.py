@@ -18,6 +18,7 @@ from homeassistant.components.stt import (
 
 from .api import GatewayError
 from .entities import GatewayEntity
+from .voice_sessions import satellite_key
 
 SUPPORTED_LANGUAGES = [
     "af", "ar", "bg", "ca", "cs", "da", "de", "el", "en", "es", "et", "fi",
@@ -96,13 +97,37 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             language = language.split("-", 1)[0]
 
         satellite = None
+        voice_run_id = None
+        voice_session_id = None
         voice_bridge = getattr(self._entry.runtime_data, "voice_sessions", None)
         if voice_bridge is not None and isinstance(getattr(voice_bridge, "sessions", None), dict):
-            # Best-effort correlation with the currently listening satellite session.
-            for sat_id, sess_info in voice_bridge.sessions.items():
-                if sess_info:
-                    satellite = sat_id
+            # Prefer the satellite currently in listening/wake_detected phase, then fall back to a unique active session.
+            sessions = voice_bridge.sessions
+            chosen_entity = None
+            chosen_info = None
+            active_candidates = []
+            for sat_id, sess_info in sessions.items():
+                if not sess_info:
+                    continue
+                phase = sess_info[1] if isinstance(sess_info, (tuple, list)) and len(sess_info) >= 2 else None
+                if phase in ("listening", "wake_detected"):
+                    chosen_entity = sat_id
+                    chosen_info = sess_info
                     break
+                if phase in ("processing", "responding") or phase is None:
+                    active_candidates.append((sat_id, sess_info))
+            if chosen_entity is None and len(active_candidates) == 1:
+                chosen_entity, chosen_info = active_candidates[0]
+            if chosen_entity is not None:
+                # Hash satellite identity with entry_id to match VoiceSessionBridge / voice_runs.satellite privacy boundary.
+                satellite = satellite_key(self._entry.entry_id, chosen_entity)
+                if isinstance(chosen_info, (tuple, list)) and len(chosen_info) >= 1 and isinstance(chosen_info[0], str):
+                    voice_session_id = chosen_info[0]
+                runs_map = getattr(voice_bridge, "runs", None)
+                if isinstance(runs_map, dict):
+                    run_info = runs_map.get(chosen_entity)
+                    if isinstance(run_info, dict) and isinstance(run_info.get("run_id"), str) and run_info["run_id"]:
+                        voice_run_id = run_info["run_id"]
 
         total_timeout = max(5, max_listen + stt_timeout + 5)
 
@@ -112,6 +137,8 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                 language=language or None,
                 sample_rate=sample_rate,
                 satellite_entity=satellite,
+                voice_run_id=voice_run_id,
+                voice_session_id=voice_session_id,
                 upstream_stt_endpoint=upstream_stt,
                 timeout=total_timeout,
             )

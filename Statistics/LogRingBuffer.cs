@@ -38,12 +38,12 @@ public sealed class LogRingBuffer
 
     private static readonly HashSet<string> AllSources = new(StringComparer.Ordinal)
     {
-        "gateway", "agent", "ollama_service", "ollama_stdout", "ollama_stderr"
+        "gateway", "agent", "ollama_service", "ollama_stdout", "ollama_stderr", "audio_tse"
     };
 
     private static readonly HashSet<string> AgentAllowedSources = new(StringComparer.Ordinal)
     {
-        "agent", "ollama_service", "ollama_stdout", "ollama_stderr"
+        "agent", "ollama_service", "ollama_stdout", "ollama_stderr", "audio_tse"
     };
 
     private static readonly Regex BearerRegex = new(

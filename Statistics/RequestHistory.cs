@@ -459,6 +459,15 @@ public sealed class RequestHistory
             return new {id=row.Id,hasContent=row.HasContent,promptText=row.PromptText,responseText=row.ResponseText,toolCalls=row.ToolCalls,toolResults=row.ToolResults};
         }
     }
+    public string? GetVoiceRunKey(Guid id) {
+        lock(gate) try {
+            if(!File.Exists(path)) return null;
+            using var connection=Open(); using var cmd=connection.CreateCommand();
+            cmd.CommandText="SELECT payload FROM request_history WHERE id=$id"; Param(cmd,"$id",id.ToString());
+            if(cmd.ExecuteScalar() is not string payload) return null;
+            return JsonSerializer.Deserialize<HistoryRow>(payload,json)?.VoiceRunKey;
+        } catch(Exception e) when(StorageError(e)||e is JsonException) { return null; }
+    }
     public int Delete(Guid? id) {
         lock(gate) { modelPerformanceAt=0; modelPerformanceCache=[]; using var connection=Open(); using var cmd=connection.CreateCommand();
             cmd.CommandText=id is null ? "DELETE FROM request_history" : "DELETE FROM request_history WHERE id=$id";

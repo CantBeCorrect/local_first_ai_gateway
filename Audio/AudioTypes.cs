@@ -36,7 +36,8 @@ public sealed record AudioStreamRequest(
     string? SatelliteEntity,
     string? ConversationId,
     string? VoiceRunId,
-    string? UpstreamSttEndpointOverride);
+    string? UpstreamSttEndpointOverride,
+    string? VoiceSessionId = null);
 
 public sealed record AudioPipelineResult(
     string Text,
@@ -90,7 +91,10 @@ public sealed record AudioTelemetryRecord(
     double? SpeakerGateMs,
     bool GpuTseUsed,
     string? GpuTseSkipReason,
-    double UpstreamSttMs);
+    double UpstreamSttMs,
+    string? VoiceSessionId = null,
+    byte[]? UnprocessedPcm = null,
+    byte[]? ProcessedPcm = null);
 
 public static class AudioDsp
 {
@@ -124,6 +128,37 @@ public static class AudioDsp
             BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(i * 2, 2), val);
         }
         return bytes;
+    }
+
+    public static byte[] WrapPcm16AsWav(
+        ReadOnlySpan<byte> pcm16,
+        int sampleRate = AudioConstants.SampleRate,
+        short channels = AudioConstants.Channels,
+        short bitsPerSample = AudioConstants.BitsPerSample)
+    {
+        int dataLen = pcm16.Length - (pcm16.Length % 2);
+        var wav = new byte[44 + dataLen];
+        var span = wav.AsSpan();
+        // RIFF header
+        span[0] = (byte)'R'; span[1] = (byte)'I'; span[2] = (byte)'F'; span[3] = (byte)'F';
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(4, 4), 36 + dataLen);
+        span[8] = (byte)'W'; span[9] = (byte)'A'; span[10] = (byte)'V'; span[11] = (byte)'E';
+        // fmt chunk
+        span[12] = (byte)'f'; span[13] = (byte)'m'; span[14] = (byte)'t'; span[15] = (byte)' ';
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(16, 4), 16);
+        BinaryPrimitives.WriteInt16LittleEndian(span.Slice(20, 2), 1); // PCM
+        BinaryPrimitives.WriteInt16LittleEndian(span.Slice(22, 2), channels);
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(24, 4), sampleRate);
+        int byteRate = sampleRate * channels * (bitsPerSample / 8);
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(28, 4), byteRate);
+        short blockAlign = (short)(channels * (bitsPerSample / 8));
+        BinaryPrimitives.WriteInt16LittleEndian(span.Slice(32, 2), blockAlign);
+        BinaryPrimitives.WriteInt16LittleEndian(span.Slice(34, 2), bitsPerSample);
+        // data chunk
+        span[36] = (byte)'d'; span[37] = (byte)'a'; span[38] = (byte)'t'; span[39] = (byte)'a';
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(40, 4), dataLen);
+        pcm16.Slice(0, dataLen).CopyTo(span.Slice(44));
+        return wav;
     }
 
     public static float ComputeRms(ReadOnlySpan<float> samples)

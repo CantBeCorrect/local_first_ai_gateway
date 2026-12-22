@@ -339,6 +339,10 @@ function voiceSummary(row) {
   if (p) {
     parts.push('Run ' + p.phase);
     if (p.listeningToProcessingMs != null) parts.push('Listening ' + fmtSec(p.listeningToProcessingMs/1000));
+    if (p.audioEndpointReason) parts.push('Endpoint ' + p.audioEndpointReason);
+    if (p.audioGpuTseUsed === true) parts.push('Stage 4 GPU TSE');
+    else if (p.audioGpuTseSkipReason) parts.push('Stage 4 skipped (' + p.audioGpuTseSkipReason + ')');
+    if (p.audioUpstreamSttMs != null) parts.push('Whisper ' + fmtSec(p.audioUpstreamSttMs/1000));
     if (p.speechEndToSttFinalMs != null) parts.push('STT after detection ' + fmtSec(p.speechEndToSttFinalMs/1000));
     if (p.endToEndSpeechEndToAudioMs != null) parts.push('Detected end to first audio ' + fmtSec(p.endToEndSpeechEndToAudioMs/1000));
     else if (p.speechEndToRespondingMs != null) parts.push('Detected end to responding ' + fmtSec(p.speechEndToRespondingMs/1000));
@@ -400,7 +404,7 @@ function groups(rows, grouped) {
 }
 class GatewayHistoryCard extends HTMLElement {
   constructor() {
-    super(); this.attachShadow({mode:'open'}); this.config={page_size:30}; this.filters={}; this.offset=0; this.rows=[]; this.next=null; this.grouped=true; this.view='technical'; this.requestSeq=0; this.loading=false; this.initialized=false; this.currency="USD"; this.usdToDisplay=1; this.exchangeRateDate=null;
+    super(); this.attachShadow({mode:'open'}); this.config={page_size:30}; this.filters={}; this.offset=0; this.rows=[]; this.next=null; this.grouped=true; this.view='technical'; this.requestSeq=0; this.loading=false; this.initialized=false; this.currency="USD"; this.usdToDisplay=1; this.exchangeRateDate=null; this._audioUrls=new Set();
   }
   setConfig(config) {
     const size=config.page_size??30; if(!Number.isInteger(size)||size<1||size>100) throw Error('page_size must be 1–100');
@@ -412,7 +416,61 @@ class GatewayHistoryCard extends HTMLElement {
     if(this.isConnected && !this.initialized) this.initialize();
   }
   connectedCallback() { if(this._hass && !this.initialized) this.initialize(); }
-  disconnectedCallback() { this.requestSeq++; this.initialized=false; this.loading=false; this.rows=[]; this.shadowRoot.replaceChildren(); }
+  _revokeAudioUrls() {
+    for (const url of this._audioUrls) { try { URL.revokeObjectURL(url); } catch {} }
+    this._audioUrls.clear();
+  }
+  _audioControls(row) {
+    const p = row.playback;
+    if (!p || (!p.audioHasUnprocessedClip && !p.audioHasProcessedClip)) return null;
+    const wrap = element('div', null, 'audio-playback');
+    const bar = element('div', null, 'toolbar');
+    const status = element('span', '', 'muted');
+    const player = document.createElement('audio');
+    player.controls = true;
+    player.preload = 'none';
+    player.hidden = true;
+    const cache = new Map();
+    const playVariant = async (variant, label, btn) => {
+      const seq = this.requestSeq;
+      btn.disabled = true;
+      status.textContent = `Loading ${label}…`;
+      try {
+        let url = cache.get(variant);
+        if (!url) {
+          const res = await this.service('get_history_audio', { request_id: row.id, variant, confirm: true });
+          if (seq !== this.requestSeq || !wrap.isConnected || !this._hass?.user?.is_admin) return;
+          if (!res || typeof res.audioBase64 !== 'string' || !res.audioBase64) throw Error('Audio clip unavailable.');
+          const bin = atob(res.audioBase64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          url = URL.createObjectURL(new Blob([bytes], { type: res.contentType || 'audio/wav' }));
+          this._audioUrls.add(url);
+          cache.set(variant, url);
+        }
+        player.src = url;
+        player.hidden = false;
+        status.textContent = label;
+        const playPromise = player.play();
+        if (playPromise && typeof playPromise.catch === 'function') playPromise.catch(() => {});
+      } catch (error) {
+        if (wrap.isConnected) status.textContent = `${label} unavailable.`;
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
+    };
+    if (p.audioHasUnprocessedClip) {
+      const origBtn = this.button('Play original audio (Stages 1–3)', () => playVariant('unprocessed', 'Original audio (Stages 1–3)', origBtn));
+      bar.append(origBtn);
+    }
+    if (p.audioHasProcessedClip) {
+      const procBtn = this.button('Play Stage 4 audio', () => playVariant('processed', 'Stage 4 processed audio', procBtn));
+      bar.append(procBtn);
+    }
+    wrap.append(bar, status, player);
+    return wrap;
+  }
+  disconnectedCallback() { this.requestSeq++; this.initialized=false; this.loading=false; this.rows=[]; this._revokeAudioUrls(); this.shadowRoot.replaceChildren(); }
   getCardSize() { return 7; }
   getGridOptions() { return { columns: 'full', rows: 'auto' }; }
   static getStubConfig() { return {title:'Request history',page_size:30}; }
@@ -502,7 +560,7 @@ class GatewayHistoryCard extends HTMLElement {
       .decision { display:grid; gap:6px; margin:10px 0; padding:12px; line-height:1.45; overflow-wrap:anywhere;
         background:var(--secondary-background-color); border-inline-start:3px solid var(--primary-color); border-radius:6px; }
       .decision a { color:var(--primary-color); }
-      ha-card{padding:18px 20px;box-sizing:border-box;border-radius:var(--ha-card-border-radius,14px)}h2{font-size:1.1rem;font-weight:600;margin:0 0 12px}h3{font-size:1rem;margin:0}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:8px 0}.toolbar label{display:flex;flex-direction:column;gap:4px;flex:1;min-width:120px;font-size:.82rem;color:var(--secondary-text-color)}input,select,button{font:inherit;font-size:.84rem;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:7px 10px;min-width:0;box-sizing:border-box}button{cursor:pointer;background:var(--secondary-background-color)}button:hover:not(:disabled){border-color:var(--primary-color)}button[aria-pressed="true"]{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 14%,transparent);color:var(--primary-color);font-weight:600}button:disabled{opacity:.45;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--primary-color)}.muted{color:var(--secondary-text-color);font-size:.82rem;overflow-wrap:anywhere}.error{color:var(--error-color,#c33)}.group{border:1px solid var(--divider-color);border-radius:12px;padding:12px;margin:10px 0;background:color-mix(in srgb,var(--secondary-background-color) 28%,var(--ha-card-background,var(--card-background-color,#fff)))}.request{border-top:1px solid var(--divider-color);margin-top:8px;padding:8px 0 0}summary{cursor:pointer;overflow-wrap:anywhere}.kv{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 10px;font-size:.84rem;margin:8px 0}.kv span{overflow-wrap:anywhere}.kv span:nth-child(odd){color:var(--secondary-text-color)}.danger{color:var(--error-color,#c33)}.status{margin-top:8px;min-height:1.3em}.page{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}.page .muted{flex:1}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:4px 0 12px}.transcript{margin-top:12px}.message{width:fit-content;max-width:90%;border:1px solid var(--divider-color);border-radius:12px;padding:8px 12px;margin:8px 0}.message.user{margin-left:auto;background:var(--secondary-background-color)}.message pre{margin-bottom:0}label.check{flex-direction:row;align-items:center;gap:6px;min-width:0;flex:0 1 auto}`);
+      ha-card{padding:18px 20px;box-sizing:border-box;border-radius:var(--ha-card-border-radius,14px)}h2{font-size:1.1rem;font-weight:600;margin:0 0 12px}h3{font-size:1rem;margin:0}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:8px 0}.toolbar label{display:flex;flex-direction:column;gap:4px;flex:1;min-width:120px;font-size:.82rem;color:var(--secondary-text-color)}input,select,button{font:inherit;font-size:.84rem;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:7px 10px;min-width:0;box-sizing:border-box}button{cursor:pointer;background:var(--secondary-background-color)}button:hover:not(:disabled){border-color:var(--primary-color)}button[aria-pressed="true"]{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 14%,transparent);color:var(--primary-color);font-weight:600}button:disabled{opacity:.45;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--primary-color)}.muted{color:var(--secondary-text-color);font-size:.82rem;overflow-wrap:anywhere}.error{color:var(--error-color,#c33)}.group{border:1px solid var(--divider-color);border-radius:12px;padding:12px;margin:10px 0;background:color-mix(in srgb,var(--secondary-background-color) 28%,var(--ha-card-background,var(--card-background-color,#fff)))}.request{border-top:1px solid var(--divider-color);margin-top:8px;padding:8px 0 0}summary{cursor:pointer;overflow-wrap:anywhere}.kv{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 10px;font-size:.84rem;margin:8px 0}.kv span{overflow-wrap:anywhere}.kv span:nth-child(odd){color:var(--secondary-text-color)}.danger{color:var(--error-color,#c33)}.status{margin-top:8px;min-height:1.3em}.page{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}.page .muted{flex:1}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:4px 0 12px}.transcript{margin-top:12px}.message{width:fit-content;max-width:90%;border:1px solid var(--divider-color);border-radius:12px;padding:8px 12px;margin:8px 0}.message.user{margin-left:auto;background:var(--secondary-background-color)}.message pre{margin-bottom:0}label.check{flex-direction:row;align-items:center;gap:6px;min-width:0;flex:0 1 auto}.audio-playback{margin:8px 0}.audio-playback audio{display:block;width:100%;max-width:420px;margin-top:6px}`);
     this.card=element('ha-card'); this.shadowRoot.replaceChildren(style,this.card);
     this.card.append(element('h2',this.config.title||'Request history'));
     if(!this._hass?.user?.is_admin) { this.card.append(element('p','Request history is available only to Home Assistant administrators.','muted')); return; }
@@ -572,6 +630,7 @@ class GatewayHistoryCard extends HTMLElement {
   }
   cost(v) { return fmtCost(v,this.currency,this.usdToDisplay); }
   renderRows() {
+    this._revokeAudioUrls();
     if(!this.results) return;this.results.replaceChildren();this.pager.replaceChildren();
     this.exportButton.disabled=this.loading || this.rows.length===0;
     if(this.view==='conversation') this.renderConversationLog();
@@ -626,6 +685,8 @@ class GatewayHistoryCard extends HTMLElement {
           const voice=voiceSummary(row);
           if(voice && voice!==lastVoice) section.append(element('div',voice,'muted voice'));
           lastVoice=voice;
+          const convAudio=this._audioControls(row);
+          if(convAudio) section.append(convAudio);
           if(message?.promptText) appendText(section,'You',message.promptText,'message user');
           if(message?.responseText) appendText(section,'Assistant',message.responseText,'message');
         }
@@ -707,12 +768,24 @@ class GatewayHistoryCard extends HTMLElement {
           add('TTS to first audio (ms)',stageVal(p.ttsToFirstAudioMs,'phononFirstAudio'));
           add('First audio to playback (ms)',stageVal(p.firstAudioToPlaybackStartMs,'satellitePlayback'));
           add('Playback duration (ms)',stageVal(p.playbackDurationMs,'satellitePlayback'));
+          if(p.audioEndpointReason!=null || p.audioListenMs!=null || p.audioGpuTseUsed!=null) {
+            add('Audio endpoint reason',p.audioEndpointReason);
+            timing('Audio listen duration',p.audioListenMs);
+            timing('Audio endpoint latency',p.audioEndpointLatencyMs);
+            timing('Smart Turn inference',p.audioSmartTurnMs);
+            timing('Speaker gate inference',p.audioSpeakerGateMs);
+            add('Stage 4 GPU TSE used',p.audioGpuTseUsed===true?'Yes':p.audioGpuTseUsed===false?'No':'—');
+            add('Stage 4 GPU TSE skip reason',p.audioGpuTseSkipReason);
+            timing('Upstream Wyoming STT',p.audioUpstreamSttMs);
+          }
         }
         const warm=row.sharedWarmup;if(warm && typeof warm==='object'){add('Shared warm-up ID',warm.id);add('Stage at completion',warm.stage);add('Shared gate wait',fmtSec(warm.gateWaitSeconds));add('Shared upstream wait',fmtSec(warm.upstreamWaitSeconds));add('Shared model load',fmtSec(warm.loadSeconds));add('Shared elapsed',fmtSec(warm.elapsedSeconds));add('Shared warm-up finished',warm.finished);}
         if(row.totalSeconds>0 && typeof row.outputTokens==='number')add('Effective end-to-end throughput',(row.outputTokens/row.totalSeconds).toFixed(1)+' tok/s');if(row.cloudOutputWindowSeconds>0 && typeof row.outputTokens==='number')add('Cloud observed output rate (estimate)',(row.outputTokens/row.cloudOutputWindowSeconds).toFixed(1)+' tok/s');const handover=row.handover;if(handover && typeof handover==='object'){add('Handover mode',handover.mode);add('Winner selection basis',handover.winnerSelectionBasis);add('Local candidate latency',fmtSec(handover.localSeconds));add('Cloud candidate latency',fmtSec(handover.cloudSeconds));add('Cloud penalty',typeof handover.cloudPenaltyPercent==='number'?handover.cloudPenaltyPercent+'%':null);add('Local affinity before',handover.localAffinityBefore);add('Local affinity after',handover.localAffinityAfter);add('Local dispatched',handover.localAttempted);add('Cloud dispatched',handover.cloudAttempted);add('Cloud attempt cost',this.cost(handover.cloudCostUsd));add('Cloud outcome',handover.cloudOutcome);add('Local background warm-up',handover.localBackgroundWarmup);add('Local outcome',handover.localOutcome);add('Local upstream failure',handover.localFailureDetail);add('Local cancellation reason',handover.localCancellationReason);add('Local prepared before',handover.localPreparedBefore);add('Local prepared after',handover.localPreparedAfter);add('Fallback trigger',handover.fallbackTrigger);add('Affinity decision',handover.affinityDecision);add('Consecutive local failures',handover.consecutiveLocalFailures);add('Local first progress',fmtSec(handover.localFirstProgressSeconds));add('Local prompt processing',fmtSec(handover.localPromptSeconds));add('Local cached prompt tokens',handover.localCachedPromptTokens);add('Local prompt tokens',handover.localInputTokens);add('First-content budget (ms)',handover.firstContentBudgetMilliseconds);add('Adaptive latency samples',handover.firstContentSampleCount);add('Local generation',fmtSec(handover.localGenerationSeconds));add('Local output tokens',handover.localOutputTokens);add('Cloud first progress',fmtSec(handover.cloudFirstProgressSeconds));add('Local queue wait',fmtSec(handover.localQueueSeconds));add('Local model load',fmtSec(handover.localLoadSeconds));add('Local first response byte',fmtSec(handover.localFirstByteSeconds));add('Local upstream HTTP status',handover.localHttpStatus);add('Cloud first response byte',fmtSec(handover.cloudFirstByteSeconds));add('Cloud output tokens',handover.cloudOutputTokens);add('Cloud first content',fmtSec(handover.cloudFirstContentSeconds));add('Cloud observed output window',fmtSec(handover.cloudOutputWindowSeconds));add('Cloud reasoning tokens',handover.cloudReasoningTokens);if(handover.cloudOutputWindowSeconds>0 && typeof handover.cloudOutputTokens==='number')add('Cloud observed output rate (estimate)',(handover.cloudOutputTokens/handover.cloudOutputWindowSeconds).toFixed(1)+' tok/s');if(typeof handover.localGenerationSeconds==='number' && handover.localGenerationSeconds>0 && typeof handover.localOutputTokens==='number')add('Local generation speed',(handover.localOutputTokens/handover.localGenerationSeconds).toFixed(1)+' tok/s');}
         const technical=element('details');
         technical.append(element('summary','All timings and technical details'),kv);
         detail.append(technical);if(warm) detail.append(element('p','Shared warm-up timings can overlap between requests; they are not additive. Incomplete phases are unknown.','muted'));
+        const audioControls=this._audioControls(row);
+        if(audioControls) detail.append(audioControls);
         if(row.hasContent===true){
           const box=element('div');let revealed=false;
           const show=this.button('Show retained text',async()=>{

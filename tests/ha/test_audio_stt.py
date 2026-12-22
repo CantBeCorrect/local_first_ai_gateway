@@ -108,6 +108,15 @@ async def validate_smart_stt_and_audio_entities():
     app.router.add_post("/gateway/manage/audio/models/download", handle_download)
     app.router.add_get("/gateway/status", handle_status)
 
+    async def handle_audio_clip(request):
+        assert request.headers.get("Authorization") == "Bearer test-token-12345678901234567890123456"
+        variant = request.match_info["variant"]
+        # Minimal valid 44-byte RIFF/WAVE header + 4 bytes of PCM
+        wav = b"RIFF\x28\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00" + (b"\x01\x02\x03\x04" if variant == "unprocessed" else b"\x05\x06\x07\x08")
+        return web.Response(body=wav, content_type="audio/wav")
+
+    app.router.add_get("/gateway/manage/history/{rid}/audio/{variant}", handle_audio_clip)
+
     async with TestServer(app) as server, ClientSession() as session:
         api = api_mod.GatewayApi(session, str(server.make_url("/")), "test-token-12345678901234567890123456")
 
@@ -130,7 +139,10 @@ async def validate_smart_stt_and_audio_entities():
         )
         status_coord = SimpleNamespace(api=api, data=st, last_update_success=True, async_request_refresh=AsyncMock())
         queue_coord = SimpleNamespace(api=api, data={"queue": 0, "queueLimit": 16, "active": False, "activeRequest": None, "waiting": [], "cloudActive": 0, "cloudRequests": [], "localModelReady": True, "warmupStage": "idle"}, last_update_success=True)
-        voice_sessions = SimpleNamespace(sessions={"assist_satellite.study": ("sess-1",)})
+        voice_sessions = SimpleNamespace(
+            sessions={"assist_satellite.other": ("sess-0", "idle"), "assist_satellite.study": ("sess-1", "listening")},
+            runs={"assist_satellite.study": {"run_id": "run-xyz-1"}},
+        )
         entry = SimpleNamespace(
             entry_id="entry-audio",
             runtime_data=SimpleNamespace(settings=settings_coord, status=status_coord, queue=queue_coord, voice_sessions=voice_sessions, progress_cue=None),
@@ -166,12 +178,21 @@ async def validate_smart_stt_and_audio_entities():
         result = await entity.async_process_audio_stream(meta, pcm_gen())
         assert result.result is SpeechResultState.SUCCESS
         assert result.text == "schalte das licht im wohnzimmer an"
+        from custom_components.local_first_ai_gateway.voice_sessions import satellite_key
         assert received_headers["X-Audio-Language"] == "de"
         assert received_headers["X-Audio-Sample-Rate"] == "16000"
-        assert received_headers["X-Satellite-Entity"] == "assist_satellite.study"
+        assert received_headers["X-Satellite-Entity"] == satellite_key("entry-audio", "assist_satellite.study")
+        assert received_headers["X-Voice-Run-Id"] == "run-xyz-1"
+        assert received_headers["X-Voice-Session-Id"] == "sess-1"
         assert received_headers["X-Audio-Upstream-Stt"] == "tcp://192.168.1.50:10300"
         assert len(received_audio) == 2048
         assert entity.extra_state_attributes["endpoint_reason"] == "smart_turn"
+
+        # Verify GatewayApi.history_audio WAV retrieval for both variants
+        clip_raw = await api.history_audio("11111111-1111-1111-1111-111111111111", "unprocessed")
+        assert clip_raw["variant"] == "unprocessed" and clip_raw["contentType"] == "audio/wav" and clip_raw["bytes"] == 48
+        clip_proc = await api.history_audio("11111111-1111-1111-1111-111111111111", "processed")
+        assert clip_proc["variant"] == "processed" and clip_proc["audioBase64"] != clip_raw["audioBase64"]
 
         # Verify diagnostic sensors, binary_sensor, and button
         sensors = []

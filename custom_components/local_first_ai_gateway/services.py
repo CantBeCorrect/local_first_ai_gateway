@@ -181,6 +181,11 @@ def register_services(hass):
                 if call.context.user_id is None or not call.data["confirm"]:
                     raise HomeAssistantError("An administrator must explicitly request history content.")
                 return await api.history_content(call.data["request_id"])
+            if call.service == "get_history_audio":
+                # Explicit administrator-only retrieval for retained voice turn WAV clips.
+                if call.context.user_id is None or not call.data["confirm"]:
+                    raise HomeAssistantError("An administrator must explicitly request history audio.")
+                return await api.history_audio(call.data["request_id"], call.data["variant"])
             if call.service == "get_debug_snapshot":
                 if call.context.user_id is None or not call.data["confirm"]:
                     raise HomeAssistantError("An administrator must explicitly confirm debug snapshot export.")
@@ -425,6 +430,11 @@ def register_services(hass):
             vol.Optional("confirm", default=True): cv.boolean,
         }),
         "get_history_content": vol.Schema(base | {vol.Required("request_id"): cv.string, vol.Required("confirm"): cv.boolean}),
+        "get_history_audio": vol.Schema(base | {
+            vol.Required("request_id"): cv.string,
+            vol.Required("variant"): vol.In(("unprocessed", "processed")),
+            vol.Required("confirm"): cv.boolean,
+        }),
         "get_debug_snapshot": vol.Schema(base | {
             vol.Optional("since_seconds", default=3600): vol.All(vol.Coerce(int), vol.Range(min=60, max=86400)),
             vol.Optional("max_runs", default=20): vol.All(vol.Coerce(int), vol.Range(min=1, max=50)),

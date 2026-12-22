@@ -42,8 +42,9 @@ public sealed class TseEngine : IDisposable
                 provider = "DirectML";
                 return true;
             }
-            catch
+            catch (Exception dmlEx)
             {
+                Console.Error.WriteLine($"AudioTse DirectML load failed ({dmlEx.GetType().Name}): {dmlEx.Message}");
                 if (!allowCpuFallback)
                 {
                     provider = "directml_unavailable";
@@ -60,8 +61,9 @@ public sealed class TseEngine : IDisposable
                     provider = "CPU";
                     return true;
                 }
-                catch
+                catch (Exception cpuEx)
                 {
+                    Console.Error.WriteLine($"AudioTse CPU fallback load failed ({cpuEx.GetType().Name}): {cpuEx.Message}");
                     provider = "load_failed";
                     return false;
                 }

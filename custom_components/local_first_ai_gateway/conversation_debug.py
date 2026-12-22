@@ -674,6 +674,7 @@ def extract_integration_diagnostics(
     ha_conv_ids: set[str],
     earliest: datetime | None,
     latest: datetime | None,
+    hass: Any = None,
 ) -> dict[str, Any]:
     """Collect correlated diagnostics from integration runtime components."""
     diag: dict[str, Any] = {}
@@ -797,7 +798,28 @@ def extract_integration_diagnostics(
         "voiceFirstContentMilliseconds": settings_doc.get("voiceFirstContentMilliseconds"),
         "voiceActiveProgressMaxMilliseconds": settings_doc.get("voiceActiveProgressMaxMilliseconds"),
         "voiceDuplicateUtteranceWindowMilliseconds": settings_doc.get("voiceDuplicateUtteranceWindowMilliseconds"),
+        "audioPipelineEnabled": settings_doc.get("audioPipelineEnabled"),
+        "audioSileroVadEnabled": settings_doc.get("audioSileroVadEnabled"),
+        "audioSmartTurnEnabled": settings_doc.get("audioSmartTurnEnabled"),
+        "audioSpeakerGateEnabled": settings_doc.get("audioSpeakerGateEnabled"),
+        "audioGpuTseEnabled": settings_doc.get("audioGpuTseEnabled"),
+        "audioSpeakerAnchorMode": settings_doc.get("audioSpeakerAnchorMode"),
+        "audioUpstreamSttEndpoint": settings_doc.get("audioUpstreamSttEndpoint"),
     })
+    audio_status = status_data.get("audio")
+    smart_stt_attrs = None
+    if hass is not None and getattr(hass, "states", None) is not None:
+        try:
+            st = hass.states.get("stt.local_first_ai_gateway_smart_stt")
+            if st is not None and isinstance(getattr(st, "attributes", None), Mapping):
+                smart_stt_attrs = dict(st.attributes)
+        except Exception:
+            pass
+    if audio_status is not None or smart_stt_attrs is not None:
+        diag["audioPipeline"] = safe_serialize({
+            "status": audio_status,
+            "smartSttLastTurn": smart_stt_attrs,
+        })
     return diag
 
 
@@ -1014,6 +1036,7 @@ async def build_conversation_debug_bundle(
             ha_conv_ids=discovered_ha_conv_ids,
             earliest=earliest,
             latest=latest,
+            hass=hass,
         )
 
     return {
@@ -1072,6 +1095,7 @@ async def build_debug_snapshot(
         ha_conv_ids=set(),
         earliest=earliest,
         latest=now,
+        hass=hass,
     )
 
     return {

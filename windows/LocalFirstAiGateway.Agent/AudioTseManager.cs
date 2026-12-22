@@ -37,10 +37,13 @@ internal interface ITseSidecarRuntime : IDisposable
 
 internal sealed class ProcessTseSidecarRuntime : ITseSidecarRuntime
 {
+    private const long MaxSidecarLogBytes = 262_144;
     private readonly string exePath;
     private readonly int localPort;
     private readonly Action<string> log;
+    private readonly string sidecarLogPath;
     private readonly object gate = new();
+    private readonly object sidecarLogGate = new();
     private Process? process;
 
     public string EndpointUrl => $"http://127.0.0.1:{localPort}";
@@ -53,10 +56,13 @@ internal sealed class ProcessTseSidecarRuntime : ITseSidecarRuntime
         }
     }
 
-    public ProcessTseSidecarRuntime(string? executablePath = null, int localPort = 11436, Action<string>? log = null)
+    public ProcessTseSidecarRuntime(string? executablePath = null, int localPort = 11436, Action<string>? log = null, string? sidecarLogPath = null)
     {
         this.localPort = localPort;
         this.log = log ?? (_ => { });
+        this.sidecarLogPath = !string.IsNullOrWhiteSpace(sidecarLogPath)
+            ? sidecarLogPath
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "LocalFirstAiGatewayAgent", "audio-tse.log");
         if (!string.IsNullOrWhiteSpace(executablePath))
         {
             exePath = executablePath;
@@ -68,6 +74,23 @@ internal sealed class ProcessTseSidecarRuntime : ITseSidecarRuntime
                 ? nested
                 : Path.Combine(AppContext.BaseDirectory, "LocalFirstAiGateway.AudioTse.exe");
         }
+    }
+
+    private void AppendSidecarLog(string streamTag, string? line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return;
+        try
+        {
+            lock (sidecarLogGate)
+            {
+                var dir = Path.GetDirectoryName(sidecarLogPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                if (File.Exists(sidecarLogPath) && new FileInfo(sidecarLogPath).Length > MaxSidecarLogBytes)
+                    File.Move(sidecarLogPath, sidecarLogPath + ".1", overwrite: true);
+                File.AppendAllText(sidecarLogPath, $"{DateTimeOffset.UtcNow:O} [{streamTag}] {line}\n");
+            }
+        }
+        catch { }
     }
 
     public bool TryEnsureStarted(string bearerToken, out string? error)
@@ -88,6 +111,10 @@ internal sealed class ProcessTseSidecarRuntime : ITseSidecarRuntime
                 {
                     UseShellExecute = false,
                     CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
                     WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory
                 };
                 psi.ArgumentList.Add("--port");
@@ -95,19 +122,32 @@ internal sealed class ProcessTseSidecarRuntime : ITseSidecarRuntime
                 // Pass shared secret via environment only, never command line arguments.
                 psi.Environment["LFAG_TSE_TOKEN"] = bearerToken;
 
-                var started = Process.Start(psi);
-                if (started is null)
+                var started = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                started.OutputDataReceived += (_, e) => AppendSidecarLog("stdout", e.Data);
+                started.ErrorDataReceived += (_, e) => AppendSidecarLog("stderr", e.Data);
+                started.Exited += (_, _) =>
                 {
+                    int? code = null;
+                    try { code = started.ExitCode; } catch { }
+                    AppendSidecarLog("lifecycle", $"AudioTse sidecar exited (code={code?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}).");
+                };
+                if (!started.Start())
+                {
+                    started.Dispose();
                     error = "sidecar_start_failed";
                     return false;
                 }
+                started.BeginOutputReadLine();
+                started.BeginErrorReadLine();
                 process = started;
+                AppendSidecarLog("lifecycle", $"Started AudioTse sidecar (pid={started.Id}, port={localPort}).");
                 log($"Started AudioTse sidecar (pid={started.Id}, port={localPort}).");
                 return true;
             }
             catch (Exception ex)
             {
                 error = ex.GetType().Name;
+                AppendSidecarLog("stderr", $"AudioTse sidecar launch failed: {ex.GetType().Name}");
                 log($"AudioTse sidecar launch failed: {ex.GetType().Name}");
                 return false;
             }
@@ -165,6 +205,7 @@ internal sealed class AudioTseManager : IDisposable
     private readonly Func<bool> isOllamaWarming;
     private readonly HttpClient sidecarHttp;
     private readonly Action<string> log;
+    private readonly RateLimitedErrorLogger proxyErrors;
     private readonly TimeSpan sidecarProxyTimeout;
 
     private TcpListener? listener;
@@ -204,6 +245,7 @@ internal sealed class AudioTseManager : IDisposable
         { Timeout = Timeout.InfiniteTimeSpan };
         this.sidecarProxyTimeout = sidecarProxyTimeout ?? TimeSpan.FromMilliseconds(150);
         this.log = log ?? (_ => { });
+        proxyErrors = new RateLimitedErrorLogger(this.log);
     }
 
     public void Start()
@@ -339,12 +381,14 @@ internal sealed class AudioTseManager : IDisposable
                     // Strict non-interference checks before touching GPU or sidecar.
                     if (isDesktopProtected())
                     {
+                        proxyErrors.RecordError("tse_guard", "desktop_protected", $"AudioTse rejected {req.Path}: desktop_protected.");
                         await UnloadNowAsync("desktop_protected", ct);
                         await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "desktop_protected" }, ct);
                         return;
                     }
                     if (isOllamaWarming())
                     {
+                        proxyErrors.RecordError("tse_guard", "ollama_warming", $"AudioTse rejected {req.Path}: ollama_warming.");
                         await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "ollama_warming" }, ct);
                         return;
                     }
@@ -360,6 +404,8 @@ internal sealed class AudioTseManager : IDisposable
                     var freeVram = vramProvider.GetFreeVramMiB();
                     if (freeVram is not long free || free < minVram)
                     {
+                        proxyErrors.RecordError("tse_guard", "vram_insufficient",
+                            $"AudioTse rejected {req.Path}: vram_insufficient (free={freeVram?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}MiB, min={minVram}MiB).");
                         await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
                             new { error = "vram_insufficient", freeVramMiB = freeVram, minFreeVramMiB = minVram }, ct);
                         return;
@@ -367,6 +413,8 @@ internal sealed class AudioTseManager : IDisposable
 
                     if (!sidecar.TryEnsureStarted(bearerToken, out var startErr))
                     {
+                        proxyErrors.RecordError("tse_guard", startErr ?? "sidecar_unavailable",
+                            $"AudioTse rejected {req.Path}: {startErr ?? "sidecar_unavailable"}.");
                         await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
                             new { error = startErr ?? "sidecar_unavailable" }, ct);
                         return;
@@ -404,15 +452,29 @@ internal sealed class AudioTseManager : IDisposable
 
             using var resp = await sidecarHttp.SendAsync(msg, timeoutCts.Token);
             var bodyBytes = await resp.Content.ReadAsByteArrayAsync(timeoutCts.Token);
+            if (!resp.IsSuccessStatusCode)
+            {
+                proxyErrors.RecordError("tse_proxy", $"http_{(int)resp.StatusCode}",
+                    $"AudioTse sidecar returned HTTP {(int)resp.StatusCode} on {incoming.Path}.");
+            }
+            else
+            {
+                proxyErrors.RecordSuccess("tse_guard", "AudioTse proxy healthy.");
+                proxyErrors.RecordSuccess("tse_proxy", "AudioTse sidecar requests succeeded.");
+            }
             var respContentType = resp.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
             await WriteRawResponseAsync(clientStream, (int)resp.StatusCode, resp.ReasonPhrase ?? "OK", respContentType, bodyBytes, ct);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            proxyErrors.RecordError("tse_proxy", "tse_timeout",
+                $"AudioTse proxy timeout on {incoming.Path} (>{sidecarProxyTimeout.TotalMilliseconds:F0}ms).");
             await WriteJsonResponseAsync(clientStream, 504, "Gateway Timeout", new { error = "tse_timeout" }, ct);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            proxyErrors.RecordError("tse_proxy", ex.GetType().Name,
+                $"AudioTse proxy error on {incoming.Path}: {ex.GetType().Name}.");
             await WriteJsonResponseAsync(clientStream, 503, "Service Unavailable", new { error = "tse_sidecar_error" }, ct);
         }
     }

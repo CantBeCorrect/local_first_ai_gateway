@@ -151,6 +151,7 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
     var sidecarHandler = new FakeSidecarHttpHandler();
     using var sidecarHttp = new HttpClient(sidecarHandler);
 
+    var tseLogs = new List<string>();
     using var mgr = new AudioTseManager(
         IPAddress.Loopback,
         0,
@@ -160,7 +161,8 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
         isDesktopProtected: () => desktopProtected,
         isOllamaWarming: () => ollamaWarming,
         sidecarHttp: sidecarHttp,
-        sidecarProxyTimeout: TimeSpan.FromMilliseconds(80));
+        sidecarProxyTimeout: TimeSpan.FromMilliseconds(80),
+        log: msg => { lock (tseLogs) tseLogs.Add(msg); });
     mgr.Start();
 
     using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{mgr.BoundPort}") };
@@ -214,6 +216,18 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
         new StringContent("{\"sampleRate\":16000,\"anchorPcmBase64\":\"AAAA\"}", Encoding.UTF8, "application/json"));
     Check(protResp.StatusCode == HttpStatusCode.ServiceUnavailable && (await protResp.Content.ReadAsStringAsync()).Contains("desktop_protected"),
         "Desktop protection must reject TSE with 503 desktop_protected");
+
+    // 7g. Verify Stage 4 rejection/timeout logs were emitted for shipping.
+    lock (tseLogs)
+    {
+        Check(tseLogs.Any(l => l.Contains("vram_insufficient")), "AudioTseManager must log vram_insufficient rejections");
+        Check(tseLogs.Any(l => l.Contains("proxy timeout")), "AudioTseManager must log proxy timeouts");
+        Check(tseLogs.Any(l => l.Contains("desktop_protected")), "AudioTseManager must log desktop_protected rejections");
+    }
+
+    // 7h. LogFileTailer parses audio_tse sidecar logs.
+    var parsedTse = LogFileTailer.ParseLine("audio_tse", "2026-12-22T12:00:00.0000000+00:00 [stderr] AudioTse DirectML load failed");
+    Check(parsedTse.Source == "audio_tse" && parsedTse.Level == "error", "audio_tse error lines must be parsed with level=error");
 }
 
 Console.WriteLine("Windows AudioTseManager VRAM gating, unload cleanup, desktop protection, and timeout tests passed.");

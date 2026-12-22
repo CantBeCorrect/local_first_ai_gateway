@@ -171,12 +171,15 @@ static class LogShipper
     public static async Task Run(AgentConfig cfg, CancellationToken stopping, Action<string>? log = null)
     {
         var commonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
-        var agentLog = Path.Combine(commonAppData, "LocalFirstAiGatewayAgent", "agent.log");
+        var agentDir = Path.Combine(commonAppData, "LocalFirstAiGatewayAgent");
+        var agentLog = Path.Combine(agentDir, "agent.log");
+        var audioTseLog = Path.Combine(agentDir, "audio-tse.log");
         var ollamaLogsDir = Path.Combine(commonAppData, "LocalFirstAiGatewayOllama", "logs");
 
         var tailers = new[]
         {
             new LogFileTailer("agent", agentLog),
+            new LogFileTailer("audio_tse", audioTseLog),
             new LogFileTailer("ollama_service", Path.Combine(ollamaLogsDir, "service.log")),
             new LogFileTailer("ollama_stdout", Path.Combine(ollamaLogsDir, "ollama.stdout.log")),
             new LogFileTailer("ollama_stderr", Path.Combine(ollamaLogsDir, "ollama.stderr.log")),

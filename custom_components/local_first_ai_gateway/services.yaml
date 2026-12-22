@@ -157,6 +157,27 @@ delete_history:
     config_entry_id:
       selector:
         text:
+get_history_audio:
+  name: Get retained voice audio clip
+  description: Return retained WAV audio (base64-encoded) for one voice turn when history content retention is enabled. Supports 'unprocessed' (after Stages 1-3 without Stage 4 mutation) and 'processed' (after Stage 4 GPU TSE, if available). Administrator confirmation required.
+  fields:
+    request_id:
+      required: true
+      selector:
+        text:
+    variant:
+      required: true
+      selector:
+        select:
+          options: [unprocessed, processed]
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:
 manage_waiting_request:
   name: Manage waiting request
   description: Cancel or reprioritize a waiting request. Cannot interrupt active inference or change privacy.

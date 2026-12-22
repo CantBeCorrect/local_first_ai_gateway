@@ -276,6 +276,8 @@ class DebugQueryTests(unittest.TestCase):
         self.assertIn("gateway", sources)
         self.assertIn("ollama_stderr", sources)
         self.assertIn("ha", sources)
+        self.assertIn("audio_tse", dq.expand_sources("all"))
+        self.assertEqual(dq.expand_sources("audio_tse"), {"audio_tse"})
 
         code, out, _ = self._run_cli("utterances", "--latest", "5", "--json")
         self.assertEqual(code, 0)

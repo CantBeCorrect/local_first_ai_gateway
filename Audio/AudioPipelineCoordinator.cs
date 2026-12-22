@@ -155,6 +155,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         if (!cfg.AudioPipelineEnabled)
         {
             long bytesReceived = 0;
+            using var passthroughRetained = cfg.HistoryContentEnabled ? new MemoryStream() : null;
             await using var passSession = await sttClient.StartSessionAsync(request.Language, upstreamEndpoint, sttTimeout, ct);
             var buf = new byte[4096];
             while (bytesReceived < maxBytes)
@@ -167,6 +168,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 int aligned = n - (n % 2);
                 if (aligned == 0) continue;
                 bytesReceived += aligned;
+                passthroughRetained?.Write(buf, 0, aligned);
                 await passSession.SendChunkAsync(buf.AsMemory(0, aligned), ct);
             }
             double listenMs = Math.Round(Stopwatch.GetElapsedTime(turnStarted).TotalMilliseconds, 2);
@@ -186,7 +188,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 bytesReceived,
                 bytesReceived,
                 []);
-            RecordTurnOutcome(request, res);
+            RecordTurnOutcome(request, res, passthroughRetained is { Length: > 0 } ? passthroughRetained.ToArray() : null, null);
             return res;
         }
 
@@ -234,6 +236,10 @@ public sealed class AudioPipelineCoordinator : IDisposable
 
         IUpstreamSttSession? sttSession = null;
         var rollingTail = new List<byte>(Math.Max(4096, cpuTailBudgetBytes + 4096));
+        bool captureAudio = cfg.HistoryContentEnabled;
+        var unprocessedRollingTail = captureAudio ? new List<byte>(Math.Max(4096, cpuTailBudgetBytes + 4096)) : null;
+        using var retainedUnprocessed = captureAudio ? new MemoryStream() : null;
+        using var retainedProcessed = captureAudio ? new MemoryStream() : null;
         long bytesReceivedTotal = 0;
         long bytesSentToStt = 0;
 
@@ -262,9 +268,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 sttSession = await sttClient.StartSessionAsync(request.Language, upstreamEndpoint, sttTimeout, ct);
         }
 
-        async Task EnqueueForSttAsync(ReadOnlyMemory<byte> chunk, int tailBudgetBytes)
+        async Task EnqueueForSttAsync(ReadOnlyMemory<byte> sttChunk, ReadOnlyMemory<byte> rawChunk, int tailBudgetBytes)
         {
-            if (chunk.IsEmpty) return;
+            if (sttChunk.IsEmpty) return;
             await EnsureSttOpenAsync();
             if (tailBudgetBytes <= 0)
             {
@@ -273,22 +279,43 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 {
                     var flushBuf = rollingTail.ToArray();
                     rollingTail.Clear();
+                    retainedProcessed?.Write(flushBuf, 0, flushBuf.Length);
                     await sttSession!.SendChunkAsync(flushBuf, ct);
                     bytesSentToStt += flushBuf.Length;
                 }
-                await sttSession!.SendChunkAsync(chunk, ct);
-                bytesSentToStt += chunk.Length;
+                if (unprocessedRollingTail is { Count: > 0 })
+                {
+                    var rawFlush = unprocessedRollingTail.ToArray();
+                    unprocessedRollingTail.Clear();
+                    retainedUnprocessed?.Write(rawFlush, 0, rawFlush.Length);
+                }
+                retainedProcessed?.Write(sttChunk.Span);
+                retainedUnprocessed?.Write(rawChunk.Span);
+                await sttSession!.SendChunkAsync(sttChunk, ct);
+                bytesSentToStt += sttChunk.Length;
                 return;
             }
 
             // Append to rolling tail and immediately stream everything older than tailBudgetBytes live!
-            rollingTail.AddRange(chunk.Span);
+            rollingTail.AddRange(sttChunk.Span);
+            unprocessedRollingTail?.AddRange(rawChunk.Span);
             int excess = rollingTail.Count - tailBudgetBytes;
             excess -= excess % 2;
             if (excess > 0)
             {
                 var toSend = rollingTail.GetRange(0, excess).ToArray();
                 rollingTail.RemoveRange(0, excess);
+                retainedProcessed?.Write(toSend, 0, toSend.Length);
+                if (unprocessedRollingTail is not null)
+                {
+                    int rawExcess = Math.Min(excess, unprocessedRollingTail.Count);
+                    if (rawExcess > 0)
+                    {
+                        var rawSend = unprocessedRollingTail.GetRange(0, rawExcess).ToArray();
+                        unprocessedRollingTail.RemoveRange(0, rawExcess);
+                        retainedUnprocessed?.Write(rawSend, 0, rawSend.Length);
+                    }
+                }
                 await sttSession!.SendChunkAsync(toSend, ct);
                 bytesSentToStt += toSend.Length;
             }
@@ -395,7 +422,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 // Feed GPU-cleaned PCM into Stage 1 (Silero VAD) & Stage 2 (Smart Turn)
                 // so overlapping background/TV speech cannot keep Silero open!
                 var cleanedFloats = AudioDsp.Pcm16ToFloat32Array(cleanedBytes);
-                await EnqueueForSttAsync(cleanedBytes, tailBudgetBytes: 0);
+                await EnqueueForSttAsync(cleanedBytes, rawBatch, tailBudgetBytes: 0);
                 var (stopNow, _) = await EvaluateVadAndSmartTurnAsync(cleanedFloats);
                 return stopNow;
             }
@@ -418,7 +445,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             }
 
             // Send raw PCM on the same open Wyoming TCP stream without reconnecting.
-            await EnqueueForSttAsync(rawBatch, tailBudgetBytes: hardFailure ? cpuTailBudgetBytes : 0);
+            await EnqueueForSttAsync(rawBatch, rawBatch, tailBudgetBytes: hardFailure ? cpuTailBudgetBytes : 0);
             var (stopAfterRaw, _) = await EvaluateVadAndSmartTurnAsync(rawBatchFloats);
             return stopAfterRaw;
         }
@@ -483,7 +510,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 if (speechStarted)
                 {
                     // Stream behind rolling mismatch_ms tail if Stage 3 is active (and GPU TSE not yet active).
-                    await EnqueueForSttAsync(chunkBytes, tailBudgetBytes: cpuTailBudgetBytes);
+                    await EnqueueForSttAsync(chunkBytes, chunkBytes, tailBudgetBytes: cpuTailBudgetBytes);
                 }
 
                 // Stage 3 Speaker-Gated VAD on ongoing speech (Proxmox CPU).
@@ -530,8 +557,15 @@ public sealed class AudioPipelineCoordinator : IDisposable
                             await EnsureSttOpenAsync();
                             var onsetFlush = rollingTail.ToArray();
                             rollingTail.Clear();
+                            retainedProcessed?.Write(onsetFlush, 0, onsetFlush.Length);
                             await sttSession!.SendChunkAsync(onsetFlush, ct);
                             bytesSentToStt += onsetFlush.Length;
+                        }
+                        if (unprocessedRollingTail is { Count: > 0 })
+                        {
+                            var rawOnsetFlush = unprocessedRollingTail.ToArray();
+                            unprocessedRollingTail.Clear();
+                            retainedUnprocessed?.Write(rawOnsetFlush, 0, rawOnsetFlush.Length);
                         }
                     }
                 }
@@ -548,7 +582,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 if (tseEligibleForTurn && tseSessionId is not null)
                     _ = await ProcessTseBatchAsync(tailBatch);
                 else if (sttSession is not null)
-                    await EnqueueForSttAsync(tailBatch, tailBudgetBytes: 0);
+                    await EnqueueForSttAsync(tailBatch, tailBatch, tailBudgetBytes: 0);
             }
 
             // Rolling tail handling on finish:
@@ -557,11 +591,19 @@ public sealed class AudioPipelineCoordinator : IDisposable
             if (discardTailOnFinish)
             {
                 rollingTail.Clear();
+                unprocessedRollingTail?.Clear();
             }
             else if (rollingTail.Count > 0 && sttSession is not null)
             {
                 var finalTail = rollingTail.ToArray();
                 rollingTail.Clear();
+                retainedProcessed?.Write(finalTail, 0, finalTail.Length);
+                if (unprocessedRollingTail is { Count: > 0 })
+                {
+                    var rawFinalTail = unprocessedRollingTail.ToArray();
+                    unprocessedRollingTail.Clear();
+                    retainedUnprocessed?.Write(rawFinalTail, 0, rawFinalTail.Length);
+                }
                 await sttSession.SendChunkAsync(finalTail, ct);
                 bytesSentToStt += finalTail.Length;
             }
@@ -597,7 +639,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 AudioBytesSentToStt: bytesSentToStt,
                 StagesExecuted: stagesExecuted.ToArray());
 
-            RecordTurnOutcome(request, result);
+            byte[]? unprocessedClip = captureAudio && retainedUnprocessed is { Length: > 0 } ? retainedUnprocessed.ToArray() : null;
+            byte[]? processedClip = captureAudio && tseUsed && retainedProcessed is { Length: > 0 } ? retainedProcessed.ToArray() : null;
+            RecordTurnOutcome(request, result, unprocessedClip, processedClip);
             return result;
         }
         finally
@@ -607,7 +651,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         }
     }
 
-    private void RecordTurnOutcome(AudioStreamRequest request, AudioPipelineResult result)
+    private void RecordTurnOutcome(AudioStreamRequest request, AudioPipelineResult result, byte[]? unprocessedPcm = null, byte[]? processedPcm = null)
     {
         lock (statusGate)
         {
@@ -640,7 +684,10 @@ public sealed class AudioPipelineCoordinator : IDisposable
             result.SpeakerGateMs,
             result.GpuTseUsed,
             result.GpuTseSkipReason,
-            result.UpstreamSttMs));
+            result.UpstreamSttMs,
+            request.VoiceSessionId,
+            unprocessedPcm,
+            processedPcm));
     }
 
     private IVadInferenceEngine CreateDefaultVadEngine()

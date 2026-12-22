@@ -149,6 +149,7 @@ class GatewayApi:
         satellite_entity=None,
         conversation_id=None,
         voice_run_id=None,
+        voice_session_id=None,
         upstream_stt_endpoint=None,
         timeout=30,
     ):
@@ -167,6 +168,8 @@ class GatewayApi:
             headers["X-Conversation-Id"] = str(conversation_id)
         if voice_run_id:
             headers["X-Voice-Run-Id"] = str(voice_run_id)
+        if voice_session_id:
+            headers["X-Voice-Session-Id"] = str(voice_session_id)
         if upstream_stt_endpoint:
             headers["X-Audio-Upstream-Stt"] = str(upstream_stt_endpoint)
 
@@ -242,6 +245,10 @@ class GatewayApi:
                     "respondingObserved", "ttsObserved", "firstAudioObserved", "playbackStartObserved", "playbackFinishObserved",
                     "ttsToFirstAudioMs", "firstAudioToPlaybackStartMs", "playbackDurationMs",
                     "haLocalIntentMs", "haIndexRebuildMs", "haContextBuildMs", "haToolSchemaMs",
+                    "audioEndpointReason", "audioListenMs", "audioEndpointLatencyMs",
+                    "audioSmartTurnMs", "audioSpeakerGateMs", "audioGpuTseUsed",
+                    "audioGpuTseSkipReason", "audioUpstreamSttMs",
+                    "audioHasUnprocessedClip", "audioHasProcessedClip",
                 ) if isinstance(playback.get(k), (str, bool, int, float))}
                 safe_playback.update({k: playback[k] for k in _VOICE_TIMINGS if type(playback.get(k)) in (float, int)})
                 avail = playback.get("stageAvailability")
@@ -297,6 +304,39 @@ class GatewayApi:
                 for entry in entries
             ]
         return content
+
+    async def history_audio(self, request_id, variant):
+        if variant not in ("unprocessed", "processed"):
+            raise GatewayError("invalid_value")
+        rid = self.deferred_id(request_id)
+        headers = {"Authorization": f"Bearer {self._token}", "Accept": "audio/wav"}
+        try:
+            async with self.session.get(
+                f"{self.url}/gateway/manage/history/{rid}/audio/{variant}",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=15),
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise GatewayError({400: "invalid_value", 401: "invalid_auth",
+                                        403: "forbidden", 404: "not_found",
+                                        503: "unavailable"}.get(response.status, "http_error"))
+                ctype = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "audio/wav":
+                    raise GatewayError("invalid_response")
+                payload = await response.read()
+                if not 44 <= len(payload) <= 2 * 1024 * 1024 or payload[:4] != b"RIFF":
+                    raise GatewayError("invalid_response")
+                import base64
+                return {
+                    "id": rid,
+                    "variant": variant,
+                    "contentType": "audio/wav",
+                    "bytes": len(payload),
+                    "audioBase64": base64.b64encode(payload).decode("ascii"),
+                }
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            raise GatewayError("cannot_connect") from None
 
     async def power_action(self, action, confirm=False):
         if not confirm or action not in DESKTOP_POWER_OPERATIONS:
@@ -359,7 +399,8 @@ class GatewayApi:
                       "gatewayFirstContentMs", "gatewayTotalMs", "inputTokens", "outputTokens", "promptCachedTokens",
                       "estimatedApiCostUsd", "gatewayOutcome",
                       "audioEndpointReason", "audioListenMs", "audioEndpointLatencyMs", "audioSmartTurnMs",
-                      "audioSpeakerGateMs", "audioGpuTseUsed", "audioGpuTseSkipReason", "audioUpstreamSttMs")
+                      "audioSpeakerGateMs", "audioGpuTseUsed", "audioGpuTseSkipReason", "audioUpstreamSttMs",
+                      "audioHasUnprocessedClip", "audioHasProcessedClip")
         safe_runs = [{k: row[k] for k in run_fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
                      for row in result["runs"] if isinstance(row, dict)]
         summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}

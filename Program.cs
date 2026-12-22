@@ -99,6 +99,7 @@ var voiceLatency = new VoiceOfferLatencyTracker();
 var runnerContext=new RunnerContext(Path.TrimEndingDirectorySeparator(cacheDir)+".runner-context.json",log);
 var history = new RequestHistory(builder.Configuration["Management:HistoryFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".history.sqlite3", log);
 var voiceRuns = new VoiceRunTelemetryStore(builder.Configuration["Management:VoiceRunsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-runs.sqlite3", log);
+var voiceAudioClips = new VoiceAudioClipStore(builder.Configuration["Management:VoiceAudioClipsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-audio-clips.sqlite3", log);
 var voicePrep = new VoicePreparationCoordinator();
 var deferred = new DeferredStore(builder.Configuration["Management:DeferredFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".deferred.json", log);
 // Active durable attempts stay registered until their transport drains. Guarded by admission.
@@ -164,7 +165,9 @@ audioPipeline = new AudioPipelineCoordinator(
     log,
     telemetry => {
         var cfg = CurrentSettings();
-        voiceRuns.RecordAudioTurn(
+        bool hasUnprocessed = cfg.HistoryContentEnabled && telemetry.UnprocessedPcm is { Length: >= 2 };
+        bool hasProcessed = cfg.HistoryContentEnabled && telemetry.ProcessedPcm is { Length: >= 2 };
+        var runKey = voiceRuns.RecordAudioTurn(
             telemetry.SatelliteEntity,
             telemetry.VoiceRunId,
             telemetry.EndpointReason,
@@ -176,7 +179,12 @@ audioPipeline = new AudioPipelineCoordinator(
             telemetry.GpuTseSkipReason,
             telemetry.UpstreamSttMs,
             cfg.VoiceTelemetryRetentionDays,
-            cfg.VoiceTelemetryMaxRows);
+            cfg.VoiceTelemetryMaxRows,
+            telemetry.VoiceSessionId,
+            hasUnprocessed,
+            hasProcessed);
+        if (cfg.HistoryContentEnabled && !string.IsNullOrWhiteSpace(runKey) && (hasUnprocessed || hasProcessed))
+            voiceAudioClips.Save(runKey, telemetry.UnprocessedPcm, telemetry.ProcessedPcm, cfg.HistoryRetentionDays, cfg.HistoryMaxRows);
     });
 var inference = new HashSet<string>(EndpointPolicy.InferencePaths,StringComparer.Ordinal);
 var discovery = new HashSet<string>(StringComparer.Ordinal) {
@@ -379,13 +387,26 @@ app.MapGet("/gateway/manage/voice/runs", (int? limit, int? offset, string? route
         return Results.BadRequest(new { error = "Invalid voice runs filter." });
     return Results.Json(voiceRuns.List(limit ?? 50, offset ?? 0, route, outcome, profile, model, cfg.VoiceTelemetryRetentionDays, cfg.VoiceTelemetryMaxRows));
 });
+app.MapGet("/gateway/manage/voice/runs/{runKey}/audio/{variant}", (HttpContext ctx, string runKey, string variant) => {
+    if (string.IsNullOrWhiteSpace(runKey) || runKey.Length > 256 || runKey.Any(char.IsControl))
+        return Results.BadRequest(new { error = "Invalid voice run key." });
+    if (variant is not ("unprocessed" or "processed"))
+        return Results.BadRequest(new { error = "Audio variant must be 'unprocessed' or 'processed'." });
+    var cfg = CurrentSettings();
+    var pcm = voiceAudioClips.TryGetClip(runKey, variant, cfg.HistoryRetentionDays, cfg.HistoryMaxRows);
+    if (pcm is null || pcm.Length < 2) return Results.NotFound(new { error = "Audio clip not found." });
+    ctx.Response.Headers.CacheControl = "no-store";
+    return Results.Bytes(AudioDsp.WrapPcm16AsWav(pcm), "audio/wav");
+});
 app.MapDelete("/gateway/manage/voice/runs", (bool? confirm) => {
     if (confirm != true) return Results.BadRequest(new { error = "Explicit confirmation required." });
+    voiceAudioClips.Delete(null);
     return Results.Json(new { deleted = voiceRuns.Delete(null) });
 });
 app.MapDelete("/gateway/manage/voice/runs/{runKey}", (string runKey) => {
     if (string.IsNullOrWhiteSpace(runKey) || runKey.Length > 256 || runKey.Any(char.IsControl))
         return Results.BadRequest(new { error = "Invalid voice run key." });
+    voiceAudioClips.Delete(runKey);
     return Results.Json(new { deleted = voiceRuns.Delete(runKey) });
 });
 app.MapPost("/gateway/manage/tool-route-check", async (HttpContext ctx) => {
@@ -801,7 +822,7 @@ app.MapGet("/gateway/manage/history", (int? limit,int? offset,string? conversati
     try {
         var page = history.List(limit ?? 50, offset ?? 0, conversation, source, route, outcome,
             cfg.HistoryRetentionDays, cfg.HistoryMaxRows, exchangeRates.View(cfg));
-        voiceRuns.AttachPlayback(page.Requests, cfg.VoiceTelemetryRetentionDays, cfg.VoiceTelemetryMaxRows);
+        voiceRuns.AttachPlayback(page.Requests, cfg.VoiceTelemetryRetentionDays, cfg.VoiceTelemetryMaxRows, voiceAudioClips, cfg.HistoryRetentionDays, cfg.HistoryMaxRows);
         return Results.Json(page);
     }
     catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException or JsonException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
@@ -810,13 +831,32 @@ app.MapGet("/gateway/manage/history/{id:guid}/content", (Guid id) => {
     try { var cfg=CurrentSettings(); var content=history.Content(id,cfg.HistoryRetentionDays,cfg.HistoryMaxRows); return content is null ? Results.NotFound(new {error="History record not found."}) : Results.Json(content); }
     catch (Exception ex) when(ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException or JsonException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
 });
+app.MapGet("/gateway/manage/history/{id:guid}/audio/{variant}", (HttpContext ctx, Guid id, string variant) => {
+    if (variant is not ("unprocessed" or "processed"))
+        return Results.BadRequest(new { error = "Audio variant must be 'unprocessed' or 'processed'." });
+    try {
+        var cfg = CurrentSettings();
+        var runKey = history.GetVoiceRunKey(id);
+        if (string.IsNullOrWhiteSpace(runKey)) return Results.NotFound(new { error = "Audio clip not found." });
+        var pcm = voiceAudioClips.TryGetClip(runKey, variant, cfg.HistoryRetentionDays, cfg.HistoryMaxRows);
+        if (pcm is null || pcm.Length < 2) return Results.NotFound(new { error = "Audio clip not found." });
+        ctx.Response.Headers.CacheControl = "no-store";
+        return Results.Bytes(AudioDsp.WrapPcm16AsWav(pcm), "audio/wav");
+    }
+    catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException) { return Results.Json(new { error = "Audio clip unavailable." }, statusCode: 503); }
+});
 app.MapDelete("/gateway/manage/history/{id:guid}", (Guid id) => {
-    try { return Results.Json(new {deleted=history.Delete(id)}); }
+    try {
+        var runKey = history.GetVoiceRunKey(id);
+        var deleted = history.Delete(id);
+        if (!string.IsNullOrWhiteSpace(runKey)) voiceAudioClips.Delete(runKey);
+        return Results.Json(new {deleted});
+    }
     catch (Exception ex) when(ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
 });
 app.MapDelete("/gateway/manage/history", (bool? confirm) => {
     if(confirm!=true) return Results.BadRequest(new {error="Explicit confirmation required."});
-    try { conversations.Clear(); return Results.Json(new {deleted=history.Delete(null)}); }
+    try { conversations.Clear(); voiceAudioClips.Delete(null); return Results.Json(new {deleted=history.Delete(null)}); }
     catch (Exception ex) when(ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
 });
 app.MapGet("/gateway/manage/pricing", () => { var cfg=CurrentSettings(); return Results.Json(pricing.Status(cfg,exchangeRates.View(cfg))); });
@@ -943,6 +983,7 @@ app.MapPost("/gateway/audio/stt/stream", async (HttpContext ctx) => {
     var satellite = ctx.Request.Headers["X-Satellite-Entity"].ToString().Trim();
     var conversationId = ctx.Request.Headers["X-Conversation-Id"].ToString().Trim();
     var voiceRunId = ctx.Request.Headers["X-Voice-Run-Id"].ToString().Trim();
+    var voiceSessionId = ctx.Request.Headers["X-Voice-Session-Id"].ToString().Trim();
     var upstreamSttHeader = ctx.Request.Headers["X-Audio-Upstream-Stt"].ToString().Trim();
     if (!string.IsNullOrEmpty(upstreamSttHeader)) {
         if (upstreamSttHeader.Length > 255 || upstreamSttHeader.Any(char.IsWhiteSpace) || upstreamSttHeader.Any(char.IsControl) ||
@@ -956,7 +997,8 @@ app.MapPost("/gateway/audio/stt/stream", async (HttpContext ctx) => {
         string.IsNullOrEmpty(satellite) ? null : satellite,
         string.IsNullOrEmpty(conversationId) ? null : conversationId,
         string.IsNullOrEmpty(voiceRunId) ? null : voiceRunId,
-        string.IsNullOrEmpty(upstreamSttHeader) ? null : upstreamSttHeader);
+        string.IsNullOrEmpty(upstreamSttHeader) ? null : upstreamSttHeader,
+        string.IsNullOrEmpty(voiceSessionId) ? null : voiceSessionId);
     try {
         var result = await audioPipeline.ProcessAudioStreamAsync(ctx.Request.Body, req, cfg, ctx.RequestAborted);
         return Results.Json(result);
@@ -1575,6 +1617,7 @@ async Task HistoryLoopAsync(CancellationToken stopping) {
     try { while(!stopping.IsCancellationRequested) {
         var cfg=CurrentSettings(); history.Sweep(cfg.HistoryRetentionDays,cfg.HistoryMaxRows);
         voiceRuns.Sweep(cfg.VoiceTelemetryRetentionDays,cfg.VoiceTelemetryMaxRows);
+        voiceAudioClips.Sweep(cfg.HistoryRetentionDays,cfg.HistoryMaxRows);
         await Task.Delay(TimeSpan.FromMinutes(15),stopping);
     } } catch(OperationCanceledException) when(stopping.IsCancellationRequested) { }
 }

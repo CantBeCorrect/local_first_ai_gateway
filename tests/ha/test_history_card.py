@@ -23,17 +23,18 @@ def main():
           window.calls=[];
           window.records=[
             {id:'1',hasContent:true,satelliteEntityId:'assist_satellite.study',voiceCorrelationQuality:'ha_device',
-              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200,listeningToProcessingMs:3400,speechEndToSttFinalMs:450,speechEndToRespondingMs:1300,vadSilenceTargetMs:700,vadAudioSpanMs:850,vadEventSpanMs:900,vadEventMinusAudioMs:50},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
+              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200,listeningToProcessingMs:3400,speechEndToSttFinalMs:450,speechEndToRespondingMs:1300,vadSilenceTargetMs:700,vadAudioSpanMs:850,vadEventSpanMs:900,vadEventMinusAudioMs:50,audioEndpointReason:'smart_turn',audioListenMs:1520,audioEndpointLatencyMs:360,audioSmartTurnMs:22,audioSpeakerGateMs:18,audioGpuTseUsed:true,audioUpstreamSttMs:140,audioHasUnprocessedClip:true,audioHasProcessedClip:true},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
               localTimeline:{start:0.1,queueStart:0.1,queueEnd:0.2,dispatch:0.2,cancel:2.4,end:2.5},
               cloudTimeline:{start:1,dispatch:1.1,offer:1.7,downstream:1.85,end:2},
               localSeconds:1.05,cloudSeconds:1,cloudPenaltyPercent:10,localAffinityAfter:true,fallbackTrigger:"first_content_timeout",firstContentBudgetMilliseconds:750,affinityDecision:"retained_after_cloud_win",localFirstProgressSeconds:0.21,localPreparedAfter:true,localFailureDetail:"context_overflow"},sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
-            {id:'2',satelliteEntityId:'assist_satellite.hall',reason:'duplicate_utterance_suppressed',duplicateDelayMs:64,conversationId:'conv1',conversationAttribution:'inferred',actualModel:'qwen4',route:'local',outcome:'completed',totalSeconds:0.5,estimatedApiCostUsd:0},
+            {id:'2',satelliteEntityId:'assist_satellite.hall',reason:'duplicate_utterance_suppressed',duplicateDelayMs:64,playback:{phase:'idle',audioEndpointReason:'silero_silence',audioGpuTseUsed:false,audioGpuTseSkipReason:'vram_insufficient',audioHasUnprocessedClip:true,audioHasProcessedClip:false},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'qwen4',route:'local',outcome:'completed',totalSeconds:0.5,estimatedApiCostUsd:0},
             {id:'3',route:'local',outcome:'failed'}, {id:'4',route:'local',outcome:'completed'}];
           window.hassMock={user:{id:'admin',is_admin:true},callWS:async req=>{
             window.calls.push(req); const data=req.service_data;
             if(req.service==='list_history' && data.limit===100 && window.sample)return {response:{requests:sample}};
             if(req.service==='list_history')return {response:{requests:window.records.filter(r=>(!data.conversation || r.conversationId===data.conversation)&&(!data.route || r.route===data.route)),nextOffset:null,displayCurrency:"EUR",usdToDisplay:0.8,exchangeRateDate:"2026-12-08"}};
             if(req.service==='get_history_content')return {response:{id:data.request_id,hasContent:true,promptText:'<img src=x onerror=alert(1)>',responseText:'retained synthetic response',toolCalls:[{name:'read_test',arguments:'{"entity":"lamp"}'}],toolResults:[{name:'read_test',content:'<img src=x onerror=alert(2)> tool result'}]}};
+            if(req.service==='get_history_audio')return {response:{id:data.request_id,variant:data.variant,contentType:'audio/wav',bytes:48,audioBase64:'UklGRigAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQQAAAABAgME'}};
             if(req.service==='export_conversation_debug')return {response:{schemaVersion:1,exportedAt:'2026-12-19T12:00:00Z',conversations:[{gatewayConversationId:data.conversation_id||null,source:data.source||null,gateway:{requests:window.records.filter(r=>data.conversation_id?r.conversationId===data.conversation_id:(data.request_ids||[]).includes(r.id)),unlinkedVoiceRuns:[]},homeAssistant:{assistPipelineDebug:{available:true,matchedRuns:[{pipelineRunId:'ap-run-1',correlation:{method:'conversation_id_hash',confidence:'exact'}}]}}}]}};
             if(req.service==='delete_history'){window.records=data.request_id?window.records.filter(r=>r.id!==data.request_id):[];return {response:{deleted:1}};}
             throw Error('Unexpected request');
@@ -44,6 +45,8 @@ def main():
         page.get_by_text('4 requests on this page').wait_for()
         assert 'assist_satellite.study' in page.locator('.request > summary').first.inner_text()
         assert 'Listening 3.4 s' in page.locator('.request > summary').first.inner_text()
+        assert 'Endpoint smart_turn' in page.locator('.request > summary').first.inner_text()
+        assert 'Stage 4 GPU TSE' in page.locator('.request > summary').first.inner_text()
         assert 'STT after detection 0.45 s' in page.locator('.request > summary').first.inner_text()
         assert 'Detected end to responding 1.3 s' in page.locator('.request > summary').first.inner_text()
         assert 'Playback 1.2 s' in page.locator('.request > summary').first.inner_text()
@@ -87,11 +90,28 @@ def main():
         assert any('First text sent to client' in e and '1.85 s' in e for e in events)
         page.get_by_text("The wait budget was 750 ms.", exact=False).wait_for()
         assert "local_fallback_milliseconds" in page.get_by_text("Review related settings").first.get_attribute("href")
-        page.get_by_text("All timings and technical details", exact=True).first.click()
+        first_req = page.locator('.request').first
+        first_req.get_by_text("All timings and technical details", exact=True).click()
         for label, expected in [('Last voiced frame to detected end', 'Unavailable'), ('Configured silence target', '700'),
                                 ('Audio between detected positions', '850'), ('Elapsed minus audio', '50'),
-                                ('Elapsed between speech detection events', '900'), ('Detected end to final transcript', '450'), ('Detected end to first audio', 'Unavailable')]:
-            assert page.get_by_text(label+' (ms)', exact=True).evaluate('e=>e.nextElementSibling.textContent') == expected
+                                ('Elapsed between speech detection events', '900'), ('Detected end to final transcript', '450'), ('Detected end to first audio', 'Unavailable'),
+                                ('Audio listen duration', '1520'), ('Audio endpoint latency', '360'), ('Smart Turn inference', '22'), ('Speaker gate inference', '18'), ('Upstream Wyoming STT', '140')]:
+            assert first_req.get_by_text(label+' (ms)', exact=True).evaluate('e=>e.nextElementSibling.textContent') == expected
+        assert first_req.get_by_text('Audio endpoint reason', exact=True).evaluate('e=>e.nextElementSibling.textContent') == 'smart_turn'
+        assert first_req.get_by_text('Stage 4 GPU TSE used', exact=True).evaluate('e=>e.nextElementSibling.textContent') == 'Yes'
+        assert not page.evaluate('window.calls.some(c=>c.service==="get_history_audio")')
+        first_req.get_by_role('button', name='Play original audio (Stages 1–3)').click()
+        first_req.get_by_text('Original audio (Stages 1–3)', exact=True).wait_for()
+        assert first_req.locator('audio').evaluate('a=>a.src.startsWith("blob:") && !a.hidden') is True
+        first_req.get_by_role('button', name='Play Stage 4 audio').click()
+        first_req.get_by_text('Stage 4 processed audio', exact=True).wait_for()
+        audio_calls = page.evaluate('window.calls.filter(c=>c.service==="get_history_audio").map(c=>c.service_data)')
+        assert audio_calls == [{'request_id': '1', 'variant': 'unprocessed', 'confirm': True}, {'request_id': '1', 'variant': 'processed', 'confirm': True}]
+        second_req = page.locator('.request').nth(1)
+        second_req.locator('> summary').click()
+        assert second_req.get_by_role('button', name='Play original audio (Stages 1–3)').count() == 1
+        assert second_req.get_by_role('button', name='Play Stage 4 audio').count() == 0
+        second_req.locator('> summary').click()
         page.get_by_text('Shared warm-up ID', exact=True).wait_for()
         page.get_by_text('Handover mode', exact=True).wait_for()
         page.get_by_text('Local prepared after', exact=True).wait_for()
