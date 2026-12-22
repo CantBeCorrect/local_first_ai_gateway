@@ -23,7 +23,7 @@ def main():
           window.calls=[];
           window.records=[
             {id:'1',hasContent:true,satelliteEntityId:'assist_satellite.study',voiceCorrelationQuality:'ha_device',
-              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200,listeningToProcessingMs:3400,speechEndToSttFinalMs:450,speechEndToRespondingMs:1300,vadSilenceTargetMs:700,vadAudioSpanMs:850,vadEventSpanMs:900,vadEventMinusAudioMs:50,audioEndpointReason:'smart_turn',audioListenMs:1520,audioEndpointLatencyMs:360,audioSmartTurnMs:22,audioSpeakerGateMs:18,audioGpuTseUsed:true,audioUpstreamSttMs:140,audioHasUnprocessedClip:true,audioHasProcessedClip:true},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
+              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200,listeningToProcessingMs:3400,speechEndToSttFinalMs:450,speechEndToRespondingMs:1300,vadSilenceTargetMs:700,vadAudioSpanMs:850,vadEventSpanMs:900,vadEventMinusAudioMs:50,audioEndpointReason:'smart_turn',audioListenMs:820,audioEndpointLatencyMs:360,audioSmartTurnMs:22,audioSpeakerGateMs:18,audioGpuTseUsed:true,audioUpstreamSttMs:140,audioHasUnprocessedClip:true,audioHasProcessedClip:true},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
               localTimeline:{start:0.1,queueStart:0.1,queueEnd:0.2,dispatch:0.2,cancel:2.4,end:2.5},
               cloudTimeline:{start:1,dispatch:1.1,offer:1.7,downstream:1.85,end:2},
               localSeconds:1.05,cloudSeconds:1,cloudPenaltyPercent:10,localAffinityAfter:true,fallbackTrigger:"first_content_timeout",firstContentBudgetMilliseconds:750,affinityDecision:"retained_after_cloud_win",localFirstProgressSeconds:0.21,localPreparedAfter:true,localFailureDetail:"context_overflow"},sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
@@ -95,7 +95,7 @@ def main():
         for label, expected in [('Last voiced frame to detected end', 'Unavailable'), ('Configured silence target', '700'),
                                 ('Audio between detected positions', '850'), ('Elapsed minus audio', '50'),
                                 ('Elapsed between speech detection events', '900'), ('Detected end to final transcript', '450'), ('Detected end to first audio', 'Unavailable'),
-                                ('Audio listen duration', '1520'), ('Audio endpoint latency', '360'), ('Smart Turn inference', '22'), ('Speaker gate inference', '18'), ('Upstream Wyoming STT', '140')]:
+                                ('Audio listen duration', '820'), ('Audio endpoint latency', '360'), ('Smart Turn inference', '22'), ('Speaker gate inference', '18'), ('Upstream Wyoming STT', '140')]:
             assert first_req.get_by_text(label+' (ms)', exact=True).evaluate('e=>e.nextElementSibling.textContent') == expected
         assert first_req.get_by_text('Audio endpoint reason', exact=True).evaluate('e=>e.nextElementSibling.textContent') == 'smart_turn'
         assert first_req.get_by_text('Stage 4 GPU TSE used', exact=True).evaluate('e=>e.nextElementSibling.textContent') == 'Yes'
