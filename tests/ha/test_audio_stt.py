@@ -168,9 +168,21 @@ async def validate_smart_stt_and_audio_entities():
                 },
             },
         )
+        reported_audio = []
+        mock_arbitration = SimpleNamespace(
+            report_audio_metric=lambda sat, sig: reported_audio.append((sat, sig)) or True,
+        )
         entry = SimpleNamespace(
             entry_id="entry-audio",
-            runtime_data=SimpleNamespace(settings=settings_coord, status=status_coord, queue=queue_coord, voice_sessions=voice_sessions, progress_cue=None),
+            options={},
+            runtime_data=SimpleNamespace(
+                settings=settings_coord,
+                status=status_coord,
+                queue=queue_coord,
+                voice_sessions=voice_sessions,
+                arbitration=mock_arbitration,
+                progress_cue=None,
+            ),
         )
 
         stt_entities = []
@@ -189,8 +201,19 @@ async def validate_smart_stt_and_audio_entities():
         assert "de" in entity.supported_languages and "en" in entity.supported_languages
 
         async def pcm_gen():
-            yield b"\x01\x02" * 512
-            yield b"\x03\x04" * 512
+            import array
+            import math
+
+            samples = array.array("h")
+            sr = 16000
+            for i in range(int(0.48 * sr)):
+                amp = 0.004 if (i % 2560) < 960 else 0.25
+                samples.append(int(amp * 32767.0 * math.sin(2.0 * math.pi * 400.0 * i / sr)))
+            if sys.byteorder != "little":
+                samples.byteswap()
+            raw = samples.tobytes()
+            for off in range(0, len(raw), 3200):
+                yield raw[off : off + 3200]
 
         meta = SpeechMetadata(
             language="de-DE",
@@ -210,8 +233,23 @@ async def validate_smart_stt_and_audio_entities():
         assert received_headers["X-Voice-Run-Id"] == "run-xyz-1"
         assert received_headers["X-Voice-Session-Id"] == "sess-1"
         assert received_headers["X-Audio-Upstream-Stt"] == "tcp://192.168.1.50:10300"
-        assert len(received_audio) == 2048
+        assert len(received_audio) == int(0.48 * 16000) * 2
         assert entity.extra_state_attributes["endpoint_reason"] == "smart_turn"
+        assert reported_audio, "Expected Smart STT to report live AudioQualitySignal to arbitration"
+        assert reported_audio[0][0] == "assist_satellite.study"
+        assert reported_audio[0][1].metric_kind == "stt_snr_composite"
+        assert reported_audio[0][1].is_valid()
+        assert reported_audio[0][1].score > 10.0
+        assert entity.extra_state_attributes["audio_snr_score"] == reported_audio[-1][1].score
+
+        # Verify arbitration_audio_enabled=False disables live SNR reporting
+        reported_audio.clear()
+        entry.options["arbitration_audio_enabled"] = False
+        result_off = await entity.async_process_audio_stream(meta, pcm_gen())
+        assert result_off.result is SpeechResultState.SUCCESS
+        assert not reported_audio
+        assert entity.extra_state_attributes["audio_snr_score"] is None
+        entry.options.clear()
 
         # Verify GatewayApi.history_audio FLAC and legacy WAV retrieval
         clip_raw = await api.history_audio("11111111-1111-1111-1111-111111111111", "unprocessed")

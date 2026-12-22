@@ -17,7 +17,22 @@ from homeassistant.components.stt import (
 )
 
 from .api import GatewayError
+from .const import (
+    CONF_ARBITRATION_AUDIO_ENABLED,
+    CONF_ARBITRATION_AUDIO_LEVEL_WEIGHT_PERCENT,
+    CONF_ARBITRATION_AUDIO_MIN_QUIET_MS,
+    CONF_ARBITRATION_AUDIO_MIN_SPEECH_MS,
+    CONF_ARBITRATION_AUDIO_MONITOR_MAX_MS,
+    CONF_ARBITRATION_AUDIO_NOISE_FLOOR_DBFS,
+    DEFAULT_ARBITRATION_AUDIO_ENABLED,
+    DEFAULT_ARBITRATION_AUDIO_LEVEL_WEIGHT_PERCENT,
+    DEFAULT_ARBITRATION_AUDIO_MIN_QUIET_MS,
+    DEFAULT_ARBITRATION_AUDIO_MIN_SPEECH_MS,
+    DEFAULT_ARBITRATION_AUDIO_MONITOR_MAX_MS,
+    DEFAULT_ARBITRATION_AUDIO_NOISE_FLOOR_DBFS,
+)
 from .entities import GatewayEntity
+from .satellite_arbitration import estimate_pcm16_audio_quality
 from .voice_sessions import satellite_key
 
 SUPPORTED_LANGUAGES = [
@@ -113,6 +128,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             language = language.split("-", 1)[0]
 
         satellite = None
+        chosen_entity = None
         voice_run_id = None
         voice_session_id = None
         claim_token = None
@@ -157,9 +173,143 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
 
         total_timeout = max(5, max_listen + stt_timeout + 5)
 
+        entry_options = getattr(self._entry, "options", None) or {}
+        audio_arb_enabled = bool(
+            entry_options.get(CONF_ARBITRATION_AUDIO_ENABLED, DEFAULT_ARBITRATION_AUDIO_ENABLED)
+        )
+        level_weight = max(
+            0.0,
+            min(
+                1.0,
+                int(
+                    entry_options.get(
+                        CONF_ARBITRATION_AUDIO_LEVEL_WEIGHT_PERCENT,
+                        DEFAULT_ARBITRATION_AUDIO_LEVEL_WEIGHT_PERCENT,
+                    )
+                )
+                / 100.0,
+            ),
+        )
+        min_speech_ms = max(
+            240,
+            min(
+                1000,
+                int(
+                    entry_options.get(
+                        CONF_ARBITRATION_AUDIO_MIN_SPEECH_MS,
+                        DEFAULT_ARBITRATION_AUDIO_MIN_SPEECH_MS,
+                    )
+                ),
+            ),
+        )
+        min_quiet_ms = max(
+            min_speech_ms,
+            min(
+                1500,
+                int(
+                    entry_options.get(
+                        CONF_ARBITRATION_AUDIO_MIN_QUIET_MS,
+                        DEFAULT_ARBITRATION_AUDIO_MIN_QUIET_MS,
+                    )
+                ),
+            ),
+        )
+        monitor_max_ms = max(
+            min_quiet_ms,
+            min(
+                3000,
+                int(
+                    entry_options.get(
+                        CONF_ARBITRATION_AUDIO_MONITOR_MAX_MS,
+                        DEFAULT_ARBITRATION_AUDIO_MONITOR_MAX_MS,
+                    )
+                ),
+            ),
+        )
+        noise_floor_dbfs = max(
+            -80,
+            min(
+                -30,
+                int(
+                    entry_options.get(
+                        CONF_ARBITRATION_AUDIO_NOISE_FLOOR_DBFS,
+                        DEFAULT_ARBITRATION_AUDIO_NOISE_FLOOR_DBFS,
+                    )
+                ),
+            ),
+        )
+        # Dynamic speech-vs-silence score threshold (+6 dB above pure-silence floor; -15.0 at defaults).
+        quiet_score_threshold = round(level_weight * noise_floor_dbfs + 6.0, 2)
+
+        arbitration = getattr(self._entry.runtime_data, "arbitration", None)
+        report_audio = (
+            getattr(arbitration, "report_audio_metric", None)
+            if audio_arb_enabled and chosen_entity and arbitration is not None
+            else None
+        )
+        bytes_per_sec = max(1, sample_rate * 2)
+        min_speech_bytes = int(bytes_per_sec * (min_speech_ms / 1000.0))
+        min_quiet_bytes = int(bytes_per_sec * (min_quiet_ms / 1000.0))
+        step_bytes = max(1, int(bytes_per_sec * 0.16))
+        max_monitor_bytes = int(bytes_per_sec * (monitor_max_ms / 1000.0))
+        audio_score_state: dict[str, float | None] = {"score": None}
+
+        async def _monitored_stream():
+            buf = bytearray()
+            next_eval = min_speech_bytes
+            reported_score: float | None = None
+            async for chunk in stream:
+                if chunk:
+                    yield chunk
+                    if len(buf) < max_monitor_bytes:
+                        take = min(len(chunk), max_monitor_bytes - len(buf))
+                        buf.extend(chunk[:take])
+                        if len(buf) >= next_eval:
+                            sig = estimate_pcm16_audio_quality(
+                                buf,
+                                sample_rate=sample_rate,
+                                level_weight=level_weight,
+                                noise_floor_dbfs=noise_floor_dbfs,
+                            )
+                            if sig is not None:
+                                should_report = False
+                                if reported_score is None:
+                                    # Report immediately on real speech (> quiet_score_threshold);
+                                    # hold pure room silence until min_quiet_ms so brief pauses don't lock a tie early.
+                                    if sig.score > quiet_score_threshold or len(buf) >= min_quiet_bytes:
+                                        should_report = True
+                                elif sig.score >= reported_score + 0.5:
+                                    should_report = True
+                                if should_report:
+                                    reported_score = sig.score
+                                    audio_score_state["score"] = sig.score
+                                    if callable(report_audio):
+                                        try:
+                                            report_audio(chosen_entity, sig)
+                                        except Exception:
+                                            pass
+                            next_eval = len(buf) + step_bytes
+            # Short utterance ended before min_speech_bytes/min_quiet_bytes threshold.
+            if reported_score is None and buf:
+                sig = estimate_pcm16_audio_quality(
+                    buf,
+                    sample_rate=sample_rate,
+                    level_weight=level_weight,
+                    noise_floor_dbfs=noise_floor_dbfs,
+                )
+                if sig is not None:
+                    audio_score_state["score"] = sig.score
+                    if callable(report_audio):
+                        try:
+                            report_audio(chosen_entity, sig)
+                        except Exception:
+                            pass
+
+        outbound_stream = _monitored_stream() if audio_arb_enabled else stream
+
         try:
             doc = await self.coordinator.api.stream_audio_stt(
-                stream,
+                outbound_stream,
                 language=language or None,
                 sample_rate=sample_rate,
                 satellite_entity=satellite,
@@ -187,6 +337,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             "gpu_tse_used": doc.get("gpuTseUsed"),
             "gpu_tse_skip_reason": doc.get("gpuTseSkipReason"),
             "upstream_stt_ms": doc.get("upstreamSttMs"),
+            "audio_snr_score": audio_score_state["score"],
         }
         return SpeechResult(text, SpeechResultState.SUCCESS)
 

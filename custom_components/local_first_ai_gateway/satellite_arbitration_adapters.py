@@ -13,6 +13,10 @@ from datetime import datetime, timezone
 from inspect import isawaitable
 from typing import Any, Callable
 
+from .const import (
+    DEFAULT_ARBITRATION_AUDIO_TIE_EPSILON_DB,
+    DEFAULT_ARBITRATION_AUDIO_WAIT_MS,
+)
 from .satellite_arbitration import (
     ArbitrationCandidate,
     ArbitrationConfig,
@@ -329,12 +333,12 @@ class HaActiveSatelliteAdapter(SatelliteArbitrationAdapter):
             pre_intent_gate=supported,
             early_cancel=supported,
             silent_loser=supported,
-            comparable_audio_metrics=False,
+            comparable_audio_metrics=supported,
             playback_metrics=True,
             native_intents_preserved=True,
             notes=(
                 "Opt-in HA-local early pipeline cancellation via AssistSatelliteEntity._pipeline_task "
-                "with duplicate_wake_up_detected event emission."
+                "with duplicate_wake_up_detected event emission and Smart STT acoustic SNR arbitration."
                 if supported
                 else "assist_satellite EntityComponent unavailable; degraded to Layer 2 gateway fallback."
             ),
@@ -823,10 +827,13 @@ def build_arbitration_config(
     preferred_satellites: list[str] | tuple[str, ...] | set[str] = (),
     satellite_areas: dict[str, tuple[str | None, str | None]] | None = None,
     presence_stale_seconds: float = 120.0,
+    audio_tie_epsilon: float = float(DEFAULT_ARBITRATION_AUDIO_TIE_EPSILON_DB),
+    audio_metric_wait_ms: int = DEFAULT_ARBITRATION_AUDIO_WAIT_MS,
     group_key: str = "default",
 ) -> ArbitrationConfig:
     """Build an ArbitrationConfig for dry_run or opt-in active early-cancellation mode."""
     clamped_ms = max(0, min(500, int(collection_window_ms)))
+    clamped_audio_wait_ms = max(0, min(2000, int(audio_metric_wait_ms)))
     sat_tuple = tuple(dict.fromkeys(s for s in satellites if s))
     preferred_set = set(preferred_satellites or ())
     areas = satellite_areas or {}
@@ -853,6 +860,8 @@ def build_arbitration_config(
         collection_window_ms=clamped_ms,
         listening_overlap_window_seconds=max(0.0, float(listening_overlap_window_seconds)),
         presence_stale_seconds=max(0.0, float(presence_stale_seconds)),
+        audio_tie_epsilon=max(0.0, float(audio_tie_epsilon)),
+        audio_metric_wait_ms=clamped_audio_wait_ms,
         groups=groups,
         satellites=sat_configs,
         entry_scope_id=entry_id,

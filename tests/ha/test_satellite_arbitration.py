@@ -1248,6 +1248,307 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(degraded_hook[-1][0])
         self.assertIn("pipeline_cancel_hook_missing", degraded_hook[-1][1])
 
+    def test_pcm16_audio_quality_estimator_close_vs_distant_and_gain_invariance(self) -> None:
+        """Gain-invariant SNR estimator favors close speech over distant/reverberant speech and steady hum."""
+        import array
+        import math
+
+        def synth_pcm(duration_s: float, *, speech_amp: float, floor_amp: float, sample_rate: int = 16000) -> bytes:
+            n = int(duration_s * sample_rate)
+            samples = array.array("h")
+            # Alternate 60ms quiet floor and 100ms voiced syllables (350 Hz + 700 Hz)
+            cycle = int(0.16 * sample_rate)
+            quiet = int(0.06 * sample_rate)
+            for i in range(n):
+                pos = i % cycle
+                amp = floor_amp if pos < quiet else speech_amp
+                val = amp * (0.7 * math.sin(2.0 * math.pi * 350.0 * i / sample_rate) + 0.3 * math.sin(2.0 * math.pi * 700.0 * i / sample_rate))
+                samples.append(max(-32767, min(32767, int(val * 32767.0))))
+            if sys.byteorder != "little":
+                samples.byteswap()
+            return samples.tobytes()
+
+        # Too short (< 240 ms) -> None
+        self.assertIsNone(arb.estimate_pcm16_audio_quality(b"\x00\x00" * 1600, sample_rate=16000))
+
+        # Pure silence -> deterministic floor (-21.0), never bogus high SNR
+        silence_sig = arb.estimate_pcm16_audio_quality(b"\x00\x00" * 6400, sample_rate=16000)
+        self.assertIsNotNone(silence_sig)
+        assert silence_sig is not None
+        self.assertEqual(silence_sig.metric_kind, "stt_snr_composite")
+        self.assertEqual(silence_sig.scale_id, "pcm16_16k_v1")
+        self.assertTrue(silence_sig.is_valid())
+        self.assertAlmostEqual(silence_sig.score, -21.0, places=2)
+
+        # Close speech vs distant reverberant speech
+        close_sig = arb.estimate_pcm16_audio_quality(synth_pcm(0.64, speech_amp=0.25, floor_amp=0.004))
+        distant_sig = arb.estimate_pcm16_audio_quality(synth_pcm(0.64, speech_amp=0.06, floor_amp=0.025))
+        assert close_sig is not None and distant_sig is not None
+        self.assertGreater(close_sig.score - distant_sig.score, 15.0)
+
+        # Gain-invariance: close speech on a -12 dB quieter mic (same peak as distant AGC-boosted mic)
+        close_low_gain = arb.estimate_pcm16_audio_quality(synth_pcm(0.64, speech_amp=0.06, floor_amp=0.001))
+        assert close_low_gain is not None
+        self.assertGreater(close_low_gain.score - distant_sig.score, 15.0)
+
+        # Steady fan hum (no dynamic speech syllables) loses badly to real speech
+        steady_hum = arb.estimate_pcm16_audio_quality(synth_pcm(0.64, speech_amp=0.08, floor_amp=0.08))
+        assert steady_hum is not None
+        self.assertGreater(close_low_gain.score - steady_hum.score, 15.0)
+
+        # Configurable level_weight & noise_floor_dbfs parameters work as expected
+        pure_snr_close = arb.estimate_pcm16_audio_quality(
+            synth_pcm(0.64, speech_amp=0.32, floor_amp=0.016), level_weight=0.0, noise_floor_dbfs=-60.0
+        )
+        pure_snr_low_gain = arb.estimate_pcm16_audio_quality(
+            synth_pcm(0.64, speech_amp=0.08, floor_amp=0.004), level_weight=0.0, noise_floor_dbfs=-60.0
+        )
+        assert pure_snr_close is not None and pure_snr_low_gain is not None
+        self.assertAlmostEqual(pure_snr_close.score, pure_snr_low_gain.score, delta=0.5)
+        custom_floor_silence = arb.estimate_pcm16_audio_quality(
+            b"\x00\x00" * 6400, sample_rate=16000, level_weight=0.5, noise_floor_dbfs=-50.0
+        )
+        assert custom_floor_silence is not None
+        self.assertAlmostEqual(custom_floor_silence.score, -25.0, places=2)
+
+    async def test_tier1_acoustic_snr_beats_preferred_satellite_in_cluster_and_late_overlap(self) -> None:
+        """Close non-preferred satellite beats distant preferred satellite in both simultaneous and lagging overlaps."""
+        adapter = adapters.SimulatedNativeGateAdapter()
+        cfg = adapters.build_arbitration_config(
+            "entry-snr",
+            ["assist_satellite.vaca", "assist_satellite.office_pe"],
+            mode="active",
+            collection_window_ms=30,
+            listening_overlap_window_seconds=2.0,
+            preferred_satellites=["assist_satellite.office_pe"],
+            audio_tie_epsilon=3.0,
+            audio_metric_wait_ms=250,
+        )
+        coord = arb.SatelliteArbitrationCoordinator(cfg, adapter)
+
+        # Case 1 (Lagging preferred satellite): user stands in front of non-preferred VACA;
+        # distant preferred Office PE wakes 100ms later while VACA is still listening.
+        d_vaca = await coord.submit_and_wait(
+            arb.ArbitrationCandidate("r-vaca-1", "assist_satellite.vaca", coord._clock(), 1, entity_id="assist_satellite.vaca")
+        )
+        self.assertTrue(d_vaca.admitted)
+        self.assertTrue(
+            coord.report_audio_metric(
+                "assist_satellite.vaca",
+                arb.AudioQualitySignal(score=16.5, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+            )
+        )
+
+        async def report_distant_pe() -> None:
+            await asyncio.sleep(0.02)
+            coord.report_audio_metric(
+                "assist_satellite.office_pe",
+                arb.AudioQualitySignal(score=1.8, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+            )
+
+        reporter = asyncio.create_task(report_distant_pe())
+        d_pe = await coord.submit_and_wait(
+            arb.ArbitrationCandidate("r-pe-1", "assist_satellite.office_pe", coord._clock(), 1, entity_id="assist_satellite.office_pe")
+        )
+        await reporter
+        self.assertFalse(d_pe.admitted)
+        self.assertEqual(d_pe.outcome, arb.ArbitrationOutcome.SUPPRESSED_DUPLICATE)
+        self.assertTrue(d_pe.audio_comparable)
+        self.assertEqual(d_pe.audio_score, 1.8)
+        self.assertIn(("r-pe-1", "r-vaca-1"), adapter.cancelled_runs)
+        await coord.release_run("r-vaca-1", reason="finished")
+
+        # Case 2 (Flipped): distant non-preferred VACA wakes first; close lagging Office PE preempts via calibrated_audio!
+        adapter2 = adapters.SimulatedNativeGateAdapter()
+        coord2 = arb.SatelliteArbitrationCoordinator(cfg, adapter2)
+        d_vaca2 = await coord2.submit_and_wait(
+            arb.ArbitrationCandidate("r-vaca-2", "assist_satellite.vaca", coord2._clock(), 1, entity_id="assist_satellite.vaca")
+        )
+        self.assertTrue(d_vaca2.admitted)
+        coord2.report_audio_metric(
+            "assist_satellite.vaca",
+            arb.AudioQualitySignal(score=1.5, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+        )
+
+        async def report_close_pe() -> None:
+            await asyncio.sleep(0.02)
+            coord2.report_audio_metric(
+                "assist_satellite.office_pe",
+                arb.AudioQualitySignal(score=17.2, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+            )
+
+        reporter2 = asyncio.create_task(report_close_pe())
+        d_pe2 = await coord2.submit_and_wait(
+            arb.ArbitrationCandidate("r-pe-2", "assist_satellite.office_pe", coord2._clock(), 1, entity_id="assist_satellite.office_pe")
+        )
+        await reporter2
+        self.assertTrue(d_pe2.admitted)
+        self.assertEqual(d_pe2.winner_reason, "calibrated_audio")
+        self.assertEqual(d_pe2.reason, "preempted_listening_winner:calibrated_audio")
+        self.assertTrue(d_pe2.audio_comparable)
+        self.assertEqual(d_pe2.audio_score, 17.2)
+        self.assertIn(("r-vaca-2", "r-pe-2"), adapter2.cancelled_runs)
+        await coord2.release_run("r-pe-2", reason="finished")
+
+        # Case 3 (Simultaneous cluster): both wake together; non-preferred VACA wins early once both report SNR!
+        adapter3 = adapters.SimulatedNativeGateAdapter()
+        coord3 = arb.SatelliteArbitrationCoordinator(cfg, adapter3)
+        t0 = coord3._clock()
+        async def report_cluster_audio() -> None:
+            await asyncio.sleep(0.02)
+            coord3.report_audio_metric(
+                "assist_satellite.vaca",
+                arb.AudioQualitySignal(score=15.4, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+            )
+            await asyncio.sleep(0.02)
+            coord3.report_audio_metric(
+                "assist_satellite.office_pe",
+                arb.AudioQualitySignal(score=2.9, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+            )
+
+        reporter3 = asyncio.create_task(report_cluster_audio())
+        d_vaca3, d_pe3 = await asyncio.gather(
+            coord3.submit_and_wait(
+                arb.ArbitrationCandidate("r-vaca-3", "assist_satellite.vaca", t0, 1, entity_id="assist_satellite.vaca")
+            ),
+            coord3.submit_and_wait(
+                arb.ArbitrationCandidate("r-pe-3", "assist_satellite.office_pe", t0, 1, entity_id="assist_satellite.office_pe")
+            ),
+        )
+        await reporter3
+        self.assertTrue(d_vaca3.admitted)
+        self.assertFalse(d_pe3.admitted)
+        self.assertEqual(d_vaca3.winner_reason, "calibrated_audio")
+        self.assertTrue(d_vaca3.audio_comparable)
+        self.assertEqual(d_vaca3.audio_score, 15.4)
+        self.assertEqual(d_pe3.audio_score, 2.9)
+
+    async def test_audio_tie_epsilon_falls_through_to_presence_and_preferred(self) -> None:
+        """Scores within audio_tie_epsilon tie at Tier 1 and fall cleanly to Presence -> Priority."""
+        clock = VirtualClock(4000.0)
+        adapter = adapters.SimulatedNativeGateAdapter()
+        cfg = adapters.build_arbitration_config(
+            "entry-tie",
+            ["assist_satellite.vaca", "assist_satellite.office_pe"],
+            mode="active",
+            collection_window_ms=200,
+            preferred_satellites=["assist_satellite.office_pe"],
+            satellite_areas={
+                "assist_satellite.vaca": ("living_room", "ground"),
+                "assist_satellite.office_pe": ("office", "ground"),
+            },
+            audio_tie_epsilon=3.0,
+            audio_metric_wait_ms=450,
+        )
+        coord = arb.SatelliteArbitrationCoordinator(cfg, adapter, clock=clock, sleep_fn=clock.sleep)
+
+        # Subcase A: within 3.0 dB (12.5 vs 11.0, gap=1.5), no presence -> preferred office_pe wins!
+        await coord.register_candidate(
+            arb.ArbitrationCandidate(
+                "r-tie-vaca",
+                "assist_satellite.vaca",
+                clock(),
+                1,
+                audio_metric=arb.AudioQualitySignal(score=12.5, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+            )
+        )
+        await coord.register_candidate(
+            arb.ArbitrationCandidate(
+                "r-tie-pe",
+                "assist_satellite.office_pe",
+                clock(),
+                1,
+                audio_metric=arb.AudioQualitySignal(score=11.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+            )
+        )
+        clock.advance(0.25)
+        d_vaca = await coord.try_admit("r-tie-vaca")
+        d_pe = await coord.try_admit("r-tie-pe")
+        self.assertTrue(d_pe.admitted)
+        self.assertFalse(d_vaca.admitted)
+        self.assertEqual(d_pe.winner_reason, "configured_priority")
+        self.assertTrue(d_pe.audio_comparable)
+
+        # Subcase B: within 3.0 dB (11.2 vs 12.5, gap=1.3), fresh presence in living_room -> non-preferred vaca wins!
+        await coord.release_run("r-tie-pe", reason="finished")
+        clock.advance(5.0)
+        pres = arb.PresenceSignal(area_id="living_room", floor_id="ground", observed_monotonic=clock() - 2.0)
+        await coord.register_candidate(
+            arb.ArbitrationCandidate(
+                "r-tie2-vaca",
+                "assist_satellite.vaca",
+                clock(),
+                2,
+                audio_metric=arb.AudioQualitySignal(score=11.2, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+                presence_signal=pres,
+            )
+        )
+        await coord.register_candidate(
+            arb.ArbitrationCandidate(
+                "r-tie2-pe",
+                "assist_satellite.office_pe",
+                clock(),
+                2,
+                audio_metric=arb.AudioQualitySignal(score=12.5, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+                presence_signal=pres,
+            )
+        )
+        clock.advance(0.25)
+        d_vaca2 = await coord.try_admit("r-tie2-vaca")
+        d_pe2 = await coord.try_admit("r-tie2-pe")
+        self.assertTrue(d_vaca2.admitted)
+        self.assertFalse(d_pe2.admitted)
+        self.assertEqual(d_vaca2.winner_reason, "fresh_presence_area")
+
+    async def test_single_satellite_has_zero_audio_wait_and_missing_audio_fails_open(self) -> None:
+        """Single-satellite turns incur zero audio wait; missing audio times out gracefully to priority."""
+        clock = VirtualClock(5000.0)
+        adapter = adapters.SimulatedNativeGateAdapter()
+        cfg = adapters.build_arbitration_config(
+            "entry-wait",
+            ["assist_satellite.vaca", "assist_satellite.office_pe"],
+            mode="active",
+            collection_window_ms=200,
+            preferred_satellites=["assist_satellite.office_pe"],
+            audio_tie_epsilon=3.0,
+            audio_metric_wait_ms=450,
+        )
+        coord = arb.SatelliteArbitrationCoordinator(cfg, adapter, clock=clock, sleep_fn=clock.sleep)
+
+        t_start = clock()
+        d_single = await coord.submit_and_wait(
+            arb.ArbitrationCandidate("r-solo", "assist_satellite.vaca", t_start, 1, entity_id="assist_satellite.vaca")
+        )
+        self.assertTrue(d_single.admitted)
+        # Only collection_window_ms (200ms), NOT +450ms audio wait!
+        self.assertAlmostEqual(clock() - t_start, 0.200, places=3)
+        self.assertAlmostEqual(d_single.added_latency_ms, 200.0, places=1)
+        await coord.release_run("r-solo", reason="finished")
+
+        # Missing audio on one satellite in overlap -> waits bounded audio_metric_wait_ms and falls back to priority
+        clock.advance(5.0)
+        await coord.register_candidate(
+            arb.ArbitrationCandidate(
+                "r-miss-vaca",
+                "assist_satellite.vaca",
+                clock(),
+                2,
+                audio_metric=arb.AudioQualitySignal(score=18.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+            )
+        )
+        await coord.register_candidate(
+            arb.ArbitrationCandidate("r-miss-pe", "assist_satellite.office_pe", clock(), 2, audio_metric=None)
+        )
+        t_overlap = clock()
+        d_vaca_m = await coord.try_admit("r-miss-vaca", wait_for_window=True)
+        d_pe_m = await coord.try_admit("r-miss-pe", wait_for_window=True)
+        self.assertAlmostEqual(clock() - t_overlap, 0.450, places=3)
+        self.assertTrue(d_pe_m.admitted)
+        self.assertFalse(d_vaca_m.admitted)
+        self.assertFalse(d_pe_m.audio_comparable)
+        self.assertEqual(d_pe_m.audio_skip_reason, "missing_audio_signal")
+        self.assertEqual(d_pe_m.winner_reason, "configured_priority")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

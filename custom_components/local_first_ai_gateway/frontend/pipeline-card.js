@@ -241,6 +241,14 @@ const ALL_SEARCHABLE_GROUPS = [
       [`select.${PFX}satellite_arbitration_presence_mode`, 'Room presence ranking'],
       [`text.${PFX}satellite_arbitration_presence_entity`, 'Arbitration room sensor ID'],
       [`number.${PFX}satellite_arbitration_presence_max_age_seconds`, 'Arbitration presence max age'],
+      [`switch.${PFX}satellite_arbitration_audio_enabled`, 'Acoustic SNR arbitration (Tier 1)'],
+      [`number.${PFX}satellite_arbitration_audio_wait_ms`, 'Overlap acoustic SNR wait'],
+      [`number.${PFX}satellite_arbitration_audio_tie_epsilon_db`, 'Acoustic SNR tie margin'],
+      [`number.${PFX}satellite_arbitration_audio_level_weight_percent`, 'Acoustic loudness tiebreaker weight'],
+      [`number.${PFX}satellite_arbitration_audio_min_speech_ms`, 'Acoustic SNR min speech window'],
+      [`number.${PFX}satellite_arbitration_audio_min_quiet_ms`, 'Acoustic SNR min quiet window'],
+      [`number.${PFX}satellite_arbitration_audio_monitor_max_ms`, 'Acoustic SNR max monitor duration'],
+      [`number.${PFX}satellite_arbitration_audio_noise_floor_dbfs`, 'Acoustic SNR noise floor clamp'],
       [`switch.${PFX}voice_extended_run_events`, 'Extended voice run events'],
       [`switch.${PFX}audio_pipeline_enabled`, 'Smart audio endpointing pipeline'],
       [`switch.${PFX}audio_silero_vad_enabled`, 'Stage 1 · Silero VAD'],
@@ -593,6 +601,14 @@ const OPTION_DEFAULTS = {
   "satellite_arbitration_presence_mode": "off",
   "satellite_arbitration_presence_entity": "",
   "satellite_arbitration_presence_max_age_seconds": 120,
+  "satellite_arbitration_audio_enabled": true,
+  "satellite_arbitration_audio_wait_ms": 450,
+  "satellite_arbitration_audio_tie_epsilon_db": 3,
+  "satellite_arbitration_audio_level_weight_percent": 35,
+  "satellite_arbitration_audio_min_speech_ms": 320,
+  "satellite_arbitration_audio_min_quiet_ms": 400,
+  "satellite_arbitration_audio_monitor_max_ms": 1600,
+  "satellite_arbitration_audio_noise_floor_dbfs": -60,
   "queue_polling_interval": 5,
   "settings_polling_interval": 15,
   "status_polling_interval": 15
@@ -633,6 +649,11 @@ const DRAWER_BY_KEY = new Map([
   ['audio_gpu_tse_timeout_ms', 'audio-tuning'],
   ['audio_gpu_tse_min_free_vram_mib', 'audio-tuning'],
   ['audio_upstream_stt_timeout_seconds', 'audio-tuning'],
+  ['satellite_arbitration_audio_level_weight_percent', 'arb-audio-adv'],
+  ['satellite_arbitration_audio_min_speech_ms', 'arb-audio-adv'],
+  ['satellite_arbitration_audio_min_quiet_ms', 'arb-audio-adv'],
+  ['satellite_arbitration_audio_monitor_max_ms', 'arb-audio-adv'],
+  ['satellite_arbitration_audio_noise_floor_dbfs', 'arb-audio-adv'],
   ['gpu_attribution_max_age_seconds', 'gpu-adv'],
   ['local_pool_cold_load_plans', 'gpu-adv'],
   ['power_agent_poll_seconds', 'pwr-adv'],
@@ -686,6 +707,13 @@ const PARENT_GATE_BY_KEY = new Map([
   ['audio_clip_retention_days', [`switch.${PFX}audio_clip_retention_enabled`]],
   ['audio_clip_max_count', [`switch.${PFX}audio_clip_retention_enabled`]],
   ['audio_clip_max_seconds', [`switch.${PFX}audio_clip_retention_enabled`]],
+  ['satellite_arbitration_audio_wait_ms', [`switch.${PFX}satellite_arbitration_audio_enabled`]],
+  ['satellite_arbitration_audio_tie_epsilon_db', [`switch.${PFX}satellite_arbitration_audio_enabled`]],
+  ['satellite_arbitration_audio_level_weight_percent', [`switch.${PFX}satellite_arbitration_audio_enabled`]],
+  ['satellite_arbitration_audio_min_speech_ms', [`switch.${PFX}satellite_arbitration_audio_enabled`]],
+  ['satellite_arbitration_audio_min_quiet_ms', [`switch.${PFX}satellite_arbitration_audio_enabled`]],
+  ['satellite_arbitration_audio_monitor_max_ms', [`switch.${PFX}satellite_arbitration_audio_enabled`]],
+  ['satellite_arbitration_audio_noise_floor_dbfs', [`switch.${PFX}satellite_arbitration_audio_enabled`]],
   ['external_gpu_threshold_percent', [`switch.${PFX}desktop_protection_enabled`]],
   ['desktop_recovery_seconds', [`switch.${PFX}desktop_protection_enabled`]],
   ['gaming_model_eviction_enabled', [`switch.${PFX}desktop_protection_enabled`]],
@@ -863,6 +891,14 @@ const HELP = {
   satellite_arbitration_presence_mode: 'Prefer occupied rooms or explicit presence sensors when choosing a winning satellite.',
   satellite_arbitration_presence_entity: 'Optional room presence sensor entity ID. Leave blank to reuse the Dynamic Home Control presence sensor.',
   satellite_arbitration_presence_max_age_seconds: 'Ignore room presence readings older than this many seconds.',
+  satellite_arbitration_audio_enabled: 'Rank overlapping satellites first by live gain-invariant acoustic SNR measured from Smart STT audio before falling back to presence or preferred satellites.',
+  satellite_arbitration_audio_wait_ms: 'Maximum extra wait during multi-satellite overlaps for both streams to report live acoustic SNR (0 disables waiting; single-satellite turns never wait).',
+  satellite_arbitration_audio_tie_epsilon_db: 'Minimum acoustic SNR score margin (dB) required to override room presence and preferred satellites; closer scores tie and fall through.',
+  satellite_arbitration_audio_level_weight_percent: 'Weight of absolute speech loudness (dBFS) added to pure speech-to-floor SNR. 0% is purely gain-invariant SNR.',
+  satellite_arbitration_audio_min_speech_ms: 'Minimum PCM audio buffered before reporting live acoustic SNR when active speech is present.',
+  satellite_arbitration_audio_min_quiet_ms: 'Minimum PCM audio buffered before reporting a quiet/noise-floor score so brief post-wake pauses do not lock an early tie.',
+  satellite_arbitration_audio_monitor_max_ms: 'Maximum initial PCM duration monitored per turn to refine acoustic SNR for lagging second satellites.',
+  satellite_arbitration_audio_noise_floor_dbfs: 'Noise-floor clamp (dBFS) preventing tiny digital clicks in silence from producing bogus high SNR.',
   voice_extended_run_events: 'Collect timing for selected satellites, including Assist speech detection and transcription when available. No audio or transcripts are sent by this option.',
   dynamic_entity_discovery_enabled: 'Register the unified compact Dynamic Home Control LLM API for Ollama.',
   dynamic_context_mode: 'Hybrid pins priority entities in context alongside search; lookup_only relies on search tools.',
@@ -2281,15 +2317,34 @@ class GatewayPipelineCard extends HTMLElement {
     const arbPanel = el('div', null, `panel${arbMode === 'off' ? ' dim' : ''}`);
     const arbh = el('div', null, 'panel-hdr');
     arbh.append(el('span', 'Satellite Arbitration', 'panel-title'), el('span', arbMode, `pill ${arbMode === 'off' ? '' : 'cloud'}`));
+    const arbAudioOn = this._enabled(`switch.${PFX}satellite_arbitration_audio_enabled`);
     arbPanel.append(
       arbh,
-      el('p', 'Select satellites in Private, Pinned & Voice Lists below and set mode to active to stop duplicate replies on compatible devices.', 'muted'),
+      el('p', 'Select satellites in Private, Pinned & Voice Lists below and set mode to active to stop duplicate replies on compatible devices. With acoustic SNR enabled, whichever satellite hears you most clearly wins at Tier 1; scores within the tie margin fall through to room presence and preferred satellites.', 'muted'),
       this._renderField(`select.${PFX}satellite_arbitration_mode`, 'Arbitration mode'),
       this._renderField(`number.${PFX}satellite_arbitration_window_ms`, 'Collection window'),
+      this._renderField(`switch.${PFX}satellite_arbitration_audio_enabled`, 'Acoustic SNR arbitration (Tier 1)'),
+    );
+    if (arbAudioOn) {
+      arbPanel.append(
+        this._renderField(`number.${PFX}satellite_arbitration_audio_wait_ms`, 'Overlap acoustic SNR wait'),
+        this._renderField(`number.${PFX}satellite_arbitration_audio_tie_epsilon_db`, 'Acoustic SNR tie margin'),
+      );
+    }
+    arbPanel.append(
       this._renderField(`select.${PFX}satellite_arbitration_presence_mode`, 'Room presence ranking'),
       this._renderField(`text.${PFX}satellite_arbitration_presence_entity`, 'Room sensor ID (optional)'),
       this._renderField(`number.${PFX}satellite_arbitration_presence_max_age_seconds`, 'Maximum reading age'),
     );
+    if (arbAudioOn) {
+      arbPanel.append(this._renderDrawer('arb-audio-adv', 'Acoustic SNR estimator tuning', [
+        [`number.${PFX}satellite_arbitration_audio_level_weight_percent`, 'Loudness tiebreaker weight'],
+        [`number.${PFX}satellite_arbitration_audio_min_speech_ms`, 'Min speech sample window'],
+        [`number.${PFX}satellite_arbitration_audio_min_quiet_ms`, 'Min quiet sample window'],
+        [`number.${PFX}satellite_arbitration_audio_monitor_max_ms`, 'Max monitor duration'],
+        [`number.${PFX}satellite_arbitration_audio_noise_floor_dbfs`, 'Noise floor clamp'],
+      ], true));
+    }
     arbGrid.append(arbPanel);
 
     const cuePanel = el('div', null, 'panel');

@@ -12,8 +12,12 @@ from .const import (CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INT
                     CONF_ARBITRATION_WINDOW_MS,
                     CONF_ARBITRATION_PREFERRED_SATELLITES, CONF_ARBITRATION_PRESENCE_MODE,
                     CONF_ARBITRATION_PRESENCE_ENTITY, CONF_ARBITRATION_PRESENCE_MAX_AGE,
+                    CONF_ARBITRATION_AUDIO_ENABLED, CONF_ARBITRATION_AUDIO_WAIT_MS,
+                    CONF_ARBITRATION_AUDIO_TIE_EPSILON_DB,
                     DEFAULT_ARBITRATION_WINDOW_MS,
                     DEFAULT_ARBITRATION_PRESENCE_MODE, DEFAULT_ARBITRATION_PRESENCE_MAX_AGE,
+                    DEFAULT_ARBITRATION_AUDIO_ENABLED, DEFAULT_ARBITRATION_AUDIO_WAIT_MS,
+                    DEFAULT_ARBITRATION_AUDIO_TIE_EPSILON_DB,
                     CONF_DYNAMIC_PRESENCE_ENTITY,
                     CONF_VOICE_PROGRESS_CUE_THRESHOLD_MS, DEFAULT_VOICE_PROGRESS_CUE_THRESHOLD_MS,
                     CONF_VOICE_PROGRESS_CUE_SOUND, DEFAULT_VOICE_PROGRESS_CUE_SOUND)
@@ -48,7 +52,10 @@ def _voice_options_snapshot(options: Any) -> tuple[Any, ...]:
     if satellites and arb_mode != "off" and arb_pres_mode != "off" and not arb_pres_entity:
         arb_pres_entity = str(options.get(CONF_DYNAMIC_PRESENCE_ENTITY) or "").strip()
     arb_pres_age = int(options.get(CONF_ARBITRATION_PRESENCE_MAX_AGE, DEFAULT_ARBITRATION_PRESENCE_MAX_AGE))
-    return (satellites, estimate_only, voice_extended, arb_mode, arb_window, arb_preferred, arb_pres_mode, arb_pres_entity, arb_pres_age)
+    arb_audio_enabled = bool(options.get(CONF_ARBITRATION_AUDIO_ENABLED, DEFAULT_ARBITRATION_AUDIO_ENABLED))
+    arb_audio_wait_ms = int(options.get(CONF_ARBITRATION_AUDIO_WAIT_MS, DEFAULT_ARBITRATION_AUDIO_WAIT_MS))
+    arb_audio_tie_db = int(options.get(CONF_ARBITRATION_AUDIO_TIE_EPSILON_DB, DEFAULT_ARBITRATION_AUDIO_TIE_EPSILON_DB))
+    return (satellites, estimate_only, voice_extended, arb_mode, arb_window, arb_preferred, arb_pres_mode, arb_pres_entity, arb_pres_age, arb_audio_enabled, arb_audio_wait_ms, arb_audio_tie_db)
 
 
 async def async_setup(hass, config):
@@ -92,7 +99,7 @@ async def async_setup_entry(hass, entry):
     from .voice_sessions import VoiceSessionBridge
     from .repairs import register_repairs, report_arbitration_degraded
     snap = _voice_options_snapshot(entry.options)
-    satellites, estimate_only, voice_extended, arb_mode, arb_window, arb_preferred, arb_pres_mode, arb_pres_entity, arb_pres_age = snap
+    satellites, estimate_only, voice_extended, arb_mode, arb_window, arb_preferred, arb_pres_mode, arb_pres_entity, arb_pres_age, arb_audio_enabled, arb_audio_wait_ms, arb_audio_tie_db = snap
     runtime.voice_options_snapshot = snap
     if not satellites or arb_mode != "active":
         report_arbitration_degraded(hass, entry.entry_id, False)
@@ -134,6 +141,8 @@ async def async_setup_entry(hass, entry):
                 preferred_satellites=arb_preferred,
                 satellite_areas=satellite_areas,
                 presence_stale_seconds=arb_pres_age,
+                audio_tie_epsilon=float(arb_audio_tie_db),
+                audio_metric_wait_ms=arb_audio_wait_ms if arb_audio_enabled else 0,
             )
             event_sink = (
                 make_voice_bridge_event_sink(voice_bridge, entry.entry_id, sat_list, state_tracked=True)

@@ -613,6 +613,14 @@ Open the gateway device or the **AI Gateway → Configuration** dashboard. Chang
 - `select.local_first_ai_gateway_satellite_arbitration_presence_mode`
 - `text.local_first_ai_gateway_satellite_arbitration_presence_entity`
 - `number.local_first_ai_gateway_satellite_arbitration_presence_max_age_seconds`
+- `switch.local_first_ai_gateway_satellite_arbitration_audio_enabled`
+- `number.local_first_ai_gateway_satellite_arbitration_audio_wait_ms`
+- `number.local_first_ai_gateway_satellite_arbitration_audio_tie_epsilon_db`
+- `number.local_first_ai_gateway_satellite_arbitration_audio_level_weight_percent`
+- `number.local_first_ai_gateway_satellite_arbitration_audio_min_speech_ms`
+- `number.local_first_ai_gateway_satellite_arbitration_audio_min_quiet_ms`
+- `number.local_first_ai_gateway_satellite_arbitration_audio_monitor_max_ms`
+- `number.local_first_ai_gateway_satellite_arbitration_audio_noise_floor_dbfs`
 - `number.local_first_ai_gateway_queue_polling_interval`
 - `number.local_first_ai_gateway_settings_polling_interval`
 - `number.local_first_ai_gateway_status_polling_interval`

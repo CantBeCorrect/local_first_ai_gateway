@@ -148,6 +148,14 @@ def main():
             ['select.' + P + 'dynamic_tool_schema']: mk('standard', { options: ['simple', 'standard', 'extended'] }),
             ['text.' + P + 'dynamic_label_protected']: mk('custom_protected', { min: 1, max: 255 }),
             ['select.' + P + 'satellite_arbitration_mode']: mk('off', { options: ['off', 'dry_run', 'active'] }),
+            ['switch.' + P + 'satellite_arbitration_audio_enabled']: mk('on'),
+            ['number.' + P + 'satellite_arbitration_audio_wait_ms']: mk('450', { min: 0, max: 2000, step: 50, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'satellite_arbitration_audio_tie_epsilon_db']: mk('3', { min: 0, max: 20, step: 1, unit_of_measurement: 'dB' }),
+            ['number.' + P + 'satellite_arbitration_audio_level_weight_percent']: mk('35', { min: 0, max: 100, step: 5, unit_of_measurement: '%' }),
+            ['number.' + P + 'satellite_arbitration_audio_min_speech_ms']: mk('320', { min: 240, max: 1000, step: 20, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'satellite_arbitration_audio_min_quiet_ms']: mk('400', { min: 240, max: 1500, step: 20, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'satellite_arbitration_audio_monitor_max_ms']: mk('1600', { min: 400, max: 3000, step: 100, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'satellite_arbitration_audio_noise_floor_dbfs']: mk('-60', { min: -80, max: -30, step: 1, unit_of_measurement: 'dBFS' }),
             ['number.' + P + 'queue_polling_interval']: mk('10', { min: 2, max: 300, step: 1, unit_of_measurement: 's' }),
           };
           window.hassMock = {
