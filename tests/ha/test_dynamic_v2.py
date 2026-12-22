@@ -1016,6 +1016,25 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(typed["ok"], typed)
         self.assertTrue(all(e["domain"] == "light" for e in typed["entities"]), typed)
 
+        # Catalog-formatted "Area (Floor)" resolves cleanly when the parenthesized suffix matches the area's floor.
+        s_floor, *_ = make_fixture(
+            {"dynamic_api_v2": True},
+            now=lambda: self.now,
+            extra=[device("light.bedroom_lamp", "bedroom", area_name="Bedroom", floor_id="second", floor_name="Second")],
+        )
+        engine_floor = EntityAPI(s_floor)
+        await engine_floor.open()
+        floor_annotated = await s_floor.call_tool(
+            "find_entities", {"area": "Bedroom (Second)", "domain": "light"}, self.caller, local=True
+        )
+        self.assertTrue(floor_annotated["ok"], floor_annotated)
+        self.assertEqual([e["entity_id"] for e in floor_annotated["entities"]], ["light.bedroom_lamp"], floor_annotated)
+        wrong_floor = await s_floor.call_tool(
+            "find_entities", {"area": "Bedroom (First)", "domain": "light"}, self.caller, local=True
+        )
+        self.assertFalse(wrong_floor["ok"], wrong_floor)
+        self.assertEqual(wrong_floor["error"], "location_required", wrong_floor)
+
         # 4. Unavailable target returns explicit unavailable_entities + corrective hint.
         self.set("fan.air", "unavailable")
         unavail = await self.call(action="turn_on", entity_id="fan.air")

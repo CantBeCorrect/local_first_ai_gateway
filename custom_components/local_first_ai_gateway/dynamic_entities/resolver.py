@@ -208,6 +208,28 @@ class View:
                 if s
             }:
                 matches[rid] = r
+        if not matches and field == "area" and isinstance(value, str):
+            raw = value.strip()
+            if raw.endswith(")") and "(" in raw:
+                base, paren = raw[:-1].rsplit("(", 1)
+                base_key = normalize_text(base)
+                floor_key = normalize_text(paren)
+                if base_key and floor_key:
+                    for r in self.records.values():
+                        if not r.area_id:
+                            continue
+                        area_keys = {
+                            normalize_text(s)
+                            for s in (r.area_id, r.area_name, *r.area_aliases)
+                            if s
+                        }
+                        floor_keys = {
+                            normalize_text(s)
+                            for s in (r.floor_id, r.floor_name, *r.floor_aliases)
+                            if s
+                        }
+                        if base_key in area_keys and floor_key in floor_keys:
+                            matches[r.area_id] = r
         if len(matches) != 1:
             raise Rejected("location_required", "ask_user")
         return next(iter(matches))
