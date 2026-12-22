@@ -151,8 +151,22 @@ async def validate_smart_stt_and_audio_entities():
         status_coord = SimpleNamespace(api=api, data=st, last_update_success=True, async_request_refresh=AsyncMock())
         queue_coord = SimpleNamespace(api=api, data={"queue": 0, "queueLimit": 16, "active": False, "activeRequest": None, "waiting": [], "cloudActive": 0, "cloudRequests": [], "localModelReady": True, "warmupStage": "idle"}, last_update_success=True)
         voice_sessions = SimpleNamespace(
-            sessions={"assist_satellite.other": ("sess-0", "idle"), "assist_satellite.study": ("sess-1", "listening")},
-            runs={"assist_satellite.study": {"run_id": "run-xyz-1"}},
+            sessions={
+                "assist_satellite.loser": ("sess-0", "listening"),
+                "assist_satellite.study": ("sess-1", "listening"),
+            },
+            runs={
+                "assist_satellite.loser": {
+                    "run_id": "run-loser-0",
+                    "marks": {"listeningMonotonic": 100.0},
+                    "meta": {"arbitrationOutcome": "rejected"},
+                },
+                "assist_satellite.study": {
+                    "run_id": "run-xyz-1",
+                    "marks": {"listeningMonotonic": 100.5},
+                    "meta": {"arbitrationOutcome": "accepted"},
+                },
+            },
         )
         entry = SimpleNamespace(
             entry_id="entry-audio",

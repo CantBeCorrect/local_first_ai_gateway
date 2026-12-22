@@ -66,6 +66,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
         super().__init__(entry.runtime_data.settings, entry, "smart_stt", "Smart STT")
         self._entry = entry
         self._last_result_meta: dict[str, object] = {}
+        self._claimed_runs: set[str] = set()
 
     @property
     def supported_languages(self) -> list[str]:
@@ -114,35 +115,45 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
         satellite = None
         voice_run_id = None
         voice_session_id = None
+        claim_token = None
         voice_bridge = getattr(self._entry.runtime_data, "voice_sessions", None)
         if voice_bridge is not None and isinstance(getattr(voice_bridge, "sessions", None), dict):
-            # Prefer the satellite currently in listening/wake_detected phase, then fall back to a unique active session.
+            # Multi-satellite safe selection (handles arbitration preemption where two satellites
+            # briefly overlap in 'listening' phase):
+            # 1. Exclude runs rejected/expired by arbitration or already claimed by an active STT stream.
+            # 2. Prefer listening/wake_detected, then arbitration-accepted, then most recently started run.
             sessions = voice_bridge.sessions
-            chosen_entity = None
-            chosen_info = None
-            active_candidates = []
+            runs_map = getattr(voice_bridge, "runs", None)
+            if not isinstance(runs_map, dict):
+                runs_map = {}
+            candidates = []
             for sat_id, sess_info in sessions.items():
                 if not sess_info:
                     continue
+                session_id = sess_info[0] if isinstance(sess_info, (tuple, list)) and len(sess_info) >= 1 and isinstance(sess_info[0], str) else None
                 phase = sess_info[1] if isinstance(sess_info, (tuple, list)) and len(sess_info) >= 2 else None
-                if phase in ("listening", "wake_detected"):
-                    chosen_entity = sat_id
-                    chosen_info = sess_info
-                    break
-                if phase in ("processing", "responding") or phase is None:
-                    active_candidates.append((sat_id, sess_info))
-            if chosen_entity is None and len(active_candidates) == 1:
-                chosen_entity, chosen_info = active_candidates[0]
-            if chosen_entity is not None:
+                if phase not in ("listening", "wake_detected", "processing", "responding", None):
+                    continue
+                run_info = runs_map.get(sat_id) if isinstance(runs_map.get(sat_id), dict) else {}
+                run_id = run_info.get("run_id") if isinstance(run_info.get("run_id"), str) and run_info.get("run_id") else None
+                meta = run_info.get("meta") if isinstance(run_info.get("meta"), dict) else {}
+                arb_outcome = meta.get("arbitrationOutcome")
+                if arb_outcome in ("rejected", "expired"):
+                    continue
+                token = run_id or session_id or sat_id
+                if token in self._claimed_runs:
+                    continue
+                marks = run_info.get("marks") if isinstance(run_info.get("marks"), dict) else {}
+                recency = marks.get("listeningMonotonic") or run_info.get("monotonic_time") or 0.0
+                is_listening = 1 if phase in ("listening", "wake_detected") else 0
+                is_accepted = 1 if arb_outcome == "accepted" else 0
+                candidates.append(((is_listening, is_accepted, float(recency)), sat_id, session_id, run_id, token))
+            if candidates:
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                _, chosen_entity, voice_session_id, voice_run_id, claim_token = candidates[0]
                 # Hash satellite identity with entry_id to match VoiceSessionBridge / voice_runs.satellite privacy boundary.
                 satellite = satellite_key(self._entry.entry_id, chosen_entity)
-                if isinstance(chosen_info, (tuple, list)) and len(chosen_info) >= 1 and isinstance(chosen_info[0], str):
-                    voice_session_id = chosen_info[0]
-                runs_map = getattr(voice_bridge, "runs", None)
-                if isinstance(runs_map, dict):
-                    run_info = runs_map.get(chosen_entity)
-                    if isinstance(run_info, dict) and isinstance(run_info.get("run_id"), str) and run_info["run_id"]:
-                        voice_run_id = run_info["run_id"]
+                self._claimed_runs.add(claim_token)
 
         total_timeout = max(5, max_listen + stt_timeout + 5)
 
@@ -159,6 +170,9 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             )
         except GatewayError:
             return SpeechResult(None, SpeechResultState.ERROR)
+        finally:
+            if claim_token is not None:
+                self._claimed_runs.discard(claim_token)
 
         text = doc.get("text")
         if not isinstance(text, str):
