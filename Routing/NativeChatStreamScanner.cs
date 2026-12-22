@@ -8,7 +8,7 @@ namespace LocalFirstAiGateway.Routing;
 /// Releases non-terminal visible text frames into the outbound buffer while holding
 /// tool-call frames and the terminal frame until full response validation succeeds.
 /// In adaptive mode, briefly holds likely pre-tool narration and discards it if tool calls arrive.</summary>
-public sealed class NativeChatStreamScanner(bool allowTools, bool adaptiveBuffering = false, bool holdTextUntilTerminal = false)
+public sealed class NativeChatStreamScanner(bool allowTools, bool adaptiveBuffering = false, bool holdTextUntilTerminal = false, bool holdFalseCompletion = false)
 {
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly MemoryStream outbound = new();
@@ -217,10 +217,11 @@ public sealed class NativeChatStreamScanner(bool allowTools, bool adaptiveBuffer
         return null;
     }
 
-    private static bool CanReleaseAdaptive(string text)
+    private bool CanReleaseAdaptive(string text)
     {
         if (!NativeChatCandidate.IsMeaningfulVisibleText(text)) return false;
         if (VoiceNarrationClassifier.IsLikelyToolNarration(text)) return false;
+        if (holdFalseCompletion && VoiceNarrationClassifier.IsUnexecutedControlPromise(text)) return false;
         if (VoiceNarrationClassifier.IsAmbiguousLeadIn(text))
             return text.Length >= 140;
         return text.Length >= 72 || (text.Length >= 20 && VoiceNarrationClassifier.HasSentenceBoundary(text));

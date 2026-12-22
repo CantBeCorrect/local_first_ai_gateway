@@ -310,7 +310,8 @@ public sealed class IsolatedChatAttempt : IDisposable
         private readonly NativeChatStreamScanner nativeScanner = new(
             owner.allowEarlyTools,
             owner.adaptiveBuffering,
-            holdTextUntilTerminal: owner.adaptiveBuffering && VoiceNarrationClassifier.HasPostDiscoveryZeroWriteContext(owner.input));
+            holdTextUntilTerminal: owner.adaptiveBuffering && VoiceNarrationClassifier.ShouldHoldTextUntilTerminal(owner.input),
+            holdFalseCompletion: owner.adaptiveBuffering && VoiceNarrationClassifier.ShouldHoldFalseCompletionInAdaptive(owner.input));
         private bool usable, discarding;
         private readonly StringBuilder progressVisible = new();
         public bool PreambleSuppressed => nativeScanner.PreambleSuppressed;

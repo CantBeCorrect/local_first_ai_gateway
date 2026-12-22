@@ -304,6 +304,10 @@ public static class VoiceNarrationClassifier
         "gesetzt",
         "geplant",
         "eingeplant",
+        "eingerichtet",
+        "korrigiert",
+        "aktualisiert",
+        "angepasst",
         "aktiviert",
         "deaktiviert",
         "geöffnet",
@@ -378,8 +382,10 @@ public static class VoiceNarrationClassifier
         "okay, ich",
         "ok, ich",
         "klar, ich",
-        "alles klar, ich",
+        "alles klar",
         "verstanden, ich",
+        "fertig",
+        "erledigt",
         "das ist seltsam",
         "hmm",
         "ich verstehe",
@@ -390,11 +396,14 @@ public static class VoiceNarrationClassifier
         "okay, ",
         "ok, ",
         "alright, ",
+        "done",
         "let me",
         "i'll ",
         "i will ",
         "i'm ",
-        "i am "
+        "i am ",
+        "i've ",
+        "i have "
     ];
 
     private static readonly HashSet<string> ReadOnlyDiscoveryTools = new(StringComparer.Ordinal)
@@ -553,7 +562,34 @@ public static class VoiceNarrationClassifier
         if (string.IsNullOrWhiteSpace(text)) return false;
         if (HasPostDiscoveryZeroWriteContext(input) && IsUnexecutedControlPromise(text)) return true;
         if (HasFailedControlZeroSuccessContext(input, out _) && IsUnexecutedControlPromise(text)) return true;
+        if (HasZeroToolCallTurnContext(input) && IsUnexecutedControlPromise(text)) return true;
         return IsUnexecutedActionPromise(text);
+    }
+
+    public static bool ShouldHoldTextUntilTerminal(JsonObject input) =>
+        HasPostDiscoveryZeroWriteContext(input) || HasFailedControlZeroSuccessContext(input, out _);
+
+    public static bool ShouldHoldFalseCompletionInAdaptive(JsonObject input) =>
+        HasZeroToolCallTurnContext(input) || ShouldHoldTextUntilTerminal(input);
+
+    /// <summary>Returns true strictly when the current turn has executed ZERO tool calls
+    /// (the latest message is from the user) and exposes a control tool in the request schema.</summary>
+    public static bool HasZeroToolCallTurnContext(JsonObject input)
+    {
+        if (input["tools"] is not JsonArray tools || tools.Count == 0) return false;
+        bool hasControlTool = false;
+        foreach (var tool in tools)
+        {
+            var name = tool?["function"]?["name"]?.GetValue<string>();
+            if (name is not null && ControlWriteTools.Contains(name))
+            {
+                hasControlTool = true;
+                break;
+            }
+        }
+        if (!hasControlTool) return false;
+        if (input["messages"] is not JsonArray messages || messages.Count == 0) return false;
+        return messages[^1] is JsonObject last && string.Equals(last["role"]?.ToString(), "user", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Returns true strictly when the current turn (after the latest user message)
@@ -833,13 +869,46 @@ public static class VoiceNarrationClassifier
         return true;
     }
 
+    /// <summary>Build a bounded single-attempt nudge when the model skips tool calls completely
+    /// on Round 1 and falsely confirms/promises device actions in plain text.</summary>
+    public static bool TryBuildZeroToolControlNudge(JsonObject input, string assistantText, out JsonObject? nudgedInput)
+    {
+        nudgedInput = null;
+        if (!HasZeroToolCallTurnContext(input)) return false;
+        if (!IsUnexecutedControlPromise(assistantText)) return false;
+        if (input["tools"] is not JsonArray tools || tools.Count == 0) return false;
+        if (input["messages"] is not JsonArray messages || messages.Count == 0) return false;
+
+        var controlName = tools
+            .Select(t => t?["function"]?["name"]?.GetValue<string>())
+            .FirstOrDefault(n => n is not null && ControlWriteTools.Contains(n)) ?? "control";
+
+        var cloned = (JsonObject)input.DeepClone();
+        var clonedMessages = cloned["messages"]!.AsArray();
+        clonedMessages.Add(new JsonObject
+        {
+            ["role"] = "assistant",
+            ["content"] = assistantText
+        });
+        clonedMessages.Add(new JsonObject
+        {
+            ["role"] = "user",
+            ["content"] = $"STOP: You called ZERO tools, so NOTHING was executed, scheduled, or corrected. Do NOT confirm or narrate actions in text. Call {controlName} (or find_entities / manage_schedules first if needed) now. In German always use informal 'du', never formal 'Sie'."
+        });
+        nudgedInput = cloned;
+        return true;
+    }
+
     /// <summary>Try the safe post-discovery control nudge first (when zero writes have occurred after
-    /// entity discovery), then the safe failed-control correction nudge, otherwise fall back to the read-only discovery nudge.</summary>
+    /// entity discovery), then the safe failed-control correction nudge, then the zero-tool false-confirmation nudge,
+    /// otherwise fall back to the read-only discovery nudge.</summary>
     public static bool TryBuildActionNudge(JsonObject input, string assistantText, out JsonObject? nudgedInput)
     {
         if (TryBuildPostDiscoveryControlNudge(input, assistantText, out nudgedInput))
             return true;
         if (TryBuildFailedControlCorrectionNudge(input, assistantText, out nudgedInput))
+            return true;
+        if (TryBuildZeroToolControlNudge(input, assistantText, out nudgedInput))
             return true;
         return TryBuildReadOnlyNudge(input, assistantText, out nudgedInput);
     }

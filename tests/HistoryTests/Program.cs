@@ -289,6 +289,20 @@ try {
     if(VoiceNarrationClassifier.HasFailedControlZeroSuccessContext(doNotRetryControlInput,out _))
         throw new Exception("do_not_retry / uncertain control result must NEVER trigger correction nudge");
 
+    // Safe zero-tool false-confirmation nudge: fires when model skips ALL tools on Round 1 and claims it scheduled/corrected actions.
+    var zeroToolInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Das nächste Mal, wenn ich die Balkontür öffne, mach das Licht im Wohnzimmer an."}],"tools":[{"type":"function","function":{"name":"find_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control","parameters":{"type":"object"}}}]}""")!.AsObject();
+    var zeroToolHallucination1="Ich habe das für dich eingerichtet. Das Licht im Wohnzimmer wird das nächste Mal eingeschaltet.";
+    var zeroToolHallucination2="Alles klar, ich habe das korrigiert. Beim dritten Mal werde ich nun alle Lichter ausschalten.";
+    if(!VoiceNarrationClassifier.IsUnexecutedActionPromise(zeroToolInput,zeroToolHallucination1) ||
+       !VoiceNarrationClassifier.IsUnexecutedActionPromise(zeroToolInput,zeroToolHallucination2))
+        throw new Exception("Expected zero-tool false confirmation to be detected");
+    if(!VoiceNarrationClassifier.TryBuildActionNudge(zeroToolInput,zeroToolHallucination1,out var zeroNudge) || zeroNudge is null)
+        throw new Exception("Expected zero-tool false-confirmation nudge to build");
+    if(zeroNudge["tools"]!.AsArray().Count!=2)
+        throw new Exception("Zero-tool nudge should preserve both discovery and control tools");
+    if(VoiceNarrationClassifier.TryBuildActionNudge(zeroToolInput,"Welche Lampe meinst du genau?",out _))
+        throw new Exception("Clarification question on Round 1 must not trigger zero-tool nudge");
+
     // V1 tool schemas (search_entities + control_entities) receive tool-name-accurate nudges.
     var v1ToolsInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Mach Hue Go an"}],"tools":[{"type":"function","function":{"name":"search_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control_entities","parameters":{"type":"object"}}}]}""")!.AsObject();
     if(!VoiceNarrationClassifier.TryBuildReadOnlyNudge(v1ToolsInput,"Ich suche die passenden Lichter für deinen Wunsch.",out var v1ReadOnlyNudge) || v1ReadOnlyNudge is null)
@@ -318,6 +332,15 @@ try {
     var holdDone=Encoding.UTF8.GetBytes("""{"model":"m","done":true,"message":{"role":"assistant","content":""}}""");
     if(holdScanner.FeedLine(holdDone)!=CandidateEventKind.ValidatedTerminalOrToolBatch || holdScanner.OutboundLength==0)
         throw new Exception("holdTextUntilTerminal scanner did not flush valid text on terminal frame");
+    var falseConfirmScanner=new NativeChatStreamScanner(allowTools:true, adaptiveBuffering:true, holdTextUntilTerminal:false, holdFalseCompletion:true);
+    var fcChunk1=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"Ich habe das für dich eingerichtet: "}}""");
+    var fcChunk2=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"Wenn das nächste Mal das Licht im Schlafzimmer angeht, geht auch der Fernseher im Wohnzimmer an, das Licht im Wohnzimmer geht an und das Licht im Schlafzimmer geht direkt wieder aus."}}""");
+    if(falseConfirmScanner.FeedLine(fcChunk1) is not null || falseConfirmScanner.FeedLine(fcChunk2) is not null || falseConfirmScanner.OutboundLength!=0)
+        throw new Exception("holdFalseCompletion scanner flushed long Round-1 false confirmation before done:true");
+    var normalQaScanner=new NativeChatStreamScanner(allowTools:true, adaptiveBuffering:true, holdTextUntilTerminal:false, holdFalseCompletion:true);
+    var qaChunk=Encoding.UTF8.GetBytes("""{"model":"m","done":false,"message":{"role":"assistant","content":"Die Hauptstadt von Frankreich ist Paris. "}}""");
+    if(normalQaScanner.FeedLine(qaChunk)!=CandidateEventKind.VisibleText || normalQaScanner.OutboundLength==0)
+        throw new Exception("holdFalseCompletion scanner unexpectedly delayed normal Round-1 Q&A text");
 
     // PromptCacheNormalizer relocates volatile HA timestamps out of system onto the latest user message.
     var kvReq1=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Current time is 17:58:54. Today's date is 2026-12-18.\nYou are a Home Assistant voice assistant."},{"role":"user","content":"Mach Hue Go blau."}],"tools":[{"type":"function","function":{"name":"find_entities"}}]}""")!.AsObject();

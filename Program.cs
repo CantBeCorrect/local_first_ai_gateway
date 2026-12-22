@@ -2589,8 +2589,9 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
         string.Equals(response.Content.Headers.ContentType?.MediaType,"application/x-ndjson",StringComparison.OrdinalIgnoreCase);
     if(validatedVoiceStream) {
         var requestInput=body is null?null:JsonNode.Parse(body) as JsonObject;
-        bool holdTextUntilTerminal=deliveryPolicy!.AdaptiveBuffering && requestInput is not null && VoiceNarrationClassifier.HasPostDiscoveryZeroWriteContext(requestInput);
-        var scanner=new NativeChatStreamScanner(true, deliveryPolicy!.AdaptiveBuffering, holdTextUntilTerminal);
+        bool holdTextUntilTerminal=deliveryPolicy!.AdaptiveBuffering && requestInput is not null && VoiceNarrationClassifier.ShouldHoldTextUntilTerminal(requestInput);
+        bool holdFalseCompletion=deliveryPolicy!.AdaptiveBuffering && requestInput is not null && VoiceNarrationClassifier.ShouldHoldFalseCompletionInAdaptive(requestInput);
+        var scanner=new NativeChatStreamScanner(true, deliveryPolicy!.AdaptiveBuffering, holdTextUntilTerminal, holdFalseCompletion);
         int scanned=0, outboundRelayed=0;
         bool sentDownstream=false;
         long startedAt=dispatchStarted??System.Diagnostics.Stopwatch.GetTimestamp();
