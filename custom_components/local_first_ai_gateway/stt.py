@@ -238,8 +238,8 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                 ),
             ),
         )
-        # Dynamic speech-vs-silence score threshold (+6 dB above pure-silence floor; -15.0 at defaults).
-        quiet_score_threshold = round(level_weight * noise_floor_dbfs + 6.0, 2)
+        # Dynamic speech-vs-silence score threshold (+6 dB above pure-silence floor; -45.0 at defaults).
+        quiet_score_threshold = round((0.5 + level_weight) * noise_floor_dbfs + 6.0, 2)
 
         arbitration = getattr(self._entry.runtime_data, "arbitration", None)
         report_audio = (
@@ -278,7 +278,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                                     # hold pure room silence until min_quiet_ms so brief pauses don't lock a tie early.
                                     if sig.score > quiet_score_threshold or len(buf) >= min_quiet_bytes:
                                         should_report = True
-                                elif sig.score >= reported_score + 0.5:
+                                elif abs(sig.score - reported_score) >= 0.5:
                                     should_report = True
                                 if should_report:
                                     reported_score = sig.score

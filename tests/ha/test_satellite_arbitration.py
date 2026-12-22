@@ -1249,20 +1249,43 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("pipeline_cancel_hook_missing", degraded_hook[-1][1])
 
     def test_pcm16_audio_quality_estimator_close_vs_distant_and_gain_invariance(self) -> None:
-        """Gain-invariant SNR estimator favors close speech over distant/reverberant speech and steady hum."""
+        """Chime-rejected clarity estimator favors close direct speech over distant speech, chimes, and hum."""
         import array
         import math
+        import random
 
-        def synth_pcm(duration_s: float, *, speech_amp: float, floor_amp: float, sample_rate: int = 16000) -> bytes:
+        def synth_pcm(
+            duration_s: float,
+            *,
+            speech_amp: float,
+            floor_amp: float,
+            muffled: bool = False,
+            leading_chime_s: float = 0.0,
+            chime_amp: float = 0.35,
+            sample_rate: int = 16000,
+        ) -> bytes:
             n = int(duration_s * sample_rate)
+            chime_n = int(leading_chime_s * sample_rate)
             samples = array.array("h")
-            # Alternate 60ms quiet floor and 100ms voiced syllables (350 Hz + 700 Hz)
+            # Alternate 60ms quiet floor and 100ms broadband speech syllables (formants + consonants)
             cycle = int(0.16 * sample_rate)
             quiet = int(0.06 * sample_rate)
+            lp = 0.0
             for i in range(n):
-                pos = i % cycle
-                amp = floor_amp if pos < quiet else speech_amp
-                val = amp * (0.7 * math.sin(2.0 * math.pi * 350.0 * i / sample_rate) + 0.3 * math.sin(2.0 * math.pi * 700.0 * i / sample_rate))
+                if i < chime_n:
+                    # Narrowband 780 Hz wake-word acknowledgment chime
+                    val = chime_amp * math.sin(2.0 * math.pi * 780.0 * i / sample_rate)
+                else:
+                    pos = i % cycle
+                    amp = floor_amp if pos < quiet else speech_amp
+                    val = amp * (
+                        0.45 * math.sin(2.0 * math.pi * 280.0 * i / sample_rate)
+                        + 0.30 * math.sin(2.0 * math.pi * 1100.0 * i / sample_rate)
+                        + 0.25 * math.sin(2.0 * math.pi * 2900.0 * i / sample_rate)
+                    )
+                    if muffled:
+                        lp = 0.85 * lp + 0.15 * val
+                        val = lp
                 samples.append(max(-32767, min(32767, int(val * 32767.0))))
             if sys.byteorder != "little":
                 samples.byteswap()
@@ -1271,45 +1294,53 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         # Too short (< 240 ms) -> None
         self.assertIsNone(arb.estimate_pcm16_audio_quality(b"\x00\x00" * 1600, sample_rate=16000))
 
-        # Pure silence -> deterministic floor (-21.0), never bogus high SNR
+        # Pure silence -> deterministic floor (-51.0 = (0.5 + 0.35) * -60), never bogus high score
         silence_sig = arb.estimate_pcm16_audio_quality(b"\x00\x00" * 6400, sample_rate=16000)
         self.assertIsNotNone(silence_sig)
         assert silence_sig is not None
         self.assertEqual(silence_sig.metric_kind, "stt_snr_composite")
         self.assertEqual(silence_sig.scale_id, "pcm16_16k_v1")
         self.assertTrue(silence_sig.is_valid())
-        self.assertAlmostEqual(silence_sig.score, -21.0, places=2)
+        self.assertAlmostEqual(silence_sig.score, -51.0, places=2)
 
-        # Close speech vs distant reverberant speech
-        close_sig = arb.estimate_pcm16_audio_quality(synth_pcm(0.64, speech_amp=0.25, floor_amp=0.004))
-        distant_sig = arb.estimate_pcm16_audio_quality(synth_pcm(0.64, speech_amp=0.06, floor_amp=0.025))
-        assert close_sig is not None and distant_sig is not None
-        self.assertGreater(close_sig.score - distant_sig.score, 15.0)
+        # Close direct speech vs distant muffled speech WITH loud self-played wake chime (VACA kitchen repro!)
+        close_sig = arb.estimate_pcm16_audio_quality(synth_pcm(0.80, speech_amp=0.25, floor_amp=0.005))
+        distant_with_chime = arb.estimate_pcm16_audio_quality(
+            synth_pcm(0.80, speech_amp=0.05, floor_amp=0.002, muffled=True, leading_chime_s=0.18, chime_amp=0.45)
+        )
+        assert close_sig is not None and distant_with_chime is not None
+        self.assertGreater(close_sig.score - distant_with_chime.score, 15.0)
 
-        # Gain-invariance: close speech on a -12 dB quieter mic (same peak as distant AGC-boosted mic)
-        close_low_gain = arb.estimate_pcm16_audio_quality(synth_pcm(0.64, speech_amp=0.06, floor_amp=0.001))
-        assert close_low_gain is not None
-        self.assertGreater(close_low_gain.score - distant_sig.score, 15.0)
+        # Gain-invariance: close speech on a -12 dB quieter mic STILL beats distant muffled high-gain mic
+        close_low_gain = arb.estimate_pcm16_audio_quality(synth_pcm(0.64, speech_amp=0.0625, floor_amp=0.00125))
+        distant_high_gain = arb.estimate_pcm16_audio_quality(
+            synth_pcm(0.64, speech_amp=0.25, floor_amp=0.02, muffled=True)
+        )
+        assert close_low_gain is not None and distant_high_gain is not None
+        self.assertGreater(close_low_gain.score - distant_high_gain.score, 5.0)
 
-        # Steady fan hum (no dynamic speech syllables) loses badly to real speech
-        steady_hum = arb.estimate_pcm16_audio_quality(synth_pcm(0.64, speech_amp=0.08, floor_amp=0.08))
+        # Steady tonal fan hum (200 Hz) and steady white noise lose badly to real speech
+        hum_samples = array.array("h", [int(0.15 * 32767 * math.sin(2.0 * math.pi * 200.0 * i / 16000)) for i in range(10240)])
+        if sys.byteorder != "little":
+            hum_samples.byteswap()
+        steady_hum = arb.estimate_pcm16_audio_quality(hum_samples.tobytes())
         assert steady_hum is not None
-        self.assertGreater(close_low_gain.score - steady_hum.score, 15.0)
+        self.assertAlmostEqual(steady_hum.score, -51.0, places=2)
+
+        rng = random.Random(42)
+        noise_samples = array.array("h", [int(0.05 * 32767 * (rng.random() * 2.0 - 1.0)) for _ in range(10240)])
+        if sys.byteorder != "little":
+            noise_samples.byteswap()
+        steady_noise = arb.estimate_pcm16_audio_quality(noise_samples.tobytes())
+        assert steady_noise is not None
+        self.assertGreater(close_sig.score - steady_noise.score, 7.0)
 
         # Configurable level_weight & noise_floor_dbfs parameters work as expected
-        pure_snr_close = arb.estimate_pcm16_audio_quality(
-            synth_pcm(0.64, speech_amp=0.32, floor_amp=0.016), level_weight=0.0, noise_floor_dbfs=-60.0
-        )
-        pure_snr_low_gain = arb.estimate_pcm16_audio_quality(
-            synth_pcm(0.64, speech_amp=0.08, floor_amp=0.004), level_weight=0.0, noise_floor_dbfs=-60.0
-        )
-        assert pure_snr_close is not None and pure_snr_low_gain is not None
-        self.assertAlmostEqual(pure_snr_close.score, pure_snr_low_gain.score, delta=0.5)
         custom_floor_silence = arb.estimate_pcm16_audio_quality(
             b"\x00\x00" * 6400, sample_rate=16000, level_weight=0.5, noise_floor_dbfs=-50.0
         )
         assert custom_floor_silence is not None
-        self.assertAlmostEqual(custom_floor_silence.score, -25.0, places=2)
+        self.assertAlmostEqual(custom_floor_silence.score, -50.0, places=2)
 
     async def test_tier1_acoustic_snr_beats_preferred_satellite_in_cluster_and_late_overlap(self) -> None:
         """Close non-preferred satellite beats distant preferred satellite in both simultaneous and lagging overlaps."""

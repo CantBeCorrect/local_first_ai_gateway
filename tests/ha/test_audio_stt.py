@@ -208,7 +208,12 @@ async def validate_smart_stt_and_audio_entities():
             sr = 16000
             for i in range(int(0.48 * sr)):
                 amp = 0.004 if (i % 2560) < 960 else 0.25
-                samples.append(int(amp * 32767.0 * math.sin(2.0 * math.pi * 400.0 * i / sr)))
+                val = amp * (
+                    0.45 * math.sin(2.0 * math.pi * 280.0 * i / sr)
+                    + 0.30 * math.sin(2.0 * math.pi * 1100.0 * i / sr)
+                    + 0.25 * math.sin(2.0 * math.pi * 2900.0 * i / sr)
+                )
+                samples.append(int(val * 32767.0))
             if sys.byteorder != "little":
                 samples.byteswap()
             raw = samples.tobytes()
@@ -239,7 +244,7 @@ async def validate_smart_stt_and_audio_entities():
         assert reported_audio[0][0] == "assist_satellite.study"
         assert reported_audio[0][1].metric_kind == "stt_snr_composite"
         assert reported_audio[0][1].is_valid()
-        assert reported_audio[0][1].score > 10.0
+        assert reported_audio[0][1].score > -30.0
         assert entity.extra_state_attributes["audio_snr_score"] == reported_audio[-1][1].score
 
         # Verify arbitration_audio_enabled=False disables live SNR reporting
