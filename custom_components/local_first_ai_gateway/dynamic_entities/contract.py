@@ -471,6 +471,18 @@ def _canonicalize_condition(cond: Any) -> Any:
         cleaned[k] = cv
     out = cleaned
 
+    # Map common LLM aliases ('type', 'mode', 'trigger_type', 'trigger_mode') -> 'trigger'
+    # when 'trigger' is omitted and the value is a valid condition trigger mode.
+    if "trigger" not in out:
+        for alias in ("type", "mode", "trigger_type", "trigger_mode"):
+            raw_alias = out.get(alias)
+            if isinstance(raw_alias, str):
+                cand = raw_alias.strip().casefold()
+                if cand in ("on_crossing", "when_true"):
+                    out.pop(alias)
+                    out["trigger"] = cand
+                    break
+
     # Normalize open/closed German & English state words for binary_sensor triggers.
     ent = out.get("entity_id")
     st = out.get("state")

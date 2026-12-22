@@ -990,14 +990,14 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wrong_occ["field"], "condition.occurrence", wrong_occ)
         self.assertIn("occurrence=2", wrong_occ.get("hint", ""), wrong_occ)
 
-        # 2. Nested condition.trigger + string occurrence='2' + flat actions[] items (without target:{})
+        # 2. Nested condition.trigger with 'type':'on_crossing' + string occurrence='2' + flat actions[] items (without target:{})
         #    + domain-prefixed action + double-encoded JSON + null/empty optional fields all canonicalize cleanly.
         ok = await self.call(
             actions=[
                 {"action": "fan.turn_on", "entity_id": ["Fan.Air"]},
                 {"action": "cover.close_cover", "entity_ids": "cover.blind", "area": ""},
             ],
-            condition='{"occurrence": "2", "after": null, "trigger": {"entity_id": "Switch.Plug", "state": "on", "trigger": "ON_CROSSING"}}',
+            condition='{"occurrence": "2", "after": null, "trigger": {"entity_id": "Switch.Plug", "state": "on", "type": "ON_CROSSING"}}',
             turn=("u2", "Beim übernächsten Mal, wenn das Fenster aufgeht, mach den Lüfter an und die Jalousie zu", None),
         )
         self.assertTrue(ok["ok"], ok)

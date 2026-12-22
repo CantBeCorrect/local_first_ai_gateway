@@ -625,7 +625,7 @@ public static class VoiceNarrationClassifier
         bool sawDiscovery = false;
         bool sawToolResult = false;
         bool lastDiscoveryUsable = false;
-        string? pendingSingleTool = null;
+        var pendingTools = new Queue<string?>();
 
         for (int i = lastUserIndex + 1; i < messages.Count; i++)
         {
@@ -633,7 +633,7 @@ public static class VoiceNarrationClassifier
             var role = msg["role"]?.ToString();
             if (string.Equals(role, "assistant", StringComparison.OrdinalIgnoreCase))
             {
-                pendingSingleTool = null;
+                pendingTools.Clear();
                 if (msg["tool_calls"] is JsonArray calls && calls.Count > 0)
                 {
                     foreach (var call in calls)
@@ -643,14 +643,14 @@ public static class VoiceNarrationClassifier
                             return false;
                         if (EntityDiscoveryTools.Contains(fnName))
                             sawDiscovery = true;
-                        if (calls.Count == 1)
-                            pendingSingleTool = fnName;
+                        pendingTools.Enqueue(fnName);
                     }
                 }
             }
             else if (string.Equals(role, "tool", StringComparison.OrdinalIgnoreCase))
             {
-                var toolName = msg["tool_name"]?.GetValue<string>() ?? msg["name"]?.GetValue<string>() ?? pendingSingleTool;
+                var queuedTool = pendingTools.Count > 0 ? pendingTools.Dequeue() : null;
+                var toolName = msg["tool_name"]?.GetValue<string>() ?? msg["name"]?.GetValue<string>() ?? queuedTool;
                 if (!string.IsNullOrWhiteSpace(toolName))
                 {
                     if (!ReadOnlyDiscoveryTools.Contains(toolName)) return false;
@@ -769,7 +769,7 @@ public static class VoiceNarrationClassifier
 
         bool sawFailedControl = false;
         bool lastControlCorrectable = false;
-        string? pendingSingleTool = null;
+        var pendingTools = new Queue<string?>();
 
         for (int i = lastUserIndex + 1; i < messages.Count; i++)
         {
@@ -777,15 +777,19 @@ public static class VoiceNarrationClassifier
             var role = msg["role"]?.ToString();
             if (string.Equals(role, "assistant", StringComparison.OrdinalIgnoreCase))
             {
-                pendingSingleTool = null;
-                if (msg["tool_calls"] is JsonArray calls && calls.Count == 1)
+                pendingTools.Clear();
+                if (msg["tool_calls"] is JsonArray calls && calls.Count > 0)
                 {
-                    pendingSingleTool = (calls[0] as JsonObject)?["function"]?["name"]?.GetValue<string>();
+                    foreach (var call in calls)
+                    {
+                        pendingTools.Enqueue((call as JsonObject)?["function"]?["name"]?.GetValue<string>());
+                    }
                 }
             }
             else if (string.Equals(role, "tool", StringComparison.OrdinalIgnoreCase))
             {
-                var toolName = msg["tool_name"]?.GetValue<string>() ?? msg["name"]?.GetValue<string>() ?? pendingSingleTool;
+                var queuedTool = pendingTools.Count > 0 ? pendingTools.Dequeue() : null;
+                var toolName = msg["tool_name"]?.GetValue<string>() ?? msg["name"]?.GetValue<string>() ?? queuedTool;
                 if (toolName is null || !ControlWriteTools.Contains(toolName)) continue;
 
                 var content = msg["content"] is JsonValue cv && cv.TryGetValue<string>(out var s) ? s : msg["content"]?.ToJsonString();
