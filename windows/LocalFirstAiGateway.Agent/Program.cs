@@ -77,7 +77,7 @@ sealed class DesktopService : ServiceBase
         } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { disarmed = true; }
         Log($"Agent started; previous={previous}; transition={transition}");
         worker = new Thread(Loop) { IsBackground = true, Name = "Gateway power lease" }; worker.Start();
-        hardwareWorker=Task.WhenAll(Task.Run(()=>HardwareReporter.Run(cfg,cancellation.Token,Log)),Task.Run(()=>HardwareReporter.RunAttribution(cfg,cancellation.Token,Log)));
+        hardwareWorker=Task.WhenAll(Task.Run(()=>HardwareReporter.Run(cfg,cancellation.Token,Log)),Task.Run(()=>HardwareReporter.RunAttribution(cfg,cancellation.Token,Log)),Task.Run(()=>LogShipper.Run(cfg,cancellation.Token,Log)));
     }
     protected override void OnStop() => StopWorker();
     protected override void OnShutdown() {

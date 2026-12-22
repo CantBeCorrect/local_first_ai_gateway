@@ -407,6 +407,55 @@ class ConversationDebugTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(out["nan"])
         self.assertEqual(out["long"], "a" * 10 + " [truncated]")
 
+    async def test_build_debug_snapshot_without_gateway_request(self):
+        now = datetime.now(timezone.utc)
+        sat_entity = "assist_satellite.living_room"
+        run = types.SimpleNamespace(
+            timestamp=(now - timedelta(seconds=30)).isoformat(),
+            events=[
+                types.SimpleNamespace(
+                    type="run-start",
+                    timestamp=(now - timedelta(seconds=30)).isoformat(),
+                    data={"satellite_id": sat_entity, "conversation_id": "conv-local-1"},
+                ),
+                types.SimpleNamespace(
+                    type="intent-start",
+                    timestamp=(now - timedelta(seconds=29)).isoformat(),
+                    data={"intent_input": "Turn on lamp", "conversation_id": "conv-local-1"},
+                ),
+                types.SimpleNamespace(
+                    type="intent-end",
+                    timestamp=(now - timedelta(seconds=28)).isoformat(),
+                    data={"processed_locally": True},
+                ),
+            ],
+        )
+        ap_data = types.SimpleNamespace(pipeline_debug={"pipe-1": {"run-local-1": run}})
+        hass = types.SimpleNamespace(
+            data={"assist_pipeline": ap_data},
+            states=FakeStates({sat_entity: FakeState("idle", when=now)}),
+        )
+        entry = types.SimpleNamespace(entry_id="entry-snap")
+        runtime = types.SimpleNamespace(
+            status=types.SimpleNamespace(last_update_success=True),
+            dynamic_entities=types.SimpleNamespace(
+                diagnostics_snapshot=lambda: {"counters": {"tool_invocations": 4, "errors": 0}}
+            ),
+        )
+        snap = await cd.build_debug_snapshot(
+            hass,
+            entry,
+            runtime,
+            since_seconds=600,
+            max_runs=10,
+            satellite_entities=[sat_entity],
+            integration_version="1.9.20",
+        )
+        self.assertEqual(snap["schemaVersion"], 1)
+        self.assertTrue(snap["gatewayReachable"])
+        self.assertEqual(len(snap["homeAssistant"]["assistPipelineDebug"]["recentRuns"]), 1)
+        self.assertEqual(snap["integrationDiagnostics"]["dynamicEntities"]["diagnostics"]["counters"]["tool_invocations"], 4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

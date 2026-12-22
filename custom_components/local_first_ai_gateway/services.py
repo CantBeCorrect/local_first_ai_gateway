@@ -21,7 +21,7 @@ from .entity_lists import LIST_KEYS, SATELLITES, SUBSETS, edit_list, entity_ids,
 from .cloud_editor import MODEL_FIELDS, OPERATIONS, PROVIDER_FIELDS, edit_cloud_target, editor_configuration
 from .health import dashboard_checks
 from .coordinator import ERROR_TEXT
-from .conversation_debug import build_conversation_debug_bundle, gateway_conversation_hash
+from .conversation_debug import build_conversation_debug_bundle, build_debug_snapshot, gateway_conversation_hash
 from .frontend import get_version
 from .settings_ops import apply_pipeline_changes, provider_by_id, model_by_id, set_model_order
 from .sensor import provider_attributes
@@ -181,6 +181,20 @@ def register_services(hass):
                 if call.context.user_id is None or not call.data["confirm"]:
                     raise HomeAssistantError("An administrator must explicitly request history content.")
                 return await api.history_content(call.data["request_id"])
+            if call.service == "get_debug_snapshot":
+                if call.context.user_id is None or not call.data["confirm"]:
+                    raise HomeAssistantError("An administrator must explicitly confirm debug snapshot export.")
+                satellites = [s for s in entity_ids(entry.options.get("voice_satellites"))
+                              if s.startswith("assist_satellite.")]
+                return await build_debug_snapshot(
+                    hass,
+                    entry,
+                    runtime,
+                    since_seconds=int(call.data.get("since_seconds", 3600)),
+                    max_runs=int(call.data.get("max_runs", 20)),
+                    satellite_entities=satellites,
+                    integration_version=get_version(),
+                )
             if call.service == "export_conversation_debug":
                 # Explicit administrator-only retrieval; bundle includes prompts, responses, and HA Assist debug traces.
                 if call.context.user_id is None or not call.data["confirm"]:
@@ -411,6 +425,11 @@ def register_services(hass):
             vol.Optional("confirm", default=True): cv.boolean,
         }),
         "get_history_content": vol.Schema(base | {vol.Required("request_id"): cv.string, vol.Required("confirm"): cv.boolean}),
+        "get_debug_snapshot": vol.Schema(base | {
+            vol.Optional("since_seconds", default=3600): vol.All(vol.Coerce(int), vol.Range(min=60, max=86400)),
+            vol.Optional("max_runs", default=20): vol.All(vol.Coerce(int), vol.Range(min=1, max=50)),
+            vol.Required("confirm"): cv.boolean,
+        }),
         "export_conversation_debug": vol.Schema(base | {
             vol.Optional("conversation_id"): cv.string,
             vol.Optional("source"): cv.string,

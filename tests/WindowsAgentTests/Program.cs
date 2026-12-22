@@ -109,7 +109,35 @@ using (var nvml = new NvmlGpuReader())
     _ = nvml.TryQuery(out _);
 }
 
-Console.WriteLine("Windows agent diagnostics, buffered log, PDH parser, NVML ABI, and GPU CSV tests passed.");
+// 6. LogFileTailer: initial tail read, incremental append, rotation handling, and timestamp/level parsing.
+var tailDir = Path.Combine(Path.GetTempPath(), "lfag-tail-tests-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(tailDir);
+try
+{
+    var sampleLog = Path.Combine(tailDir, "ollama.stderr.log");
+    File.WriteAllText(sampleLog,
+        "2026-12-22T10:00:00.0000000+00:00 level=INFO msg=\"loaded model\"\n" +
+        "2026-12-22T10:00:05.0000000+00:00 level=WARN msg=\"kv cache pressure\"\n");
+    var tailer = new LogFileTailer("ollama_stderr", sampleLog, initialTailBytes: 4096);
+    var firstBatch = tailer.ReadNewEntries(50);
+    Check(firstBatch.Count == 2 && firstBatch[0].Level == "info" && firstBatch[1].Level == "warning", "Initial tail read and level parsing failed");
+    Check(tailer.ReadNewEntries(50).Count == 0, "Second read with no new lines should return empty");
+
+    File.AppendAllText(sampleLog, "2026-12-22T10:00:10.0000000+00:00 level=ERROR msg=\"runner failed\"\n");
+    var secondBatch = tailer.ReadNewEntries(50);
+    Check(secondBatch.Count == 1 && secondBatch[0].Level == "error" && secondBatch[0].Message.Contains("runner failed"), "Incremental append read failed");
+
+    // Simulate rotation (smaller replacement file).
+    File.WriteAllText(sampleLog, "2026-12-22T10:01:00.0000000+00:00 rotated start\n");
+    var rotatedBatch = tailer.ReadNewEntries(50);
+    Check(rotatedBatch.Count == 1 && rotatedBatch[0].Message == "rotated start", "Rotated file read failed");
+}
+finally
+{
+    Directory.Delete(tailDir, true);
+}
+
+Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH parser, NVML ABI, and GPU CSV tests passed.");
 
 sealed record AgentConfig(string GatewayUrl, string Token, string ListenAddress);
 

@@ -19,6 +19,8 @@ if(args.Length==3 && args[0]=="--export-rollback-settings") {
     EncryptedSettings.ExportForRollback(args[1],args[2]); return;
 }
 var builder = WebApplication.CreateBuilder(args);
+var logBuffer = new LogRingBuffer();
+builder.Logging.AddProvider(new RingBufferLoggerProvider(logBuffer));
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 64 * 1024 * 1024);
 var config = builder.Configuration.GetSection("Gateway");
 if (!Uri.TryCreate(config["Upstream"], UriKind.Absolute, out var upstream)
@@ -144,9 +146,10 @@ app.Use(async (ctx, next) => {
         !CryptographicOperations.FixedTimeEquals(agentHash, SHA256.HashData(Encoding.UTF8.GetBytes(value[7..])))) {
         await Error(ctx, 401, "Agent authentication required."); return;
     }
+    long maxAgentBytes = ctx.Request.Path.Equals("/gateway/agent/logs", StringComparison.OrdinalIgnoreCase) ? 262_144 : 4096;
     var size = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
-    if (size is { IsReadOnly: false }) size.MaxRequestBodySize = 4096;
-    if (ctx.Request.ContentLength is >4096) { await Error(ctx, 413, "Agent report too large."); return; }
+    if (size is { IsReadOnly: false }) size.MaxRequestBodySize = maxAgentBytes;
+    if (ctx.Request.ContentLength is { } len && len > maxAgentBytes) { await Error(ctx, 413, "Agent report too large."); return; }
     await next(ctx);
 });
 // Management is opt-in. Never expose the bearer token or API keys in responses.
@@ -721,6 +724,14 @@ app.MapPost("/gateway/manage/deployment/prepare", () => {
     }
 });
 app.MapPost("/gateway/manage/deployment/release/{id:guid}", (Guid id) => { lock(admission) return Results.Json(new {released=operations.EndDeployment(id)}); });
+app.MapGet("/gateway/manage/logs", (string? source, string? level, string? since, string? until, string? contains, string? category, int? limit) => {
+    var now = DateTimeOffset.UtcNow;
+    if (!LogRingBuffer.TryParseSince(since, now, out var sinceUtc))
+        return Results.BadRequest(new { error = "Invalid 'since' timestamp or duration." });
+    if (!LogRingBuffer.TryParseSince(until, now, out var untilUtc))
+        return Results.BadRequest(new { error = "Invalid 'until' timestamp or duration." });
+    return Results.Json(logBuffer.Query(source, level, sinceUtc, untilUtc, contains, category, limit ?? 200));
+});
 app.MapGet("/gateway/manage/history", (int? limit,int? offset,string? conversation,string? source,string? route,string? outcome) => {
     var cfg=CurrentSettings();
     if(limit is <1 or >200 || offset is <0 or >100000 || new[]{conversation,source,route,outcome}.Any(v=>v is {Length:>128})) return Results.BadRequest(new {error="Invalid history filter."});
@@ -840,6 +851,10 @@ app.MapPost("/gateway/agent/gpu-attribution", (GpuAttribution sample) => {
         }
     }
     return Results.Json(new {received=true});
+});
+app.MapPost("/gateway/agent/logs", (AgentLogBatchRequest batch) => {
+    var accepted = logBuffer.IngestAgentBatch(batch, out var error);
+    return accepted < 0 ? Results.BadRequest(new { error }) : Results.Json(new { accepted });
 });
 app.MapPost("/gateway/agent/hardware", (AgentHardware sample) => models.ReportHardware(sample)?Results.Json(new {received=true}):Results.BadRequest(new {error="Invalid hardware sample."}));
 app.MapPost("/gateway/agent/heartbeat",

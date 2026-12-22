@@ -12,6 +12,7 @@
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/GpuProcessIdentity.cs" Link="GpuProcessIdentity.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/GpuProcessSnapshot.cs" Link="GpuProcessSnapshot.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/HardwareReporter.cs" Link="HardwareReporter.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/LogShipper.cs" Link="LogShipper.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/NvmlGpuReader.cs" Link="NvmlGpuReader.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/ResumeEventPolicy.cs" Link="ResumeEventPolicy.cs" />
   </ItemGroup>

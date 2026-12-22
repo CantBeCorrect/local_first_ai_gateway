@@ -1022,3 +1022,72 @@ async def build_conversation_debug_bundle(
         "gatewayIntegrationVersion": integration_version,
         "conversations": [conv_obj],
     }
+
+
+async def build_debug_snapshot(
+    hass: Any,
+    entry: Any,
+    runtime: Any,
+    *,
+    since_seconds: int = 3600,
+    max_runs: int = 20,
+    satellite_entities: Sequence[str] = (),
+    integration_version: str | None = None,
+) -> dict[str, Any]:
+    """Return a standalone Home Assistant debug snapshot independent of a specific gateway request."""
+    now = datetime.now(timezone.utc)
+    clamped_since = max(60, min(86400, int(since_seconds)))
+    clamped_runs = max(1, min(50, int(max_runs)))
+    earliest = now - timedelta(seconds=clamped_since)
+
+    ap_data = getattr(hass, "data", {}).get("assist_pipeline") if isinstance(getattr(hass, "data", None), dict) else None
+    ap_available = isinstance(getattr(ap_data, "pipeline_debug", None), Mapping)
+    pipelines_meta = await _load_pipelines_metadata(hass)
+    all_ap_runs = extract_assist_pipeline_runs(hass)
+
+    recent_runs: list[dict[str, Any]] = []
+    for run in all_ap_runs:
+        ts = _parse_utc(run.get("timestamp"))
+        if ts is not None and ts < earliest:
+            continue
+        recent_runs.append(run)
+    recent_runs.sort(key=lambda r: r.get("timestamp") or "", reverse=True)
+    recent_runs = recent_runs[:clamped_runs]
+
+    sat_entities = {s for s in satellite_entities if isinstance(s, str) and s}
+    for run in recent_runs:
+        sat = run.get("satelliteId")
+        if isinstance(sat, str) and sat:
+            sat_entities.add(sat)
+    sat_keys = {satellite_key(entry.entry_id, s) for s in sat_entities}
+    run_ids = {r["pipelineRunId"] for r in recent_runs if isinstance(r.get("pipelineRunId"), str) and r["pipelineRunId"]}
+
+    system_logs = extract_system_log_entries(hass, earliest, now)
+    satellites_snapshot = extract_satellite_snapshots(hass, sat_entities)
+    integration_diag = extract_integration_diagnostics(
+        runtime,
+        satellite_keys=sat_keys,
+        satellite_entities=sat_entities,
+        run_ids=run_ids,
+        ha_conv_ids=set(),
+        earliest=earliest,
+        latest=now,
+    )
+
+    return {
+        "schemaVersion": 1,
+        "exportedAt": now.isoformat(),
+        "sinceSeconds": clamped_since,
+        "gatewayIntegrationVersion": integration_version,
+        "gatewayReachable": getattr(getattr(runtime, "status", None), "last_update_success", None),
+        "homeAssistant": {
+            "assistPipelineDebug": {
+                "available": ap_available,
+                "recentRuns": recent_runs,
+                "pipelines": pipelines_meta,
+            },
+            "satellites": satellites_snapshot,
+            "systemLogEntries": system_logs,
+        },
+        "integrationDiagnostics": integration_diag,
+    }

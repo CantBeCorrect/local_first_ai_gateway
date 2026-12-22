@@ -15,6 +15,7 @@ appsettings.*.json
 !appsettings.Production.example.json
 .env
 .env.*
+!.env.debug.example
 *.pem
 *.key
 *.pfx

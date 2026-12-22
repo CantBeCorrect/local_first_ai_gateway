@@ -605,3 +605,30 @@ manage_cloud_target:
     config_entry_id:
       selector:
         text:
+get_debug_snapshot:
+  name: Get integration debug snapshot
+  description: Return live Home Assistant integration diagnostics (dynamic entities, voice sessions, satellite arbitration, recent Assist pipeline runs, and system log entries) without requiring a specific gateway request ID.
+  fields:
+    since_seconds:
+      default: 3600
+      selector:
+        number:
+          min: 60
+          max: 86400
+          mode: box
+          unit_of_measurement: s
+    max_runs:
+      default: 20
+      selector:
+        number:
+          min: 1
+          max: 50
+          mode: box
+    confirm:
+      required: true
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      selector:
+        text:

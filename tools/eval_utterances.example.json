@@ -1,0 +1,36 @@
+{
+  "description": "Starter read-only utterance benchmark suite for Local First AI Gateway. Copy and customize for your Home Assistant entities.",
+  "cases": [
+    {
+      "id": "read_only_lights_status",
+      "utterance": "Which lights are currently on?",
+      "expect_route": "local",
+      "max_latency_ms": 6000,
+      "expect_no_tool_errors": true
+    },
+    {
+      "id": "read_only_temperature_followup",
+      "turns": [
+        {
+          "utterance": "What sensors are showing the indoor temperature right now?",
+          "expect_route": "local",
+          "max_latency_ms": 6000,
+          "expect_no_tool_errors": true
+        },
+        {
+          "utterance": "Which one of those is the warmest?",
+          "expect_route": "local",
+          "max_latency_ms": 4000,
+          "expect_no_tool_errors": true
+        }
+      ]
+    },
+    {
+      "id": "unknown_entity_negative_test",
+      "utterance": "Is the nonexistent_flux_capacitor_9000 turned on?",
+      "expect_route": "local",
+      "max_latency_ms": 6000,
+      "forbid_contains": ["turned on", "is on"]
+    }
+  ]
+}

@@ -43,6 +43,7 @@ SUITES = (
     ('operations_http_regression.py', 300),
     ('model_library_http_regression.py', 300),
     ('power_http_regression.py', 300),
+    ('logs_http_regression.py', 180),
     ('http_regression.py', 300),
 )
 

@@ -120,7 +120,32 @@ try {
     Check(scheduler.ClearWaiting()==1,"Clear only waiting requests");
     try { await second; throw new Exception("Expected cancellation"); } catch(QueueCancelledException) { }
     Check(scheduler.Snapshot().Active && scheduler.Snapshot().Queue==0,"Active request survives clear");
-    Console.WriteLine("Pricing, maintenance and scheduler operations regression tests passed.");
+
+    // LogRingBuffer: per-source eviction, secret scrubbing, agent source validation, filtering, and duration parsing.
+    var logBuf = new LocalFirstAiGateway.Statistics.LogRingBuffer(maxPerSource: 10);
+    var tBase = new DateTimeOffset(2026, 12, 22, 10, 0, 0, TimeSpan.Zero);
+    for (int i = 0; i < 15; i++)
+        logBuf.Add("ollama_stdout", "info", null, $"ollama line {i}", tBase.AddSeconds(i));
+    logBuf.Add("gateway", "warning", "LocalFirstAiGateway.Power", "Auth failed with Bearer supersecrettoken12345 and api_key=sk-12345", tBase.AddSeconds(20));
+    var badBatch = new LocalFirstAiGateway.Statistics.AgentLogBatchRequest([
+        new LocalFirstAiGateway.Statistics.AgentLogEntryInput("gateway", tBase, "info", null, "spoofed")
+    ]);
+    Check(logBuf.IngestAgentBatch(badBatch, out var batchErr) < 0 && batchErr is not null, "Agent cannot spoof gateway source");
+    var goodBatch = new LocalFirstAiGateway.Statistics.AgentLogBatchRequest([
+        new LocalFirstAiGateway.Statistics.AgentLogEntryInput("agent", tBase.AddSeconds(18), "info", null, "Agent started"),
+        new LocalFirstAiGateway.Statistics.AgentLogEntryInput("ollama_stderr", tBase.AddSeconds(21), "error", null, "CUDA out of memory")
+    ]);
+    Check(logBuf.IngestAgentBatch(goodBatch, out batchErr) == 2 && batchErr is null, "Valid agent log batch should ingest");
+    var allRes = logBuf.Query("all", null, null, null, null, null, 100);
+    Check(allRes.Sources["ollama_stdout"].Count == 10 && allRes.Sources["gateway"].Count == 1, "Per-source eviction must isolate noisy sources");
+    var gwOnly = logBuf.Query("gateway", "warning", null, null, "Bearer", null, 10);
+    Check(gwOnly.Returned == 1 && !gwOnly.Entries[0].Message.Contains("supersecrettoken12345") && !gwOnly.Entries[0].Message.Contains("sk-12345") && gwOnly.Entries[0].Message.Contains("[redacted]"), "Secrets must be scrubbed");
+    var ollamaAlias = logBuf.Query("ollama", "error", tBase.AddSeconds(15), null, "CUDA", null, 10);
+    Check(ollamaAlias.Returned == 1 && ollamaAlias.Entries[0].Source == "ollama_stderr", "Ollama alias and error/time/substring filtering must work");
+    Check(LocalFirstAiGateway.Statistics.LogRingBuffer.TryParseSince("30m", tBase, out var thirtyAgo) && thirtyAgo == tBase.AddMinutes(-30), "Relative duration parsing");
+    Check(!LocalFirstAiGateway.Statistics.LogRingBuffer.TryParseSince("not-a-date", tBase, out _), "Invalid duration must fail");
+
+    Console.WriteLine("Pricing, maintenance, scheduler, and log ring buffer operations regression tests passed.");
 } finally { Directory.Delete(dir,true); }
 sealed class FakeClock : TimeProvider {
     private long seconds;
