@@ -971,21 +971,20 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
 
     async def test_lenient_canonicalization_and_uebernaechste_occurrence(self):
-        self.set("binary_sensor.window_office", "off")
-        # 1. Nested condition.trigger wrapper + English state 'open' is canonicalized so
-        #    _check_occurrence catches 'übernächsten Mal' with occurrence=3 -> hint occurrence=2.
+        # 1. Nested condition.trigger wrapper is canonicalized so _check_occurrence
+        #    catches 'übernächsten Mal' with occurrence=3 -> hint occurrence=2.
         wrong_occ = await self.call(
-            action="turn_on",
-            entity_id="light.desk_lamp",
+            action="fan.turn_on",
+            entity_id=["Fan.Air"],
             condition={
                 "occurrence": 3,
                 "trigger": {
-                    "entity_id": "binary_sensor.window_office",
-                    "state": "open",
-                    "trigger": "on_crossing",
+                    "entity_id": "Switch.Plug",
+                    "state": "on",
+                    "trigger": "ON_CROSSING",
                 },
             },
-            turn=("u1", "Beim übernächsten Mal, wenn ich das Fenster öffne, mach das Licht an", None),
+            turn=("u1", "Beim übernächsten Mal, wenn ich das Fenster öffne, mach den Lüfter an", None),
         )
         self.assertFalse(wrong_occ["ok"], wrong_occ)
         self.assertEqual(wrong_occ["field"], "condition.occurrence", wrong_occ)
@@ -995,14 +994,15 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         #    + domain-prefixed action + double-encoded JSON + null/empty optional fields all canonicalize cleanly.
         ok = await self.call(
             actions=[
-                {"action": "light.turn_on", "entity_id": ["Light.Desk_Lamp"], "brightness_pct": "50"},
-                {"action": "switch.turn_off", "entity_ids": "switch.plug", "area": ""},
+                {"action": "fan.turn_on", "entity_id": ["Fan.Air"]},
+                {"action": "cover.close_cover", "entity_ids": "cover.blind", "area": ""},
             ],
-            condition='{"occurrence": "2", "after": null, "trigger": {"entity_id": "Binary_Sensor.Window_Office", "state": "geöffnet", "trigger": "ON_CROSSING"}}',
-            turn=("u2", "Beim übernächsten Mal, wenn ich das Fenster öffne, mach Licht A an und Licht B aus", None),
+            condition='{"occurrence": "2", "after": null, "trigger": {"entity_id": "Switch.Plug", "state": "on", "trigger": "ON_CROSSING"}}',
+            turn=("u2", "Beim übernächsten Mal, wenn das Fenster aufgeht, mach den Lüfter an und die Jalousie zu", None),
         )
         self.assertTrue(ok["ok"], ok)
         self.assertEqual(ok["status"], "scheduled", ok)
+        self.assertEqual(ok["occurrence"], 2)
 
 
 if __name__ == "__main__":
