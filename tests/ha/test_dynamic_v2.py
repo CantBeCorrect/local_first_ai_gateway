@@ -996,7 +996,7 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         ok = await self.call(
             actions=[
                 {"action": "light.turn_on", "entity_id": ["Light.Desk_Lamp"], "brightness_pct": "50"},
-                {"action": "light.turn_off", "entity_ids": "light.living_1", "area": ""},
+                {"action": "switch.turn_off", "entity_ids": "switch.plug", "area": ""},
             ],
             condition='{"occurrence": "2", "after": null, "trigger": {"entity_id": "Binary_Sensor.Window_Office", "state": "geöffnet", "trigger": "ON_CROSSING"}}',
             turn=("u2", "Beim übernächsten Mal, wenn ich das Fenster öffne, mach Licht A an und Licht B aus", None),
