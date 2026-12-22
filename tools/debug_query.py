@@ -32,6 +32,9 @@ _DEFAULT_HA_LOG_FILTER = re.compile(
 _LEVEL_RANK = {"debug": 0, "info": 1, "warning": 2, "error": 3}
 
 
+_OLLAMA_PROBE_RE = re.compile(r'\[GIN\].*\|\s*200\s*\|.*GET\s+"/(?:api/ps|api/version)"')
+
+
 def _repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
@@ -480,12 +483,14 @@ def collect_unified_logs(
     limit: int,
     ha_filter: re.Pattern[str] | None = _DEFAULT_HA_LOG_FILTER,
     ssh_journal: bool = False,
+    include_probes: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     entries: list[dict[str, Any]] = []
     notes: list[str] = []
 
     gw_sources = sorted(sources & {"gateway", "agent", "ollama_service", "ollama_stdout", "ollama_stderr"})
     if gw_sources and gw.http.configured:
+        fetch_limit = min(1000, max(limit * 4, 400)) if not include_probes else limit
         code, doc, err = gw.logs(
             source=",".join(gw_sources),
             level=min_level,
@@ -493,10 +498,13 @@ def collect_unified_logs(
             until=until_dt.isoformat() if until_dt else None,
             contains=contains,
             category=category,
-            limit=limit,
+            limit=fetch_limit,
         )
         if code == 200 and isinstance(doc, dict):
-            entries.extend(doc.get("entries") or [])
+            for e in doc.get("entries") or []:
+                if not include_probes and e.get("source") == "ollama_stdout" and _OLLAMA_PROBE_RE.search(str(e.get("message") or "")):
+                    continue
+                entries.append(e)
         elif code == 404:
             notes.append("Gateway /gateway/manage/logs not available yet (upgrade Linux gateway for HTTP log ring buffer).")
             if "gateway" in gw_sources and gw.ssh_target:
@@ -528,8 +536,36 @@ def collect_unified_logs(
                     ha_filter=ha_filter,
                 )
             )
-        elif err:
-            notes.append(f"HA /api/error_log unavailable: {err}")
+        else:
+            # Modern HA versions removed /api/error_log; pull system_log entries from get_debug_snapshot.
+            since_sec = int((datetime.now(timezone.utc) - since_dt).total_seconds()) if since_dt else 3600
+            scode, sdoc, serr = ha.debug_snapshot(since_seconds=max(60, min(86400, since_sec)), max_runs=5)
+            if scode == 200 and isinstance(sdoc, dict):
+                min_rank = _LEVEL_RANK.get(normalize_level(min_level), 0)
+                needle = contains.lower() if contains else None
+                for sl in ((sdoc.get("homeAssistant") or {}).get("systemLogEntries") or []):
+                    if not isinstance(sl, dict):
+                        continue
+                    lvl = normalize_level(sl.get("level"))
+                    if _LEVEL_RANK[lvl] < min_rank:
+                        continue
+                    msg = str(sl.get("message") or "")
+                    cat = str(sl.get("name") or sl.get("source") or "system_log")
+                    if needle and needle not in msg.lower() and needle not in cat.lower():
+                        continue
+                    entries.append(
+                        {
+                            "timestampUtc": sl.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+                            "source": "ha",
+                            "level": lvl,
+                            "category": cat,
+                            "message": msg[:2048],
+                        }
+                    )
+            elif err and code != 404:
+                notes.append(f"HA logs unavailable: {err}")
+            elif serr:
+                notes.append(f"HA debug snapshot unavailable: {serr}")
 
     entries.sort(key=lambda e: str(e.get("timestampUtc") or ""))
     if len(entries) > limit:
@@ -560,10 +596,43 @@ def analyze_utterance_turn(
     tool_calls: list[dict[str, Any]] = []
 
     if isinstance(content, dict):
-        # Extract last user message and assistant/tool messages from captured content.
-        prompt_text = content.get("prompt")
+        # Gateway history content schema: promptText, responseText, toolCalls, toolResults (plus generic prompt/response/messages).
+        prompt_text = content.get("promptText") or content.get("prompt")
         if isinstance(prompt_text, str) and prompt_text.strip():
             utterance = clean_prompt(prompt_text)
+        if isinstance(content.get("toolCalls"), list):
+            for tc in content["toolCalls"]:
+                if isinstance(tc, dict):
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    tool_calls.append(
+                        {
+                            "name": fn.get("name"),
+                            "arguments": fn.get("arguments"),
+                            "resultSummary": None,
+                            "hasError": False,
+                        }
+                    )
+        if isinstance(content.get("toolResults"), list):
+            for tr in content["toolResults"]:
+                if not isinstance(tr, dict):
+                    continue
+                res_str = str(tr.get("content") or "")
+                has_err = '"error":true' in res_str.lower() or any(
+                    k in res_str.lower() for k in ('"error":"', "validation_error", "not found", "ambiguous", "rejected")
+                )
+                matched_tc = next((c for c in tool_calls if c["name"] == tr.get("name") and c["resultSummary"] is None), None)
+                if matched_tc is not None:
+                    matched_tc["resultSummary"] = res_str[:240]
+                    matched_tc["hasError"] = has_err
+                else:
+                    tool_calls.append(
+                        {
+                            "name": tr.get("name"),
+                            "arguments": None,
+                            "resultSummary": res_str[:240],
+                            "hasError": has_err,
+                        }
+                    )
         messages = content.get("messages")
         if isinstance(messages, list):
             for msg in messages:
@@ -592,7 +661,7 @@ def analyze_utterance_turn(
                     if tool_calls and tool_calls[-1]["resultSummary"] is None:
                         tool_calls[-1]["resultSummary"] = res_str[:240]
                         tool_calls[-1]["hasError"] = has_err
-        resp_text = content.get("response") or content.get("answer")
+        resp_text = content.get("responseText") or content.get("response") or content.get("answer")
         if isinstance(resp_text, str) and resp_text.strip():
             response_text = resp_text.strip()
         elif isinstance(content.get("assistant"), dict):
@@ -782,6 +851,7 @@ def cmd_logs(args: argparse.Namespace, gw: GatewayClient, ha: HaClient) -> int:
         limit=args.limit,
         ha_filter=ha_filter,
         ssh_journal=args.ssh_journal,
+        include_probes=args.include_probes,
     )
     if args.json:
         print(json.dumps({"entries": entries, "count": len(entries), "notes": notes}, indent=2))
@@ -1372,6 +1442,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_log.add_argument("--limit", type=int, default=200)
     s_log.add_argument("--ha-filter", help="Regex filter for HA home-assistant.log (use '*' for unfiltered)")
     s_log.add_argument("--ssh-journal", action="store_true", help="Also query Linux gateway journalctl over GATEWAY_SSH")
+    s_log.add_argument("--include-probes", action="store_true", help="Include noisy Ollama /api/ps and /api/version 200 probe lines")
     s_log.add_argument("--json", action="store_true")
 
     s_tr = sub.add_parser("trace", help="End-to-end correlated conversation/request trace with logs")
