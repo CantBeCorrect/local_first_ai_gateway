@@ -110,20 +110,312 @@ function decision(row) {
 const validTime = n => Number.isFinite(n) && n >= 0;
 const elapsed = n => n < 1 ? Math.round(n * 1000) + ' ms' : fmtSec(n);
 
+function fmtBackendLabel(code) {
+  switch (code) {
+    case 'desktop_gpu': return 'Desktop GPU';
+    case 'desktop_cpu': return 'Desktop CPU';
+    case 'proxmox_n100': return 'N100';
+    case 'desktop_gpu_fallback_n100': return 'N100 (GPU fallback)';
+    case 'desktop_cpu_fallback_n100': return 'N100 (CPU fallback)';
+    case 'disabled': return 'Disabled';
+    default: return code || '';
+  }
+}
+
+function fmtEndpointLabel(reason) {
+  switch (reason) {
+    case 'smart_turn': return 'Smart Turn';
+    case 'silero_silence': return 'Silero silence';
+    case 'speaker_change': return 'Speaker change';
+    case 'max_listen_timeout': return 'Max listen cap';
+    case 'upstream_eof': return 'Stream EOF';
+    case 'disabled_passthrough': return 'Passthrough';
+    default: return reason ? String(reason).replaceAll('_', ' ') : '';
+  }
+}
+
+function renderWaterfall(container, title, subtitle, bars, markers, max, legendItems) {
+  if (!(max > 0) || !bars.length) return;
+  const header = element('div', null, 'tl-hdr');
+  header.append(element('strong', title));
+  if (subtitle) header.append(element('span', subtitle, 'muted'));
+  container.append(header);
+
+  const axis = element('div', null, 'time-axis');
+  axis.append(
+    element('span', '0 ms'),
+    element('span', elapsed(max * 0.25)),
+    element('span', elapsed(max * 0.5)),
+    element('span', elapsed(max * 0.75)),
+    element('span', elapsed(max)),
+  );
+  container.append(axis);
+
+  for (const b of bars) {
+    const line = element('div', null, 'time-line' + (b.indent ? ' indent' : ''));
+    const label = element('div', null, 'time-label');
+    const leftLbl = element('span', b.label, 'tl-name');
+    if (b.tag) leftLbl.append(element('span', b.tag, 'tl-tag'));
+    const durText = b.durationLabel || elapsed(b.end - b.start);
+    const rightLbl = element('span', durText, 'tl-dur');
+    label.append(leftLbl, rightLbl);
+
+    const track = element('div', null, 'track');
+    const fill = element('div', null, 'interval ' + b.kind);
+    const leftPct = Math.max(0, Math.min(100, (100 * b.start) / max));
+    const widthPct = Math.max(0, Math.min(100 - leftPct, (100 * (b.end - b.start)) / max));
+    fill.style.left = leftPct + '%';
+    fill.style.width = widthPct + '%';
+    fill.title = `${b.label}: ${elapsed(b.start)} – ${elapsed(b.end)} (${durText})${b.note ? ' · ' + b.note : ''}`;
+    track.append(fill);
+
+    for (const m of markers) {
+      if (!validTime(m.at) || m.at > max + 0.001) continue;
+      const marker = element('span', null, 'selection' + (m.cls ? ' ' + m.cls : ''));
+      marker.title = `${m.label} at ${elapsed(m.at)}`;
+      marker.style.left = Math.min(100, (100 * m.at) / max) + '%';
+      track.append(marker);
+    }
+
+    line.append(label, track);
+    container.append(line);
+  }
+
+  if (legendItems?.length) {
+    const leg = element('div', null, 'tl-legend');
+    for (const item of legendItems) leg.append(element('span', item, 'muted'));
+    container.append(leg);
+  }
+}
+
+function buildVoiceWaterfall(row) {
+  const p = row.playback;
+  if (!p) return null;
+  const ms = v => validTime(v) ? v / 1000 : null;
+  const listenToProc = ms(p.listeningToProcessingMs);
+  const listenToSpeechStart = ms(p.listeningToSpeechStartMs);
+  const audioListen = ms(p.audioListenMs);
+  const endpointLat = ms(p.audioEndpointLatencyMs);
+  const smartTurn = ms(p.audioSmartTurnMs);
+  const speakerGate = ms(p.audioSpeakerGateMs);
+  const whisperStt = ms(p.audioUpstreamSttMs);
+  const sttFinalGap = ms(p.speechEndToSttFinalMs);
+  const sttToIntent = ms(p.sttFinalToIntentStartMs);
+  const haLocal = ms(p.haLocalIntentMs);
+  const haIndex = ms(p.haIndexRebuildMs);
+  const haCtx = ms(p.haContextBuildMs);
+  const haSchema = ms(p.haToolSchemaMs);
+  const intentFirst = ms(p.intentFirstProgressMs);
+  const intentDur = ms(p.intentDurationMs);
+  const procToResp = ms(p.processingToRespondingMs);
+  const listenToResp = ms(p.listeningToRespondingMs);
+  const ttsToAudio = ms(p.ttsToFirstAudioMs);
+  const audioToPlay = ms(p.firstAudioToPlaybackStartMs);
+  const playDur = ms(p.playbackDurationMs);
+  const gwTotal = validTime(row.totalSeconds) ? row.totalSeconds : null;
+
+  const hasVoiceSpans = [listenToProc, audioListen, whisperStt, intentDur, listenToResp, playDur].some(v => v !== null && v > 0);
+  if (!hasVoiceSpans) return null;
+
+  const bars = [];
+  const markers = [];
+  const addBar = (label, start, end, kind, opts = {}) => {
+    if (!validTime(start) || !validTime(end) || end < start) return;
+    bars.push({ label, start, end, kind, ...opts });
+  };
+
+  // Anchor processing start (when STT finalized and HA Assist started intent processing).
+  const audioTotal = (audioListen ?? 0) + (whisperStt ?? 0);
+  const procStart = listenToProc ?? (audioTotal > 0 ? audioTotal : 0);
+
+  // 1. Listening & Voice Audio Pipeline (overlaps VoxLock TSE, Speaker Gate, Smart Turn, Whisper STT)
+  if (listenToProc !== null && listenToProc > 0) {
+    addBar('Listening & capture', 0, listenToProc, 'audio');
+  }
+
+  const sttLen = whisperStt ?? sttFinalGap;
+  const sttEnd = procStart;
+  const sttStart = sttLen !== null ? Math.max(0, sttEnd - sttLen) : sttEnd;
+
+  if (listenToSpeechStart !== null && listenToSpeechStart > 0 && listenToSpeechStart < sttStart) {
+    addBar('Pre-speech wait', 0, listenToSpeechStart, 'wait', { indent: true });
+  }
+
+  const speechStart = listenToSpeechStart !== null && listenToSpeechStart < sttStart
+    ? listenToSpeechStart
+    : Math.max(0, sttStart - (audioListen ?? 0));
+  const captureEnd = sttStart;
+
+  if (audioListen !== null && audioListen > 0) {
+    const capStart = Math.max(0, captureEnd - audioListen);
+    addBar('Audio stream capture', capStart, captureEnd, 'audio-sub', { indent: true });
+
+    // Stage 4 VoxLock runs concurrently over the audio stream after the onset anchor (~0.8 s)
+    if (p.audioGpuTseUsed === true && captureEnd > capStart + 0.2) {
+      const tseStart = Math.min(captureEnd - 0.1, capStart + 0.8);
+      addBar('Stage 4 · VoxLock TSE', tseStart, captureEnd, 'tse', {
+        indent: true,
+        tag: 'CPU · parallel',
+        note: 'Runs concurrently with audio capture',
+      });
+    }
+
+    // Stage 3 Speaker Gate (onset check or continuous CPU check)
+    if (speakerGate !== null && speakerGate > 0) {
+      const sgStart = Math.min(captureEnd, Math.max(capStart, speechStart));
+      addBar('Stage 3 · Speaker gate', sgStart, Math.min(captureEnd, sgStart + speakerGate), 'stage', {
+        indent: true,
+        tag: 'Proxmox CPU',
+        durationLabel: elapsed(speakerGate),
+      });
+    }
+
+    // Trailing silence / endpointing window + Stage 2 Smart Turn inside it
+    if (endpointLat !== null && endpointLat > 0) {
+      const epStart = Math.max(capStart, captureEnd - endpointLat);
+      addBar('Endpointing (' + (fmtEndpointLabel(p.audioEndpointReason) || 'pause') + ')', epStart, captureEnd, 'wait', { indent: true });
+    }
+    if (smartTurn !== null && smartTurn > 0) {
+      const stStart = Math.max(capStart, captureEnd - smartTurn);
+      addBar('Stage 2 · Smart Turn', stStart, captureEnd, 'stage', {
+        indent: true,
+        tag: fmtBackendLabel(p.audioSmartTurnBackend) || undefined,
+        durationLabel: elapsed(smartTurn),
+      });
+    }
+  }
+
+  // Whisper STT finalization (right before processingStart)
+  if (sttLen !== null && sttLen > 0) {
+    addBar('Whisper STT', sttStart, sttEnd, 'stt', {
+      tag: fmtBackendLabel(p.audioSttBackend) || undefined,
+    });
+  }
+
+  // 2. Home Assistant Intent & Prep (overlaps with Gateway LLM!)
+  const intentStart = procStart + (sttToIntent ?? 0);
+  const haPrepCursorStart = intentStart;
+  let prepCursor = haPrepCursorStart;
+  const haPrepStages = [
+    ['HA local intent', haLocal],
+    ['HA entity index rebuild', haIndex],
+    ['HA context build', haCtx],
+    ['HA tool schema prep', haSchema],
+  ].filter(([, d]) => d !== null && d > 0);
+
+  const intentEnd = intentDur !== null ? intentStart + intentDur : (gwTotal !== null ? intentStart + gwTotal : intentStart);
+  if (intentDur !== null && intentDur > 0) {
+    addBar('HA Assist intent', intentStart, intentEnd, 'ha-intent');
+  }
+  for (const [name, dur] of haPrepStages) {
+    addBar(name, prepCursor, prepCursor + dur, 'ha-prep', { indent: true });
+    prepCursor += dur;
+  }
+
+  // 3. Gateway LLM Execution (aligned after HA prep inside intent!)
+  const gwStart = prepCursor;
+  const winner = row.commitRoute || row.route || 'request-time';
+  const h = row.handover;
+  if (gwTotal !== null && gwTotal > 0) {
+    const modelTag = row.actualModel || row.requestedModel || '';
+    addBar('Gateway LLM' + (modelTag ? ' · ' + modelTag : ''), gwStart, gwStart + gwTotal, winner);
+
+    const loadDur = validTime(h?.localLoadSeconds ?? row.reportedLoadSeconds) ? (h?.localLoadSeconds ?? row.reportedLoadSeconds) : 0;
+    const promptDur = validTime(h?.localPromptSeconds ?? row.reportedPromptEvalSeconds) ? (h?.localPromptSeconds ?? row.reportedPromptEvalSeconds) : 0;
+    const evalDur = validTime(h?.localGenerationSeconds ?? row.reportedEvalSeconds) ? (h?.localGenerationSeconds ?? row.reportedEvalSeconds) : 0;
+    const qDur = validTime(h?.localQueueSeconds ?? row.queueWaitSeconds) ? (h?.localQueueSeconds ?? row.queueWaitSeconds) : 0;
+    const preDispatch = validTime(row.preDispatchSeconds) ? row.preDispatchSeconds : 0;
+
+    if (qDur > 0.005) {
+      addBar('Queue wait', gwStart, gwStart + qDur, 'wait', { indent: true });
+    }
+    let llmCursor = gwStart + Math.max(preDispatch, qDur);
+    if (loadDur > 0.005) {
+      addBar('Model load', llmCursor, llmCursor + loadDur, 'wait', { indent: true });
+      llmCursor += loadDur;
+    }
+    if (promptDur > 0) {
+      addBar('Prompt eval', llmCursor, llmCursor + promptDur, 'llm-prompt', { indent: true });
+      llmCursor += promptDur;
+    }
+    if (evalDur > 0) {
+      addBar('Generation', llmCursor, llmCursor + evalDur, winner, { indent: true });
+    }
+    if (h?.cloudTimeline && validTime(h.cloudTimeline.start)) {
+      const cEnd = h.cloudTimeline.end ?? h.cloudTimeline.offer ?? h.cloudTimeline.start;
+      if (cEnd > h.cloudTimeline.start) {
+        addBar('Cloud race candidate', gwStart + h.cloudTimeline.start, gwStart + cEnd, 'cloud', { indent: true });
+      }
+    }
+    const firstTextOffset = validTime(row.firstDownstreamTextSeconds) ? row.firstDownstreamTextSeconds
+      : validTime(h?.localTimeline?.downstream) ? h.localTimeline.downstream
+      : validTime(h?.cloudTimeline?.downstream) ? h.cloudTimeline.downstream
+      : null;
+    if (firstTextOffset !== null) {
+      markers.push({ label: 'First response text', at: gwStart + firstTextOffset, cls: 'marker-text' });
+    }
+  } else if (intentFirst !== null) {
+    markers.push({ label: 'Intent first progress', at: intentStart + intentFirst, cls: 'marker-text' });
+  }
+
+  // 4. TTS & Satellite Responding / Playback
+  const respStart = listenToResp ?? (procToResp !== null ? procStart + procToResp : null);
+  let tailEnd = Math.max(0, ...bars.map(b => b.end));
+  if (respStart !== null) {
+    markers.push({ label: p.ttsObserved ? 'TTS / Responding started' : 'Responding started', at: respStart, cls: 'marker-tts' });
+    let cur = respStart;
+    if (ttsToAudio !== null && ttsToAudio > 0) {
+      addBar('TTS → First audio', cur, cur + ttsToAudio, 'tts');
+      cur += ttsToAudio;
+    }
+    if (audioToPlay !== null && audioToPlay > 0) {
+      addBar('Audio buffer → Playback', cur, cur + audioToPlay, 'wait');
+      cur += audioToPlay;
+    }
+    if (playDur !== null && playDur > 0) {
+      addBar('Satellite playback', cur, cur + playDur, 'tts');
+      cur += playDur;
+    } else if (p.ttsObserved || p.respondingObserved) {
+      // Show a short marker band so TTS handoff is visually present on the timeline
+      const stub = Math.max(0.05, tailEnd * 0.015);
+      addBar(p.ttsObserved ? 'TTS streaming to satellite' : 'Satellite responding', cur, cur + stub, 'tts', {
+        durationLabel: p.ttsObserved ? 'TTS sent' : 'Responding',
+        note: 'Home Assistant does not report speaker playback completion for this satellite',
+      });
+      cur += stub;
+    }
+    tailEnd = Math.max(tailEnd, cur);
+  }
+
+  const max = Math.max(tailEnd, ...markers.map(m => m.at));
+  const legend = [];
+  if (markers.some(m => m.cls === 'marker-text')) legend.push('Green line · first text streamed');
+  if (markers.some(m => m.cls === 'marker-tts')) legend.push('Pink line · TTS / responding started');
+  legend.push('Overlapping bars ran concurrently (not additive).');
+  return { bars, markers, max, legend };
+}
+
 function requestTimeline(row) {
   const box = element('section', null, 'timeline');
+  const voiceWf = buildVoiceWaterfall(row);
+  if (voiceWf) {
+    const vWrap = element('div', null, 'voice-timeline');
+    renderWaterfall(vWrap, 'End-to-end voice turn timeline', 'Total ' + elapsed(voiceWf.max), voiceWf.bars, voiceWf.markers, voiceWf.max, voiceWf.legend);
+    box.append(vWrap);
+  }
+
   const h = row.handover;
   const total = row.totalSeconds;
   const bars = [];
   const events = [];
-  const span = (label, start, end, kind) => {
-    if (validTime(start) && validTime(end) && end >= start) bars.push({label, start, end, kind});
+  const span = (label, start, end, kind, indent = false) => {
+    if (validTime(start) && validTime(end) && end >= start) bars.push({label, start, end, kind, indent});
   };
   const event = (label, at, kind) => {
     if (validTime(at)) events.push({label, at, kind});
   };
-  const duration = (label, start, length, kind) => {
-    if (validTime(length) && validTime(start)) span(label, start, start + length, kind);
+  const duration = (label, start, length, kind, indent = false) => {
+    if (validTime(length) && validTime(start)) span(label, start, start + length, kind, indent);
   };
   const winner = row.commitRoute || row.route;
   const traced = h?.localTimeline || h?.cloudTimeline;
@@ -135,7 +427,16 @@ function requestTimeline(row) {
       if (!trace) continue;
       const end = trace.end ?? trace.offer ?? trace.dispatch ?? trace.start;
       span(label + (trace.end == null ? ' · partial' : ''), trace.start, end, kind);
-      span(label + ' queue', trace.queueStart, trace.queueEnd, 'wait');
+      span(label + ' queue', trace.queueStart, trace.queueEnd, 'wait', true);
+      if (kind === 'local') {
+        let cur = validTime(trace.dispatch) ? trace.dispatch : trace.start;
+        const load = h?.localLoadSeconds ?? row.reportedLoadSeconds;
+        const prompt = h?.localPromptSeconds ?? row.reportedPromptEvalSeconds;
+        const gen = h?.localGenerationSeconds ?? row.reportedEvalSeconds;
+        if (validTime(load) && load > 0) { span('Model load', cur, cur + load, 'wait', true); cur += load; }
+        if (validTime(prompt) && prompt > 0) { span('Prompt eval', cur, cur + prompt, 'llm-prompt', true); cur += prompt; }
+        if (validTime(gen) && gen > 0) { span('Generation', cur, cur + gen, 'local', true); }
+      }
       event(label + (kind === 'cloud' && h.fallbackTrigger ? ' fallback started' : ' attempt started'), trace.start, kind);
       event(label + ' dispatch', trace.dispatch, kind);
       event(label + ' usable response', trace.offer, kind);
@@ -146,6 +447,10 @@ function requestTimeline(row) {
     event(winner === 'local' ? 'Local selected' : winner === 'cloud' ? 'Cloud selected' : 'Route selected', h.selectedAtSeconds, winner);
   } else {
     duration('Final dispatch', row.preDispatchSeconds, row.executionSeconds, winner);
+    let cur = validTime(row.preDispatchSeconds) ? row.preDispatchSeconds : 0;
+    if (validTime(row.reportedLoadSeconds) && row.reportedLoadSeconds > 0) { span('Model load', cur, cur + row.reportedLoadSeconds, 'wait', true); cur += row.reportedLoadSeconds; }
+    if (validTime(row.reportedPromptEvalSeconds) && row.reportedPromptEvalSeconds > 0) { span('Prompt eval', cur, cur + row.reportedPromptEvalSeconds, 'llm-prompt', true); cur += row.reportedPromptEvalSeconds; }
+    if (validTime(row.reportedEvalSeconds) && row.reportedEvalSeconds > 0) { span('Generation', cur, cur + row.reportedEvalSeconds, winner || 'local', true); }
     if (validTime(row.preDispatchSeconds)) {
       event('Final dispatch started', row.preDispatchSeconds, winner);
       if (validTime(row.firstByteSeconds)) event('First byte', row.preDispatchSeconds + row.firstByteSeconds, winner);
@@ -156,13 +461,14 @@ function requestTimeline(row) {
   }
   event(row.outcome === 'completed' ? 'Response completed' : 'Request ended', total, 'request-time');
   const max = Math.max(0, ...bars.map(b => b.end), ...events.map(e => e.at));
-  box.append(element('strong', 'Request timeline'));
+  const gwWrap = element('div', null, voiceWf ? 'gw-timeline' : '');
+  gwWrap.append(element('strong', voiceWf ? 'Gateway LLM detail (zoomed)' : 'Request timeline'));
   if (max > 0) {
     const axis = element('div', null, 'time-axis');
     axis.append(element('span', 'Start'), element('span', elapsed(max / 2)), element('span', elapsed(max)));
-    box.append(axis);
+    gwWrap.append(axis);
     for (const b of bars) {
-      const line = element('div', null, 'time-line');
+      const line = element('div', null, 'time-line' + (b.indent ? ' indent' : ''));
       const label = element('div', null, 'time-label');
       label.append(element('span', b.label), element('span', elapsed(b.end - b.start)));
       const track = element('div', null, 'track');
@@ -178,12 +484,12 @@ function requestTimeline(row) {
         track.append(marker);
       }
       line.append(label, track);
-      box.append(line);
+      gwWrap.append(line);
     }
-    if (validTime(h?.selectedAtSeconds)) box.append(element('p',
+    if (validTime(h?.selectedAtSeconds)) gwWrap.append(element('p',
       `Vertical line · ${winner || 'winner'} selected at ${elapsed(h.selectedAtSeconds)}. Overlapping times are not additive.`, 'muted'));
     if (validTime(total) && max > total + 0.001) {
-      box.append(element('p', 'Some work continued after the client request ended.', 'muted'));
+      gwWrap.append(element('p', 'Some work continued after the client request ended.', 'muted'));
     }
     const log = element('details');
     log.append(element('summary', 'Event times from request start'));
@@ -192,31 +498,11 @@ function requestTimeline(row) {
       line.append(element('span', elapsed(e.at)), element('span', e.label));
       log.append(line);
     }
-    box.append(log);
-  } else box.append(element('p', 'No request-relative timestamps recorded.', 'muted'));
+    gwWrap.append(log);
+  } else gwWrap.append(element('p', 'No request-relative timestamps recorded.', 'muted'));
 
-  // Ollama phase lengths have no absolute offsets and may overlap the winning path.
-  const durations = [
-    ['Queue', h?.localQueueSeconds ?? row.queueWaitSeconds], ['Readiness', row.localReadyWaitSeconds],
-    ['Upstream wait', row.upstreamWaitSeconds], ['Model load', h?.localLoadSeconds ?? row.reportedLoadSeconds],
-    ['Prompt processing', h?.localPromptSeconds ?? row.reportedPromptEvalSeconds],
-    ['Generation', h?.localGenerationSeconds ?? row.reportedEvalSeconds],
-    ['Buffering delay', row.bufferedDelaySeconds],
-    ...(!traced ? [['Local candidate', h?.localSeconds], ['Cloud candidate', h?.cloudSeconds]] : []),
-  ].filter(([,n]) => validTime(n) && n > 0).sort((a,b) => b[1] - a[1]);
-  if (durations.length) {
-    box.append(element('p', 'Measured durations · longest first', 'muted'));
-    for (const [name,n] of durations) {
-      const line = element('div', null, 'phase');
-      const meter = element('meter');
-      meter.max = durations[0][1];
-      meter.value = n;
-      meter.setAttribute('aria-label', name);
-      line.append(element('span', name), meter, element('span', elapsed(n)));
-      box.append(line);
-    }
-  }
-  if (h && !traced) box.append(element('p', 'This record has no synchronized attempt timestamps. Candidate durations are shown separately when available.', 'muted'));
+  if (h && !traced) gwWrap.append(element('p', 'This record has no synchronized attempt timestamps. Candidate durations are shown separately when available.', 'muted'));
+  box.append(gwWrap);
   return box;
 }
 
@@ -332,43 +618,132 @@ function satelliteLabel(row) {
 function voiceSummary(row) {
   const parts = [satelliteLabel(row)];
   if (row.reason === 'duplicate_utterance_suppressed') {
-    parts.push('Duplicate suppressed · empty reply');
-    if (row.duplicateDelayMs != null) parts.push(fmtNum(row.duplicateDelayMs) + ' ms after original');
+    parts.push('Duplicate suppressed');
+    if (row.duplicateDelayMs != null) parts.push(fmtNum(row.duplicateDelayMs) + ' ms');
   }
   const p = row.playback;
   if (p) {
-    parts.push('Run ' + p.phase);
-    if (p.listeningToProcessingMs != null) parts.push('Listening ' + fmtSec(p.listeningToProcessingMs/1000));
-    if (p.audioEndpointReason) parts.push('Endpoint ' + p.audioEndpointReason);
-    if (p.audioSmartTurnBackend) {
-      const stLbl = p.audioSmartTurnBackend === 'desktop_cpu' ? 'Smart Turn Desktop CPU' : p.audioSmartTurnBackend === 'proxmox_n100' ? 'Smart Turn N100' : 'Smart Turn ' + p.audioSmartTurnBackend;
-      parts.push(stLbl);
+    if (p.listeningToProcessingMs != null) parts.push('Listen ' + fmtSec(p.listeningToProcessingMs/1000));
+    if (p.audioEndpointReason) {
+      const ep = fmtEndpointLabel(p.audioEndpointReason);
+      const stB = fmtBackendLabel(p.audioSmartTurnBackend);
+      parts.push(ep + (p.audioEndpointReason === 'smart_turn' && stB ? ' (' + stB + ')' : ''));
     }
-    if (p.audioGpuTseUsed === true) parts.push('Stage 4 GPU TSE');
-    else if (p.audioGpuTseSkipReason) parts.push('Stage 4 skipped (' + p.audioGpuTseSkipReason + ')');
+    if (p.audioGpuTseUsed === true) parts.push('VoxLock TSE');
+    else if (p.audioGpuTseSkipReason) parts.push('VoxLock skipped (' + p.audioGpuTseSkipReason + ')');
     if (p.audioUpstreamSttMs != null || p.audioSttBackend) {
-      const sttLbl = p.audioSttBackend === 'desktop_gpu' ? 'Desktop GPU'
-        : p.audioSttBackend === 'desktop_cpu' ? 'Desktop CPU'
-        : p.audioSttBackend === 'proxmox_n100' ? 'N100'
-        : p.audioSttBackend === 'desktop_gpu_fallback_n100' ? 'N100 (GPU fallback)'
-        : p.audioSttBackend === 'desktop_cpu_fallback_n100' ? 'N100 (CPU fallback)'
-        : (p.audioSttBackend || '');
-      const sttText = 'Whisper' + (sttLbl ? ' [' + sttLbl + ']' : '') + (p.audioUpstreamSttMs != null ? ' ' + fmtSec(p.audioUpstreamSttMs/1000) : '');
-      parts.push(sttText);
+      const sttLbl = fmtBackendLabel(p.audioSttBackend);
+      parts.push('Whisper' + (sttLbl ? ' ' + sttLbl : '') + (p.audioUpstreamSttMs != null ? ' ' + fmtSec(p.audioUpstreamSttMs/1000) : ''));
     }
-    if (p.speechEndToSttFinalMs != null) parts.push('STT after detection ' + fmtSec(p.speechEndToSttFinalMs/1000));
-    if (p.endToEndSpeechEndToAudioMs != null) parts.push('Detected end to first audio ' + fmtSec(p.endToEndSpeechEndToAudioMs/1000));
-    else if (p.speechEndToRespondingMs != null) parts.push('Detected end to responding ' + fmtSec(p.speechEndToRespondingMs/1000));
+    if (p.speechEndToSttFinalMs != null) parts.push('STT tail ' + fmtSec(p.speechEndToSttFinalMs/1000));
+    if (p.endToEndSpeechEndToAudioMs != null) parts.push('End→Audio ' + fmtSec(p.endToEndSpeechEndToAudioMs/1000));
+    else if (p.speechEndToRespondingMs != null) parts.push('End→Resp ' + fmtSec(p.speechEndToRespondingMs/1000));
     if (p.errorStage) parts.push('Error at ' + p.errorStage);
     if (p.playbackStartObserved) {
       parts.push(p.playbackDurationMs != null ? 'Playback ' + fmtSec(p.playbackDurationMs/1000) : 'Playback started');
-    } else {
-      parts.push(p.firstAudioObserved ? 'First audio reported' : p.ttsObserved ? 'TTS reported' :
-        p.respondingObserved ? 'Responding reported' : '');
-      parts.push('Playback unconfirmed');
+    } else if (p.firstAudioObserved) {
+      parts.push('Audio sent');
+    } else if (p.ttsObserved) {
+      parts.push('TTS sent');
+    } else if (p.respondingObserved) {
+      parts.push('Responded');
+    } else if (p.phase && p.phase !== 'listening' && p.phase !== 'processing') {
+      parts.push('No TTS');
     }
   }
   return parts.filter(Boolean).join(' · ');
+}
+
+function buildTurnSummary(row, costText) {
+  const sum = element('summary', null, 'turn-summary');
+  const top = element('div', null, 'turn-top');
+  const left = element('div', null, 'turn-head-left');
+  left.append(element('span', fmtTime(row.completedAt), 'turn-time'));
+
+  const route = row.route || null;
+  const model = row.actualModel || row.requestedModel || '';
+  const outcome = row.outcome || 'unknown';
+  const routeKind = outcome === 'failed' ? 'err'
+    : (outcome === 'disconnected' || outcome === 'cancelled' || outcome === 'interrupted') ? 'warn'
+    : route === 'local' ? 'local'
+    : route === 'cloud' ? 'cloud'
+    : 'muted-chip';
+  const routeLabel = route ? (route === 'local' ? 'Local' : route === 'cloud' ? 'Cloud' : route) : 'Not dispatched';
+  left.append(element('span', model ? `${routeLabel} · ${model}` : routeLabel, 'chip ' + routeKind));
+  if (outcome !== 'completed') {
+    left.append(element('span', outcome, 'chip ' + (outcome === 'failed' ? 'err' : 'warn')));
+  }
+
+  const right = element('div', null, 'turn-head-right');
+  if (validTime(row.totalSeconds)) right.append(element('span', fmtSec(row.totalSeconds), 'turn-dur'));
+  if (costText && costText !== 'Unknown') right.append(element('span', costText, 'muted'));
+
+  top.append(left, right);
+  sum.append(top);
+
+  const sat = satelliteLabel(row);
+  const p = row.playback;
+  if (sat || p || row.reason === 'duplicate_utterance_suppressed') {
+    const meta = element('div', null, 'turn-voice');
+    if (sat) meta.append(element('span', sat, 'turn-sat'));
+    const pills = element('div', null, 'turn-pills');
+    const addPill = (text, cls = '', tip = '') => {
+      const chip = element('span', text, 'chip ' + cls);
+      if (tip) chip.title = tip;
+      pills.append(chip);
+    };
+
+    if (row.reason === 'duplicate_utterance_suppressed') {
+      addPill('Duplicate suppressed' + (row.duplicateDelayMs != null ? ` (${fmtNum(row.duplicateDelayMs)} ms)` : ''), 'warn');
+    }
+    if (p) {
+      if (p.listeningToProcessingMs != null) {
+        addPill('Listen ' + fmtSec(p.listeningToProcessingMs / 1000), 'audio');
+      }
+      if (p.audioEndpointReason) {
+        const ep = fmtEndpointLabel(p.audioEndpointReason);
+        const stB = fmtBackendLabel(p.audioSmartTurnBackend);
+        const stMs = p.audioSmartTurnMs != null ? ` · ${Math.round(p.audioSmartTurnMs)} ms` : '';
+        addPill(ep + (p.audioEndpointReason === 'smart_turn' && stB ? ` (${stB}${stMs})` : ''), 'stage');
+      }
+      if (p.audioGpuTseUsed === true) {
+        addPill('VoxLock TSE', 'tse', 'Stage 4 VoxLock 16 kHz causal speaker isolation (Windows CPU INT8)');
+      } else if (p.audioGpuTseSkipReason) {
+        addPill('VoxLock skipped: ' + p.audioGpuTseSkipReason, 'muted-chip');
+      }
+      if (p.audioUpstreamSttMs != null || p.audioSttBackend) {
+        const sttLbl = fmtBackendLabel(p.audioSttBackend);
+        const sttDur = p.audioUpstreamSttMs != null ? ' · ' + fmtSec(p.audioUpstreamSttMs / 1000) : '';
+        const sttCls = p.audioSttBackend === 'desktop_gpu' ? 'stt-gpu' : 'stt';
+        addPill('Whisper' + (sttLbl ? ' ' + sttLbl : '') + sttDur, sttCls);
+      }
+      if (p.speechEndToSttFinalMs != null) {
+        addPill('STT tail ' + fmtSec(p.speechEndToSttFinalMs / 1000), 'muted-chip');
+      }
+      if (p.endToEndSpeechEndToAudioMs != null) {
+        addPill('End→Audio ' + fmtSec(p.endToEndSpeechEndToAudioMs / 1000), 'muted-chip');
+      } else if (p.speechEndToRespondingMs != null) {
+        addPill('End→Resp ' + fmtSec(p.speechEndToRespondingMs / 1000), 'muted-chip');
+      }
+      if (p.errorStage) {
+        addPill('Error: ' + p.errorStage, 'err');
+      }
+      if (p.playbackStartObserved) {
+        addPill(p.playbackDurationMs != null ? 'Playback ' + fmtSec(p.playbackDurationMs / 1000) : 'Playback started', 'tts');
+      } else if (p.firstAudioObserved) {
+        addPill('Audio sent', 'tts');
+      } else if (p.ttsObserved) {
+        addPill('TTS sent', 'tts', 'TTS audio generated and handed to satellite (Home Assistant does not expose speaker playback confirmation for this satellite)');
+      } else if (p.respondingObserved) {
+        addPill('Responded', 'tts');
+      } else if (outcome !== 'completed') {
+        addPill('No TTS', 'warn');
+      }
+    }
+    if (pills.childElementCount) meta.append(pills);
+    sum.append(meta);
+  }
+  return sum;
 }
 
 function conversationKey(row) {
@@ -557,19 +932,60 @@ class GatewayHistoryCard extends HTMLElement {
       .metrics { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr)); }
       .metrics > div { background:var(--secondary-background-color); padding:10px; border-radius:8px; }
       .metrics strong { display:block; font-size:1.15rem; margin-top:4px; }
-      .timeline { margin:12px 0; padding:14px; border:1px solid var(--divider-color); border-radius:12px; font-size:.86rem; font-variant-numeric:tabular-nums; }
-      .time-axis, .time-label { display:flex; justify-content:space-between; margin:9px 0 4px; gap:5px; }
-      .time-axis { font-size:.78rem; color:var(--secondary-text-color); }
-      .track { height:10px; background:var(--secondary-background-color,#eee); position:relative; border-radius:4px; }
-      .interval { position:absolute; height:100%; background:var(--primary-color,#168acf); border-radius:4px; }
+      .timeline { margin:12px 0; padding:14px; border:1px solid var(--divider-color); border-radius:12px; font-size:.84rem; font-variant-numeric:tabular-nums; display:grid; gap:14px; }
+      .voice-timeline { padding-bottom:12px; border-bottom:1px solid var(--divider-color); }
+      .tl-hdr { display:flex; justify-content:space-between; align-items:baseline; gap:8px; flex-wrap:wrap; }
+      .time-axis, .time-label { display:flex; justify-content:space-between; margin:7px 0 3px; gap:6px; align-items:center; }
+      .time-line.indent { padding-inline-start:12px; }
+      .time-line.indent .time-label { font-size:.79rem; color:var(--secondary-text-color); }
+      .tl-name { display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
+      .tl-tag { font-size:.72rem; padding:1px 6px; border-radius:999px; background:var(--secondary-background-color); color:var(--secondary-text-color); border:1px solid var(--divider-color); }
+      .tl-dur { flex:none; font-size:.79rem; color:var(--secondary-text-color); }
+      .time-axis { font-size:.74rem; color:var(--secondary-text-color); }
+      .track { height:10px; background:var(--secondary-background-color,#eee); position:relative; border-radius:4px; overflow:hidden; }
+      .interval { position:absolute; height:100%; min-width:3px; background:var(--primary-color,#168acf); border-radius:4px; }
       .interval.local { background:var(--success-color,#329464); }
       .interval.cloud { background:#9167de; }
       .interval.wait { background:var(--warning-color,#ec9c2c); }
-      .selection { position:absolute; top:-3px; height:16px; border-inline-start:2px solid var(--primary-text-color,#333); }
-      .timeline details { margin-top:12px; }
+      .interval.audio { background:#2a8f9d; }
+      .interval.audio-sub { background:#45a8b5; }
+      .interval.tse { background:#0ea5e9; }
+      .interval.stage { background:#14b8a6; }
+      .interval.stt { background:#3b82f6; }
+      .interval.ha-intent { background:#d97706; }
+      .interval.ha-prep { background:#f59e0b; }
+      .interval.llm-prompt { background:#65a30d; }
+      .interval.tts { background:#db2777; }
+      .selection { position:absolute; top:-2px; height:14px; border-inline-start:2px solid var(--primary-text-color,#333); }
+      .selection.marker-text { border-inline-start-color:var(--success-color,#329464); }
+      .selection.marker-tts { border-inline-start-color:#db2777; }
+      .tl-legend { display:flex; flex-wrap:wrap; gap:10px; margin-top:8px; }
+      .timeline details { margin-top:8px; }
       .event { display:grid; grid-template-columns:80px 1fr; gap:8px; padding:4px 0; }
-      .phase { display:grid; grid-template-columns:minmax(0,1.3fr) minmax(0,2fr) auto; gap:10px; margin:6px 0; align-items:center; }
-      .phase meter { width:100%; }
+      .turn-summary { list-style:none; cursor:pointer; display:grid; gap:6px; padding:4px 0; }
+      .turn-summary::-webkit-details-marker { display:none; }
+      .turn-top { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+      .turn-head-left { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
+      .turn-head-left::before { content:'▸'; font-size:.82rem; color:var(--secondary-text-color); transition:transform .12s; }
+      details[open] > .turn-summary .turn-head-left::before { transform:rotate(90deg); }
+      .turn-head-right { display:flex; align-items:center; gap:8px; flex:none; font-variant-numeric:tabular-nums; }
+      .turn-time { font-weight:600; font-size:.88rem; }
+      .turn-dur { font-weight:600; font-size:.88rem; }
+      .turn-voice { display:grid; gap:5px; padding-inline-start:14px; }
+      .turn-sat { font-size:.75rem; color:var(--secondary-text-color); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .turn-pills { display:flex; flex-wrap:wrap; gap:5px; }
+      .chip { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:.76rem; line-height:1.35; font-weight:500; background:var(--secondary-background-color); color:var(--primary-text-color); border:1px solid var(--divider-color); }
+      .chip.local { background:color-mix(in srgb,var(--success-color,#329464) 15%,transparent); border-color:color-mix(in srgb,var(--success-color,#329464) 40%,transparent); color:var(--success-color,#329464); }
+      .chip.cloud { background:color-mix(in srgb,#9167de 15%,transparent); border-color:color-mix(in srgb,#9167de 40%,transparent); color:#9167de; }
+      .chip.warn { background:color-mix(in srgb,var(--warning-color,#ec9c2c) 16%,transparent); border-color:color-mix(in srgb,var(--warning-color,#ec9c2c) 45%,transparent); color:var(--warning-color,#ec9c2c); }
+      .chip.err { background:color-mix(in srgb,var(--error-color,#c33) 15%,transparent); border-color:color-mix(in srgb,var(--error-color,#c33) 45%,transparent); color:var(--error-color,#c33); }
+      .chip.audio { background:color-mix(in srgb,#2a8f9d 14%,transparent); border-color:color-mix(in srgb,#2a8f9d 35%,transparent); }
+      .chip.tse { background:color-mix(in srgb,#0ea5e9 14%,transparent); border-color:color-mix(in srgb,#0ea5e9 38%,transparent); }
+      .chip.stage { background:color-mix(in srgb,#14b8a6 14%,transparent); border-color:color-mix(in srgb,#14b8a6 38%,transparent); }
+      .chip.stt-gpu { background:color-mix(in srgb,#3b82f6 16%,transparent); border-color:color-mix(in srgb,#3b82f6 42%,transparent); }
+      .chip.stt { background:color-mix(in srgb,#64748b 14%,transparent); border-color:color-mix(in srgb,#64748b 35%,transparent); }
+      .chip.tts { background:color-mix(in srgb,#db2777 12%,transparent); border-color:color-mix(in srgb,#db2777 35%,transparent); }
+      .chip.muted-chip { color:var(--secondary-text-color); }
       .decision { display:grid; gap:6px; margin:10px 0; padding:12px; line-height:1.45; overflow-wrap:anywhere;
         background:var(--secondary-background-color); border-inline-start:3px solid var(--primary-color); border-radius:6px; }
       .decision a { color:var(--primary-color); }
@@ -735,12 +1151,11 @@ class GatewayHistoryCard extends HTMLElement {
       groupActions.append(debugBtn);
       section.append(groupActions);
       for(const row of rows) {
-        const detail=element('details',null,'request');detail.append(element('summary',`${fmtTime(row.completedAt)} · ${row.route||'Not dispatched'} · ${row.actualModel||row.requestedModel||'Unknown model'} · ${row.outcome||'Unknown'} · ${fmtSec(row.totalSeconds)} · ${this.cost(row.estimatedApiCostUsd)}`));
-        const voice=voiceSummary(row);
-        if(voice) detail.querySelector('summary').append(element('div',voice,'muted voice'));
+        const detail=element('details',null,'request');
+        detail.append(buildTurnSummary(row, this.cost(row.estimatedApiCostUsd)));
         detail.append(decision(row));
         if (row.playback?.listeningToProcessingMs != null) {
-          detail.append(element('p','Listening includes your speech and transcription. Assist can report speech end when transcription finishes. The difference between elapsed time and audio span can include buffering or transcription. It does not measure silence. Responding can start before audible playback. Voice intervals overlap the gateway request.','muted'));
+          detail.append(element('p','Listening includes your speech and transcription. Stage 4 VoxLock and Stage 2 Smart Turn overlap audio capture; HA intent overlaps the gateway LLM request.','muted'));
         }
         detail.addEventListener('toggle', () => {
           if (detail.open && !detail.querySelector('.timeline')) detail.querySelector('.decision').after(requestTimeline(row));
@@ -788,10 +1203,10 @@ class GatewayHistoryCard extends HTMLElement {
             timing('Smart Turn inference',p.audioSmartTurnMs);
             add('Smart Turn backend',p.audioSmartTurnBackend);
             timing('Speaker gate inference',p.audioSpeakerGateMs);
-            add('Stage 4 GPU TSE used',p.audioGpuTseUsed===true?'Yes':p.audioGpuTseUsed===false?'No':'—');
-            add('Stage 4 GPU TSE skip reason',p.audioGpuTseSkipReason);
+            add('Stage 4 VoxLock TSE used',p.audioGpuTseUsed===true?'Yes':p.audioGpuTseUsed===false?'No':'—');
+            add('Stage 4 VoxLock TSE skip reason',p.audioGpuTseSkipReason);
             add('STT backend',p.audioSttBackend);
-            timing('Upstream Wyoming STT',p.audioUpstreamSttMs);
+            timing('Whisper STT',p.audioUpstreamSttMs);
           }
         }
         const warm=row.sharedWarmup;if(warm && typeof warm==='object'){add('Shared warm-up ID',warm.id);add('Stage at completion',warm.stage);add('Shared gate wait',fmtSec(warm.gateWaitSeconds));add('Shared upstream wait',fmtSec(warm.upstreamWaitSeconds));add('Shared model load',fmtSec(warm.loadSeconds));add('Shared elapsed',fmtSec(warm.elapsedSeconds));add('Shared warm-up finished',warm.finished);}

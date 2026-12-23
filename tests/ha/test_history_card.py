@@ -23,7 +23,7 @@ def main():
           window.calls=[];
           window.records=[
             {id:'1',hasContent:true,satelliteEntityId:'assist_satellite.study',voiceCorrelationQuality:'ha_device',
-              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200,listeningToProcessingMs:3400,speechEndToSttFinalMs:450,speechEndToRespondingMs:1300,vadSilenceTargetMs:700,vadAudioSpanMs:850,vadEventSpanMs:900,vadEventMinusAudioMs:50,audioEndpointReason:'smart_turn',audioListenMs:820,audioEndpointLatencyMs:360,audioSmartTurnMs:22,audioSpeakerGateMs:18,audioGpuTseUsed:true,audioUpstreamSttMs:140,audioHasUnprocessedClip:true,audioHasProcessedClip:true},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
+              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200,listeningToProcessingMs:3400,speechEndToSttFinalMs:450,speechEndToRespondingMs:1300,vadSilenceTargetMs:700,vadAudioSpanMs:850,vadEventSpanMs:900,vadEventMinusAudioMs:50,audioEndpointReason:'smart_turn',audioListenMs:820,audioEndpointLatencyMs:360,audioSmartTurnMs:22,audioSmartTurnBackend:'desktop_cpu',audioSpeakerGateMs:18,audioGpuTseUsed:true,audioUpstreamSttMs:140,audioSttBackend:'desktop_gpu',audioHasUnprocessedClip:true,audioHasProcessedClip:true},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
               localTimeline:{start:0.1,queueStart:0.1,queueEnd:0.2,dispatch:0.2,cancel:2.4,end:2.5},
               cloudTimeline:{start:1,dispatch:1.1,offer:1.7,downstream:1.85,end:2},
               localSeconds:1.05,cloudSeconds:1,cloudPenaltyPercent:10,localAffinityAfter:true,fallbackTrigger:"first_content_timeout",firstContentBudgetMilliseconds:750,affinityDecision:"retained_after_cloud_win",localFirstProgressSeconds:0.21,localPreparedAfter:true,localFailureDetail:"context_overflow"},sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
@@ -43,13 +43,17 @@ def main():
           card.setConfig({title:'History test',page_size:30});card.hass=hassMock;document.querySelector('main').append(card);
         }''')
         page.get_by_text('4 requests on this page').wait_for()
-        assert 'assist_satellite.study' in page.locator('.request > summary').first.inner_text()
-        assert 'Listening 3.4 s' in page.locator('.request > summary').first.inner_text()
-        assert 'Endpoint smart_turn' in page.locator('.request > summary').first.inner_text()
-        assert 'Stage 4 GPU TSE' in page.locator('.request > summary').first.inner_text()
-        assert 'STT after detection 0.45 s' in page.locator('.request > summary').first.inner_text()
-        assert 'Detected end to responding 1.3 s' in page.locator('.request > summary').first.inner_text()
-        assert 'Playback 1.2 s' in page.locator('.request > summary').first.inner_text()
+        first_summary = page.locator('.request > summary').first.inner_text()
+        assert 'assist_satellite.study' in first_summary
+        assert 'Listen 3.4 s' in first_summary
+        assert 'Smart Turn (Desktop CPU' in first_summary
+        assert 'VoxLock TSE' in first_summary
+        assert 'Whisper Desktop GPU' in first_summary
+        assert 'STT tail 0.45 s' in first_summary
+        assert 'End→Resp 1.3 s' in first_summary
+        assert 'Playback 1.2 s' in first_summary
+        assert 'Playback unconfirmed' not in first_summary
+        assert 'Stage 4 GPU TSE' not in first_summary
         assert '€0.0008' in page.locator('.group').first.inner_text()
         assert page.locator('.group').count() == 3, 'Unassigned rows were incorrectly grouped'
         assert page.locator('img').count() == 0, 'Untrusted model text inserted as HTML'
@@ -81,8 +85,11 @@ def main():
         assert page.locator('.group').count() == 1
         page.locator('.request > summary').first.click()
         timeline=page.locator('.timeline').first
+        timeline.get_by_text('End-to-end voice turn timeline', exact=True).wait_for()
+        timeline.get_by_text('Stage 4 · VoxLock TSE', exact=True).wait_for()
+        timeline.get_by_text('Whisper STT', exact=True).wait_for()
         timeline.get_by_text('Some work continued',exact=False).wait_for()
-        assert timeline.locator('.interval.cloud').evaluate('e=>[e.style.left,e.style.width]')==['40%','40%']
+        assert timeline.locator('.gw-timeline .interval.cloud').evaluate('e=>[e.style.left,e.style.width]')==['40%','40%']
         timeline.get_by_text('Event times from request start').click()
         events=timeline.locator('.event').all_text_contents()
         assert any('Local cancellation requested' in e and '2.4 s' in e for e in events)
@@ -95,10 +102,10 @@ def main():
         for label, expected in [('Last voiced frame to detected end', 'Unavailable'), ('Configured silence target', '700'),
                                 ('Audio between detected positions', '850'), ('Elapsed minus audio', '50'),
                                 ('Elapsed between speech detection events', '900'), ('Detected end to final transcript', '450'), ('Detected end to first audio', 'Unavailable'),
-                                ('Audio listen duration', '820'), ('Audio endpoint latency', '360'), ('Smart Turn inference', '22'), ('Speaker gate inference', '18'), ('Upstream Wyoming STT', '140')]:
+                                ('Audio listen duration', '820'), ('Audio endpoint latency', '360'), ('Smart Turn inference', '22'), ('Speaker gate inference', '18'), ('Whisper STT', '140')]:
             assert first_req.get_by_text(label+' (ms)', exact=True).evaluate('e=>e.nextElementSibling.textContent') == expected
         assert first_req.get_by_text('Audio endpoint reason', exact=True).evaluate('e=>e.nextElementSibling.textContent') == 'smart_turn'
-        assert first_req.get_by_text('Stage 4 GPU TSE used', exact=True).evaluate('e=>e.nextElementSibling.textContent') == 'Yes'
+        assert first_req.get_by_text('Stage 4 VoxLock TSE used', exact=True).evaluate('e=>e.nextElementSibling.textContent') == 'Yes'
         assert not page.evaluate('window.calls.some(c=>c.service==="get_history_audio")')
         first_req.get_by_role('button', name='Play original audio (Stages 1–3)').click()
         first_req.get_by_text('Original audio (Stages 1–3)', exact=True).wait_for()

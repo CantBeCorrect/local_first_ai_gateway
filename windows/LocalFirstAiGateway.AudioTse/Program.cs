@@ -30,6 +30,7 @@ var tokenHash = SHA256.HashData(Encoding.UTF8.GetBytes(token));
 var builder = WebApplication.CreateBuilder();
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
+builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
 builder.WebHost.ConfigureKestrel(options =>
 {
     options.Limits.MaxRequestBodySize = 4 * 1024 * 1024;
