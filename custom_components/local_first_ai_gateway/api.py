@@ -137,7 +137,7 @@ class GatewayApi:
                  "maintenance_stop": "maintenance/stop", "check_update": "deployment/check", "check_windows_update": "windows-update/check", "clear_queue": "queue/clear", "revalidate_metadata": "metadata/revalidate", "audio_download_models": "audio/models/download"}
         if action not in paths:
             raise GatewayError("invalid_value")
-        timeout = 120 if action == "audio_download_models" else (50 if action == "refresh_prices" else 10)
+        timeout = 600 if action == "audio_download_models" else (50 if action == "refresh_prices" else 10)
         return await self.request("/gateway/manage/" + paths[action], method="POST", timeout=timeout)
 
     async def stream_audio_stt(
@@ -249,6 +249,7 @@ class GatewayApi:
                     "audioSmartTurnMs", "audioSpeakerGateMs", "audioGpuTseUsed",
                     "audioGpuTseSkipReason", "audioUpstreamSttMs",
                     "audioHasUnprocessedClip", "audioHasProcessedClip",
+                    "audioSttBackend", "audioSmartTurnBackend",
                 ) if isinstance(playback.get(k), (str, bool, int, float))}
                 safe_playback.update({k: playback[k] for k in _VOICE_TIMINGS if type(playback.get(k)) in (float, int)})
                 avail = playback.get("stageAvailability")
@@ -401,7 +402,8 @@ class GatewayApi:
                       "estimatedApiCostUsd", "gatewayOutcome",
                       "audioEndpointReason", "audioListenMs", "audioEndpointLatencyMs", "audioSmartTurnMs",
                       "audioSpeakerGateMs", "audioGpuTseUsed", "audioGpuTseSkipReason", "audioUpstreamSttMs",
-                      "audioHasUnprocessedClip", "audioHasProcessedClip")
+                      "audioHasUnprocessedClip", "audioHasProcessedClip",
+                      "audioSttBackend", "audioSmartTurnBackend")
         safe_runs = [{k: row[k] for k in run_fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
                      for row in result["runs"] if isinstance(row, dict)]
         summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
@@ -547,5 +549,5 @@ class GatewayApi:
         raw_vt = doc.get("voiceTelemetry")
         voice_telemetry = fields(raw_vt, ("totalRuns", "warmRuns", "coldRuns", "unknownWarmthRuns", "localRuns", "cloudRuns", "nativeFastPathRuns", "suppressedOrRejectedRuns", "failedRuns", "totalEstimatedCostUsd")) if isinstance(raw_vt, dict) else {}
         voice_telemetry.update(voice_timing_summary(raw_vt))
-        audio = fields(doc.get("audio"), ("pipelineEnabled", "gpuTseActive", "gpuTseSkipReason", "lastEndpointReason", "lastEndpointLatencyMs", "lastTurnUtc", "modelsReady", "modelsTotal"))
+        audio = fields(doc.get("audio"), ("pipelineEnabled", "gpuTseActive", "gpuTseSkipReason", "lastEndpointReason", "lastEndpointLatencyMs", "lastTurnUtc", "modelsReady", "modelsTotal", "desktopSttReady", "lastSttBackend", "lastSmartTurnBackend", "desktopSmartTurnReady", "desktopSttModel", "desktopSttGpuLoaded"))
         return {k: doc.get(k) for k in ("ollamaReachable", "assistContextV1", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "exchangeRate": fields(doc.get("exchangeRate"), ("displayCurrency", "usdToDisplay", "usdToEur", "source", "fixingDate", "fetchedAt", "stale")), "runnerContext": runner_ctx, "gamingEviction": fields(doc.get("gamingEviction"), ("state", "evictedCount", "model", "reason")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": model_health, "localModels": local_models, "voicePreparation": voice_prep, "voiceTelemetry": voice_telemetry, "audio": audio, "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "unidentifiedPercent", "protectedPercent", "attributionVersion", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}
