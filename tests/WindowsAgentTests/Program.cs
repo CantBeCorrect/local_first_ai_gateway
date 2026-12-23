@@ -263,6 +263,27 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
     var squeezedResp = await client.SendAsync(squeezedReq);
     Check(squeezedResp.StatusCode == HttpStatusCode.ServiceUnavailable && !fakeSidecar.IsRunning,
         $"Resident sidecar must reject and unload when free VRAM drops to 900MiB (<1024MiB running floor), got {(int)squeezedResp.StatusCode}, running={fakeSidecar.IsRunning}");
+
+    // 7k. CPU-based VoxLock sidecar (requireGpuVram: false) must succeed even when FreeVramMiB is 0.
+    fakeVram.FreeVramMiB = 0;
+    using var cpuMgr = new AudioTseManager(
+        IPAddress.Loopback,
+        0,
+        testToken,
+        fakeVram,
+        new FakeSidecarRuntime(),
+        isDesktopProtected: () => false,
+        isOllamaWarming: () => false,
+        sidecarHttp: sidecarHttp,
+        sidecarProxyTimeout: TimeSpan.FromMilliseconds(80),
+        requireGpuVram: false);
+    cpuMgr.Start();
+    using var cpuClient = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{cpuMgr.BoundPort}") };
+    cpuClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", testToken);
+    var cpuSessResp = await cpuClient.PostAsync("/tse/session",
+        new StringContent("{\"sampleRate\":16000,\"anchorPcmBase64\":\"AAAA\"}", Encoding.UTF8, "application/json"));
+    Check(cpuSessResp.StatusCode == HttpStatusCode.OK,
+        $"CPU VoxLock manager (requireGpuVram: false) must succeed even with 0 MiB free VRAM, got {(int)cpuSessResp.StatusCode}");
 }
 
 Console.WriteLine("Windows AudioTseManager VRAM gating, unload cleanup, desktop protection, and timeout tests passed.");

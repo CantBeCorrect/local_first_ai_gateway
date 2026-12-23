@@ -86,8 +86,9 @@ sealed class DesktopService : ServiceBase
                 new NvmlVramHeadroomProvider(),
                 new ProcessTseSidecarRuntime(log: Log),
                 isDesktopProtected: () => suspended,
-                isOllamaWarming: () => !ollamaReachable,
-                log: Log);
+                isOllamaWarming: () => false,
+                log: Log,
+                requireGpuVram: false);
             audioTse.Start();
         } catch (Exception ex) {
             Log("AudioTse proxy startup skipped: " + ex.GetType().Name);

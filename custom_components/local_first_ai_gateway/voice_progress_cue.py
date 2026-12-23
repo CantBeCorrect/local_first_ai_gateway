@@ -264,13 +264,37 @@ class VoiceProgressCueManager:
             if self._closed:
                 return
             entity_id = event.data.get("entity_id")
-            if not isinstance(entity_id, str) or not self._tracks(entity_id):
+            if not isinstance(entity_id, str):
                 return
             new_state = event.data.get("new_state")
+            old_state = event.data.get("old_state")
+            # If any TTS entity begins generating/streaming while a satellite is waiting in
+            # processing, suppress pending progress-cue audio immediately so an announce=True
+            # chime never collides with or preempts the satellite's real TTS response.
+            if entity_id.startswith("tts."):
+                new_val = new_state.state if new_state is not None else ""
+                old_val = old_state.state if old_state is not None else ""
+                if new_val and new_val not in ("unavailable", "unknown") and new_val != old_val:
+                    self.observe_tts_started()
+                return
+            if not self._tracks(entity_id):
+                return
             phase = new_state.state if new_state is not None else "unavailable"
             self.observe_state(entity_id, phase)
 
         self._unsubscribe = self.hass.bus.async_listen(EVENT_STATE_CHANGED, _on_state_change)
+
+    def observe_tts_started(self) -> None:
+        """Cancel pending progress cue timers once TTS streaming begins."""
+        if self._closed or not self._timers:
+            return
+        pending = list(self._timers.items())
+        self._timers.clear()
+        for sat_id, task in pending:
+            if not task.done():
+                task.cancel()
+            self._suppressed_count += 1
+            self._recent_events.append({"state": "suppressed_tts_started", "satellite_id": sat_id})
 
     def observe_state(self, satellite_id: str, phase: str) -> None:
         if self._closed or not self._tracks(satellite_id):

@@ -204,6 +204,7 @@ internal sealed class AudioTseManager : IDisposable
     private readonly Func<bool> isDesktopProtected;
     private readonly Func<bool> isOllamaWarming;
     private readonly Func<bool> isModelReady;
+    private readonly bool requireGpuVram;
     private readonly HttpClient sidecarHttp;
     private readonly Action<string> log;
     private readonly RateLimitedErrorLogger proxyErrors;
@@ -252,7 +253,8 @@ internal sealed class AudioTseManager : IDisposable
         TimeSpan? sidecarProxyTimeout = null,
         Action<string>? log = null,
         Func<bool>? isModelReady = null,
-        TimeSpan? modelDownloadTimeout = null)
+        TimeSpan? modelDownloadTimeout = null,
+        bool requireGpuVram = true)
     {
         this.listenIp = listenIp;
         requestedPort = port;
@@ -263,6 +265,7 @@ internal sealed class AudioTseManager : IDisposable
         this.isDesktopProtected = isDesktopProtected ?? (() => false);
         this.isOllamaWarming = isOllamaWarming ?? (() => false);
         this.isModelReady = isModelReady ?? HasVerifiedDefaultTseModelOnDisk;
+        this.requireGpuVram = requireGpuVram;
         this.sidecarHttp = sidecarHttp ?? new HttpClient(new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
@@ -317,6 +320,13 @@ internal sealed class AudioTseManager : IDisposable
                 {
                     if (isDesktopProtected() && sidecar.IsRunning)
                         await UnloadNowAsync("desktop_protection_active", stopping);
+                    else if (!requireGpuVram && !isDesktopProtected() && isModelReady() && !sidecar.IsRunning)
+                    {
+                        // Pre-start the CPU-based VoxLock sidecar once verified models are on disk so the
+                        // very first voice turn after boot/update never hits a cold-start session_init_failed.
+                        if (sidecar.TryEnsureStarted(bearerToken, out _))
+                            await WaitForSidecarReadyAsync(TimeSpan.FromSeconds(10), stopping);
+                    }
 
                     var freeVram = vramProvider.GetFreeVramMiB();
                     var report = new
@@ -457,23 +467,26 @@ internal sealed class AudioTseManager : IDisposable
                     }
 
                     bool wasRunning = sidecar.IsRunning;
-                    // Credit the sidecar's own already-allocated VRAM (~386 MiB) when resident so it
-                    // does not lock itself out right after cold-starting, while still unloading cleanly
-                    // if an external app squeezes free VRAM below the lower running floor.
-                    int effectiveMinVram = wasRunning
-                        ? Math.Max(512, minVram - 512)
-                        : minVram;
-
-                    var freeVram = vramProvider.GetFreeVramMiB();
-                    if (freeVram is not long free || free < effectiveMinVram)
+                    if (requireGpuVram)
                     {
-                        proxyErrors.RecordError("tse_guard", "vram_insufficient",
-                            $"AudioTse rejected {req.Path}: vram_insufficient (free={freeVram?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}MiB, min={effectiveMinVram}MiB, configured={minVram}MiB, resident={wasRunning}).");
-                        if (wasRunning)
-                            await UnloadNowAsync("vram_insufficient", ct);
-                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
-                            new { error = "vram_insufficient", freeVramMiB = freeVram, minFreeVramMiB = effectiveMinVram }, ct);
-                        return;
+                        // Credit the sidecar's own already-allocated VRAM (~386 MiB) when resident so it
+                        // does not lock itself out right after cold-starting, while still unloading cleanly
+                        // if an external app squeezes free VRAM below the lower running floor.
+                        int effectiveMinVram = wasRunning
+                            ? Math.Max(512, minVram - 512)
+                            : minVram;
+
+                        var freeVram = vramProvider.GetFreeVramMiB();
+                        if (freeVram is not long free || free < effectiveMinVram)
+                        {
+                            proxyErrors.RecordError("tse_guard", "vram_insufficient",
+                                $"AudioTse rejected {req.Path}: vram_insufficient (free={freeVram?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}MiB, min={effectiveMinVram}MiB, configured={minVram}MiB, resident={wasRunning}).");
+                            if (wasRunning)
+                                await UnloadNowAsync("vram_insufficient", ct);
+                            await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
+                                new { error = "vram_insufficient", freeVramMiB = freeVram, minFreeVramMiB = effectiveMinVram }, ct);
+                            return;
+                        }
                     }
 
                     if (!sidecar.TryEnsureStarted(bearerToken, out var startErr))

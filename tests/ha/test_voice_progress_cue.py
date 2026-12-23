@@ -159,6 +159,27 @@ class VoiceProgressCueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hass.bus.events[-1][1]["state"], "stopped")
         mgr.close()
 
+    async def test_tts_started_suppresses_pending_progress_cue(self):
+        hass = FakeHass()
+        played = []
+
+        async def fake_play(_hass, sat, sound):
+            played.append((sat, sound))
+            return True
+
+        mgr = cue_mod.VoiceProgressCueManager(hass, threshold_ms=80, sound="soft_pulse", play_audio=fake_play)
+        mgr.observe_state("assist_satellite.office", "processing")
+        await asyncio.sleep(0.02)
+        mgr.observe_tts_started()
+        await asyncio.sleep(0.10)
+
+        self.assertEqual(played, [])
+        self.assertEqual(mgr.active_satellites, set())
+        snap = mgr.diagnostics_snapshot()
+        self.assertEqual(snap["suppressed_count"], 1)
+        self.assertEqual(snap["recent_events"][-1]["state"], "suppressed_tts_started")
+        mgr.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

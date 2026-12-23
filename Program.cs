@@ -129,8 +129,14 @@ var audioModelManager = new AudioModelManager(configuredAudioModelsDir, audioMod
 var wyomingStt = new WyomingSttClient();
 var gpuTseHttpClient = new HttpGpuTseClient(client);
 AudioPipelineCoordinator? audioPipeline = null;
-Task BeforeOllamaModelLoad(CancellationToken ct) =>
-    audioPipeline is null ? Task.CompletedTask : audioPipeline.NotifyModelLoadStartingAsync(CurrentSettings(), "ollama_model_load", ct);
+Task BeforeOllamaModelLoad(CancellationToken ct) {
+    if (audioPipeline is null) return Task.CompletedTask;
+    var (_, _, report) = audioPipeline.AgentTseState();
+    // CPU-based VoxLock TSE uses 0 MiB GPU VRAM and does not compete with Ollama model loads.
+    if (string.Equals(report?.Provider, "VoxLock-CPU", StringComparison.OrdinalIgnoreCase))
+        return Task.CompletedTask;
+    return audioPipeline.NotifyModelLoadStartingAsync(CurrentSettings(), "ollama_model_load", ct);
+}
 var router = new HybridRouter(settings, client, upstream, localGate,
     ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,residentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad);
 var readinessPoll = router.PollAsync();
@@ -148,23 +154,26 @@ AudioGpuTseEligibility EvaluateGpuTseEligibility(RuntimeSettings cfg) {
         prot = ProtectionStatus();
     }
     if (!hasExplicitOverride && !agentOnline) return new(false, "pc_asleep", null, null, null);
-    if (observedRouter.Warming) return new(false, "llm_warming", null, null, null);
-    if (!observedRouter.LatestReady && !observedRouter.HasAnyResidentModel) return new(false, "llm_not_resident", null, null, null);
     if (prot.BlockLocal) return new(false, "desktop_protected", null, null, null);
     var (tseOnline, agentEndpoint, agentReport) = audioPipeline?.AgentTseState() ?? (false, null, null);
+    bool isCpuProvider = !hasExplicitOverride && string.Equals(agentReport?.Provider, "VoxLock-CPU", StringComparison.OrdinalIgnoreCase);
     long? freeVramMiB = null;
     if (desktopProtection.Memory(cfg.GpuAttributionMaxAgeSeconds) is { } mem)
         freeVramMiB = Math.Max(0, (mem.Total - mem.Used) / 1_048_576L);
     else if (agentReport?.FreeVramMiB is long reportedFree)
         freeVramMiB = reportedFree;
-    bool sidecarAlreadyRunning = !hasExplicitOverride && agentReport is { SidecarRunning: true };
-    int effectiveMinFreeVramMiB = sidecarAlreadyRunning
-        ? Math.Max(512, cfg.AudioGpuTseMinFreeVramMiB - 512)
-        : cfg.AudioGpuTseMinFreeVramMiB;
-    if (freeVramMiB is long free && free < effectiveMinFreeVramMiB)
-        return new(false, "vram_insufficient", null, null, free);
-    if (freeVramMiB is null && cfg.DesktopProtectionEnabled)
-        return new(false, "vram_unknown", null, null, null);
+    if (!isCpuProvider) {
+        if (observedRouter.Warming) return new(false, "llm_warming", null, null, freeVramMiB);
+        if (!observedRouter.LatestReady && !observedRouter.HasAnyResidentModel) return new(false, "llm_not_resident", null, null, freeVramMiB);
+        bool sidecarAlreadyRunning = !hasExplicitOverride && agentReport is { SidecarRunning: true };
+        int effectiveMinFreeVramMiB = sidecarAlreadyRunning
+            ? Math.Max(512, cfg.AudioGpuTseMinFreeVramMiB - 512)
+            : cfg.AudioGpuTseMinFreeVramMiB;
+        if (freeVramMiB is long free && free < effectiveMinFreeVramMiB)
+            return new(false, "vram_insufficient", null, null, free);
+        if (freeVramMiB is null && cfg.DesktopProtectionEnabled)
+            return new(false, "vram_unknown", null, null, null);
+    }
     var endpoint = hasExplicitOverride ? configuredAudioTseEndpoint : (tseOnline ? agentEndpoint : null);
     if (string.IsNullOrWhiteSpace(endpoint))
         return new(false, "tse_unavailable", null, null, freeVramMiB);
