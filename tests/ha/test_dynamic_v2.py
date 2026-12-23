@@ -440,6 +440,7 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.s.index.rebuild_sync()
         self.set("media_player.google_tv_streamer", "off", friendly_name="Living Room TV")
         self.set("remote.google_tv_streamer", "off", friendly_name="Living Room TV")
+        self.reader.exposed.update({"media_player.google_tv_streamer", "remote.google_tv_streamer"})
         tv_out = await self.call(action="turn_on", query="Fernseher")
         self.assertTrue(tv_out["ok"], tv_out)
         self.assertEqual(self.calls[-1][0], "media_player.google_tv_streamer")
