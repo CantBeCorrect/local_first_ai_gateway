@@ -1121,7 +1121,11 @@ def cmd_trace(args: argparse.Namespace, gw: GatewayClient, ha: HaClient) -> int:
             print(
                 f"  - run={ar.get('runKey')} reason={ar.get('audioEndpointReason')} "
                 f"listen={ar.get('audioListenMs')}ms endpointLatency={ar.get('audioEndpointLatencyMs')}ms "
-                f"smartTurn={ar.get('audioSmartTurnMs')}ms speakerGate={ar.get('audioSpeakerGateMs')}ms "
+                f"smartTurn={ar.get('audioSmartTurnMs')}ms "
+                f"smartTurnBackend={ar.get('audioSmartTurnBackend')} "
+                f"smartTurnProb={ar.get('audioSmartTurnProbability')} "
+                f"smartTurnCalls={ar.get('audioSmartTurnEvaluations')} "
+                f"speakerGate={ar.get('audioSpeakerGateMs')}ms "
                 f"gpuTse={ar.get('audioGpuTseUsed')} skip={ar.get('audioGpuTseSkipReason')} "
                 f"stt={ar.get('audioUpstreamSttMs')}ms"
             )

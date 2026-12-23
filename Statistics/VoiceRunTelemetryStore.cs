@@ -25,7 +25,8 @@ public sealed record PlaybackDiagnostics(string Phase, string Quality, string? A
     double? AudioSpeakerGateMs = null, bool? AudioGpuTseUsed = null,
     string? AudioGpuTseSkipReason = null, double? AudioUpstreamSttMs = null,
     bool? AudioHasUnprocessedClip = null, bool? AudioHasProcessedClip = null,
-    string? AudioSttBackend = null, string? AudioSmartTurnBackend = null);
+    string? AudioSttBackend = null, string? AudioSmartTurnBackend = null,
+    double? AudioSmartTurnProbability = null, int? AudioSmartTurnEvaluations = null);
 
 public sealed record VoiceRunEventInput(
     string Satellite,
@@ -171,6 +172,8 @@ public sealed record VoiceRunRecord
     public bool? AudioHasProcessedClip { get; init; }
     public string? AudioSttBackend { get; init; }
     public string? AudioSmartTurnBackend { get; init; }
+    public double? AudioSmartTurnProbability { get; init; }
+    public int? AudioSmartTurnEvaluations { get; init; }
 
     private static double? DeltaMs(double? start, double? end)
     {
@@ -435,7 +438,9 @@ public sealed class VoiceRunTelemetryStore
         bool? hasUnprocessedClip = null,
         bool? hasProcessedClip = null,
         string? sttBackend = null,
-        string? smartTurnBackend = null)
+        string? smartTurnBackend = null,
+        double? smartTurnProbability = null,
+        int? smartTurnEvaluations = null)
     {
         var now = clock.GetUtcNow();
         lock (gate) try
@@ -491,7 +496,11 @@ public sealed class VoiceRunTelemetryStore
                 AudioHasUnprocessedClip = hasUnprocessedClip ?? existing?.AudioHasUnprocessedClip,
                 AudioHasProcessedClip = hasProcessedClip ?? existing?.AudioHasProcessedClip,
                 AudioSttBackend = sttBackend ?? existing?.AudioSttBackend,
-                AudioSmartTurnBackend = smartTurnBackend ?? existing?.AudioSmartTurnBackend
+                AudioSmartTurnBackend = smartTurnBackend ?? existing?.AudioSmartTurnBackend,
+                AudioSmartTurnProbability = smartTurnProbability.HasValue && double.IsFinite(smartTurnProbability.Value)
+                    ? Math.Round(smartTurnProbability.Value, 4)
+                    : existing?.AudioSmartTurnProbability,
+                AudioSmartTurnEvaluations = smartTurnEvaluations ?? existing?.AudioSmartTurnEvaluations
             };
             Upsert(connection, record);
             Prune(connection, days, maxRows);
@@ -620,7 +629,8 @@ public sealed class VoiceRunTelemetryStore
                     run.AudioSmartTurnMs, run.AudioSpeakerGateMs, run.AudioGpuTseUsed,
                     run.AudioGpuTseSkipReason, run.AudioUpstreamSttMs,
                     hasUnprocessedClip, hasProcessedClip,
-                    run.AudioSttBackend, run.AudioSmartTurnBackend);
+                    run.AudioSttBackend, run.AudioSmartTurnBackend,
+                    run.AudioSmartTurnProbability, run.AudioSmartTurnEvaluations);
                 foreach (var (row, i) in group)
                 {
                     if (row.SatelliteKey != null && row.SatelliteKey != run.SatelliteKey) continue;

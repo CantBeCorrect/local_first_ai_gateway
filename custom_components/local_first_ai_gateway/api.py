@@ -250,6 +250,7 @@ class GatewayApi:
                     "audioGpuTseSkipReason", "audioUpstreamSttMs",
                     "audioHasUnprocessedClip", "audioHasProcessedClip",
                     "audioSttBackend", "audioSmartTurnBackend",
+                    "audioSmartTurnProbability", "audioSmartTurnEvaluations",
                 ) if isinstance(playback.get(k), (str, bool, int, float))}
                 safe_playback.update({k: playback[k] for k in _VOICE_TIMINGS if type(playback.get(k)) in (float, int)})
                 avail = playback.get("stageAvailability")
@@ -403,7 +404,8 @@ class GatewayApi:
                       "audioEndpointReason", "audioListenMs", "audioEndpointLatencyMs", "audioSmartTurnMs",
                       "audioSpeakerGateMs", "audioGpuTseUsed", "audioGpuTseSkipReason", "audioUpstreamSttMs",
                       "audioHasUnprocessedClip", "audioHasProcessedClip",
-                      "audioSttBackend", "audioSmartTurnBackend")
+                      "audioSttBackend", "audioSmartTurnBackend",
+                      "audioSmartTurnProbability", "audioSmartTurnEvaluations")
         safe_runs = [{k: row[k] for k in run_fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
                      for row in result["runs"] if isinstance(row, dict)]
         summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}

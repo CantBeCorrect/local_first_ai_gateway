@@ -49,7 +49,7 @@ public sealed record RuntimeSettings
     public int AudioSileroThresholdPercent { get; init; } = 50;
     public int AudioSileroMinSilenceMs { get; init; } = 350;
     public int AudioSmartTurnThresholdPercent { get; init; } = 65;
-    public int AudioSmartTurnMaxWaitMs { get; init; } = 1500;
+    public int AudioSmartTurnMaxWaitMs { get; init; } = 3000;
     public int AudioSmartTurnTimeoutMs { get; init; } = 150;
     public int AudioSpeakerGateThresholdPercent { get; init; } = 55;
     public int AudioSpeakerGateAnchorMs { get; init; } = 800;

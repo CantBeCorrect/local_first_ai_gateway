@@ -361,6 +361,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
         var readBuffer = new byte[AudioConstants.SileroFrameBytes * 2]; // 64 ms read granularity
         string endpointReason = EndpointReasons.UpstreamEof;
         double? smartTurnTotalMs = null;
+        double? lastSmartTurnProbability = null;
+        int smartTurnEvaluations = 0;
         bool smartTurnInvoked = false;
         string? smartTurnBackend = cfg.AudioSmartTurnEnabled ? null : "disabled";
         bool speakerGateInvoked = false;
@@ -524,6 +526,13 @@ public sealed class AudioPipelineCoordinator : IDisposable
                                 stagesExecuted.Add("smart_turn");
                             }
 
+                            if (evaluated.Outcome is SmartTurnOutcome.Complete or SmartTurnOutcome.Incomplete &&
+                                float.IsFinite(evaluated.Probability))
+                            {
+                                lastSmartTurnProbability = Math.Round(evaluated.Probability, 4);
+                                smartTurnEvaluations++;
+                            }
+
                             if (evaluated.Outcome == SmartTurnOutcome.Complete)
                             {
                                 endpointReason = EndpointReasons.SmartTurn;
@@ -550,7 +559,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 }
                 else if (smartTurnWaitingForContinuation && !vadUpdate.InSpeech && vadUpdate.SilenceDurationMs >= smartTurnHoldLimitMs)
                 {
-                    endpointReason = EndpointReasons.SmartTurn;
+                    endpointReason = EndpointReasons.SmartTurnMaxWait;
                     return (true, vadUpdate.InSpeech);
                 }
             }
@@ -848,7 +857,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 AudioBytesSentToStt: bytesSentToStt,
                 StagesExecuted: stagesExecuted.ToArray(),
                 SttBackend: sttBackend,
-                SmartTurnBackend: smartTurnBackend);
+                SmartTurnBackend: smartTurnBackend,
+                SmartTurnProbability: lastSmartTurnProbability,
+                SmartTurnEvaluations: smartTurnEvaluations > 0 ? smartTurnEvaluations : null);
 
             byte[]? unprocessedClip = captureAudio && retainedUnprocessed is { Length: > 0 } ? retainedUnprocessed.ToArray() : null;
             byte[]? processedClip = captureAudio && tseUsed && retainedProcessed is { Length: > 0 } ? retainedProcessed.ToArray() : null;
@@ -1011,12 +1022,14 @@ public sealed class AudioPipelineCoordinator : IDisposable
         }
 
         log.LogInformation(
-            "Audio STT turn completed: reason={Reason} listenMs={ListenMs} endpointLatencyMs={EndpointLatencyMs} smartTurnMs={SmartTurnMs} smartTurnBackend={SmartTurnBackend} speakerGateMs={SpeakerGateMs} gpuTse={GpuTse} tseSkip={TseSkip} sttMs={SttMs} sttBackend={SttBackend} bytesIn={BytesIn} bytesOut={BytesOut}",
+            "Audio STT turn completed: reason={Reason} listenMs={ListenMs} endpointLatencyMs={EndpointLatencyMs} smartTurnMs={SmartTurnMs} smartTurnBackend={SmartTurnBackend} smartTurnProb={SmartTurnProb} smartTurnCalls={SmartTurnCalls} speakerGateMs={SpeakerGateMs} gpuTse={GpuTse} tseSkip={TseSkip} sttMs={SttMs} sttBackend={SttBackend} bytesIn={BytesIn} bytesOut={BytesOut}",
             result.EndpointReason,
             result.ListenMs,
             result.EndpointLatencyMs,
             result.SmartTurnMs,
             result.SmartTurnBackend ?? "none",
+            result.SmartTurnProbability,
+            result.SmartTurnEvaluations,
             result.SpeakerGateMs,
             result.GpuTseUsed,
             result.GpuTseSkipReason ?? "none",
@@ -1041,7 +1054,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
             unprocessedPcm,
             processedPcm,
             result.SttBackend,
-            result.SmartTurnBackend));
+            result.SmartTurnBackend,
+            result.SmartTurnProbability,
+            result.SmartTurnEvaluations));
     }
 
     private IVadInferenceEngine CreateDefaultVadEngine()

@@ -333,6 +333,8 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             "listen_ms": doc.get("listenMs"),
             "endpoint_latency_ms": doc.get("endpointLatencyMs"),
             "smart_turn_ms": doc.get("smartTurnMs"),
+            "smart_turn_probability": doc.get("smartTurnProbability"),
+            "smart_turn_evaluations": doc.get("smartTurnEvaluations"),
             "speaker_gate_ms": doc.get("speakerGateMs"),
             "gpu_tse_used": doc.get("gpuTseUsed"),
             "gpu_tse_skip_reason": doc.get("gpuTseSkipReason"),

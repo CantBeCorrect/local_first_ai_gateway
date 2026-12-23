@@ -52,7 +52,7 @@ static RuntimeSettings DefaultAudioSettings() => new()
     AudioSileroThresholdPercent = 50,
     AudioSileroMinSilenceMs = 350,
     AudioSmartTurnThresholdPercent = 65,
-    AudioSmartTurnMaxWaitMs = 1500,
+    AudioSmartTurnMaxWaitMs = 3000,
     AudioSmartTurnTimeoutMs = 150,
     AudioSpeakerGateThresholdPercent = 55,
     AudioSpeakerGateAnchorMs = 800,
@@ -110,6 +110,8 @@ try
 
         Check(res.EndpointReason == EndpointReasons.SmartTurn, $"Expected smart_turn, got {res.EndpointReason}");
         Check(smartTurn.Calls == 2, $"Smart Turn should run twice (mid-pause hold + end stop), got {smartTurn.Calls}");
+        Check(res.SmartTurnEvaluations == 2, $"Expected SmartTurnEvaluations=2, got {res.SmartTurnEvaluations}");
+        Check(res.SmartTurnProbability is double stp && Math.Abs(stp - 0.92) < 0.001, $"Expected SmartTurnProbability≈0.92, got {res.SmartTurnProbability}");
         Check(res.Text == "schalte bitte alle lichter im wohnzimmer aus", "Transcript mismatch");
         Check(stt.SessionsStarted == 1, $"Expected exactly 1 live Wyoming session, got {stt.SessionsStarted}");
         Check(stt.ChunkSendCalls > 5, $"Expected live chunk streaming (>5 SendChunkAsync calls), got {stt.ChunkSendCalls}");
@@ -1030,11 +1032,91 @@ try
 
         var dbPath2 = Path.Combine(tempDir, "voice-runs-backends.sqlite3");
         var store2 = new VoiceRunTelemetryStore(dbPath2, NullLogger.Instance);
-        var rk = store2.RecordAudioTurn("sat123456789012345678901234567890", "run-be-1", EndpointReasons.SmartTurn, 1200, 310, 28.5, null, true, null, 145.2, 14, 5000, "sess-be", false, false, "desktop_gpu", "desktop_cpu");
+        var rk = store2.RecordAudioTurn("sat123456789012345678901234567890", "run-be-1", EndpointReasons.SmartTurn, 1200, 310, 28.5, null, true, null, 145.2, 14, 5000, "sess-be", false, false, "desktop_gpu", "desktop_cpu", 0.9446, 2);
         var page2 = new[] { new HistoryRow(Guid.NewGuid(), DateTimeOffset.UtcNow, null, DateTimeOffset.UtcNow, "/api/chat", null, null, "voice", "voice", "interactive", true, "local", null, "gemma4:12b", "local", 0, 1, 1, 10, 10, 0, 1, 200, "completed", VoiceRunKey: rk, SatelliteKey: "sat123456789012345678901234567890") };
         store2.AttachPlayback(page2, 14, 5000);
         Check(page2[0].Playback?.AudioSttBackend == "desktop_gpu" && page2[0].Playback?.AudioSmartTurnBackend == "desktop_cpu",
             "VoiceRunTelemetryStore must persist and attach AudioSttBackend and AudioSmartTurnBackend");
+        Check(page2[0].Playback?.AudioSmartTurnProbability is double sp && Math.Abs(sp - 0.9446) < 0.0001 && page2[0].Playback?.AudioSmartTurnEvaluations == 2,
+            $"VoiceRunTelemetryStore must persist and attach SmartTurnProbability and SmartTurnEvaluations (got prob={page2[0].Playback?.AudioSmartTurnProbability}, evals={page2[0].Playback?.AudioSmartTurnEvaluations})");
+        Check(new RuntimeSettings().AudioSmartTurnMaxWaitMs == 3000, "Default AudioSmartTurnMaxWaitMs must be 3000 ms");
+    }
+
+    // 21. SmartTurnMaxWait distinction + SmartTurnProbability/Evaluations reporting when hold cap expires.
+    {
+        var pcm = Concat(MakeTonePcm(800, 0.4f, 300), MakeSilencePcm(1200));
+        var stt = new FakeUpstreamStt("kannst du bitte");
+        var smartTurn = new QueueSmartTurnEngine([0.15f]);
+
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            stt,
+            new FakeGpuTseClient(),
+            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => smartTurn,
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+
+        var cfg = DefaultAudioSettings() with
+        {
+            AudioSileroMinSilenceMs = 300,
+            AudioSmartTurnMaxWaitMs = 400
+        };
+        var res = await coord.ProcessAudioStreamAsync(
+            new MemoryStream(pcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.living_room", "conv-mw", "run-mw", null),
+            cfg,
+            CancellationToken.None);
+
+        Check(res.EndpointReason == EndpointReasons.SmartTurnMaxWait,
+            $"Expected smart_turn_max_wait when continuation hold expires, got {res.EndpointReason}");
+        Check(res.SmartTurnEvaluations == 1, $"Expected SmartTurnEvaluations=1, got {res.SmartTurnEvaluations}");
+        Check(res.SmartTurnProbability is double prob && Math.Abs(prob - 0.15) < 0.001,
+            $"Expected SmartTurnProbability≈0.15, got {res.SmartTurnProbability}");
+    }
+
+    // 22. Exact 400-point mixed-radix FFT accuracy vs direct DFT + Whisper Slaney log-Mel properties.
+    {
+        var rng = new Random(42);
+        var x = new double[400];
+        for (int n = 0; n < 400; n++)
+        {
+            x[n] = 0.6 * Math.Sin(2 * Math.PI * 440.0 * n / 16000.0)
+                 + 0.3 * Math.Cos(2 * Math.PI * 1720.0 * n / 16000.0)
+                 + (rng.NextDouble() - 0.5) * 0.2;
+        }
+        var fastPower = new double[201];
+        var stageRe = new double[400];
+        var stageIm = new double[400];
+        AudioDsp.ComputePowerSpectrum400(x, fastPower, stageRe, stageIm);
+
+        double maxErr = 0;
+        for (int k = 0; k < 201; k++)
+        {
+            double re = 0, im = 0;
+            for (int n = 0; n < 400; n++)
+            {
+                double a = -2.0 * Math.PI * k * n / 400.0;
+                re += x[n] * Math.Cos(a);
+                im += x[n] * Math.Sin(a);
+            }
+            double expected = re * re + im * im;
+            maxErr = Math.Max(maxErr, Math.Abs(fastPower[k] - expected));
+        }
+        Check(maxErr < 1e-10, $"400-point mixed-radix FFT diverged from direct DFT (maxErr={maxErr:E3})");
+
+        // Verify 8s right-aligned audio produces exact [80, 800] finite normalized Whisper log-Mel.
+        var win = new float[AudioConstants.SmartTurnMaxWindowSamples];
+        for (int i = 0; i < 16000; i++)
+            win[win.Length - 16000 + i] = 0.35f * MathF.Sin(2f * MathF.PI * 300f * i / 16000f);
+        var mel = AudioDsp.ComputeLogMelSpectrogram(win, nFft: 400, hopLength: 160, nMels: 80, sampleRate: 16000, fixedFrames: 800, whisperNormalization: true);
+        Check(mel.Length == 80 * 800, $"Expected 64000 Whisper mel elements, got {mel.Length}");
+        Check(mel.All(float.IsFinite), "Whisper log-Mel output must be finite");
+        // Trailing active frame (799) must have higher energy than leading silent frame (0).
+        double silentMean = Enumerable.Range(0, 80).Average(m => mel[m * 800 + 0]);
+        double tailMean = Enumerable.Range(0, 80).Average(m => mel[m * 800 + 799]);
+        Check(tailMean > silentMean + 0.1, $"Trailing speech frame must exceed silent left-pad frame (silent={silentMean:F3}, tail={tailMean:F3})");
     }
 
     Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel GPU TSE, Desktop Smart Turn, parallel Whisper race, SHA-256, telemetry, and settings tests passed.");

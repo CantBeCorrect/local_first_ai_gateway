@@ -23,7 +23,7 @@ def main():
           window.calls=[];
           window.records=[
             {id:'1',hasContent:true,satelliteEntityId:'assist_satellite.study',voiceCorrelationQuality:'ha_device',
-              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200,listeningToProcessingMs:3400,speechEndToSttFinalMs:450,speechEndToRespondingMs:1300,vadSilenceTargetMs:700,vadAudioSpanMs:850,vadEventSpanMs:900,vadEventMinusAudioMs:50,audioEndpointReason:'smart_turn',audioListenMs:820,audioEndpointLatencyMs:360,audioSmartTurnMs:22,audioSmartTurnBackend:'desktop_cpu',audioSpeakerGateMs:18,audioGpuTseUsed:true,audioUpstreamSttMs:140,audioSttBackend:'desktop_gpu',audioHasUnprocessedClip:true,audioHasProcessedClip:true},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
+              playback:{phase:'idle',playbackStartObserved:true,playbackDurationMs:1200,listeningToProcessingMs:3400,speechEndToSttFinalMs:450,speechEndToRespondingMs:1300,vadSilenceTargetMs:700,vadAudioSpanMs:850,vadEventSpanMs:900,vadEventMinusAudioMs:50,audioEndpointReason:'smart_turn',audioListenMs:820,audioEndpointLatencyMs:360,audioSmartTurnMs:22,audioSmartTurnBackend:'desktop_cpu',audioSmartTurnProbability:0.94,audioSmartTurnEvaluations:2,audioSpeakerGateMs:18,audioGpuTseUsed:true,audioUpstreamSttMs:140,audioSttBackend:'desktop_gpu',audioHasUnprocessedClip:true,audioHasProcessedClip:true},conversationId:'conv1',conversationAttribution:'inferred',actualModel:'<img src=x onerror=alert(1)>',route:'cloud',outcome:'completed',totalSeconds:2.1,estimatedApiCostUsd:0.001,handover:{mode:'speculative',selectedAtSeconds:1.75,
               localTimeline:{start:0.1,queueStart:0.1,queueEnd:0.2,dispatch:0.2,cancel:2.4,end:2.5},
               cloudTimeline:{start:1,dispatch:1.1,offer:1.7,downstream:1.85,end:2},
               localSeconds:1.05,cloudSeconds:1,cloudPenaltyPercent:10,localAffinityAfter:true,fallbackTrigger:"first_content_timeout",firstContentBudgetMilliseconds:750,affinityDecision:"retained_after_cloud_win",localFirstProgressSeconds:0.21,localPreparedAfter:true,localFailureDetail:"context_overflow"},sharedWarmup:{id:'w',stage:'loading_model',finished:false}},
@@ -46,7 +46,7 @@ def main():
         first_summary = page.locator('.request > summary').first.inner_text()
         assert 'assist_satellite.study' in first_summary
         assert 'Listen 3.4 s' in first_summary
-        assert 'Smart Turn (Desktop CPU' in first_summary
+        assert 'Smart Turn (Desktop CPU · 22 ms · 94% · ×2)' in first_summary
         assert 'VoxLock TSE' in first_summary
         assert 'Whisper Desktop GPU' in first_summary
         assert 'STT tail 0.45 s' in first_summary
@@ -105,6 +105,8 @@ def main():
                                 ('Audio listen duration', '820'), ('Audio endpoint latency', '360'), ('Smart Turn inference', '22'), ('Speaker gate inference', '18'), ('Whisper STT', '140')]:
             assert first_req.get_by_text(label+' (ms)', exact=True).evaluate('e=>e.nextElementSibling.textContent') == expected
         assert first_req.get_by_text('Audio endpoint reason', exact=True).evaluate('e=>e.nextElementSibling.textContent') == 'smart_turn'
+        assert first_req.get_by_text('Smart Turn probability', exact=True).evaluate('e=>e.nextElementSibling.textContent') == '94.0% (0.9400)'
+        assert first_req.get_by_text('Smart Turn evaluations', exact=True).evaluate('e=>e.nextElementSibling.textContent') == '2'
         assert first_req.get_by_text('Stage 4 VoxLock TSE used', exact=True).evaluate('e=>e.nextElementSibling.textContent') == 'Yes'
         assert not page.evaluate('window.calls.some(c=>c.service==="get_history_audio")')
         first_req.get_by_role('button', name='Play original audio (Stages 1–3)').click()

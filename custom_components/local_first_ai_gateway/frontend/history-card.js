@@ -125,6 +125,7 @@ function fmtBackendLabel(code) {
 function fmtEndpointLabel(reason) {
   switch (reason) {
     case 'smart_turn': return 'Smart Turn';
+    case 'smart_turn_max_wait': return 'Smart Turn max wait';
     case 'silero_silence': return 'Silero silence';
     case 'speaker_change': return 'Speaker change';
     case 'max_listen_timeout': return 'Max listen cap';
@@ -132,6 +133,10 @@ function fmtEndpointLabel(reason) {
     case 'disabled_passthrough': return 'Passthrough';
     default: return reason ? String(reason).replaceAll('_', ' ') : '';
   }
+}
+
+function fmtSmartTurnProb(prob) {
+  return typeof prob === 'number' && Number.isFinite(prob) ? Math.round(prob * 100) + '%' : '';
 }
 
 function renderWaterfall(container, title, subtitle, bars, markers, max, legendItems) {
@@ -278,9 +283,14 @@ function buildVoiceWaterfall(row) {
     }
     if (smartTurn !== null && smartTurn > 0) {
       const stStart = Math.max(capStart, captureEnd - smartTurn);
+      const stTagParts = [
+        fmtBackendLabel(p.audioSmartTurnBackend),
+        fmtSmartTurnProb(p.audioSmartTurnProbability),
+        p.audioSmartTurnEvaluations > 1 ? `×${p.audioSmartTurnEvaluations}` : '',
+      ].filter(Boolean);
       addBar('Stage 2 · Smart Turn', stStart, captureEnd, 'stage', {
         indent: true,
-        tag: fmtBackendLabel(p.audioSmartTurnBackend) || undefined,
+        tag: stTagParts.length ? stTagParts.join(' · ') : undefined,
         durationLabel: elapsed(smartTurn),
       });
     }
@@ -627,8 +637,11 @@ function voiceSummary(row) {
     if (p.listeningToProcessingMs != null) parts.push('Listen ' + fmtSec(p.listeningToProcessingMs/1000));
     if (p.audioEndpointReason) {
       const ep = fmtEndpointLabel(p.audioEndpointReason);
-      const stB = fmtBackendLabel(p.audioSmartTurnBackend);
-      parts.push(ep + (p.audioEndpointReason === 'smart_turn' && stB ? ' (' + stB + ')' : ''));
+      const isSmartTurn = p.audioEndpointReason === 'smart_turn' || p.audioEndpointReason === 'smart_turn_max_wait';
+      const stDetails = isSmartTurn
+        ? [fmtBackendLabel(p.audioSmartTurnBackend), fmtSmartTurnProb(p.audioSmartTurnProbability)].filter(Boolean).join(' · ')
+        : '';
+      parts.push(ep + (stDetails ? ' (' + stDetails + ')' : ''));
     }
     if (p.audioGpuTseUsed === true) parts.push('VoxLock TSE');
     else if (p.audioGpuTseSkipReason) parts.push('VoxLock skipped (' + p.audioGpuTseSkipReason + ')');
@@ -703,9 +716,18 @@ function buildTurnSummary(row, costText) {
       }
       if (p.audioEndpointReason) {
         const ep = fmtEndpointLabel(p.audioEndpointReason);
-        const stB = fmtBackendLabel(p.audioSmartTurnBackend);
-        const stMs = p.audioSmartTurnMs != null ? ` · ${Math.round(p.audioSmartTurnMs)} ms` : '';
-        addPill(ep + (p.audioEndpointReason === 'smart_turn' && stB ? ` (${stB}${stMs})` : ''), 'stage');
+        const isSmartTurn = p.audioEndpointReason === 'smart_turn' || p.audioEndpointReason === 'smart_turn_max_wait';
+        const stMeta = isSmartTurn ? [
+          fmtBackendLabel(p.audioSmartTurnBackend),
+          p.audioSmartTurnMs != null ? `${Math.round(p.audioSmartTurnMs)} ms` : '',
+          fmtSmartTurnProb(p.audioSmartTurnProbability),
+          p.audioSmartTurnEvaluations > 1 ? `×${p.audioSmartTurnEvaluations}` : '',
+        ].filter(Boolean).join(' · ') : '';
+        const epCls = p.audioEndpointReason === 'smart_turn_max_wait' ? 'warn' : 'stage';
+        const epTip = p.audioEndpointReason === 'smart_turn_max_wait'
+          ? 'Smart Turn judged the pause incomplete and held the mic until audio_smart_turn_max_wait_ms expired.'
+          : '';
+        addPill(ep + (stMeta ? ` (${stMeta})` : ''), epCls, epTip);
       }
       if (p.audioGpuTseUsed === true) {
         addPill('VoxLock TSE', 'tse', 'Stage 4 VoxLock 16 kHz causal speaker isolation (Windows CPU INT8)');
@@ -1203,6 +1225,10 @@ class GatewayHistoryCard extends HTMLElement {
             timing('Audio endpoint latency',p.audioEndpointLatencyMs);
             timing('Smart Turn inference',p.audioSmartTurnMs);
             add('Smart Turn backend',p.audioSmartTurnBackend);
+            if(typeof p.audioSmartTurnProbability==='number' && Number.isFinite(p.audioSmartTurnProbability)) {
+              add('Smart Turn probability',`${(p.audioSmartTurnProbability*100).toFixed(1)}% (${p.audioSmartTurnProbability.toFixed(4)})`);
+            }
+            add('Smart Turn evaluations',p.audioSmartTurnEvaluations);
             timing('Speaker gate inference',p.audioSpeakerGateMs);
             add('Stage 4 VoxLock TSE used',p.audioGpuTseUsed===true?'Yes':p.audioGpuTseUsed===false?'No':'—');
             add('Stage 4 VoxLock TSE skip reason',p.audioGpuTseSkipReason);

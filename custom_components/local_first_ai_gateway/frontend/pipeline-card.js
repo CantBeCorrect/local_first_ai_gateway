@@ -393,7 +393,7 @@ const DEFAULTS = {
   "audio_silero_vad_enabled": true,
   "audio_smart_turn_desktop_enabled": true,
   "audio_smart_turn_enabled": true,
-  "audio_smart_turn_max_wait_ms": 1500,
+  "audio_smart_turn_max_wait_ms": 3000,
   "audio_smart_turn_threshold_percent": 65,
   "audio_smart_turn_timeout_ms": 150,
   "audio_speaker_anchor_mode": "onset_only",

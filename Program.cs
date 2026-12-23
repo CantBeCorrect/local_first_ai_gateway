@@ -209,7 +209,9 @@ audioPipeline = new AudioPipelineCoordinator(
             hasUnprocessed,
             hasProcessed,
             telemetry.SttBackend,
-            telemetry.SmartTurnBackend);
+            telemetry.SmartTurnBackend,
+            telemetry.SmartTurnProbability,
+            telemetry.SmartTurnEvaluations);
         if (cfg.AudioClipRetentionEnabled && !string.IsNullOrWhiteSpace(runKey) && (hasUnprocessed || hasProcessed))
             voiceAudioClips.Save(runKey, telemetry.UnprocessedPcm, telemetry.ProcessedPcm, cfg.AudioClipRetentionDays, cfg.AudioClipMaxCount, cfg.AudioClipMaxSeconds);
     },
