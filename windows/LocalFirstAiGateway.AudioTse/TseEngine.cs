@@ -1,8 +1,16 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 
 namespace LocalFirstAiGateway.AudioTse;
+
+public readonly record struct DxgiAdapterInfo(int Index, string Description, ulong DedicatedVideoMemoryBytes, uint VendorId, long AdapterLuid, uint Flags)
+{
+    public bool IsSoftware => (Flags & 0x2u) != 0;
+    public long DedicatedVramMiB => (long)(DedicatedVideoMemoryBytes / 1_048_576UL);
+}
 
 public sealed class TseSessionInfo(
     string sessionId,
@@ -37,11 +45,82 @@ public sealed class TseEngine : IDisposable
     private InferenceSession? session;
     private bool isFixed8kUsefModel;
     private string provider = "unloaded";
+    private string? adapterName;
+    private int? deviceId;
     private TseSessionInfo? activeSession;
     private bool disposed;
 
     public bool IsModelLoaded { get { lock (gate) return session is not null; } }
     public string Provider { get { lock (gate) return provider; } }
+    public string? AdapterName { get { lock (gate) return adapterName; } }
+    public int? DeviceId { get { lock (gate) return deviceId; } }
+
+    /// <summary>
+    /// Selects the highest-VRAM hardware DXGI adapter index so Windows Service (Session 0)
+    /// does not accidentally land on a low-power integrated GPU when a discrete GPU is installed.
+    /// </summary>
+    public static int SelectBestAdapterIndex(IReadOnlyList<DxgiAdapterInfo> adapters)
+    {
+        int bestIndex = -1;
+        ulong bestDedicatedVram = 0;
+        for (int i = 0; i < adapters.Count; i++)
+        {
+            var a = adapters[i];
+            if (a.IsSoftware) continue;
+            if (bestIndex < 0 || a.DedicatedVideoMemoryBytes > bestDedicatedVram)
+            {
+                bestIndex = a.Index;
+                bestDedicatedVram = a.DedicatedVideoMemoryBytes;
+            }
+        }
+        return bestIndex >= 0 ? bestIndex : 0;
+    }
+
+    public static IReadOnlyList<DxgiAdapterInfo> EnumerateDxgiAdapters()
+    {
+        if (!OperatingSystem.IsWindows()) return [];
+        var list = new List<DxgiAdapterInfo>();
+        try
+        {
+            var iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+            if (CreateDXGIFactory1(ref iid, out var factory) != 0 || factory is null)
+                return list;
+            try
+            {
+                for (uint i = 0; i < 16; i++)
+                {
+                    if (factory.EnumAdapters1(i, out var adapter) != 0 || adapter is null)
+                        break;
+                    try
+                    {
+                        if (adapter.GetDesc1(out var d) == 0)
+                        {
+                            list.Add(new DxgiAdapterInfo(
+                                (int)i,
+                                d.Description?.Trim() ?? "",
+                                d.DedicatedVideoMemory.ToUInt64(),
+                                d.VendorId,
+                                d.AdapterLuid,
+                                d.Flags));
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.ReleaseComObject(adapter);
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(factory);
+            }
+        }
+        catch
+        {
+            // Fall back to default device index 0 if DXGI enumeration is unavailable.
+        }
+        return list;
+    }
 
     public bool TryLoad(string modelPath, bool allowCpuFallback = false)
     {
@@ -53,17 +132,28 @@ public sealed class TseEngine : IDisposable
 
             try
             {
+                var adapters = EnumerateDxgiAdapters();
+                int selectedIdx = SelectBestAdapterIndex(adapters);
+                var selectedAdapter = adapters.FirstOrDefault(a => a.Index == selectedIdx);
+
                 var dmlOpts = new Microsoft.ML.OnnxRuntime.SessionOptions
                 {
                     EnableMemoryPattern = false,
                     ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
                     GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL
                 };
-                dmlOpts.AppendExecutionProvider_DML(0);
+                dmlOpts.AppendExecutionProvider_DML(selectedIdx);
+                var sw = Stopwatch.StartNew();
                 session = new InferenceSession(modelPath, dmlOpts);
                 isFixed8kUsefModel = DetectFixed8kUsefModel(session);
                 WarmupDirectMlLocked(session, isFixed8kUsefModel);
+                sw.Stop();
                 provider = "DirectML";
+                deviceId = selectedIdx;
+                adapterName = string.IsNullOrWhiteSpace(selectedAdapter.Description)
+                    ? $"device_{selectedIdx}"
+                    : $"{selectedAdapter.Description} ({selectedAdapter.DedicatedVramMiB} MiB)";
+                Console.WriteLine($"AudioTse DirectML initialized on adapter #{selectedIdx} [{adapterName}] in {sw.ElapsedMilliseconds}ms.");
                 return true;
             }
             catch (Exception dmlEx)
@@ -72,6 +162,8 @@ public sealed class TseEngine : IDisposable
                 if (!allowCpuFallback)
                 {
                     provider = "directml_unavailable";
+                    adapterName = null;
+                    deviceId = null;
                     return false;
                 }
                 try
@@ -84,12 +176,16 @@ public sealed class TseEngine : IDisposable
                     session = new InferenceSession(modelPath, cpuOpts);
                     isFixed8kUsefModel = DetectFixed8kUsefModel(session);
                     provider = "CPU";
+                    adapterName = "CPU";
+                    deviceId = null;
                     return true;
                 }
                 catch (Exception cpuEx)
                 {
                     Console.Error.WriteLine($"AudioTse CPU fallback load failed ({cpuEx.GetType().Name}): {cpuEx.Message}");
                     provider = "load_failed";
+                    adapterName = null;
+                    deviceId = null;
                     return false;
                 }
             }
@@ -120,12 +216,14 @@ public sealed class TseEngine : IDisposable
         return id;
     }
 
-    public byte[]? ProcessChunk(string sessionId, byte[] mixedPcm16)
+    public byte[]? ProcessChunk(string sessionId, byte[] mixedPcm16, CancellationToken ct = default)
     {
         if (mixedPcm16.Length == 0 || (mixedPcm16.Length % 2) != 0) return null;
+        if (ct.IsCancellationRequested) return null;
 
         lock (gate)
         {
+            if (ct.IsCancellationRequested) return null;
             if (disposed || activeSession is null || !string.Equals(activeSession.SessionId, sessionId, StringComparison.Ordinal))
                 return null;
             if (session is null)
@@ -159,6 +257,8 @@ public sealed class TseEngine : IDisposable
                 session = null;
             }
             provider = "unloaded";
+            adapterName = null;
+            deviceId = null;
         }
     }
 
@@ -344,4 +444,39 @@ public sealed class TseEngine : IDisposable
         }
         Unload();
     }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DxgiAdapterDesc1
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public UIntPtr DedicatedVideoMemory;
+        public UIntPtr DedicatedSystemMemory;
+        public UIntPtr SharedSystemMemory;
+        public long AdapterLuid;
+        public uint Flags;
+    }
+
+    [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IDxgiFactory1
+    {
+        void _SetPrivateData(); void _SetPrivateDataInterface(); void _GetPrivateData(); void _GetParent();
+        [PreserveSig] int EnumAdapters(uint adapter, out IntPtr ppAdapter);
+        void _MakeWindowAssociation(); void _GetWindowAssociation(); void _CreateSwapChain(); void _CreateSoftwareAdapter();
+        [PreserveSig] int EnumAdapters1(uint adapter, out IDxgiAdapter1 ppAdapter);
+    }
+
+    [ComImport, Guid("29038f61-3839-4626-91fd-086879011a05"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IDxgiAdapter1
+    {
+        void _SetPrivateData(); void _SetPrivateDataInterface(); void _GetPrivateData(); void _GetParent();
+        void _EnumOutputs(); void _GetDesc(); void _CheckInterfaceSupport();
+        [PreserveSig] int GetDesc1(out DxgiAdapterDesc1 pDesc);
+    }
+
+    [DllImport("dxgi.dll")]
+    private static extern int CreateDXGIFactory1(ref Guid riid, out IDxgiFactory1 ppFactory);
 }

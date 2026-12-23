@@ -641,6 +641,85 @@ try
         Check(after.Report is { ModelReady: true, Provider: "DirectML" }, "Agent TSE report should flip to ModelReady=true after download");
     }
 
+    // 14. Stage 4 GPU TSE holds managed GPU work lease (preventing false Desktop Protection triggers),
+    //     passes agent bearer token on desktop_protected unload, and circuit-breaks after 2 consecutive timeouts.
+    {
+        int gpuLeasesEntered = 0;
+        int gpuLeasesActive = 0;
+        IDisposable EnterGpuLease()
+        {
+            gpuLeasesEntered++;
+            gpuLeasesActive++;
+            return new CallbackDisposable(() => gpuLeasesActive--);
+        }
+
+        var fakeTse = new FakeGpuTseClient(markerByte: 0x5A);
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("hello"),
+            fakeTse,
+            _ => new AudioGpuTseEligibility(true, null, "http://10.0.0.5:11435", "secret-agent-tok", 4096),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            enterGpuWork: EnterGpuLease,
+            agentBearerTokenProvider: () => "secret-agent-tok");
+
+        coord.ReportAgentTseStatus(new AgentAudioTseReport(true, 11435, ModelReady: true, SidecarRunning: true, FreeVramMiB: 4096), "http://10.0.0.5:11435");
+        _ = await coord.DownloadWindowsTseModelAsync(null, "secret-agent-tok", CancellationToken.None);
+        Check(gpuLeasesEntered == 1 && gpuLeasesActive == 0, "DownloadWindowsTseModelAsync must enter and release GPU work lease");
+
+        var cfg = DefaultAudioSettings() with
+        {
+            AudioSpeakerGateEnabled = false,
+            AudioSmartTurnEnabled = false,
+            AudioGpuTseEnabled = true,
+            AudioSpeakerGateAnchorMs = 200
+        };
+        var pcm = Concat(MakeTonePcm(1200, 0.45f, 350.0), MakeSilencePcm(700));
+        var res = await coord.ProcessAudioStreamAsync(
+            new MemoryStream(pcm),
+            new AudioStreamRequest("en", 16000, null, "assist_satellite.office", null, "run-lease"),
+            cfg,
+            CancellationToken.None);
+        Check(res.GpuTseUsed && gpuLeasesEntered > 1 && gpuLeasesActive == 0,
+            $"Stage 4 turn must enter and release GPU work leases (entered={gpuLeasesEntered}, active={gpuLeasesActive})");
+
+        // Unload during desktop_protected (when eligibility returns BearerToken=null) must still authenticate via agentBearerTokenProvider.
+        var unloadTse = new FakeGpuTseClient();
+        using var protCoord = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("ok"),
+            unloadTse,
+            _ => new AudioGpuTseEligibility(false, "desktop_protected", null, null, null),
+            NullLogger.Instance,
+            agentBearerTokenProvider: () => "fallback-agent-token");
+        protCoord.ReportAgentTseStatus(new AgentAudioTseReport(true, 11435, ModelReady: true, SidecarRunning: true, FreeVramMiB: 4096), "http://10.0.0.5:11435");
+        await protCoord.NotifyModelLoadStartingAsync(cfg, "desktop_protection_external_busy", CancellationToken.None);
+        Check(unloadTse.UnloadCalls == 1 && unloadTse.LastUnloadBearerToken == "fallback-agent-token",
+            $"Unload must pass fallback agent bearer token even when desktop_protected (got calls={unloadTse.UnloadCalls}, token={unloadTse.LastUnloadBearerToken})");
+        Check(protCoord.AgentTseState().Report is { SidecarRunning: false },
+            "Cached agent TSE report should clear SidecarRunning after unload");
+
+        // Circuit breaker: 2 consecutive chunk timeouts disable Stage 4 for the rest of the turn instead of hammering the sidecar.
+        var slowTse = new FakeGpuTseClient(delayMs: 200, chunkOnlyDelay: true);
+        using var cbCoord = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("fallback"),
+            slowTse,
+            _ => new AudioGpuTseEligibility(true, null, "http://10.0.0.5:11435", "tok", 4096),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine());
+        var cbCfg = cfg with { AudioGpuTseTimeoutMs = 40 };
+        var longPcm = Concat(MakeTonePcm(2200, 0.45f, 350.0), MakeSilencePcm(700));
+        var cbRes = await cbCoord.ProcessAudioStreamAsync(
+            new MemoryStream(longPcm),
+            new AudioStreamRequest("en", 16000, null, "assist_satellite.office", null, "run-cb"),
+            cbCfg,
+            CancellationToken.None);
+        Check(!cbRes.GpuTseUsed && slowTse.ChunkCalls == 2,
+            $"Stage 4 circuit breaker must stop calling /tse/chunk after 2 consecutive timeouts (got ChunkCalls={slowTse.ChunkCalls})");
+    }
+
     Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel GPU TSE, SHA-256, telemetry, and settings tests passed.");
 }
 finally
@@ -756,17 +835,23 @@ sealed class FakeUpstreamStt(string transcript) : IUpstreamSttClient
     }
 }
 
-sealed class FakeGpuTseClient(int delayMs = 0, byte? markerByte = null) : IGpuTseClient
+sealed class CallbackDisposable(Action onDispose) : IDisposable
+{
+    public void Dispose() => onDispose();
+}
+
+sealed class FakeGpuTseClient(int delayMs = 0, byte? markerByte = null, bool chunkOnlyDelay = false) : IGpuTseClient
 {
     public int SessionCalls { get; private set; }
     public int ChunkCalls { get; private set; }
     public int UnloadCalls { get; private set; }
+    public string? LastUnloadBearerToken { get; private set; }
     public int DownloadCalls { get; private set; }
 
     public async Task<string?> StartSessionAsync(string endpointUrl, string? bearerToken, ReadOnlyMemory<byte> anchorPcm16, float[]? anchorEmbedding, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
     {
         SessionCalls++;
-        if (delayMs > 0)
+        if (delayMs > 0 && !chunkOnlyDelay)
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(timeout);
@@ -794,6 +879,7 @@ sealed class FakeGpuTseClient(int delayMs = 0, byte? markerByte = null) : IGpuTs
     public Task UnloadAsync(string endpointUrl, string? bearerToken, TimeSpan timeout, CancellationToken ct)
     {
         UnloadCalls++;
+        LastUnloadBearerToken = bearerToken;
         return Task.CompletedTask;
     }
 

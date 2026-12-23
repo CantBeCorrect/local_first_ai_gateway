@@ -196,7 +196,9 @@ audioPipeline = new AudioPipelineCoordinator(
             hasProcessed);
         if (cfg.AudioClipRetentionEnabled && !string.IsNullOrWhiteSpace(runKey) && (hasUnprocessed || hasProcessed))
             voiceAudioClips.Save(runKey, telemetry.UnprocessedPcm, telemetry.ProcessedPcm, cfg.AudioClipRetentionDays, cfg.AudioClipMaxCount, cfg.AudioClipMaxSeconds);
-    });
+    },
+    enterGpuWork: gpuWork.Enter,
+    agentBearerTokenProvider: () => agentToken);
 var inference = new HashSet<string>(EndpointPolicy.InferencePaths,StringComparer.Ordinal);
 var discovery = new HashSet<string>(StringComparer.Ordinal) {
     "/api/tags", "/api/version", "/v1/models"

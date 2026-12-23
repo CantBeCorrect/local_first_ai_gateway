@@ -508,6 +508,18 @@ static void ManagedGpuProcessIdentity() {
     Check(Classify(30,windowStart:600)==GpuProcessKind.Unidentified,"reused parent PID rejected");
     tree.Remove(30); tree[31]=new(31,20,runner,550);
     Check(Classify(31,windowStart:600)==GpuProcessKind.Managed,"replacement runner verified afresh");
+    // Stage 4 AudioTse sidecar must be recognized as Managed ONLY when directly parented
+    // by the SCM-verified LocalFirstAiGatewayAgent service with matching image path and creation order.
+    const string audioTse=@"C:\Program Files\LocalFirstAiGateway\agent\audio-tse\LocalFirstAiGateway.AudioTse.exe";
+    tree[70]=new(70,1,supervisor,110);          // LocalFirstAiGatewayAgent SCM service
+    tree[71]=new(71,70,audioTse,220);           // legitimate AudioTse sidecar child
+    tree[72]=new(72,40,audioTse,260);           // rogue AudioTse launched outside agent service
+    GpuProcessKind ClassifyWithTse(int pid,int agentSvc=70,long windowStart=400)=>
+        GpuProcessClassifier.Classify(pid,10,supervisor,server,runner,tree,windowStart,agentSvc,supervisor,audioTse);
+    Check(ClassifyWithTse(71)==GpuProcessKind.Managed,"verified AudioTse sidecar is managed and must not trigger desktop protection");
+    Check(ClassifyWithTse(72)==GpuProcessKind.External,"unaffiliated AudioTse executable remains external");
+    Check(ClassifyWithTse(71,agentSvc:0)==GpuProcessKind.Unidentified,"AudioTse without verified agent service fails closed");
+    Check(ClassifyWithTse(71,windowStart:200)==GpuProcessKind.Unidentified,"newly spawned AudioTse PID cannot be attributed over old interval");
     var protection=new DesktopProtection();
     Check(protection.Report(new(true,2,100,UnidentifiedPercent:1,ProtectedPercent:2,AttributionVersion:2,ConfirmedExternalPercent:1),true),"managed runner telemetry accepted");
     Check(!protection.Status(true,70,8,15,true).BlockLocal,"100 percent managed inference is allowed");

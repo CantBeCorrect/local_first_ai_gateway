@@ -56,6 +56,14 @@ internal sealed class ProcessTseSidecarRuntime : ITseSidecarRuntime
         }
     }
 
+    public static string ResolveExecutablePath()
+    {
+        var nested = Path.Combine(AppContext.BaseDirectory, "audio-tse", "LocalFirstAiGateway.AudioTse.exe");
+        return File.Exists(nested)
+            ? Path.GetFullPath(nested)
+            : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "LocalFirstAiGateway.AudioTse.exe"));
+    }
+
     public ProcessTseSidecarRuntime(string? executablePath = null, int localPort = 11436, Action<string>? log = null, string? sidecarLogPath = null)
     {
         this.localPort = localPort;
@@ -63,17 +71,9 @@ internal sealed class ProcessTseSidecarRuntime : ITseSidecarRuntime
         this.sidecarLogPath = !string.IsNullOrWhiteSpace(sidecarLogPath)
             ? sidecarLogPath
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "LocalFirstAiGatewayAgent", "audio-tse.log");
-        if (!string.IsNullOrWhiteSpace(executablePath))
-        {
-            exePath = executablePath;
-        }
-        else
-        {
-            var nested = Path.Combine(AppContext.BaseDirectory, "audio-tse", "LocalFirstAiGateway.AudioTse.exe");
-            exePath = File.Exists(nested)
-                ? nested
-                : Path.Combine(AppContext.BaseDirectory, "LocalFirstAiGateway.AudioTse.exe");
-        }
+        exePath = !string.IsNullOrWhiteSpace(executablePath)
+            ? executablePath
+            : ResolveExecutablePath();
     }
 
     private void AppendSidecarLog(string streamTag, string? line)

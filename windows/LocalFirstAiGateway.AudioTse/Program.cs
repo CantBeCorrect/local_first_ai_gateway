@@ -49,7 +49,7 @@ var initialStatus = modelManager.Inspect();
 if (initialStatus.Ready && initialStatus.Verified)
 {
     if (engine.TryLoad(initialStatus.FilePath, allowCpuFallback))
-        logger.LogInformation("AudioTse model preloaded via provider={Provider}", engine.Provider);
+        logger.LogInformation("AudioTse model preloaded via provider={Provider}, adapter={Adapter}", engine.Provider, engine.AdapterName ?? "unknown");
     else
         logger.LogWarning("AudioTse model preload failed (provider={Provider})", engine.Provider);
 }
@@ -89,7 +89,9 @@ app.MapGet("/health", () =>
         status = "ok",
         modelLoaded = engine.IsModelLoaded,
         modelReady = model.Ready && model.Verified,
-        provider = engine.Provider
+        provider = engine.Provider,
+        adapter = engine.AdapterName,
+        deviceId = engine.DeviceId
     });
 });
 
@@ -100,7 +102,7 @@ app.MapPost("/models/download", async (HttpContext ctx) =>
     if (status.Ready && status.Verified && !engine.IsModelLoaded)
     {
         if (engine.TryLoad(status.FilePath, allowCpuFallback))
-            logger.LogInformation("AudioTse model loaded after download via provider={Provider}", engine.Provider);
+            logger.LogInformation("AudioTse model loaded after download via provider={Provider}, adapter={Adapter}", engine.Provider, engine.AdapterName ?? "unknown");
         else
             logger.LogWarning("AudioTse model downloaded but load failed (provider={Provider})", engine.Provider);
     }
@@ -112,7 +114,9 @@ app.MapPost("/models/download", async (HttpContext ctx) =>
         sha256 = status.Sha256,
         error = status.Error,
         modelLoaded = engine.IsModelLoaded,
-        provider = engine.Provider
+        provider = engine.Provider,
+        adapter = engine.AdapterName,
+        deviceId = engine.DeviceId
     });
 });
 
@@ -143,6 +147,9 @@ app.MapPost("/tse/session", async (HttpContext ctx) =>
         return Results.BadRequest(new { error = "Invalid base64 anchor PCM." });
     }
 
+    if (ctx.RequestAborted.IsCancellationRequested)
+        return Results.StatusCode(499);
+
     if (!engine.IsModelLoaded)
     {
         var model = modelManager.Inspect();
@@ -151,12 +158,12 @@ app.MapPost("/tse/session", async (HttpContext ctx) =>
             logger.LogWarning("AudioTse session rejected: model unavailable (error={ModelError}, provider={Provider})", model.Error ?? "load_failed", engine.Provider);
             return Results.Json(new { error = "tse_model_unavailable", modelError = model.Error }, statusCode: 503);
         }
-        logger.LogInformation("AudioTse model loaded on demand via provider={Provider}", engine.Provider);
+        logger.LogInformation("AudioTse model loaded on demand via provider={Provider}, adapter={Adapter}", engine.Provider, engine.AdapterName ?? "unknown");
     }
 
     var sessionId = engine.StartSession(anchorBytes, body.AnchorEmbedding);
-    logger.LogInformation("AudioTse session started (provider={Provider}, anchorBytes={AnchorBytes})", engine.Provider, anchorBytes.Length);
-    return Results.Json(new { sessionId, ready = true, provider = engine.Provider });
+    logger.LogInformation("AudioTse session started (provider={Provider}, adapter={Adapter}, anchorBytes={AnchorBytes})", engine.Provider, engine.AdapterName ?? "unknown", anchorBytes.Length);
+    return Results.Json(new { sessionId, ready = true, provider = engine.Provider, adapter = engine.AdapterName });
 });
 
 app.MapPost("/tse/chunk", async (HttpContext ctx) =>
@@ -167,7 +174,11 @@ app.MapPost("/tse/chunk", async (HttpContext ctx) =>
 
     using var ms = new MemoryStream();
     await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
-    var cleaned = engine.ProcessChunk(sessionId, ms.ToArray());
+    if (ctx.RequestAborted.IsCancellationRequested)
+        return Results.StatusCode(499);
+    var cleaned = engine.ProcessChunk(sessionId, ms.ToArray(), ctx.RequestAborted);
+    if (ctx.RequestAborted.IsCancellationRequested)
+        return Results.StatusCode(499);
     if (cleaned is null)
         return Results.Json(new { error = "tse_unavailable" }, statusCode: 503);
 

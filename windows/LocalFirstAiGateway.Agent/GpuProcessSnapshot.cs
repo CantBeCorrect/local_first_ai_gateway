@@ -21,14 +21,16 @@ internal static class GpuProcessSnapshot {
     [DllImport("advapi32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true,EntryPoint="OpenServiceW")] private static extern IntPtr OpenService(IntPtr manager,string name,uint access);
     [DllImport("advapi32.dll",SetLastError=true)] [return:MarshalAs(UnmanagedType.Bool)] private static extern bool QueryServiceStatusEx(IntPtr service,int level,out Status status,uint size,out uint needed);
     [DllImport("advapi32.dll")] [return:MarshalAs(UnmanagedType.Bool)] private static extern bool CloseServiceHandle(IntPtr handle);
-    internal static int ServicePid() {
+    internal static int ServicePid() => ServicePid("LocalFirstAiGatewayOllama");
+    internal static int AgentServicePid() => ServicePid("LocalFirstAiGatewayAgent");
+    internal static int ServicePid(string serviceName) {
         var manager=OpenManager(null,null,1); if(manager==IntPtr.Zero) return 0;
-        try { var service=OpenService(manager,"LocalFirstAiGatewayOllama",4); if(service==IntPtr.Zero) return 0;
+        try { var service=OpenService(manager,serviceName,4); if(service==IntPtr.Zero) return 0;
             try { return QueryServiceStatusEx(service,0,out var status,(uint)Marshal.SizeOf<Status>(),out _) && status.State==4 && status.Pid<=int.MaxValue?(int)status.Pid:0; }
             finally { CloseServiceHandle(service); }
         } finally { CloseServiceHandle(manager); }
     }
-    internal static Dictionary<int,GpuProcessIdentity> Read(IEnumerable<int> gpuPids,int servicePid) {
+    internal static Dictionary<int,GpuProcessIdentity> Read(IEnumerable<int> gpuPids,int servicePid,int agentServicePid=0) {
         var parents=new Dictionary<int,int>(); var snapshot=CreateToolhelp32Snapshot(2,0);
         if(snapshot==new IntPtr(-1)) return [];
         try {
@@ -36,7 +38,7 @@ internal static class GpuProcessSnapshot {
             if(First(snapshot,ref entry)) do { if(entry.Pid<=int.MaxValue && entry.Parent<=int.MaxValue) parents[(int)entry.Pid]=(int)entry.Parent; } while(Next(snapshot,ref entry));
         } finally { CloseHandle(snapshot); }
         var result=new Dictionary<int,GpuProcessIdentity>();
-        foreach(var start in gpuPids.Append(servicePid).Distinct()) {
+        foreach(var start in gpuPids.Append(servicePid).Append(agentServicePid).Distinct()) {
             int pid=start;
             for(int depth=0;depth<9 && pid>0 && !result.ContainsKey(pid) && parents.TryGetValue(pid,out var parent);depth++) {
                 string? path=null; long? born=null;

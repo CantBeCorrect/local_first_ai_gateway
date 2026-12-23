@@ -104,13 +104,17 @@ internal sealed class GpuEngineSampler : IDisposable
                 }
                 if(validCount==0) return new(false,null,null);
                 var servicePid=GpuProcessSnapshot.ServicePid();
-                var identities=GpuProcessSnapshot.Read(items.Select(i=>i.Pid),servicePid);
-                // SCM must still report the same service instance after snapshot.
+                var agentServicePid=GpuProcessSnapshot.AgentServicePid();
+                var audioTseExe=ProcessTseSidecarRuntime.ResolveExecutablePath();
+                var identities=GpuProcessSnapshot.Read(items.Select(i=>i.Pid),servicePid,agentServicePid);
+                // SCM must still report the same service instances after snapshot.
                 if(servicePid!=GpuProcessSnapshot.ServicePid()) servicePid=0;
+                if(agentServicePid!=GpuProcessSnapshot.AgentServicePid()) agentServicePid=0;
                 var processes=new Dictionary<int,GpuProcessKind>();
                 static void AddValue(Dictionary<string,double> target,string engine,double value)=>target[engine]=Math.Min(100,target.GetValueOrDefault(engine)+value);
                 foreach(var item in items) {
-                    if(!processes.TryGetValue(item.Pid,out var kind)) processes[item.Pid]=kind=GpuProcessClassifier.Classify(item.Pid,servicePid,Environment.ProcessPath,executable,runner,identities,windowStart);
+                    if(!processes.TryGetValue(item.Pid,out var kind))
+                        processes[item.Pid]=kind=GpuProcessClassifier.Classify(item.Pid,servicePid,Environment.ProcessPath,executable,runner,identities,windowStart,agentServicePid,Environment.ProcessPath,audioTseExe);
                     AddValue(kind==GpuProcessKind.Managed?own:kind==GpuProcessKind.External?external:unidentified,item.Engine,item.Value);
                     if(kind!=GpuProcessKind.Managed) AddValue(protectedEngines,item.Engine,item.Value);
                 }

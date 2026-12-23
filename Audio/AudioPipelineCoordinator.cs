@@ -30,6 +30,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
     private readonly IGpuTseClient tseClient;
     private readonly Func<RuntimeSettings, AudioGpuTseEligibility> tseEligibilityProvider;
     private readonly Action<AudioTelemetryRecord>? telemetrySink;
+    private readonly Func<IDisposable>? enterGpuWork;
+    private readonly Func<string?>? agentBearerTokenProvider;
     private readonly ILogger log;
     private readonly TimeProvider clock;
 
@@ -62,13 +64,17 @@ public sealed class AudioPipelineCoordinator : IDisposable
         Func<IVadInferenceEngine>? vadEngineFactory = null,
         Func<ISmartTurnInferenceEngine>? smartTurnEngineFactory = null,
         Func<ISpeakerEmbeddingEngine>? speakerEngineFactory = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        Func<IDisposable>? enterGpuWork = null,
+        Func<string?>? agentBearerTokenProvider = null)
     {
         this.modelManager = modelManager;
         this.sttClient = sttClient;
         this.tseClient = tseClient;
         this.tseEligibilityProvider = tseEligibilityProvider;
         this.telemetrySink = telemetrySink;
+        this.enterGpuWork = enterGpuWork;
+        this.agentBearerTokenProvider = agentBearerTokenProvider;
         this.log = log;
         this.clock = clock ?? TimeProvider.System;
         this.vadEngineFactory = vadEngineFactory ?? CreateDefaultVadEngine;
@@ -129,8 +135,11 @@ public sealed class AudioPipelineCoordinator : IDisposable
         if (string.IsNullOrWhiteSpace(endpoint)) return;
         if (report is { SidecarRunning: false } && !eligibility.Eligible) return;
 
+        var token = eligibility.BearerToken ?? agentBearerTokenProvider?.Invoke();
         log.LogInformation("Requesting Windows GPU TSE unload ({Reason})", reason);
-        await tseClient.UnloadAsync(endpoint, eligibility.BearerToken, TimeSpan.FromMilliseconds(200), ct);
+        await tseClient.UnloadAsync(endpoint, token, TimeSpan.FromMilliseconds(200), ct);
+        if (report is { SidecarRunning: true } && agentEndpoint is not null)
+            ReportAgentTseStatus(report with { SidecarRunning = false }, agentEndpoint);
     }
 
     public async Task<TseModelDownloadResult?> DownloadWindowsTseModelAsync(
@@ -144,11 +153,15 @@ public sealed class AudioPipelineCoordinator : IDisposable
             return new TseModelDownloadResult(false, false, 0, null, "pc_asleep_or_tse_offline");
 
         log.LogInformation("Requesting Windows GPU TSE model download/verification at {Endpoint}", endpoint);
-        var result = await tseClient.DownloadModelAsync(endpoint, bearerToken, TimeSpan.FromMinutes(3), ct);
+        TseModelDownloadResult? result;
+        using (enterGpuWork?.Invoke())
+        {
+            result = await tseClient.DownloadModelAsync(endpoint, bearerToken, TimeSpan.FromMinutes(3), ct);
+        }
         if (result is { Ready: true, Verified: true } && report is not null && agentEndpoint is not null)
         {
             ReportAgentTseStatus(
-                report with { ModelReady = true, Provider = result.Provider ?? report.Provider },
+                report with { ModelReady = true, SidecarRunning = result.ModelLoaded || report.SidecarRunning, Provider = result.Provider ?? report.Provider },
                 agentEndpoint);
         }
         return result;
@@ -248,6 +261,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         string? tseSkipReason = tseEligibleForTurn ? null : (tseEligibility.SkipReason ?? "disabled");
         string? tseSessionId = null;
         bool tseUsed = false;
+        int consecutiveTseTimeouts = 0;
         var tseTimeout = TimeSpan.FromMilliseconds(cfg.AudioGpuTseTimeoutMs);
         int minAnchorBytes = cfg.AudioSpeakerGateAnchorMs * AudioConstants.BytesPerSecond / 1000;
 
@@ -412,6 +426,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
             foreach (var f in rawBatchFloats) rawFloats.Add(f);
 
             // Parallel execution: Stage 4 GPU TSE chunk cleaning + Stage 3 raw safety-net check!
+            // Hold a managed GPU work lease while Stage 4 executes on Windows DirectML so Desktop Protection
+            // recognizes our own managed GPU utilization rather than treating it as an unmanaged local client.
+            using var tseGpuLease = enterGpuWork?.Invoke();
             var tseTask = tseClient.ProcessChunkAsync(
                 tseEligibility.EndpointUrl!,
                 tseEligibility.BearerToken,
@@ -441,6 +458,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             if (cleanedBytes is not null)
             {
                 tseUsed = true;
+                consecutiveTseTimeouts = 0;
                 // Feed GPU-cleaned PCM into Stage 1 (Silero VAD) & Stage 2 (Smart Turn)
                 // so overlapping background/TV speech cannot keep Silero open!
                 var cleanedFloats = AudioDsp.Pcm16ToFloat32Array(cleanedBytes);
@@ -451,7 +469,10 @@ public sealed class AudioPipelineCoordinator : IDisposable
 
             // GPU chunk timed out or became unavailable -> fall back to raw PCM on the SAME open Wyoming stream!
             tseSkipReason = failReason ?? "timeout";
-            bool hardFailure = failReason is "vram_insufficient" or "desktop_protected" or "tse_unavailable";
+            bool isTimeout = failReason is "timeout" or "http_504";
+            consecutiveTseTimeouts = isTimeout ? consecutiveTseTimeouts + 1 : 0;
+            bool hardFailure = failReason is "vram_insufficient" or "desktop_protected" or "tse_unavailable" or "tse_model_missing"
+                || consecutiveTseTimeouts >= 2;
             if (hardFailure)
             {
                 tseEligibleForTurn = false;
@@ -558,14 +579,17 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 if (tseEligibleForTurn && tseSessionId is null && speechStarted && rawPcmForAnchor.Length >= minAnchorBytes)
                 {
                     var anchorSlice = rawPcmForAnchor.GetBuffer().AsMemory(0, minAnchorBytes);
-                    tseSessionId = await tseClient.StartSessionAsync(
-                        tseEligibility.EndpointUrl!,
-                        tseEligibility.BearerToken,
-                        anchorSlice,
-                        speakerStage?.AnchorEmbedding,
-                        cfg.AudioGpuTseMinFreeVramMiB,
-                        tseTimeout,
-                        ct);
+                    using (enterGpuWork?.Invoke())
+                    {
+                        tseSessionId = await tseClient.StartSessionAsync(
+                            tseEligibility.EndpointUrl!,
+                            tseEligibility.BearerToken,
+                            anchorSlice,
+                            speakerStage?.AnchorEmbedding,
+                            cfg.AudioGpuTseMinFreeVramMiB,
+                            tseTimeout,
+                            ct);
+                    }
                     if (tseSessionId is null)
                     {
                         tseEligibleForTurn = false;
