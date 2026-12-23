@@ -154,7 +154,8 @@ function renderWaterfall(container, title, subtitle, bars, markers, max, legendI
   for (const b of bars) {
     const line = element('div', null, 'time-line' + (b.indent ? ' indent' : ''));
     const label = element('div', null, 'time-label');
-    const leftLbl = element('span', b.label, 'tl-name');
+    const leftLbl = element('span', null, 'tl-name');
+    leftLbl.append(element('span', b.label));
     if (b.tag) leftLbl.append(element('span', b.tag, 'tl-tag'));
     const durText = b.durationLabel || elapsed(b.end - b.start);
     const rightLbl = element('span', durText, 'tl-dur');
