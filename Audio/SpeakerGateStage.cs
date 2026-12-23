@@ -146,13 +146,16 @@ public sealed class SpeakerGateStage
     private float[]? anchorEmbedding;
     private string? matchedSpeakerId;
     private int speechOnsetSampleIndex = -1;
-    private int nextCheckSampleIndex = -1;
+    private int nextCheckSpeechSamples = -1;
     private int lastMatchedSampleIndex = -1;
     private double continuousMismatchMs;
+    private int consecutiveMismatchChecks;
     private double totalInferenceMs;
     private int checkCount;
     private bool anchorAttempted;
     private bool failedOpen;
+    private bool usingObservedSpeechBuffer;
+    private readonly List<float> activeSpeechSamples = new(AudioConstants.SampleRate * 4);
 
     public bool IsAvailable => !failedOpen && engine.IsAvailable;
     public bool HasAnchor => anchorEmbedding is not null;
@@ -186,8 +189,21 @@ public sealed class SpeakerGateStage
     }
 
     /// <summary>
+    /// Feeds raw audio chunks tagged with live VAD speech activity so the anchor and 1-second
+    /// speaker comparison windows contain only active speech — never pause silence or inter-word noise.
+    /// </summary>
+    public void ObserveAudio(ReadOnlySpan<float> chunkFloats, bool inSpeech)
+    {
+        usingObservedSpeechBuffer = true;
+        if (!inSpeech || chunkFloats.IsEmpty) return;
+        foreach (var s in chunkFloats)
+            activeSpeechSamples.Add(s);
+    }
+
+    /// <summary>
     /// Evaluates speaker consistency when speech is ongoing.
-    /// Builds anchor after anchorMs of speech, then evaluates every 500 ms on a 1000 ms sliding window.
+    /// Builds anchor after anchorMs of active speech, then evaluates every 500 ms of active speech
+    /// on a 1000 ms sliding speech window, requiring sustained mismatch without pause-gap inflation.
     /// </summary>
     public async Task<SpeakerGateDecision> EvaluateAsync(
         ReadOnlyMemory<float> allAudio16k,
@@ -198,16 +214,20 @@ public sealed class SpeakerGateStage
             return new(false, false, null, 0, false, null);
 
         int totalSamples = allAudio16k.Length;
-        int samplesSinceOnset = totalSamples - speechOnsetSampleIndex;
+        int activeSpeechCount = usingObservedSpeechBuffer
+            ? activeSpeechSamples.Count
+            : Math.Max(0, totalSamples - speechOnsetSampleIndex);
 
-        // Step A: Build onset / enrolled anchor once we have anchorSamples of speech.
+        // Step A: Build onset / enrolled anchor once we have anchorSamples of active speech.
         if (!anchorAttempted)
         {
-            if (samplesSinceOnset < anchorSamples)
+            if (activeSpeechCount < anchorSamples)
                 return new(false, false, null, 0, false, null);
 
             anchorAttempted = true;
-            var onsetSlice = allAudio16k.Slice(speechOnsetSampleIndex, anchorSamples);
+            ReadOnlyMemory<float> onsetSlice = usingObservedSpeechBuffer
+                ? activeSpeechSamples.GetRange(0, anchorSamples).ToArray()
+                : allAudio16k.Slice(speechOnsetSampleIndex, anchorSamples);
             var (emb, elapsedMs, timedOut) = await ExtractBoundedAsync(onsetSlice, ct);
             totalInferenceMs += elapsedMs;
             checkCount++;
@@ -258,23 +278,32 @@ public sealed class SpeakerGateStage
             }
 
             lastMatchedSampleIndex = totalSamples;
-            nextCheckSampleIndex = totalSamples + AudioConstants.SpeakerCheckStepSamples;
+            nextCheckSpeechSamples = activeSpeechCount + AudioConstants.SpeakerCheckStepSamples;
             return new(true, false, 1.0f, elapsedMs, false, null);
         }
 
         if (anchorEmbedding is null)
             return new(false, false, null, 0, false, null);
 
-        // Step B: Every 500 ms during ongoing speech, evaluate the trailing 1000 ms sliding window.
-        if (totalSamples < nextCheckSampleIndex)
+        // Step B: Every 500 ms of active speech, evaluate the trailing 1000 ms sliding speech window.
+        if (activeSpeechCount < nextCheckSpeechSamples)
             return new(false, false, null, 0, false, null);
 
-        int stepSamples = totalSamples - (nextCheckSampleIndex - AudioConstants.SpeakerCheckStepSamples);
-        double stepMs = Math.Max(500.0, stepSamples * 1000.0 / AudioConstants.SampleRate);
-        nextCheckSampleIndex = totalSamples + AudioConstants.SpeakerCheckStepSamples;
+        const double stepMs = AudioConstants.SpeakerCheckStepSamples * 1000.0 / AudioConstants.SampleRate;
+        nextCheckSpeechSamples = activeSpeechCount + AudioConstants.SpeakerCheckStepSamples;
 
-        int winLen = Math.Min(AudioConstants.SpeakerWindowSamples, totalSamples);
-        var windowSlice = allAudio16k.Slice(totalSamples - winLen, winLen);
+        ReadOnlyMemory<float> windowSlice;
+        if (usingObservedSpeechBuffer)
+        {
+            int winLen = Math.Min(AudioConstants.SpeakerWindowSamples, activeSpeechSamples.Count);
+            windowSlice = activeSpeechSamples.GetRange(activeSpeechSamples.Count - winLen, winLen).ToArray();
+        }
+        else
+        {
+            int winLen = Math.Min(AudioConstants.SpeakerWindowSamples, totalSamples);
+            windowSlice = allAudio16k.Slice(totalSamples - winLen, winLen);
+        }
+
         var (windowEmb, evalMs, evalTimedOut) = await ExtractBoundedAsync(windowSlice, ct);
         totalInferenceMs += evalMs;
         checkCount++;
@@ -289,12 +318,18 @@ public sealed class SpeakerGateStage
         if (similarity >= threshold)
         {
             continuousMismatchMs = 0;
+            consecutiveMismatchChecks = 0;
             lastMatchedSampleIndex = totalSamples;
             return new(true, false, similarity, evalMs, false, null);
         }
 
+        // Advance mismatch by one active-speech check step (never inflated by inter-word pauses)
+        // and require at least 2 consecutive mismatch checks whenever mismatchThresholdMs >= 400 ms
+        // so a single noisy window cannot clip the user mid-sentence.
         continuousMismatchMs += stepMs;
-        if (continuousMismatchMs >= mismatchThresholdMs)
+        consecutiveMismatchChecks++;
+        int requiredChecks = mismatchThresholdMs >= 400.0 ? 2 : 1;
+        if (continuousMismatchMs >= mismatchThresholdMs && consecutiveMismatchChecks >= requiredChecks)
         {
             // Trim trailing non-matching audio back to the last confirmed target-speaker position.
             int trimIdx = Math.Clamp(lastMatchedSampleIndex, speechOnsetSampleIndex + anchorSamples, totalSamples);

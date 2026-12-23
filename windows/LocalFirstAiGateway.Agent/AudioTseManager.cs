@@ -453,17 +453,26 @@ internal sealed class AudioTseManager : IDisposable
                         effectiveTimeout = TimeSpan.FromMilliseconds(parsedTimeout);
                     }
 
+                    bool wasRunning = sidecar.IsRunning;
+                    // Credit the sidecar's own already-allocated VRAM (~386 MiB) when resident so it
+                    // does not lock itself out right after cold-starting, while still unloading cleanly
+                    // if an external app squeezes free VRAM below the lower running floor.
+                    int effectiveMinVram = wasRunning
+                        ? Math.Max(512, minVram - 512)
+                        : minVram;
+
                     var freeVram = vramProvider.GetFreeVramMiB();
-                    if (freeVram is not long free || free < minVram)
+                    if (freeVram is not long free || free < effectiveMinVram)
                     {
                         proxyErrors.RecordError("tse_guard", "vram_insufficient",
-                            $"AudioTse rejected {req.Path}: vram_insufficient (free={freeVram?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}MiB, min={minVram}MiB).");
+                            $"AudioTse rejected {req.Path}: vram_insufficient (free={freeVram?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}MiB, min={effectiveMinVram}MiB, configured={minVram}MiB, resident={wasRunning}).");
+                        if (wasRunning)
+                            await UnloadNowAsync("vram_insufficient", ct);
                         await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
-                            new { error = "vram_insufficient", freeVramMiB = freeVram, minFreeVramMiB = minVram }, ct);
+                            new { error = "vram_insufficient", freeVramMiB = freeVram, minFreeVramMiB = effectiveMinVram }, ct);
                         return;
                     }
 
-                    bool wasRunning = sidecar.IsRunning;
                     if (!sidecar.TryEnsureStarted(bearerToken, out var startErr))
                     {
                         proxyErrors.RecordError("tse_guard", startErr ?? "sidecar_unavailable",

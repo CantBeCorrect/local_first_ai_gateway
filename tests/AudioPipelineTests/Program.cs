@@ -720,6 +720,49 @@ try
             $"Stage 4 circuit breaker must stop calling /tse/chunk after 2 consecutive timeouts (got ChunkCalls={slowTse.ChunkCalls})");
     }
 
+    // 15. SpeakerGateStage pause/noise resilience:
+    //     - Inter-word pauses with background noise must NOT contaminate the 1s speaker window or inflate stepMs
+    //       into a single-strike false speaker_change cutoff.
+    //     - A single noisy mismatch check followed by recovery must NOT fire speaker_change.
+    {
+        var spEngine = new FrequencySpeakerEngine();
+        var stage = new SpeakerGateStage(spEngine, thresholdPercent: 55, anchorMs: 800, mismatchMs: 600, timeoutMs: 150, anchorMode: "onset_only");
+        stage.NoteSpeechStarted(0);
+        var all = new List<float>();
+
+        void Feed(double ms, float amp, double freqHz, bool inSpeech)
+        {
+            var chunk = AudioDsp.Pcm16ToFloat32Array(MakeTonePcm(ms, amp, freqHz));
+            all.AddRange(chunk);
+            stage.ObserveAudio(chunk, inSpeech);
+        }
+
+        // 900ms Speaker A (builds 800ms anchor)
+        Feed(900, 0.45f, 300.0, inSpeech: true);
+        var dAnchor = await stage.EvaluateAsync(all.ToArray(), currentlyInSpeech: true, CancellationToken.None);
+        Check(dAnchor.Checked && !dAnchor.SpeakerChangeDetected && stage.HasAnchor, "Anchor should build on 900ms active speech");
+
+        // 400ms inter-word pause containing high-frequency background noise (not VAD-active!)
+        Feed(400, 0.10f, 2200.0, inSpeech: false);
+        var dPause = await stage.EvaluateAsync(all.ToArray(), currentlyInSpeech: false, CancellationToken.None);
+        Check(!dPause.SpeakerChangeDetected, "Pause must never trigger speaker_change");
+
+        // Resume Speaker A for 600ms -> window must contain only active speech (Speaker A), NOT the 400ms noise pause!
+        Feed(600, 0.45f, 300.0, inSpeech: true);
+        var dResume = await stage.EvaluateAsync(all.ToArray(), currentlyInSpeech: true, CancellationToken.None);
+        Check(dResume.Checked && !dResume.SpeakerChangeDetected,
+            $"Resuming same speaker after noisy pause must NOT clip early (sim={dResume.Similarity})");
+
+        // Single brief 600ms high-freq burst (1 mismatch check only) followed by Speaker A recovery must NOT fire speaker_change.
+        Feed(600, 0.45f, 2200.0, inSpeech: true);
+        var dBurst = await stage.EvaluateAsync(all.ToArray(), currentlyInSpeech: true, CancellationToken.None);
+        Check(!dBurst.SpeakerChangeDetected, "Single mismatch check must NOT fire speaker_change when mismatchMs=600");
+
+        Feed(800, 0.45f, 300.0, inSpeech: true);
+        var dRecover = await stage.EvaluateAsync(all.ToArray(), currentlyInSpeech: true, CancellationToken.None);
+        Check(!dRecover.SpeakerChangeDetected, "Speaker A recovery after single noisy window must reset mismatch");
+    }
+
     Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel GPU TSE, SHA-256, telemetry, and settings tests passed.");
 }
 finally

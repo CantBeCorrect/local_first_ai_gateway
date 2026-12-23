@@ -245,6 +245,24 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
     // 7i. LogFileTailer parses audio_tse sidecar logs.
     var parsedTse = LogFileTailer.ParseLine("audio_tse", "2026-12-22T12:00:00.0000000+00:00 [stderr] AudioTse DirectML load failed");
     Check(parsedTse.Source == "audio_tse" && parsedTse.Level == "error", "audio_tse error lines must be parsed with level=error");
+
+    // 7j. Resident VRAM hysteresis: already-running sidecar does not lock itself out when its own ~386 MiB
+    //     allocation pushes free VRAM from >1536 MiB down to 1391 MiB, but unloads if free VRAM drops < 1024 MiB.
+    fakeVram.FreeVramMiB = 1391;
+    var residentReq = new HttpRequestMessage(HttpMethod.Post, "/tse/chunk") { Content = new ByteArrayContent([1, 2, 3, 4]) };
+    residentReq.Headers.TryAddWithoutValidation("X-Tse-Session-Id", "sess-1");
+    residentReq.Headers.TryAddWithoutValidation("X-Tse-Min-Free-Vram-MiB", "1536");
+    var residentResp = await client.SendAsync(residentReq);
+    Check(residentResp.StatusCode == HttpStatusCode.OK && fakeSidecar.IsRunning,
+        $"Resident sidecar must tolerate free=1391MiB against configured 1536MiB floor, got {(int)residentResp.StatusCode}");
+
+    fakeVram.FreeVramMiB = 900;
+    var squeezedReq = new HttpRequestMessage(HttpMethod.Post, "/tse/chunk") { Content = new ByteArrayContent([1, 2, 3, 4]) };
+    squeezedReq.Headers.TryAddWithoutValidation("X-Tse-Session-Id", "sess-1");
+    squeezedReq.Headers.TryAddWithoutValidation("X-Tse-Min-Free-Vram-MiB", "1536");
+    var squeezedResp = await client.SendAsync(squeezedReq);
+    Check(squeezedResp.StatusCode == HttpStatusCode.ServiceUnavailable && !fakeSidecar.IsRunning,
+        $"Resident sidecar must reject and unload when free VRAM drops to 900MiB (<1024MiB running floor), got {(int)squeezedResp.StatusCode}, running={fakeSidecar.IsRunning}");
 }
 
 Console.WriteLine("Windows AudioTseManager VRAM gating, unload cleanup, desktop protection, and timeout tests passed.");

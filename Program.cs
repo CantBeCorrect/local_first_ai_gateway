@@ -157,7 +157,11 @@ AudioGpuTseEligibility EvaluateGpuTseEligibility(RuntimeSettings cfg) {
         freeVramMiB = Math.Max(0, (mem.Total - mem.Used) / 1_048_576L);
     else if (agentReport?.FreeVramMiB is long reportedFree)
         freeVramMiB = reportedFree;
-    if (freeVramMiB is long free && free < cfg.AudioGpuTseMinFreeVramMiB)
+    bool sidecarAlreadyRunning = !hasExplicitOverride && agentReport is { SidecarRunning: true };
+    int effectiveMinFreeVramMiB = sidecarAlreadyRunning
+        ? Math.Max(512, cfg.AudioGpuTseMinFreeVramMiB - 512)
+        : cfg.AudioGpuTseMinFreeVramMiB;
+    if (freeVramMiB is long free && free < effectiveMinFreeVramMiB)
         return new(false, "vram_insufficient", null, null, free);
     if (freeVramMiB is null && cfg.DesktopProtectionEnabled)
         return new(false, "vram_unknown", null, null, null);

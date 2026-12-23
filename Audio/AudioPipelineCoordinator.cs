@@ -424,6 +424,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         {
             var rawBatchFloats = AudioDsp.Pcm16ToFloat32Array(rawBatch);
             foreach (var f in rawBatchFloats) rawFloats.Add(f);
+            speakerStage?.ObserveAudio(rawBatchFloats, inSpeech: true);
 
             // Parallel execution: Stage 4 GPU TSE chunk cleaning + Stage 3 raw safety-net check!
             // Hold a managed GPU work lease while Stage 4 executes on Windows DirectML so Desktop Protection
@@ -547,6 +548,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 foreach (var f in chunkFloats) rawFloats.Add(f);
 
                 var (stopVad, inSpeech) = await EvaluateVadAndSmartTurnAsync(chunkFloats);
+                speakerStage?.ObserveAudio(chunkFloats, inSpeech);
 
                 // Stream live to Wyoming STT as soon as speech starts (or immediately if VAD unavailable).
                 bool speechStarted = vadStage is not { IsAvailable: true } || vadStage.HasDetectedSpeech;
@@ -597,6 +599,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     }
                     else
                     {
+                        var (_, cachedEndpoint, cachedReport) = AgentTseState();
+                        if (cachedReport is { SidecarRunning: false } && cachedEndpoint is not null)
+                            ReportAgentTseStatus(cachedReport with { SidecarRunning = true }, cachedEndpoint);
                         // Flush onset rolling tail now that GPU TSE is taking over cleanly.
                         if (rollingTail.Count > 0)
                         {
