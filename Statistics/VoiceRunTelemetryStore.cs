@@ -24,7 +24,8 @@ public sealed record PlaybackDiagnostics(string Phase, string Quality, string? A
     double? AudioEndpointLatencyMs = null, double? AudioSmartTurnMs = null,
     double? AudioSpeakerGateMs = null, bool? AudioGpuTseUsed = null,
     string? AudioGpuTseSkipReason = null, double? AudioUpstreamSttMs = null,
-    bool? AudioHasUnprocessedClip = null, bool? AudioHasProcessedClip = null);
+    bool? AudioHasUnprocessedClip = null, bool? AudioHasProcessedClip = null,
+    string? AudioSttBackend = null, string? AudioSmartTurnBackend = null);
 
 public sealed record VoiceRunEventInput(
     string Satellite,
@@ -168,6 +169,8 @@ public sealed record VoiceRunRecord
     public double? AudioUpstreamSttMs { get; init; }
     public bool? AudioHasUnprocessedClip { get; init; }
     public bool? AudioHasProcessedClip { get; init; }
+    public string? AudioSttBackend { get; init; }
+    public string? AudioSmartTurnBackend { get; init; }
 
     private static double? DeltaMs(double? start, double? end)
     {
@@ -430,7 +433,9 @@ public sealed class VoiceRunTelemetryStore
         int maxRows,
         string? voiceSessionId = null,
         bool? hasUnprocessedClip = null,
-        bool? hasProcessedClip = null)
+        bool? hasProcessedClip = null,
+        string? sttBackend = null,
+        string? smartTurnBackend = null)
     {
         var now = clock.GetUtcNow();
         lock (gate) try
@@ -484,7 +489,9 @@ public sealed class VoiceRunTelemetryStore
                 AudioGpuTseSkipReason = gpuTseSkipReason,
                 AudioUpstreamSttMs = Math.Round(upstreamSttMs, 2),
                 AudioHasUnprocessedClip = hasUnprocessedClip ?? existing?.AudioHasUnprocessedClip,
-                AudioHasProcessedClip = hasProcessedClip ?? existing?.AudioHasProcessedClip
+                AudioHasProcessedClip = hasProcessedClip ?? existing?.AudioHasProcessedClip,
+                AudioSttBackend = sttBackend ?? existing?.AudioSttBackend,
+                AudioSmartTurnBackend = smartTurnBackend ?? existing?.AudioSmartTurnBackend
             };
             Upsert(connection, record);
             Prune(connection, days, maxRows);
@@ -612,7 +619,8 @@ public sealed class VoiceRunTelemetryStore
                     run.AudioEndpointReason, run.AudioListenMs, run.AudioEndpointLatencyMs,
                     run.AudioSmartTurnMs, run.AudioSpeakerGateMs, run.AudioGpuTseUsed,
                     run.AudioGpuTseSkipReason, run.AudioUpstreamSttMs,
-                    hasUnprocessedClip, hasProcessedClip);
+                    hasUnprocessedClip, hasProcessedClip,
+                    run.AudioSttBackend, run.AudioSmartTurnBackend);
                 foreach (var (row, i) in group)
                 {
                     if (row.SatelliteKey != null && row.SatelliteKey != run.SatelliteKey) continue;

@@ -340,9 +340,22 @@ function voiceSummary(row) {
     parts.push('Run ' + p.phase);
     if (p.listeningToProcessingMs != null) parts.push('Listening ' + fmtSec(p.listeningToProcessingMs/1000));
     if (p.audioEndpointReason) parts.push('Endpoint ' + p.audioEndpointReason);
-    if (p.audioGpuTseUsed === true) parts.push('Stage 4 GPU TSE');
+    if (p.audioSmartTurnBackend) {
+      const stLbl = p.audioSmartTurnBackend === 'desktop_cpu' ? 'Smart Turn Desktop CPU' : p.audioSmartTurnBackend === 'proxmox_n100' ? 'Smart Turn N100' : 'Smart Turn ' + p.audioSmartTurnBackend;
+      parts.push(stLbl);
+    }
+    if (p.audioGpuTseUsed === true) parts.push('Stage 4 VoxLock TSE');
     else if (p.audioGpuTseSkipReason) parts.push('Stage 4 skipped (' + p.audioGpuTseSkipReason + ')');
-    if (p.audioUpstreamSttMs != null) parts.push('Whisper ' + fmtSec(p.audioUpstreamSttMs/1000));
+    if (p.audioUpstreamSttMs != null || p.audioSttBackend) {
+      const sttLbl = p.audioSttBackend === 'desktop_gpu' ? 'Desktop GPU'
+        : p.audioSttBackend === 'desktop_cpu' ? 'Desktop CPU'
+        : p.audioSttBackend === 'proxmox_n100' ? 'N100'
+        : p.audioSttBackend === 'desktop_gpu_fallback_n100' ? 'N100 (GPU fallback)'
+        : p.audioSttBackend === 'desktop_cpu_fallback_n100' ? 'N100 (CPU fallback)'
+        : (p.audioSttBackend || '');
+      const sttText = 'Whisper' + (sttLbl ? ' [' + sttLbl + ']' : '') + (p.audioUpstreamSttMs != null ? ' ' + fmtSec(p.audioUpstreamSttMs/1000) : '');
+      parts.push(sttText);
+    }
     if (p.speechEndToSttFinalMs != null) parts.push('STT after detection ' + fmtSec(p.speechEndToSttFinalMs/1000));
     if (p.endToEndSpeechEndToAudioMs != null) parts.push('Detected end to first audio ' + fmtSec(p.endToEndSpeechEndToAudioMs/1000));
     else if (p.speechEndToRespondingMs != null) parts.push('Detected end to responding ' + fmtSec(p.speechEndToRespondingMs/1000));
@@ -773,9 +786,11 @@ class GatewayHistoryCard extends HTMLElement {
             timing('Audio listen duration',p.audioListenMs);
             timing('Audio endpoint latency',p.audioEndpointLatencyMs);
             timing('Smart Turn inference',p.audioSmartTurnMs);
+            add('Smart Turn backend',p.audioSmartTurnBackend);
             timing('Speaker gate inference',p.audioSpeakerGateMs);
             add('Stage 4 GPU TSE used',p.audioGpuTseUsed===true?'Yes':p.audioGpuTseUsed===false?'No':'—');
             add('Stage 4 GPU TSE skip reason',p.audioGpuTseSkipReason);
+            add('STT backend',p.audioSttBackend);
             timing('Upstream Wyoming STT',p.audioUpstreamSttMs);
           }
         }

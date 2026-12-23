@@ -183,17 +183,22 @@ internal sealed class ProcessTseSidecarRuntime : ITseSidecarRuntime
 }
 
 /// <summary>
-/// Manages the optional Stage 4 DirectML GPU Target Speaker Extraction sidecar on Windows.
+/// Manages the Windows audio sidecar (Stage 4 VoxLock-CPU TSE, Stage 2 Smart Turn-CPU,
+/// and Desktop Whisper Vulkan GPU / CPU STT).
 /// Enforces strict non-interference guarantees:
-///  - Never runs while Ollama is warming/loading or when Desktop Protection is active.
-///  - Checks live NVML free VRAM before spawning/accepting a session; returns 503 vram_insufficient if below floor.
-///  - Terminates the sidecar immediately on /tse/unload (before Ollama model swaps) or desktop protection / sleep.
+///  - Never runs GPU Whisper while Ollama is warming/loading or when Desktop Protection is active.
+///  - Checks live NVML free VRAM before allowing GPU Whisper; automatically downgrades to Desktop CPU
+///    (and unloads GPU Whisper) if VRAM is below floor instead of returning 503.
+///  - Supports /stt/unload-gpu to release 100% of Whisper VRAM while leaving VoxLock-CPU & SmartTurn-CPU warm.
+///  - Terminates the sidecar immediately on /tse/unload or sleep/shutdown.
 /// </summary>
 internal sealed class AudioTseManager : IDisposable
 {
     public const int DefaultProxyPort = 11435;
     private const int DefaultMinFreeVramMiB = 1536;
-    private const int MaxBodyBytes = 2 * 1024 * 1024;
+    private const int DefaultSttTimeoutMs = 2000;
+    private const int WhisperGpuResidentCreditMiB = 896;
+    private const int MaxBodyBytes = 4 * 1024 * 1024;
 
     private readonly IPAddress listenIp;
     private readonly int requestedPort;
@@ -215,18 +220,25 @@ internal sealed class AudioTseManager : IDisposable
     private CancellationTokenSource? serverCts;
     private Task? acceptLoop;
     private int boundPort;
+    private volatile bool whisperGpuLoaded;
+    private volatile bool lastSmartTurnReady;
+    private volatile bool lastWhisperReady;
+    private volatile string? lastWhisperModel;
 
     public int BoundPort => boundPort;
     public bool SidecarRunning => sidecar.IsRunning;
+    public bool WhisperGpuLoaded => whisperGpuLoaded;
+
+    private static string DefaultAudioModelsDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        "LocalFirstAiGateway",
+        "audio-models");
 
     public static bool HasVerifiedDefaultTseModelOnDisk()
     {
         try
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                "LocalFirstAiGateway",
-                "audio-models");
+            var dir = DefaultAudioModelsDir;
             var enrollPath = Path.Combine(dir, "voxlock_enroll.onnx");
             var chunkPath = Path.Combine(dir, "voxlock_chunk_int8.onnx");
             if (!File.Exists(enrollPath) || !File.Exists(chunkPath)) return false;
@@ -239,6 +251,45 @@ internal sealed class AudioTseManager : IDisposable
         {
             return false;
         }
+    }
+
+    public static bool HasVerifiedDefaultSmartTurnModelOnDisk()
+    {
+        try
+        {
+            var path = Path.Combine(DefaultAudioModelsDir, "smart_turn.onnx");
+            if (!File.Exists(path)) return false;
+            var info = new FileInfo(path);
+            return info.Length > 0 && info.Length <= 64L * 1024 * 1024;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static (bool Ready, string? ModelKey) FindVerifiedDefaultWhisperModelOnDisk()
+    {
+        try
+        {
+            var dir = DefaultAudioModelsDir;
+            var candidates = new (string Key, string FileName)[]
+            {
+                ("large-v3-turbo-q5_0", "ggml-large-v3-turbo-q5_0.bin"),
+                ("medium-q5_0", "ggml-medium-q5_0.bin"),
+                ("small-q5_1", "ggml-small-q5_1.bin")
+            };
+            foreach (var (key, fileName) in candidates)
+            {
+                var path = Path.Combine(dir, fileName);
+                if (!File.Exists(path)) continue;
+                var info = new FileInfo(path);
+                if (info.Length > 0 && info.Length <= 1024L * 1024 * 1024)
+                    return (true, key);
+            }
+        }
+        catch { }
+        return (false, null);
     }
 
     public AudioTseManager(
@@ -274,7 +325,7 @@ internal sealed class AudioTseManager : IDisposable
         })
         { Timeout = Timeout.InfiniteTimeSpan };
         this.sidecarProxyTimeout = sidecarProxyTimeout ?? TimeSpan.FromMilliseconds(150);
-        this.modelDownloadTimeout = modelDownloadTimeout ?? TimeSpan.FromMinutes(3);
+        this.modelDownloadTimeout = modelDownloadTimeout ?? TimeSpan.FromMinutes(10);
         this.log = log ?? (_ => { });
         proxyErrors = new RateLimitedErrorLogger(this.log);
     }
@@ -290,8 +341,33 @@ internal sealed class AudioTseManager : IDisposable
         log($"AudioTse proxy listening on {listenIp}:{boundPort}.");
     }
 
+    public async Task UnloadWhisperGpuNowAsync(string reason, CancellationToken ct = default)
+    {
+        if (!sidecar.IsRunning)
+        {
+            whisperGpuLoaded = false;
+            return;
+        }
+        log($"Unloading Desktop Whisper GPU context ({reason}); keeping AudioTse sidecar alive.");
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromMilliseconds(500));
+            using var req = new HttpRequestMessage(HttpMethod.Post, sidecar.EndpointUrl.TrimEnd('/') + "/stt/unload-gpu");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+            using var resp = await sidecarHttp.SendAsync(req, cts.Token);
+            if (resp.IsSuccessStatusCode)
+                whisperGpuLoaded = false;
+        }
+        catch
+        {
+            whisperGpuLoaded = false;
+        }
+    }
+
     public async Task UnloadNowAsync(string reason, CancellationToken ct = default)
     {
+        whisperGpuLoaded = false;
         if (!sidecar.IsRunning) return;
         log($"Unloading AudioTse sidecar ({reason}).");
         try
@@ -318,15 +394,48 @@ internal sealed class AudioTseManager : IDisposable
             {
                 try
                 {
+                    var diskWhisper = FindVerifiedDefaultWhisperModelOnDisk();
+                    bool diskSmartTurn = HasVerifiedDefaultSmartTurnModelOnDisk();
+                    bool anyAudioModelReady = isModelReady() || diskSmartTurn || diskWhisper.Ready;
+
                     if (isDesktopProtected() && sidecar.IsRunning)
-                        await UnloadNowAsync("desktop_protection_active", stopping);
-                    else if (!requireGpuVram && !isDesktopProtected() && isModelReady() && !sidecar.IsRunning)
                     {
-                        // Pre-start the CPU-based VoxLock sidecar once verified models are on disk so the
-                        // very first voice turn after boot/update never hits a cold-start session_init_failed.
+                        await UnloadNowAsync("desktop_protection_active", stopping);
+                    }
+                    else if (!requireGpuVram && !isDesktopProtected() && anyAudioModelReady && !sidecar.IsRunning)
+                    {
+                        // Pre-start the CPU-based sidecar once verified models are on disk so the
+                        // very first voice turn after boot/update never hits a cold-start failure.
                         if (sidecar.TryEnsureStarted(bearerToken, out _))
                             await WaitForSidecarReadyAsync(TimeSpan.FromSeconds(10), stopping);
                     }
+
+                    bool smartTurnReady = diskSmartTurn;
+                    bool whisperReady = diskWhisper.Ready;
+                    string? whisperModel = diskWhisper.ModelKey;
+                    bool gpuLoaded = whisperGpuLoaded;
+
+                    if (sidecar.IsRunning)
+                    {
+                        var health = await ProbeSidecarHealthAsync(stopping);
+                        if (health is not null)
+                        {
+                            smartTurnReady = health.SmartTurnReady;
+                            whisperReady = health.WhisperReady;
+                            whisperModel = health.WhisperModel ?? whisperModel;
+                            gpuLoaded = health.WhisperGpuLoaded;
+                            whisperGpuLoaded = gpuLoaded;
+                        }
+                    }
+                    else
+                    {
+                        gpuLoaded = false;
+                        whisperGpuLoaded = false;
+                    }
+
+                    lastSmartTurnReady = smartTurnReady;
+                    lastWhisperReady = whisperReady;
+                    lastWhisperModel = whisperModel;
 
                     var freeVram = vramProvider.GetFreeVramMiB();
                     var report = new
@@ -337,7 +446,11 @@ internal sealed class AudioTseManager : IDisposable
                         sidecarRunning = sidecar.IsRunning,
                         freeVramMiB = freeVram,
                         provider = "VoxLock-CPU",
-                        listenAddress = listenIp.ToString()
+                        listenAddress = listenIp.ToString(),
+                        smartTurnReady,
+                        whisperReady,
+                        whisperModel,
+                        whisperGpuLoaded = gpuLoaded
                     };
                     using var req = new HttpRequestMessage(HttpMethod.Post, cfg.GatewayUrl.TrimEnd('/') + "/gateway/agent/audio-tse")
                     {
@@ -357,6 +470,32 @@ internal sealed class AudioTseManager : IDisposable
             }
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+    }
+
+    private sealed record SidecarHealthSnapshot(bool SmartTurnReady, bool WhisperReady, string? WhisperModel, bool WhisperGpuLoaded);
+
+    private async Task<SidecarHealthSnapshot?> ProbeSidecarHealthAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromMilliseconds(500));
+            using var req = new HttpRequestMessage(HttpMethod.Get, sidecar.EndpointUrl.TrimEnd('/') + "/health");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+            using var resp = await sidecarHttp.SendAsync(req, cts.Token);
+            if (!resp.IsSuccessStatusCode) return null;
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(cts.Token));
+            var root = doc.RootElement;
+            bool stReady = root.TryGetProperty("smartTurnReady", out var st) && st.ValueKind == JsonValueKind.True;
+            bool wReady = root.TryGetProperty("whisperReady", out var wr) && wr.ValueKind == JsonValueKind.True;
+            string? wModel = root.TryGetProperty("whisperModel", out var wm) && wm.ValueKind == JsonValueKind.String ? wm.GetString() : null;
+            bool wGpu = root.TryGetProperty("whisperGpuLoaded", out var wg) && wg.ValueKind == JsonValueKind.True;
+            return new SidecarHealthSnapshot(stReady, wReady, wModel, wGpu);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private async Task AcceptLoopAsync(CancellationToken ct)
@@ -402,6 +541,10 @@ internal sealed class AudioTseManager : IDisposable
                         status = "ok",
                         sidecarRunning = sidecar.IsRunning,
                         modelReady = isModelReady(),
+                        smartTurnReady = lastSmartTurnReady || HasVerifiedDefaultSmartTurnModelOnDisk(),
+                        whisperReady = lastWhisperReady || FindVerifiedDefaultWhisperModelOnDisk().Ready,
+                        whisperModel = lastWhisperModel ?? FindVerifiedDefaultWhisperModelOnDisk().ModelKey,
+                        whisperGpuLoaded,
                         freeVramMiB = vramProvider.GetFreeVramMiB(),
                         desktopProtected = isDesktopProtected(),
                         ollamaWarming = isOllamaWarming()
@@ -422,7 +565,19 @@ internal sealed class AudioTseManager : IDisposable
                     }
                     if (!wasRunning)
                         await WaitForSidecarReadyAsync(TimeSpan.FromSeconds(10), ct);
-                    await ProxyToSidecarAsync(stream, req, modelDownloadTimeout, freshlyStarted: false, ct);
+                    await ProxyToSidecarAsync(stream, req, modelDownloadTimeout, freshlyStarted: false, headerOverrides: null, ct);
+                    return;
+                }
+
+                if (req.Method == "POST" && req.Path == "/stt/unload-gpu")
+                {
+                    await UnloadWhisperGpuNowAsync("gateway_requested_gpu_unload", ct);
+                    await WriteJsonResponseAsync(stream, 200, "OK", new
+                    {
+                        unloaded = true,
+                        whisperGpuLoaded,
+                        sidecarRunning = sidecar.IsRunning
+                    }, ct);
                     return;
                 }
 
@@ -430,6 +585,121 @@ internal sealed class AudioTseManager : IDisposable
                 {
                     await UnloadNowAsync("gateway_requested_unload", ct);
                     await WriteJsonResponseAsync(stream, 200, "OK", new { unloaded = true }, ct);
+                    return;
+                }
+
+                if (req.Method == "POST" && req.Path == "/audio/smart-turn")
+                {
+                    if (isDesktopProtected())
+                    {
+                        proxyErrors.RecordError("tse_guard", "desktop_protected", $"AudioTse rejected {req.Path}: desktop_protected.");
+                        await UnloadWhisperGpuNowAsync("desktop_protected", ct);
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "desktop_protected" }, ct);
+                        return;
+                    }
+
+                    var effectiveTimeout = sidecarProxyTimeout;
+                    if (req.Headers.TryGetValue("x-tse-timeout-ms", out var timeoutHdr) &&
+                        int.TryParse(timeoutHdr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedTimeout) &&
+                        parsedTimeout is >= 30 and <= 1000)
+                    {
+                        effectiveTimeout = TimeSpan.FromMilliseconds(parsedTimeout);
+                    }
+
+                    bool wasRunning = sidecar.IsRunning;
+                    if (!sidecar.TryEnsureStarted(bearerToken, out var startErr))
+                    {
+                        proxyErrors.RecordError("tse_guard", startErr ?? "sidecar_unavailable",
+                            $"AudioTse rejected {req.Path}: {startErr ?? "sidecar_unavailable"}.");
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
+                            new { error = startErr ?? "sidecar_unavailable" }, ct);
+                        return;
+                    }
+
+                    await ProxyToSidecarAsync(stream, req, effectiveTimeout, freshlyStarted: !wasRunning, headerOverrides: null, ct);
+                    return;
+                }
+
+                if (req.Method == "POST" && req.Path == "/stt/finish")
+                {
+                    if (isDesktopProtected())
+                    {
+                        proxyErrors.RecordError("tse_guard", "desktop_protected", $"AudioTse rejected {req.Path}: desktop_protected.");
+                        await UnloadWhisperGpuNowAsync("desktop_protected", ct);
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "desktop_protected" }, ct);
+                        return;
+                    }
+
+                    var effectiveTimeout = TimeSpan.FromMilliseconds(DefaultSttTimeoutMs);
+                    if (req.Headers.TryGetValue("x-tse-timeout-ms", out var timeoutHdr) &&
+                        int.TryParse(timeoutHdr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedTimeout) &&
+                        parsedTimeout is >= 30 and <= 10000)
+                    {
+                        effectiveTimeout = TimeSpan.FromMilliseconds(parsedTimeout);
+                    }
+
+                    string requestedMode = req.Headers.TryGetValue("x-stt-mode", out var modeHdr) && !string.IsNullOrWhiteSpace(modeHdr)
+                        ? modeHdr.Trim().ToLowerInvariant()
+                        : "gpu_then_cpu";
+
+                    Dictionary<string, string>? overrides = null;
+                    if (requestedMode is "gpu_then_cpu" or "gpu")
+                    {
+                        int minVram = DefaultMinFreeVramMiB;
+                        if (req.Headers.TryGetValue("x-tse-min-free-vram-mib", out var vramHdr) &&
+                            int.TryParse(vramHdr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedMin) &&
+                            parsedMin is >= 512 and <= 16384)
+                        {
+                            minVram = parsedMin;
+                        }
+
+                        bool downgradeToCpu = false;
+                        string? downgradeReason = null;
+
+                        if (isOllamaWarming())
+                        {
+                            downgradeToCpu = true;
+                            downgradeReason = "ollama_warming";
+                        }
+                        else
+                        {
+                            bool gpuResident = whisperGpuLoaded;
+                            int effectiveMinVram = gpuResident
+                                ? Math.Max(512, minVram - WhisperGpuResidentCreditMiB)
+                                : minVram;
+
+                            var freeVram = vramProvider.GetFreeVramMiB();
+                            if (freeVram is not long free || free < effectiveMinVram)
+                            {
+                                downgradeToCpu = true;
+                                downgradeReason = $"vram_insufficient(free={freeVram?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}MiB,min={effectiveMinVram}MiB)";
+                            }
+                        }
+
+                        if (downgradeToCpu)
+                        {
+                            proxyErrors.RecordError("stt_gpu_guard", downgradeReason ?? "downgraded",
+                                $"Desktop Whisper /stt/finish downgraded GPU -> CPU ({downgradeReason}).");
+                            if (whisperGpuLoaded)
+                                await UnloadWhisperGpuNowAsync(downgradeReason ?? "vram_downgrade", ct);
+                            overrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                ["X-Stt-Mode"] = "cpu_only"
+                            };
+                        }
+                    }
+
+                    bool wasRunning = sidecar.IsRunning;
+                    if (!sidecar.TryEnsureStarted(bearerToken, out var startErr))
+                    {
+                        proxyErrors.RecordError("tse_guard", startErr ?? "sidecar_unavailable",
+                            $"AudioTse rejected {req.Path}: {startErr ?? "sidecar_unavailable"}.");
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
+                            new { error = startErr ?? "sidecar_unavailable" }, ct);
+                        return;
+                    }
+
+                    await ProxyToSidecarAsync(stream, req, effectiveTimeout, freshlyStarted: !wasRunning, headerOverrides: overrides, ct, onSuccessBody: UpdateWhisperGpuStateFromResponse);
                     return;
                 }
 
@@ -498,7 +768,7 @@ internal sealed class AudioTseManager : IDisposable
                         return;
                     }
 
-                    await ProxyToSidecarAsync(stream, req, effectiveTimeout, freshlyStarted: !wasRunning, ct);
+                    await ProxyToSidecarAsync(stream, req, effectiveTimeout, freshlyStarted: !wasRunning, headerOverrides: null, ct);
                     return;
                 }
 
@@ -509,6 +779,21 @@ internal sealed class AudioTseManager : IDisposable
                 // Best-effort client disconnect handling.
             }
         }
+    }
+
+    private void UpdateWhisperGpuStateFromResponse(byte[] bodyBytes)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(bodyBytes);
+            if (doc.RootElement.TryGetProperty("backend", out var b) && b.ValueKind == JsonValueKind.String)
+            {
+                var backend = b.GetString();
+                if (string.Equals(backend, "desktop_gpu", StringComparison.OrdinalIgnoreCase))
+                    whisperGpuLoaded = true;
+            }
+        }
+        catch { }
     }
 
     private async Task WaitForSidecarReadyAsync(TimeSpan maxWait, CancellationToken ct)
@@ -530,7 +815,14 @@ internal sealed class AudioTseManager : IDisposable
         }
     }
 
-    private async Task ProxyToSidecarAsync(Stream clientStream, RawHttpRequest incoming, TimeSpan timeout, bool freshlyStarted, CancellationToken ct)
+    private async Task<byte[]?> ProxyToSidecarAsync(
+        Stream clientStream,
+        RawHttpRequest incoming,
+        TimeSpan timeout,
+        bool freshlyStarted,
+        Dictionary<string, string>? headerOverrides,
+        CancellationToken ct,
+        Action<byte[]>? onSuccessBody = null)
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeout);
@@ -543,10 +835,24 @@ internal sealed class AudioTseManager : IDisposable
             };
             if (incoming.Headers.TryGetValue("content-type", out var ctHeader))
                 msg.Content.Headers.TryAddWithoutValidation("Content-Type", ctHeader);
-            if (incoming.Headers.TryGetValue("x-tse-session-id", out var sid))
-                msg.Headers.TryAddWithoutValidation("X-Tse-Session-Id", sid);
-            if (incoming.Headers.TryGetValue("x-tse-flush", out var flushHdr))
-                msg.Headers.TryAddWithoutValidation("X-Tse-Flush", flushHdr);
+
+            void ForwardHeader(string lowerKey, string canonicalName)
+            {
+                if (headerOverrides is not null && headerOverrides.TryGetValue(canonicalName, out var ov))
+                {
+                    msg.Headers.TryAddWithoutValidation(canonicalName, ov);
+                    return;
+                }
+                if (incoming.Headers.TryGetValue(lowerKey, out var val))
+                    msg.Headers.TryAddWithoutValidation(canonicalName, val);
+            }
+
+            ForwardHeader("x-tse-session-id", "X-Tse-Session-Id");
+            ForwardHeader("x-tse-flush", "X-Tse-Flush");
+            ForwardHeader("x-stt-language", "X-Stt-Language");
+            ForwardHeader("x-stt-mode", "X-Stt-Mode");
+            ForwardHeader("x-stt-model", "X-Stt-Model");
+
             msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
 
             using var resp = await sidecarHttp.SendAsync(msg, timeoutCts.Token);
@@ -560,25 +866,30 @@ internal sealed class AudioTseManager : IDisposable
             {
                 proxyErrors.RecordSuccess("tse_guard", "AudioTse proxy healthy.");
                 proxyErrors.RecordSuccess("tse_proxy", "AudioTse sidecar requests succeeded.");
+                onSuccessBody?.Invoke(bodyBytes);
             }
             var respContentType = resp.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
             await WriteRawResponseAsync(clientStream, (int)resp.StatusCode, resp.ReasonPhrase ?? "OK", respContentType, bodyBytes, ct);
+            return resp.IsSuccessStatusCode ? bodyBytes : null;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             proxyErrors.RecordError("tse_proxy", "tse_timeout",
                 $"AudioTse proxy timeout on {incoming.Path} (>{timeout.TotalMilliseconds:F0}ms).");
             await WriteJsonResponseAsync(clientStream, 504, "Gateway Timeout", new { error = "tse_timeout" }, ct);
+            return null;
         }
         catch (HttpRequestException) when (freshlyStarted && !ct.IsCancellationRequested)
         {
             await WriteJsonResponseAsync(clientStream, 503, "Service Unavailable", new { error = "tse_warming" }, ct);
+            return null;
         }
         catch (Exception ex)
         {
             proxyErrors.RecordError("tse_proxy", ex.GetType().Name,
                 $"AudioTse proxy error on {incoming.Path}: {ex.GetType().Name}.");
             await WriteJsonResponseAsync(clientStream, 503, "Service Unavailable", new { error = "tse_sidecar_error" }, ct);
+            return null;
         }
     }
 

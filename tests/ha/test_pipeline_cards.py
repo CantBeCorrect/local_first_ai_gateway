@@ -85,14 +85,23 @@ def main():
             }}),
             ['sensor.' + P + 'voice_p50_gateway_ms']: mk('420', { unit_of_measurement: 'ms' }),
             ['binary_sensor.' + P + 'audio_gpu_tse_active']: mk('on'),
+            ['binary_sensor.' + P + 'audio_desktop_stt_ready']: mk('on'),
             ['sensor.' + P + 'audio_last_endpoint_reason']: mk('smart_turn'),
             ['sensor.' + P + 'audio_last_endpoint_latency_ms']: mk('365', { unit_of_measurement: 'ms' }),
+            ['sensor.' + P + 'audio_last_stt_backend']: mk('desktop_gpu'),
+            ['sensor.' + P + 'audio_last_smart_turn_backend']: mk('desktop_cpu'),
             ['button.' + P + 'audio_download_models']: mk('unknown'),
             ['switch.' + P + 'audio_pipeline_enabled']: mk('on'),
             ['switch.' + P + 'audio_silero_vad_enabled']: mk('on'),
             ['switch.' + P + 'audio_smart_turn_enabled']: mk('on'),
+            ['switch.' + P + 'audio_smart_turn_desktop_enabled']: mk('on'),
             ['switch.' + P + 'audio_speaker_gate_enabled']: mk('on'),
             ['switch.' + P + 'audio_gpu_tse_enabled']: mk('on'),
+            ['switch.' + P + 'audio_desktop_stt_enabled']: mk('on'),
+            ['switch.' + P + 'audio_desktop_stt_gpu_enabled']: mk('on'),
+            ['select.' + P + 'audio_desktop_stt_model']: mk('large-v3-turbo-q5_0', { options: ['large-v3-turbo-q5_0', 'medium-q5_0', 'small-q5_1'] }),
+            ['number.' + P + 'audio_desktop_stt_timeout_ms']: mk('2000', { min: 500, max: 10000, step: 100, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'audio_desktop_stt_min_free_vram_mib']: mk('1536', { min: 512, max: 16384, step: 256, unit_of_measurement: 'MiB' }),
             ['select.' + P + 'audio_speaker_anchor_mode']: mk('onset_only', { options: ['onset_only', 'enrolled_preferred', 'enrolled_only'] }),
             ['text.' + P + 'audio_upstream_stt_endpoint']: mk(''),
             ['number.' + P + 'audio_max_listen_seconds']: mk('15', { min: 3, max: 60, unit_of_measurement: 's' }),
@@ -388,6 +397,11 @@ def main():
         page.get_by_text("Satellite Arbitration", exact=True).wait_for()
         page.get_by_text("Voice Progress Cue", exact=True).wait_for()
         page.get_by_text("Smart Audio Endpointing & Speaker Isolation (4-Stage STT)", exact=True).wait_for()
+        page.get_by_text("Desktop Whisper ready", exact=True).wait_for()
+        page.get_by_label("Desktop Whisper GGML model", exact=True).select_option("medium-q5_0")
+        assert page.evaluate("serviceCalls.some(c => c.domain==='select' && c.data.option==='medium-q5_0')")
+        page.get_by_label("Desktop Whisper GPU acceleration", exact=True).uncheck()
+        assert page.evaluate("serviceCalls.some(c => c.domain==='switch' && c.service==='turn_off' && c.data.entity_id==='switch.local_first_ai_gateway_audio_desktop_stt_gpu_enabled')")
         page.get_by_role("button", name="Download / verify ONNX audio models").wait_for()
 
         page.get_by_role("button", name="Home Control").click()

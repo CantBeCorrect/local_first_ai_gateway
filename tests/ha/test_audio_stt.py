@@ -32,14 +32,20 @@ async def validate_smart_stt_and_audio_entities():
     binary_mod = importlib.import_module(PREFIX + ".binary_sensor")
     button_mod = importlib.import_module(PREFIX + ".button")
 
-    # 1. Verify all 20 audio SETTINGS exist with expected kinds, ranges, and choices.
+    # 1. Verify all 30 audio SETTINGS exist with expected kinds, ranges, and choices.
     audio_settings = {s.key: s for s in entities_mod.SETTINGS if s.key.startswith("audio_")}
     expected_keys = {
         "audio_pipeline_enabled",
         "audio_silero_vad_enabled",
         "audio_smart_turn_enabled",
+        "audio_smart_turn_desktop_enabled",
         "audio_speaker_gate_enabled",
         "audio_gpu_tse_enabled",
+        "audio_desktop_stt_enabled",
+        "audio_desktop_stt_gpu_enabled",
+        "audio_desktop_stt_model",
+        "audio_desktop_stt_timeout_ms",
+        "audio_desktop_stt_min_free_vram_mib",
         "audio_max_listen_seconds",
         "audio_silero_threshold_percent",
         "audio_silero_min_silence_ms",
@@ -62,6 +68,9 @@ async def validate_smart_stt_and_audio_entities():
     }
     assert set(audio_settings) == expected_keys, set(audio_settings) ^ expected_keys
     assert audio_settings["audio_speaker_anchor_mode"].choices == ("onset_only", "enrolled_preferred", "enrolled_only")
+    assert audio_settings["audio_desktop_stt_model"].choices == ("large-v3-turbo-q5_0", "medium-q5_0", "small-q5_1")
+    assert (audio_settings["audio_desktop_stt_timeout_ms"].minimum, audio_settings["audio_desktop_stt_timeout_ms"].maximum, audio_settings["audio_desktop_stt_timeout_ms"].step) == (500, 10000, 100)
+    assert (audio_settings["audio_desktop_stt_min_free_vram_mib"].minimum, audio_settings["audio_desktop_stt_min_free_vram_mib"].maximum, audio_settings["audio_desktop_stt_min_free_vram_mib"].step) == (512, 16384, 256)
     assert (audio_settings["audio_max_listen_seconds"].minimum, audio_settings["audio_max_listen_seconds"].maximum) == (3, 60)
     assert (audio_settings["audio_gpu_tse_min_free_vram_mib"].minimum, audio_settings["audio_gpu_tse_min_free_vram_mib"].maximum) == (512, 16384)
     assert (audio_settings["audio_clip_retention_days"].minimum, audio_settings["audio_clip_retention_days"].maximum) == (1, 365)
@@ -105,6 +114,9 @@ async def validate_smart_stt_and_audio_entities():
                 "gpuTseSkipReason": None,
                 "lastEndpointReason": "speaker_change",
                 "lastEndpointLatencyMs": 412.0,
+                "desktopSttReady": True,
+                "lastSttBackend": "desktop_gpu",
+                "lastSmartTurnBackend": "desktop_cpu",
                 "modelsReady": 3,
                 "modelsTotal": 3,
             },
@@ -268,11 +280,14 @@ async def validate_smart_stt_and_audio_entities():
         by_uid = {e.unique_id: e for e in sensors}
         assert by_uid["entry-audio_audio_last_endpoint_reason"].native_value == "speaker_change"
         assert by_uid["entry-audio_audio_last_endpoint_latency_ms"].native_value == 412.0
+        assert by_uid["entry-audio_audio_last_stt_backend"].native_value == "desktop_gpu"
+        assert by_uid["entry-audio_audio_last_smart_turn_backend"].native_value == "desktop_cpu"
 
         binaries = []
         await binary_mod.async_setup_entry(None, entry, binaries.extend)
         b_uid = {e.unique_id: e for e in binaries}
         assert b_uid["entry-audio_audio_gpu_tse_active"].is_on is True
+        assert b_uid["entry-audio_audio_desktop_stt_ready"].is_on is True
 
         buttons = []
         await button_mod.async_setup_entry(None, entry, buttons.extend)

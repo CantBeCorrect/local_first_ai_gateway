@@ -12,7 +12,23 @@ public sealed record TseModelDownloadResult(
     string? Sha256,
     string? Error,
     bool ModelLoaded = false,
-    string? Provider = null);
+    string? Provider = null,
+    bool SmartTurnReady = false,
+    string? SmartTurnError = null,
+    bool WhisperReady = false,
+    string? WhisperModel = null,
+    string? WhisperError = null);
+
+public sealed record DesktopSmartTurnResponse(
+    float Probability,
+    double ElapsedMs,
+    string Backend);
+
+public sealed record DesktopSttResult(
+    string Text,
+    string Backend,
+    double ElapsedMs,
+    string? Error = null);
 
 public interface IGpuTseClient
 {
@@ -45,11 +61,45 @@ public interface IGpuTseClient
         string? bearerToken,
         TimeSpan timeout,
         CancellationToken ct) => Task.FromResult<TseModelDownloadResult?>(null);
+
+    Task<TseModelDownloadResult?> DownloadModelAsync(
+        string endpointUrl,
+        string? bearerToken,
+        string? whisperModel,
+        TimeSpan timeout,
+        CancellationToken ct) => DownloadModelAsync(endpointUrl, bearerToken, timeout, ct);
+
+    Task<DesktopSmartTurnResponse?> EvaluateDesktopSmartTurnAsync(
+        string endpointUrl,
+        string? bearerToken,
+        string? sessionId,
+        ReadOnlyMemory<byte> trailingPcm16,
+        TimeSpan timeout,
+        CancellationToken ct) => Task.FromResult<DesktopSmartTurnResponse?>(null);
+
+    Task<DesktopSttResult?> FinishDesktopSttAsync(
+        string endpointUrl,
+        string? bearerToken,
+        string? sessionId,
+        ReadOnlyMemory<byte> fallbackPcm16,
+        string? language,
+        string mode,
+        string model,
+        int minFreeVramMiB,
+        TimeSpan timeout,
+        CancellationToken ct) => Task.FromResult<DesktopSttResult?>(null);
+
+    Task UnloadDesktopWhisperGpuAsync(
+        string endpointUrl,
+        string? bearerToken,
+        TimeSpan timeout,
+        CancellationToken ct) => Task.CompletedTask;
 }
 
 /// <summary>
-/// HTTP client talking to the Windows Agent's authenticated Stage 4 GPU Target Speaker Extraction proxy.
-/// Always fail-open: every call is strictly bounded by AudioGpuTseTimeoutMs and never triggers PC wake.
+/// HTTP client talking to the Windows Agent's authenticated AudioTse proxy
+/// (Stage 4 VoxLock TSE, Stage 2 Desktop Smart Turn, and Desktop Whisper GPU/CPU STT).
+/// Always fail-open: every call is strictly bounded by timeout and never triggers PC wake.
 /// </summary>
 public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
 {
@@ -153,6 +203,125 @@ public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
         }
     }
 
+    public async Task<DesktopSmartTurnResponse?> EvaluateDesktopSmartTurnAsync(
+        string endpointUrl,
+        string? bearerToken,
+        string? sessionId,
+        ReadOnlyMemory<byte> trailingPcm16,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpointUrl.TrimEnd('/') + "/audio/smart-turn")
+            {
+                Content = new ByteArrayContent(trailingPcm16.IsEmpty ? [] : trailingPcm16.ToArray())
+            };
+            req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            if (!string.IsNullOrEmpty(bearerToken))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+            if (!string.IsNullOrEmpty(sessionId))
+                req.Headers.TryAddWithoutValidation("X-Tse-Session-Id", sessionId);
+            req.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", Math.Clamp((int)timeout.TotalMilliseconds, 30, 1000).ToString());
+
+            using var resp = await http.SendAsync(req, cts.Token);
+            if (!resp.IsSuccessStatusCode) return null;
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(cts.Token));
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("probability", out var probEl) || !probEl.TryGetSingle(out var prob) || !float.IsFinite(prob))
+                return null;
+            double elapsedMs = root.TryGetProperty("elapsedMs", out var emEl) && emEl.TryGetDouble(out var em) ? em : 0;
+            string backend = root.TryGetProperty("backend", out var bEl) && bEl.ValueKind == JsonValueKind.String
+                ? bEl.GetString() ?? "desktop_cpu"
+                : "desktop_cpu";
+            return new DesktopSmartTurnResponse(prob, elapsedMs, backend);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    public async Task<DesktopSttResult?> FinishDesktopSttAsync(
+        string endpointUrl,
+        string? bearerToken,
+        string? sessionId,
+        ReadOnlyMemory<byte> fallbackPcm16,
+        string? language,
+        string mode,
+        string model,
+        int minFreeVramMiB,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpointUrl.TrimEnd('/') + "/stt/finish")
+            {
+                Content = new ByteArrayContent(fallbackPcm16.IsEmpty ? [] : fallbackPcm16.ToArray())
+            };
+            req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            if (!string.IsNullOrEmpty(bearerToken))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+            if (!string.IsNullOrEmpty(sessionId))
+                req.Headers.TryAddWithoutValidation("X-Tse-Session-Id", sessionId);
+            if (!string.IsNullOrEmpty(language))
+                req.Headers.TryAddWithoutValidation("X-Stt-Language", language);
+            req.Headers.TryAddWithoutValidation("X-Stt-Mode", string.IsNullOrEmpty(mode) ? "gpu_then_cpu" : mode);
+            if (!string.IsNullOrEmpty(model))
+                req.Headers.TryAddWithoutValidation("X-Stt-Model", model);
+            req.Headers.TryAddWithoutValidation("X-Tse-Min-Free-Vram-MiB", minFreeVramMiB.ToString());
+            req.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", Math.Clamp((int)timeout.TotalMilliseconds, 500, 10000).ToString());
+
+            using var resp = await http.SendAsync(req, cts.Token);
+            var raw = await resp.Content.ReadAsStringAsync(cts.Token);
+            if (!resp.IsSuccessStatusCode)
+                return new DesktopSttResult("", "desktop_error", 0, $"http_{(int)resp.StatusCode}");
+
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            string text = root.TryGetProperty("text", out var tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() ?? "" : "";
+            string backend = root.TryGetProperty("backend", out var bEl) && bEl.ValueKind == JsonValueKind.String ? bEl.GetString() ?? "desktop_cpu" : "desktop_cpu";
+            double elapsedMs = root.TryGetProperty("elapsedMs", out var emEl) && emEl.TryGetDouble(out var em) ? em : 0;
+            return new DesktopSttResult(text, backend, elapsedMs);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new DesktopSttResult("", "desktop_timeout", 0, "timeout");
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            return new DesktopSttResult("", "desktop_error", 0, ex.GetType().Name);
+        }
+    }
+
+    public async Task UnloadDesktopWhisperGpuAsync(
+        string endpointUrl,
+        string? bearerToken,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpointUrl.TrimEnd('/') + "/stt/unload-gpu");
+            if (!string.IsNullOrEmpty(bearerToken))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+            using var _ = await http.SendAsync(req, cts.Token);
+        }
+        catch
+        {
+            // Best-effort VRAM release; never block Ollama model loads or desktop protection.
+        }
+    }
+
     public async Task UnloadAsync(
         string endpointUrl,
         string? bearerToken,
@@ -174,9 +343,16 @@ public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
         }
     }
 
+    public Task<TseModelDownloadResult?> DownloadModelAsync(
+        string endpointUrl,
+        string? bearerToken,
+        TimeSpan timeout,
+        CancellationToken ct) => DownloadModelAsync(endpointUrl, bearerToken, whisperModel: null, timeout, ct);
+
     public async Task<TseModelDownloadResult?> DownloadModelAsync(
         string endpointUrl,
         string? bearerToken,
+        string? whisperModel,
         TimeSpan timeout,
         CancellationToken ct)
     {
@@ -184,9 +360,12 @@ public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
         cts.CancelAfter(timeout);
         try
         {
+            var payload = string.IsNullOrWhiteSpace(whisperModel)
+                ? "{}"
+                : JsonSerializer.Serialize(new { whisperModel });
             using var req = new HttpRequestMessage(HttpMethod.Post, endpointUrl.TrimEnd('/') + "/models/download")
             {
-                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
             };
             if (!string.IsNullOrEmpty(bearerToken))
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
@@ -203,7 +382,12 @@ public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
             string? err = root.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null;
             bool loaded = root.TryGetProperty("modelLoaded", out var ml) && ml.ValueKind == JsonValueKind.True;
             string? prov = root.TryGetProperty("provider", out var pv) && pv.ValueKind == JsonValueKind.String ? pv.GetString() : null;
-            return new TseModelDownloadResult(ready, verified, size, sha, err, loaded, prov);
+            bool stReady = root.TryGetProperty("smartTurnReady", out var str) && str.ValueKind == JsonValueKind.True;
+            string? stErr = root.TryGetProperty("smartTurnError", out var ste) && ste.ValueKind == JsonValueKind.String ? ste.GetString() : null;
+            bool wReady = root.TryGetProperty("whisperReady", out var wr) && wr.ValueKind == JsonValueKind.True;
+            string? wModel = root.TryGetProperty("whisperModel", out var wm) && wm.ValueKind == JsonValueKind.String ? wm.GetString() : null;
+            string? wErr = root.TryGetProperty("whisperError", out var we) && we.ValueKind == JsonValueKind.String ? we.GetString() : null;
+            return new TseModelDownloadResult(ready, verified, size, sha, err, loaded, prov, stReady, stErr, wReady, wModel, wErr);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

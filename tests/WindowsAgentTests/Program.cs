@@ -284,6 +284,66 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
         new StringContent("{\"sampleRate\":16000,\"anchorPcmBase64\":\"AAAA\"}", Encoding.UTF8, "application/json"));
     Check(cpuSessResp.StatusCode == HttpStatusCode.OK,
         $"CPU VoxLock manager (requireGpuVram: false) must succeed even with 0 MiB free VRAM, got {(int)cpuSessResp.StatusCode}");
+
+    // 7l. /audio/smart-turn proxies cleanly to sidecar and respects desktop protection.
+    var stReq = new HttpRequestMessage(HttpMethod.Post, "/audio/smart-turn") { Content = new ByteArrayContent([1, 2, 3, 4]) };
+    stReq.Headers.TryAddWithoutValidation("X-Tse-Session-Id", "sess-1");
+    stReq.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", "200");
+    var stResp = await cpuClient.SendAsync(stReq);
+    var stBody = await stResp.Content.ReadAsStringAsync();
+    Check(stResp.StatusCode == HttpStatusCode.OK && stBody.Contains("\"backend\":\"desktop_cpu\""),
+        $"POST /audio/smart-turn must proxy cleanly, got {(int)stResp.StatusCode}: {stBody}");
+
+    // 7m. /stt/finish: sufficient VRAM forwards gpu_then_cpu (sets WhisperGpuLoaded=true);
+    //     insufficient VRAM automatically downgrades forwarded X-Stt-Mode to cpu_only AND calls /stt/unload-gpu
+    //     so the request STILL succeeds on Desktop CPU instead of returning 503!
+    fakeVram.FreeVramMiB = 6144;
+    var cpuSidecar = new FakeSidecarRuntime();
+    using var sttMgr = new AudioTseManager(
+        IPAddress.Loopback,
+        0,
+        testToken,
+        fakeVram,
+        cpuSidecar,
+        isDesktopProtected: () => desktopProtected,
+        isOllamaWarming: () => ollamaWarming,
+        sidecarHttp: sidecarHttp,
+        sidecarProxyTimeout: TimeSpan.FromMilliseconds(80),
+        requireGpuVram: false);
+    sttMgr.Start();
+    using var sttClient = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{sttMgr.BoundPort}") };
+    sttClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", testToken);
+
+    var gpuSttReq = new HttpRequestMessage(HttpMethod.Post, "/stt/finish") { Content = new ByteArrayContent([1, 2, 3, 4]) };
+    gpuSttReq.Headers.TryAddWithoutValidation("X-Stt-Mode", "gpu_then_cpu");
+    gpuSttReq.Headers.TryAddWithoutValidation("X-Stt-Model", "large-v3-turbo-q5_0");
+    gpuSttReq.Headers.TryAddWithoutValidation("X-Tse-Min-Free-Vram-MiB", "1536");
+    gpuSttReq.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", "3000");
+    var gpuSttResp = await sttClient.SendAsync(gpuSttReq);
+    var gpuSttBody = await gpuSttResp.Content.ReadAsStringAsync();
+    Check(gpuSttResp.StatusCode == HttpStatusCode.OK && gpuSttBody.Contains("\"backend\":\"desktop_gpu\"") && sttMgr.WhisperGpuLoaded,
+        $"Sufficient VRAM /stt/finish must run GPU and mark WhisperGpuLoaded=true, got {(int)gpuSttResp.StatusCode}: {gpuSttBody}");
+    Check(sidecarHandler.LastSttMode == "gpu_then_cpu", $"Expected forwarded X-Stt-Mode=gpu_then_cpu, got {sidecarHandler.LastSttMode}");
+
+    // Drop free VRAM below running floor (1536 - 896 = 640 MiB -> set 400 MiB): must unload GPU + downgrade to cpu_only and return 200!
+    int unloadsBefore = sidecarHandler.UnloadGpuCalls;
+    fakeVram.FreeVramMiB = 400;
+    var lowVramSttReq = new HttpRequestMessage(HttpMethod.Post, "/stt/finish") { Content = new ByteArrayContent([1, 2, 3, 4]) };
+    lowVramSttReq.Headers.TryAddWithoutValidation("X-Stt-Mode", "gpu_then_cpu");
+    lowVramSttReq.Headers.TryAddWithoutValidation("X-Tse-Min-Free-Vram-MiB", "1536");
+    var lowVramSttResp = await sttClient.SendAsync(lowVramSttReq);
+    var lowVramSttBody = await lowVramSttResp.Content.ReadAsStringAsync();
+    Check(lowVramSttResp.StatusCode == HttpStatusCode.OK && lowVramSttBody.Contains("\"backend\":\"desktop_cpu\""),
+        $"Low VRAM /stt/finish must automatically downgrade to Desktop CPU (200), got {(int)lowVramSttResp.StatusCode}: {lowVramSttBody}");
+    Check(sidecarHandler.LastSttMode == "cpu_only", $"Expected downgraded X-Stt-Mode=cpu_only, got {sidecarHandler.LastSttMode}");
+    Check(sidecarHandler.UnloadGpuCalls == unloadsBefore + 1 && cpuSidecar.IsRunning && cpuSidecar.StopCalls == 0,
+        "VRAM downgrade must call /stt/unload-gpu without killing sidecar");
+
+    // 7n. /stt/unload-gpu releases GPU context while preserving sidecar liveness.
+    int gpuUnloads2 = sidecarHandler.UnloadGpuCalls;
+    var unloadGpuResp = await sttClient.PostAsync("/stt/unload-gpu", new StringContent(""));
+    Check(unloadGpuResp.StatusCode == HttpStatusCode.OK && sidecarHandler.UnloadGpuCalls == gpuUnloads2 + 1 && cpuSidecar.IsRunning && cpuSidecar.StopCalls == 0,
+        "POST /stt/unload-gpu must forward to sidecar and keep sidecar alive");
 }
 
 Console.WriteLine("Windows AudioTseManager VRAM gating, unload cleanup, desktop protection, and timeout tests passed.");
@@ -332,6 +392,8 @@ sealed class FakeSidecarRuntime : ITseSidecarRuntime
 sealed class FakeSidecarHttpHandler : HttpMessageHandler
 {
     public int DelayMs { get; set; }
+    public string? LastSttMode { get; private set; }
+    public int UnloadGpuCalls { get; private set; }
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
@@ -341,12 +403,12 @@ sealed class FakeSidecarHttpHandler : HttpMessageHandler
         if (path == "/health")
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("{\"status\":\"ok\",\"modelLoaded\":true,\"modelReady\":true}", Encoding.UTF8, "application/json")
+                Content = new StringContent("{\"status\":\"ok\",\"modelLoaded\":true,\"modelReady\":true,\"smartTurnReady\":true,\"whisperReady\":true,\"whisperModel\":\"large-v3-turbo-q5_0\",\"whisperGpuLoaded\":false}", Encoding.UTF8, "application/json")
             };
         if (path == "/models/download")
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("{\"ready\":true,\"verified\":true,\"sizeBytes\":63113499,\"sha256\":\"abc\",\"modelLoaded\":true,\"provider\":\"DirectML\"}", Encoding.UTF8, "application/json")
+                Content = new StringContent("{\"ready\":true,\"verified\":true,\"sizeBytes\":63113499,\"sha256\":\"abc\",\"modelLoaded\":true,\"provider\":\"VoxLock-CPU\",\"smartTurnReady\":true,\"whisperReady\":true,\"whisperModel\":\"large-v3-turbo-q5_0\"}", Encoding.UTF8, "application/json")
             };
         if (path == "/tse/session")
             return new HttpResponseMessage(HttpStatusCode.OK)
@@ -358,6 +420,28 @@ sealed class FakeSidecarHttpHandler : HttpMessageHandler
             {
                 Content = new ByteArrayContent([9, 8, 7, 6])
             };
+        if (path == "/audio/smart-turn")
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"probability\":0.91,\"elapsedMs\":24.5,\"backend\":\"desktop_cpu\"}", Encoding.UTF8, "application/json")
+            };
+        if (path == "/stt/finish")
+        {
+            LastSttMode = request.Headers.TryGetValues("X-Stt-Mode", out var vals) ? vals.FirstOrDefault() : "gpu_then_cpu";
+            var backend = LastSttMode == "cpu_only" ? "desktop_cpu" : "desktop_gpu";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"{{\"text\":\"licht an\",\"backend\":\"{backend}\",\"elapsedMs\":120.5}}", Encoding.UTF8, "application/json")
+            };
+        }
+        if (path == "/stt/unload-gpu")
+        {
+            UnloadGpuCalls++;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"unloaded\":true,\"whisperGpuLoaded\":false}", Encoding.UTF8, "application/json")
+            };
+        }
         if (path == "/tse/unload")
             return new HttpResponseMessage(HttpStatusCode.OK)
             {

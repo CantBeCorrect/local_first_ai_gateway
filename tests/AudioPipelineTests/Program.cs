@@ -795,7 +795,249 @@ try
         Check(anchorRms > 0.15f, $"Stage 4 anchor must contain active speech (RMS>0.15), not pre-speech silence (got RMS={anchorRms:F4})");
     }
 
-    Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel GPU TSE, SHA-256, telemetry, and settings tests passed.");
+    // 17. Desktop Smart Turn success + timeout fallback to Proxmox N100.
+    {
+        var pcm = Concat(MakeTonePcm(1000, 0.45f, 350.0), MakeSilencePcm(600));
+        var n100SmartTurn = new QueueSmartTurnEngine([0.91f]);
+        var desktopTse = new FakeDesktopAudioClient(smartTurnProb: 0.94f, smartTurnDelayMs: 10);
+
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("desktop smart turn ok"),
+            desktopTse,
+            _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => n100SmartTurn,
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+        coord.ReportAgentTseStatus(
+            new AgentAudioTseReport(true, 11435, true, true, 6144, "VoxLock-CPU", "10.0.20.12", SmartTurnReady: true, WhisperReady: false),
+            "http://10.0.20.12:11435");
+
+        var cfg = DefaultAudioSettings() with
+        {
+            AudioGpuTseEnabled = true,
+            AudioSmartTurnEnabled = true,
+            AudioSmartTurnDesktopEnabled = true,
+            AudioDesktopSttEnabled = false,
+            AudioSmartTurnTimeoutMs = 150
+        };
+        var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, "assist_satellite.living_room", null, "run-dst-1", null), cfg, CancellationToken.None);
+        Check(res.EndpointReason == EndpointReasons.SmartTurn, $"Expected smart_turn, got {res.EndpointReason}");
+        Check(res.SmartTurnBackend == "desktop_cpu", $"Expected SmartTurnBackend=desktop_cpu, got {res.SmartTurnBackend}");
+        Check(desktopTse.SmartTurnCalls == 1 && n100SmartTurn.Calls == 0, $"Desktop Smart Turn should handle pause without calling N100 (desktop={desktopTse.SmartTurnCalls}, n100={n100SmartTurn.Calls})");
+        Check(coord.Status(cfg).LastSmartTurnBackend == "desktop_cpu", "Status must expose LastSmartTurnBackend=desktop_cpu");
+
+        // Now force Desktop Smart Turn timeout -> must seamlessly fall back to Proxmox N100 Smart Turn!
+        var slowDesktop = new FakeDesktopAudioClient(smartTurnProb: 0.94f, smartTurnDelayMs: 300);
+        var fallbackN100 = new QueueSmartTurnEngine([0.88f]);
+        using var coordFb = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("n100 smart turn fallback"),
+            slowDesktop,
+            _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => fallbackN100,
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+        coordFb.ReportAgentTseStatus(
+            new AgentAudioTseReport(true, 11435, true, true, 6144, "VoxLock-CPU", "10.0.20.12", SmartTurnReady: true, WhisperReady: false),
+            "http://10.0.20.12:11435");
+
+        var resFb = await coordFb.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg with { AudioSmartTurnTimeoutMs = 40 }, CancellationToken.None);
+        Check(resFb.EndpointReason == EndpointReasons.SmartTurn, $"Fallback N100 Smart Turn should complete turn, got {resFb.EndpointReason}");
+        Check(resFb.SmartTurnBackend == "proxmox_n100" && fallbackN100.Calls == 1,
+            $"Timed out Desktop Smart Turn must fall back to proxmox_n100 (backend={resFb.SmartTurnBackend}, n100Calls={fallbackN100.Calls})");
+    }
+
+    // 18. Parallel first-wins Whisper STT race:
+    //     18a. Desktop GPU wins fast (cancels slower N100 without waiting!).
+    //     18b. AudioDesktopSttGpuEnabled=false sends mode=cpu_only -> Desktop CPU wins.
+    //     18c. N100 finishes first while Desktop is stalled -> N100 wins immediately without waiting for Desktop timeout!
+    //     18d. Desktop errors immediately -> already-running N100 returns seamlessly with desktop_gpu_fallback_n100.
+    {
+        var pcm = Concat(MakeTonePcm(1200, 0.45f, 350.0), MakeSilencePcm(600));
+
+        // 18a. Desktop GPU wins fast (~20ms) while N100 would take 2000ms.
+        {
+            int gpuLeaseCount = 0;
+            var desktop = new FakeDesktopAudioClient(sttText: "schalte das licht an", sttBackend: "desktop_gpu", sttDelayMs: 20);
+            var slowN100 = new DelayableUpstreamStt("slow n100 text", finishDelayMs: 2000);
+            using var coord = new AudioPipelineCoordinator(
+                modelMgr,
+                slowN100,
+                desktop,
+                _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+                NullLogger.Instance,
+                vadEngineFactory: () => new EnergyVadEngine(),
+                smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]),
+                enterGpuWork: () => { gpuLeaseCount++; return new CallbackDisposable(() => { }); });
+            coord.ReportAgentTseStatus(
+                new AgentAudioTseReport(true, 11435, true, true, 6144, "VoxLock-CPU", "10.0.20.12", SmartTurnReady: true, WhisperReady: true, WhisperModel: "large-v3-turbo-q5_0"),
+                "http://10.0.20.12:11435");
+
+            var cfg = DefaultAudioSettings() with
+            {
+                AudioGpuTseEnabled = true,
+                AudioDesktopSttEnabled = true,
+                AudioDesktopSttGpuEnabled = true,
+                AudioDesktopSttTimeoutMs = 2000
+            };
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg, CancellationToken.None);
+            sw.Stop();
+            Check(res.Text == "schalte das licht an" && res.SttBackend == "desktop_gpu", $"Expected Desktop GPU win, got text='{res.Text}' backend='{res.SttBackend}'");
+            Check(desktop.LastSttMode == "gpu_then_cpu", $"Expected X-Stt-Mode=gpu_then_cpu, got {desktop.LastSttMode}");
+            Check(sw.ElapsedMilliseconds < 1000, $"Desktop GPU win must NOT wait for 2000ms N100 leg (elapsed={sw.ElapsedMilliseconds}ms)");
+            Check(gpuLeaseCount > 0, "Desktop GPU Whisper must hold gpuWork lease");
+            Check(coord.Status(cfg).DesktopSttReady && coord.Status(cfg).LastSttBackend == "desktop_gpu", "Status snapshot must reflect DesktopSttReady & LastSttBackend");
+        }
+
+        // 18b. GPU switch OFF -> mode=cpu_only -> Desktop CPU wins.
+        {
+            var desktop = new FakeDesktopAudioClient(sttText: "wie spät ist es", sttBackend: "desktop_cpu", sttDelayMs: 25);
+            var slowN100 = new DelayableUpstreamStt("n100 text", finishDelayMs: 1500);
+            using var coord = new AudioPipelineCoordinator(
+                modelMgr,
+                slowN100,
+                desktop,
+                _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+                NullLogger.Instance,
+                vadEngineFactory: () => new EnergyVadEngine(),
+                smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]));
+            coord.ReportAgentTseStatus(
+                new AgentAudioTseReport(true, 11435, true, true, 6144, "VoxLock-CPU", "10.0.20.12", SmartTurnReady: true, WhisperReady: true, WhisperModel: "large-v3-turbo-q5_0"),
+                "http://10.0.20.12:11435");
+
+            var cfg = DefaultAudioSettings() with
+            {
+                AudioGpuTseEnabled = true,
+                AudioDesktopSttEnabled = true,
+                AudioDesktopSttGpuEnabled = false,
+                AudioDesktopSttTimeoutMs = 2000
+            };
+            var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg, CancellationToken.None);
+            Check(res.Text == "wie spät ist es" && res.SttBackend == "desktop_cpu", $"Expected Desktop CPU win, got '{res.Text}' / '{res.SttBackend}'");
+            Check(desktop.LastSttMode == "cpu_only", $"Expected mode=cpu_only when GPU switch is off, got {desktop.LastSttMode}");
+        }
+
+        // 18c. N100 finishes first (~20ms) while Desktop stalls (3000ms) -> N100 wins immediately without waiting for Desktop timeout!
+        {
+            var stalledDesktop = new FakeDesktopAudioClient(sttText: "too late", sttBackend: "desktop_gpu", sttDelayMs: 3000);
+            var fastN100 = new DelayableUpstreamStt("n100 fast win", finishDelayMs: 20);
+            using var coord = new AudioPipelineCoordinator(
+                modelMgr,
+                fastN100,
+                stalledDesktop,
+                _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+                NullLogger.Instance,
+                vadEngineFactory: () => new EnergyVadEngine(),
+                smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]));
+            coord.ReportAgentTseStatus(
+                new AgentAudioTseReport(true, 11435, true, true, 6144, "VoxLock-CPU", "10.0.20.12", SmartTurnReady: false, WhisperReady: true, WhisperModel: "large-v3-turbo-q5_0"),
+                "http://10.0.20.12:11435");
+
+            var cfg = DefaultAudioSettings() with
+            {
+                AudioGpuTseEnabled = false,
+                AudioDesktopSttEnabled = true,
+                AudioDesktopSttGpuEnabled = true,
+                AudioDesktopSttTimeoutMs = 4000
+            };
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg, CancellationToken.None);
+            sw.Stop();
+            Check(res.Text == "n100 fast win" && res.SttBackend == "proxmox_n100", $"Expected N100 immediate win, got '{res.Text}' / '{res.SttBackend}'");
+            Check(sw.ElapsedMilliseconds < 1000, $"N100 win must NOT wait for 4000ms Desktop timeout (elapsed={sw.ElapsedMilliseconds}ms)");
+        }
+
+        // 18d. Desktop returns error immediately -> seamlessly returns already-running N100 result!
+        {
+            var failingDesktop = new FakeDesktopAudioClient(sttText: "", sttBackend: "desktop_error", sttDelayMs: 5, sttError: "http_503");
+            var n100 = new DelayableUpstreamStt("n100 seamless fallback", finishDelayMs: 40);
+            using var coord = new AudioPipelineCoordinator(
+                modelMgr,
+                n100,
+                failingDesktop,
+                _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+                NullLogger.Instance,
+                vadEngineFactory: () => new EnergyVadEngine(),
+                smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]));
+            coord.ReportAgentTseStatus(
+                new AgentAudioTseReport(true, 11435, true, true, 6144, "VoxLock-CPU", "10.0.20.12", SmartTurnReady: false, WhisperReady: true, WhisperModel: "large-v3-turbo-q5_0"),
+                "http://10.0.20.12:11435");
+
+            var cfg = DefaultAudioSettings() with
+            {
+                AudioGpuTseEnabled = true,
+                AudioDesktopSttEnabled = true,
+                AudioDesktopSttGpuEnabled = true,
+                AudioDesktopSttTimeoutMs = 2000
+            };
+            var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg, CancellationToken.None);
+            Check(res.Text == "n100 seamless fallback" && res.SttBackend == "desktop_gpu_fallback_n100",
+                $"Desktop failure must fall back seamlessly to parallel N100 (got text='{res.Text}', backend='{res.SttBackend}')");
+        }
+    }
+
+    // 19. Skipping redundant N100 Stage 3 WeSpeaker while Stage 4 (VoxLock) is active + UnloadDesktopWhisperGpu preserves sidecar.
+    {
+        var pcm = Concat(MakeTonePcm(900, 0.45f, 300.0), MakeTonePcm(1500, 0.45f, 300.0), MakeSilencePcm(600));
+        var speaker = new FrequencySpeakerEngine();
+        var desktop = new FakeDesktopAudioClient(sttText: "ok", sttBackend: "desktop_gpu", sttDelayMs: 5);
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("ok"),
+            desktop,
+            _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]),
+            speakerEngineFactory: () => speaker);
+        coord.ReportAgentTseStatus(
+            new AgentAudioTseReport(true, 11435, true, true, 6144, "VoxLock-CPU", "10.0.20.12", SmartTurnReady: true, WhisperReady: true, WhisperModel: "large-v3-turbo-q5_0", WhisperGpuLoaded: true),
+            "http://10.0.20.12:11435");
+
+        var cfg = DefaultAudioSettings() with
+        {
+            AudioGpuTseEnabled = true,
+            AudioSpeakerGateEnabled = true,
+            AudioSpeakerGateAnchorMs = 800
+        };
+        var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg, CancellationToken.None);
+        Check(res.GpuTseUsed && desktop.ChunkCalls >= 5, "Stage 4 should process chunks");
+        // During onset (<=800ms) WeSpeaker may run at most once for anchor; during all 5+ Stage 4 chunks it must NOT run!
+        Check(speaker.Calls <= 1, $"Redundant N100 WeSpeaker must be skipped while Stage 4 is active (got speaker.Calls={speaker.Calls})");
+
+        // UnloadDesktopWhisperGpuAsync calls /stt/unload-gpu and keeps SidecarRunning=true while clearing WhisperGpuLoaded!
+        await coord.UnloadDesktopWhisperGpuAsync(cfg, "ollama_model_load");
+        Check(desktop.UnloadGpuCalls == 1 && desktop.UnloadCalls == 0, "UnloadDesktopWhisperGpuAsync must call /stt/unload-gpu without /tse/unload");
+        var reportAfter = coord.AgentTseState().Report;
+        Check(reportAfter is { SidecarRunning: true, WhisperGpuLoaded: false }, "SidecarRunning must remain true after GPU-only Whisper unload");
+    }
+
+    // 20. RuntimeSettings validation for new Desktop STT settings + VoiceRunTelemetryStore backend persistence.
+    {
+        bool badModelThrew = false;
+        try { RuntimeSettings.Validate(DefaultAudioSettings() with { AudioDesktopSttModel = "unknown-model" }); }
+        catch (SettingsException) { badModelThrew = true; }
+        Check(badModelThrew, "Unknown AudioDesktopSttModel must fail validation");
+
+        bool badTimeoutThrew = false;
+        try { RuntimeSettings.Validate(DefaultAudioSettings() with { AudioDesktopSttTimeoutMs = 100 }); }
+        catch (SettingsException) { badTimeoutThrew = true; }
+        Check(badTimeoutThrew, "AudioDesktopSttTimeoutMs < 500 must fail validation");
+
+        var dbPath2 = Path.Combine(tempDir, "voice-runs-backends.sqlite3");
+        var store2 = new VoiceRunTelemetryStore(dbPath2, NullLogger.Instance);
+        var rk = store2.RecordAudioTurn("sat123456789012345678901234567890", "run-be-1", EndpointReasons.SmartTurn, 1200, 310, 28.5, null, true, null, 145.2, 14, 5000, "sess-be", false, false, "desktop_gpu", "desktop_cpu");
+        var page2 = new[] { new HistoryRow(Guid.NewGuid(), DateTimeOffset.UtcNow, null, DateTimeOffset.UtcNow, "/api/chat", null, null, "voice", "voice", "interactive", true, "local", null, "gemma4:12b", "local", 0, 1, 1, 10, 10, 0, 1, 200, "completed", VoiceRunKey: rk, SatelliteKey: "sat123456789012345678901234567890") };
+        store2.AttachPlayback(page2, 14, 5000);
+        Check(page2[0].Playback?.AudioSttBackend == "desktop_gpu" && page2[0].Playback?.AudioSmartTurnBackend == "desktop_cpu",
+            "VoiceRunTelemetryStore must persist and attach AudioSttBackend and AudioSmartTurnBackend");
+    }
+
+    Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel GPU TSE, Desktop Smart Turn, parallel Whisper race, SHA-256, telemetry, and settings tests passed.");
 }
 finally
 {
@@ -989,4 +1231,92 @@ sealed class ScriptedGpuTseClient(Func<int, (byte[]? Cleaned, string? FailReason
 
     public Task UnloadAsync(string endpointUrl, string? bearerToken, TimeSpan timeout, CancellationToken ct)
         => Task.CompletedTask;
+}
+
+sealed class DelayableUpstreamStt(string transcript, int finishDelayMs) : IUpstreamSttClient
+{
+    public Task<IUpstreamSttSession> StartSessionAsync(string? language, string wyomingEndpoint, TimeSpan timeout, CancellationToken ct)
+        => Task.FromResult<IUpstreamSttSession>(new DelaySession(transcript, finishDelayMs));
+
+    public async Task<string> TranscribeAsync(ReadOnlyMemory<byte> pcm16Mono16k, string? language, string wyomingEndpoint, TimeSpan timeout, CancellationToken ct)
+    {
+        await using var s = await StartSessionAsync(language, wyomingEndpoint, timeout, ct);
+        await s.SendChunkAsync(pcm16Mono16k, ct);
+        return await s.FinishAsync(ct);
+    }
+
+    private sealed class DelaySession(string transcript, int finishDelayMs) : IUpstreamSttSession
+    {
+        public Task SendChunkAsync(ReadOnlyMemory<byte> pcm16Mono16k, CancellationToken ct) => Task.CompletedTask;
+        public async Task<string> FinishAsync(CancellationToken ct)
+        {
+            if (finishDelayMs > 0) await Task.Delay(finishDelayMs, ct);
+            return transcript;
+        }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+}
+
+sealed class FakeDesktopAudioClient(
+    float smartTurnProb = 0.9f,
+    int smartTurnDelayMs = 0,
+    string sttText = "desktop transcript",
+    string sttBackend = "desktop_gpu",
+    int sttDelayMs = 0,
+    string? sttError = null) : IGpuTseClient
+{
+    public int ChunkCalls { get; private set; }
+    public int SmartTurnCalls { get; private set; }
+    public int SttFinishCalls { get; private set; }
+    public int UnloadCalls { get; private set; }
+    public int UnloadGpuCalls { get; private set; }
+    public string? LastSttMode { get; private set; }
+
+    public Task<string?> StartSessionAsync(string endpointUrl, string? bearerToken, ReadOnlyMemory<byte> anchorPcm16, float[]? anchorEmbedding, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
+        => Task.FromResult<string?>("desktop-sess-1");
+
+    public Task<(byte[]? CleanedPcm16, string? FailReason)> ProcessChunkAsync(string endpointUrl, string? bearerToken, string sessionId, ReadOnlyMemory<byte> mixedPcm16, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
+    {
+        ChunkCalls++;
+        return Task.FromResult<(byte[]?, string?)>((mixedPcm16.ToArray(), null));
+    }
+
+    public async Task<DesktopSmartTurnResponse?> EvaluateDesktopSmartTurnAsync(string endpointUrl, string? bearerToken, string? sessionId, ReadOnlyMemory<byte> trailingPcm16, TimeSpan timeout, CancellationToken ct)
+    {
+        SmartTurnCalls++;
+        if (smartTurnDelayMs > 0)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+            try { await Task.Delay(smartTurnDelayMs, cts.Token); }
+            catch (OperationCanceledException) { return null; }
+        }
+        return new DesktopSmartTurnResponse(smartTurnProb, smartTurnDelayMs, "desktop_cpu");
+    }
+
+    public async Task<DesktopSttResult?> FinishDesktopSttAsync(string endpointUrl, string? bearerToken, string? sessionId, ReadOnlyMemory<byte> fallbackPcm16, string? language, string mode, string model, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
+    {
+        SttFinishCalls++;
+        LastSttMode = mode;
+        if (sttDelayMs > 0)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+            try { await Task.Delay(sttDelayMs, cts.Token); }
+            catch (OperationCanceledException) { return new DesktopSttResult("", "desktop_timeout", sttDelayMs, "timeout"); }
+        }
+        return new DesktopSttResult(sttText, sttBackend, sttDelayMs, sttError);
+    }
+
+    public Task UnloadDesktopWhisperGpuAsync(string endpointUrl, string? bearerToken, TimeSpan timeout, CancellationToken ct)
+    {
+        UnloadGpuCalls++;
+        return Task.CompletedTask;
+    }
+
+    public Task UnloadAsync(string endpointUrl, string? bearerToken, TimeSpan timeout, CancellationToken ct)
+    {
+        UnloadCalls++;
+        return Task.CompletedTask;
+    }
 }

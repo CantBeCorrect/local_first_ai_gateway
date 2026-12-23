@@ -11,17 +11,22 @@ public sealed record AgentAudioTseReport(
     bool SidecarRunning,
     long? FreeVramMiB = null,
     string? Provider = null,
-    string? ListenAddress = null);
+    string? ListenAddress = null,
+    bool SmartTurnReady = false,
+    bool WhisperReady = false,
+    string? WhisperModel = null,
+    bool WhisperGpuLoaded = false);
 
 /// <summary>
-/// Orchestrates the 4-stage fail-open voice audio endpointing & speaker-isolation pipeline (Addendum 1):
-///   - Opens the Wyoming TCP STT session on speech onset and streams audio-chunk frames live while speaking.
-///   - When Windows GPU TSE (Stage 4) is eligible: runs GPU TSE in parallel with Stage 3 raw safety-net checks
-///     on ~250 ms chunks, feeds GPU-cleaned audio into Stage 1 (Silero VAD) & Stage 2 (Smart Turn), and streams
-///     cleaned chunks immediately to Wyoming STT. If a single GPU chunk times out, sends raw PCM on the same
-///     open Wyoming TCP stream without reconnecting.
-///   - When CPU-only with Stage 3 active: streams live to Wyoming STT behind a rolling tail buffer equal to
-///     audio_speaker_gate_mismatch_ms — flushing the tail on normal end-of-turn and discarding it on speaker_change.
+/// Orchestrates the 4-stage fail-open voice audio endpointing, speaker-isolation, and STT pipeline:
+///   - Stage 1 (Silero VAD): Proxmox N100 CPU (&lt;1 ms).
+///   - Stage 2 (Smart Turn v3.2): Desktop CPU ONNX when awake &amp; enabled (~25-40 ms), falling back to Proxmox N100.
+///   - Stage 3 (WeSpeaker Speaker Gate): Proxmox CPU when Stage 4 VoxLock is inactive or hard-fails
+///     (skipped while Stage 4 VoxLock is actively isolating the target speaker to avoid ~1.3 s N100 CPU contention).
+///   - Stage 4 (VoxLock 16 kHz TSE): Desktop CPU INT8 (~35 ms / 250 ms chunk, 0 MiB VRAM), buffering cleaned PCM.
+///   - Whisper STT: When Desktop Whisper is enabled and ready, streams live to both Desktop and Proxmox N100,
+///     then runs a first-valid-transcript-wins parallel race at end-of-speech (Desktop Vulkan GPU -&gt; Desktop CPU
+///     vs. Proxmox N100 Wyoming Whisper).
 /// </summary>
 public sealed class AudioPipelineCoordinator : IDisposable
 {
@@ -47,6 +52,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
     private readonly object statusGate = new();
     private string? lastEndpointReason;
     private double? lastEndpointLatencyMs;
+    private string? lastSttBackend;
+    private string? lastSmartTurnBackend;
     private DateTimeOffset? lastTurnUtc;
     private AgentAudioTseReport? lastAgentTseReport;
     private long? lastAgentTseStamp;
@@ -106,6 +113,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
     public AudioStatusSnapshot Status(RuntimeSettings cfg)
     {
         var eligibility = tseEligibilityProvider(cfg);
+        var (agentOnline, _, agentReport) = AgentTseState();
         var models = modelManager.GetStatuses();
         int readyCount = models.Count(m => m.State == "ready" && m.Verified);
         lock (statusGate)
@@ -119,7 +127,13 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 LastTurnUtc: lastTurnUtc,
                 ModelsReady: readyCount,
                 ModelsTotal: models.Length,
-                Models: models);
+                Models: models,
+                DesktopSttReady: agentOnline && agentReport is { WhisperReady: true },
+                LastSttBackend: lastSttBackend,
+                LastSmartTurnBackend: lastSmartTurnBackend,
+                DesktopSmartTurnReady: agentOnline && agentReport is { SmartTurnReady: true },
+                DesktopSttModel: agentOnline ? agentReport?.WhisperModel : null,
+                DesktopSttGpuLoaded: agentOnline && agentReport is { WhisperGpuLoaded: true });
         }
     }
 
@@ -139,29 +153,57 @@ public sealed class AudioPipelineCoordinator : IDisposable
         log.LogInformation("Requesting Windows GPU TSE unload ({Reason})", reason);
         await tseClient.UnloadAsync(endpoint, token, TimeSpan.FromMilliseconds(200), ct);
         if (report is { SidecarRunning: true } && agentEndpoint is not null)
-            ReportAgentTseStatus(report with { SidecarRunning = false }, agentEndpoint);
+            ReportAgentTseStatus(report with { SidecarRunning = false, WhisperGpuLoaded = false }, agentEndpoint);
+    }
+
+    /// <summary>
+    /// Releases ONLY Desktop Whisper's Vulkan GPU context on Windows without killing AudioTse.exe,
+    /// leaving CPU-based VoxLock TSE and Smart Turn warm while freeing 100% of Whisper VRAM.
+    /// </summary>
+    public async Task UnloadDesktopWhisperGpuAsync(RuntimeSettings cfg, string reason, CancellationToken ct = default)
+    {
+        var (online, agentEndpoint, report) = AgentTseState();
+        var eligibility = tseEligibilityProvider(cfg with { AudioGpuTseEnabled = true });
+        var endpoint = (online ? agentEndpoint : null) ?? eligibility.EndpointUrl;
+        if (string.IsNullOrWhiteSpace(endpoint)) return;
+        if (report is { SidecarRunning: false } && !eligibility.Eligible) return;
+
+        var token = eligibility.BearerToken ?? agentBearerTokenProvider?.Invoke();
+        log.LogInformation("Requesting Windows Desktop Whisper GPU unload ({Reason})", reason);
+        await tseClient.UnloadDesktopWhisperGpuAsync(endpoint, token, TimeSpan.FromMilliseconds(500), ct);
+        if (report is { WhisperGpuLoaded: true } && agentEndpoint is not null)
+            ReportAgentTseStatus(report with { WhisperGpuLoaded = false }, agentEndpoint);
     }
 
     public async Task<TseModelDownloadResult?> DownloadWindowsTseModelAsync(
         string? explicitEndpoint,
         string? bearerToken,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? whisperModel = null)
     {
         var (online, agentEndpoint, report) = AgentTseState();
         var endpoint = !string.IsNullOrWhiteSpace(explicitEndpoint) ? explicitEndpoint : (online ? agentEndpoint : null);
         if (string.IsNullOrWhiteSpace(endpoint))
             return new TseModelDownloadResult(false, false, 0, null, "pc_asleep_or_tse_offline");
 
-        log.LogInformation("Requesting Windows GPU TSE model download/verification at {Endpoint}", endpoint);
+        log.LogInformation("Requesting Windows audio models download/verification at {Endpoint} (whisperModel={WhisperModel})", endpoint, whisperModel ?? "default");
         TseModelDownloadResult? result;
         using (enterGpuWork?.Invoke())
         {
-            result = await tseClient.DownloadModelAsync(endpoint, bearerToken, TimeSpan.FromMinutes(3), ct);
+            result = await tseClient.DownloadModelAsync(endpoint, bearerToken, whisperModel, TimeSpan.FromMinutes(10), ct);
         }
-        if (result is { Ready: true, Verified: true } && report is not null && agentEndpoint is not null)
+        if (result is not null && report is not null && agentEndpoint is not null)
         {
             ReportAgentTseStatus(
-                report with { ModelReady = true, SidecarRunning = result.ModelLoaded || report.SidecarRunning, Provider = result.Provider ?? report.Provider },
+                report with
+                {
+                    ModelReady = (result.Ready && result.Verified) || report.ModelReady,
+                    SidecarRunning = result.ModelLoaded || report.SidecarRunning,
+                    Provider = result.Provider ?? report.Provider,
+                    SmartTurnReady = result.SmartTurnReady || report.SmartTurnReady,
+                    WhisperReady = result.WhisperReady || report.WhisperReady,
+                    WhisperModel = result.WhisperModel ?? report.WhisperModel
+                },
                 agentEndpoint);
         }
         return result;
@@ -222,13 +264,15 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 sttMs,
                 bytesReceived,
                 bytesReceived,
-                []);
+                [],
+                SttBackend: "proxmox_n100",
+                SmartTurnBackend: "disabled");
             RecordTurnOutcome(request, res, passthroughRetained is { Length: > 0 } ? passthroughRetained.ToArray() : null, null);
             return res;
         }
 
         // Instantiate per-turn stages.
-        var stagesExecuted = new List<string>(4);
+        var stagesExecuted = new List<string>(5);
         using var vadEngine = cfg.AudioSileroVadEnabled ? vadEngineFactory() : null;
         var vadStage = vadEngine is not null
             ? new SileroVadStage(vadEngine, cfg.AudioSileroThresholdPercent, cfg.AudioSileroMinSilenceMs)
@@ -253,14 +297,37 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 enrolledPrints)
             : null;
 
-        // Evaluate Stage 4 Windows GPU TSE eligibility once at turn start (zero wake delay).
+        // Evaluate Stage 4 Windows TSE eligibility and Desktop Smart Turn / Whisper STT availability once at turn start (zero wake delay).
         var tseEligibility = cfg.AudioGpuTseEnabled
             ? tseEligibilityProvider(cfg)
             : new AudioGpuTseEligibility(false, "disabled", null, null, null);
         bool tseEligibleForTurn = tseEligibility.Eligible && !string.IsNullOrWhiteSpace(tseEligibility.EndpointUrl);
         string? tseSkipReason = tseEligibleForTurn ? null : (tseEligibility.SkipReason ?? "disabled");
+
+        var desktopAuxEligibility = cfg.AudioGpuTseEnabled
+            ? tseEligibility
+            : tseEligibilityProvider(cfg with { AudioGpuTseEnabled = true });
+        var (agentOnline, agentEndpoint, agentReport) = AgentTseState();
+        bool desktopAuxAllowed = desktopAuxEligibility.SkipReason is not ("pipeline_disabled" or "pc_asleep" or "desktop_protected");
+        string? desktopEndpoint = !string.IsNullOrWhiteSpace(desktopAuxEligibility.EndpointUrl)
+            ? desktopAuxEligibility.EndpointUrl
+            : (agentOnline ? agentEndpoint : null);
+        string? desktopToken = desktopAuxEligibility.BearerToken ?? agentBearerTokenProvider?.Invoke();
+        bool desktopSmartTurnEligible = cfg.AudioSmartTurnEnabled
+            && cfg.AudioSmartTurnDesktopEnabled
+            && desktopAuxAllowed
+            && !string.IsNullOrWhiteSpace(desktopEndpoint)
+            && agentOnline
+            && agentReport is { SmartTurnReady: true };
+        bool desktopSttEligible = cfg.AudioDesktopSttEnabled
+            && desktopAuxAllowed
+            && !string.IsNullOrWhiteSpace(desktopEndpoint)
+            && agentOnline
+            && agentReport is { WhisperReady: true };
+
         string? tseSessionId = null;
         bool tseUsed = false;
+        bool tseCleanBufferIntact = false;
         int consecutiveTseTimeouts = 0;
         var tseTimeout = TimeSpan.FromMilliseconds(cfg.AudioGpuTseTimeoutMs);
         int minAnchorBytes = cfg.AudioSpeakerGateAnchorMs * AudioConstants.BytesPerSecond / 1000;
@@ -271,17 +338,21 @@ public sealed class AudioPipelineCoordinator : IDisposable
             : 0;
 
         IUpstreamSttSession? sttSession = null;
+        bool sttOpenFailed = false;
         var rollingTail = new List<byte>(Math.Max(4096, cpuTailBudgetBytes + 4096));
         bool captureAudio = cfg.AudioClipRetentionEnabled;
         var unprocessedRollingTail = captureAudio ? new List<byte>(Math.Max(4096, cpuTailBudgetBytes + 4096)) : null;
         using var retainedUnprocessed = captureAudio ? new MemoryStream() : null;
         using var retainedProcessed = captureAudio ? new MemoryStream() : null;
+        // Accumulates the exact PCM sent to STT whenever Desktop Whisper is eligible, so even if
+        // Stage 4 VoxLock is off or had a mid-turn fallback chunk, Desktop Whisper has the full audio.
+        using var desktopSttAccumulator = desktopSttEligible ? new MemoryStream() : null;
         long bytesReceivedTotal = 0;
         long bytesSentToStt = 0;
 
         // Separate float histories:
-        // - rawFloats feeds Stage 3 Speaker Gate (always monitors raw stream, even as GPU safety net)
-        // - vadFloats feeds Stage 1 Silero VAD & Stage 2 Smart Turn (cleaned audio when GPU TSE active, else raw)
+        // - rawFloats feeds Stage 3 Speaker Gate (only invoked when Stage 4 is inactive or hard-fails)
+        // - vadFloats feeds Stage 1 Silero VAD & Stage 2 Smart Turn (cleaned audio when Stage 4 active, else raw)
         var rawPcmForAnchor = new MemoryStream();
         var rawFloats = new List<float>(AudioConstants.SampleRate * 4);
         var vadFloats = new List<float>(AudioConstants.SampleRate * 4);
@@ -291,6 +362,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         string endpointReason = EndpointReasons.UpstreamEof;
         double? smartTurnTotalMs = null;
         bool smartTurnInvoked = false;
+        string? smartTurnBackend = cfg.AudioSmartTurnEnabled ? null : "disabled";
         bool speakerGateInvoked = false;
         bool smartTurnWaitingForContinuation = false;
         double smartTurnHoldLimitMs = cfg.AudioSileroMinSilenceMs + cfg.AudioSmartTurnMaxWaitMs;
@@ -300,8 +372,36 @@ public sealed class AudioPipelineCoordinator : IDisposable
 
         async Task EnsureSttOpenAsync()
         {
-            if (sttSession is null)
+            if (sttSession is not null || sttOpenFailed) return;
+            try
+            {
                 sttSession = await sttClient.StartSessionAsync(request.Language, upstreamEndpoint, sttTimeout, ct);
+            }
+            catch (Exception ex) when (desktopSttEligible && !ct.IsCancellationRequested)
+            {
+                sttOpenFailed = true;
+                log.LogWarning("Upstream N100 Wyoming STT open failed ({Type}); continuing with Desktop Whisper only.", ex.GetType().Name);
+            }
+        }
+
+        async Task SendChunkToSttAsync(ReadOnlyMemory<byte> chunk)
+        {
+            desktopSttAccumulator?.Write(chunk.Span);
+            bytesSentToStt += chunk.Length;
+            if (sttSession is not null)
+            {
+                try
+                {
+                    await sttSession.SendChunkAsync(chunk, ct);
+                }
+                catch (Exception ex) when (desktopSttEligible && !ct.IsCancellationRequested)
+                {
+                    sttOpenFailed = true;
+                    log.LogWarning("Upstream N100 Wyoming STT chunk send failed ({Type}); continuing with Desktop Whisper.", ex.GetType().Name);
+                    try { await sttSession.DisposeAsync(); } catch { }
+                    sttSession = null;
+                }
+            }
         }
 
         async Task EnqueueForSttAsync(ReadOnlyMemory<byte> sttChunk, ReadOnlyMemory<byte> rawChunk, int tailBudgetBytes)
@@ -316,8 +416,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     var flushBuf = rollingTail.ToArray();
                     rollingTail.Clear();
                     retainedProcessed?.Write(flushBuf, 0, flushBuf.Length);
-                    await sttSession!.SendChunkAsync(flushBuf, ct);
-                    bytesSentToStt += flushBuf.Length;
+                    await SendChunkToSttAsync(flushBuf);
                 }
                 if (unprocessedRollingTail is { Count: > 0 })
                 {
@@ -327,8 +426,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 }
                 retainedProcessed?.Write(sttChunk.Span);
                 retainedUnprocessed?.Write(rawChunk.Span);
-                await sttSession!.SendChunkAsync(sttChunk, ct);
-                bytesSentToStt += sttChunk.Length;
+                await SendChunkToSttAsync(sttChunk);
                 return;
             }
 
@@ -352,8 +450,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                         retainedUnprocessed?.Write(rawSend, 0, rawSend.Length);
                     }
                 }
-                await sttSession!.SendChunkAsync(toSend, ct);
-                bytesSentToStt += toSend.Length;
+                await SendChunkToSttAsync(toSend);
             }
         }
 
@@ -382,27 +479,68 @@ public sealed class AudioPipelineCoordinator : IDisposable
             {
                 if (vadUpdate.PauseThresholdReached)
                 {
-                    if (smartTurnStage is { IsAvailable: true })
+                    if (cfg.AudioSmartTurnEnabled && (desktopSmartTurnEligible || smartTurnStage is { IsAvailable: true }))
                     {
-                        var stResult = await smartTurnStage.EvaluatePauseAsync(vadFloats.ToArray(), ct);
-                        smartTurnTotalMs = Math.Round((smartTurnTotalMs ?? 0) + stResult.ElapsedMs, 2);
-                        if (!smartTurnInvoked)
+                        SmartTurnResult? stResult = null;
+                        float threshold = Math.Clamp(cfg.AudioSmartTurnThresholdPercent, 20, 95) / 100f;
+
+                        // Try Desktop CPU Smart Turn first when awake and enabled (~25-40 ms vs >150 ms N100 timeout).
+                        if (desktopSmartTurnEligible)
                         {
-                            smartTurnInvoked = true;
-                            stagesExecuted.Add("smart_turn");
+                            var stStart = Stopwatch.GetTimestamp();
+                            bool useDesktopSession = tseSessionId is not null && tseCleanBufferIntact;
+                            ReadOnlyMemory<byte> trailingPcm = useDesktopSession
+                                ? ReadOnlyMemory<byte>.Empty
+                                : BuildTrailingPcm16(vadFloats, AudioConstants.SmartTurnMaxWindowSamples);
+                            var desktopResp = await tseClient.EvaluateDesktopSmartTurnAsync(
+                                desktopEndpoint!,
+                                desktopToken,
+                                useDesktopSession ? tseSessionId : null,
+                                trailingPcm,
+                                TimeSpan.FromMilliseconds(cfg.AudioSmartTurnTimeoutMs),
+                                ct);
+                            if (desktopResp is not null && float.IsFinite(desktopResp.Probability) && desktopResp.Probability is >= 0f and <= 1f)
+                            {
+                                double elapsedMs = Math.Round(Stopwatch.GetElapsedTime(stStart).TotalMilliseconds, 2);
+                                var outcome = desktopResp.Probability >= threshold ? SmartTurnOutcome.Complete : SmartTurnOutcome.Incomplete;
+                                stResult = new SmartTurnResult(outcome, desktopResp.Probability, elapsedMs);
+                                smartTurnBackend = string.IsNullOrWhiteSpace(desktopResp.Backend) ? "desktop_cpu" : desktopResp.Backend;
+                            }
                         }
 
-                        if (stResult.Outcome == SmartTurnOutcome.Complete)
+                        // Implicit fallback to Proxmox N100 Smart Turn if Desktop was disabled, offline, errored, or timed out.
+                        if (stResult is null && smartTurnStage is { IsAvailable: true })
                         {
-                            endpointReason = EndpointReasons.SmartTurn;
-                            return (true, vadUpdate.InSpeech);
+                            stResult = await smartTurnStage.EvaluatePauseAsync(vadFloats.ToArray(), ct);
+                            smartTurnBackend = "proxmox_n100";
                         }
-                        if (stResult.Outcome is SmartTurnOutcome.TimedOut or SmartTurnOutcome.Unavailable)
+
+                        if (stResult is { } evaluated)
+                        {
+                            smartTurnTotalMs = Math.Round((smartTurnTotalMs ?? 0) + evaluated.ElapsedMs, 2);
+                            if (!smartTurnInvoked)
+                            {
+                                smartTurnInvoked = true;
+                                stagesExecuted.Add("smart_turn");
+                            }
+
+                            if (evaluated.Outcome == SmartTurnOutcome.Complete)
+                            {
+                                endpointReason = EndpointReasons.SmartTurn;
+                                return (true, vadUpdate.InSpeech);
+                            }
+                            if (evaluated.Outcome is SmartTurnOutcome.TimedOut or SmartTurnOutcome.Unavailable)
+                            {
+                                endpointReason = EndpointReasons.SileroSilence;
+                                return (true, vadUpdate.InSpeech);
+                            }
+                            smartTurnWaitingForContinuation = true;
+                        }
+                        else
                         {
                             endpointReason = EndpointReasons.SileroSilence;
                             return (true, vadUpdate.InSpeech);
                         }
-                        smartTurnWaitingForContinuation = true;
                     }
                     else
                     {
@@ -426,11 +564,11 @@ public sealed class AudioPipelineCoordinator : IDisposable
             foreach (var f in rawBatchFloats) rawFloats.Add(f);
             speakerStage?.ObserveAudio(rawBatchFloats, inSpeech: true);
 
-            // Parallel execution: Stage 4 GPU TSE chunk cleaning + Stage 3 raw safety-net check!
-            // Hold a managed GPU work lease while Stage 4 executes on Windows DirectML so Desktop Protection
-            // recognizes our own managed GPU utilization rather than treating it as an unmanaged local client.
+            // While Stage 4 (VoxLock) is actively isolating the target speaker on Desktop, skip redundant
+            // Proxmox N100 Stage 3 WeSpeaker ONNX inference (~1.3 s N100 CPU contention saved per turn).
+            // Only invoke Stage 3 if Stage 4 hard-fails!
             using var tseGpuLease = enterGpuWork?.Invoke();
-            var tseTask = tseClient.ProcessChunkAsync(
+            var (cleanedBytes, failReason) = await tseClient.ProcessChunkAsync(
                 tseEligibility.EndpointUrl!,
                 tseEligibility.BearerToken,
                 tseSessionId!,
@@ -439,28 +577,11 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 tseTimeout,
                 ct);
 
-            Task<SpeakerGateDecision>? safetyNetTask = speakerStage is { IsAvailable: true }
-                ? speakerStage.EvaluateAsync(rawFloats.ToArray(), currentlyInSpeech: true, ct)
-                : null;
-
-            if (safetyNetTask is not null)
-                await Task.WhenAll(tseTask, safetyNetTask);
-            else
-                await tseTask;
-
-            var (cleanedBytes, failReason) = await tseTask;
-            SpeakerGateDecision? safetyDecision = safetyNetTask is not null ? await safetyNetTask : null;
-            if (safetyDecision is { Checked: true } && !speakerGateInvoked)
-            {
-                speakerGateInvoked = true;
-                stagesExecuted.Add("speaker_gate");
-            }
-
             if (cleanedBytes is not null)
             {
                 tseUsed = true;
                 consecutiveTseTimeouts = 0;
-                // Feed GPU-cleaned PCM into Stage 1 (Silero VAD) & Stage 2 (Smart Turn)
+                // Feed cleaned PCM into Stage 1 (Silero VAD) & Stage 2 (Smart Turn)
                 // so overlapping background/TV speech cannot keep Silero open!
                 var cleanedFloats = AudioDsp.Pcm16ToFloat32Array(cleanedBytes);
                 await EnqueueForSttAsync(cleanedBytes, rawBatch, tailBudgetBytes: 0);
@@ -468,7 +589,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 return stopNow;
             }
 
-            // GPU chunk timed out or became unavailable -> fall back to raw PCM on the SAME open Wyoming stream!
+            // Chunk timed out or became unavailable -> fall back to raw PCM on the SAME open Wyoming stream!
+            tseCleanBufferIntact = false;
             tseSkipReason = failReason ?? "timeout";
             bool isTimeout = failReason is "timeout" or "http_504";
             consecutiveTseTimeouts = isTimeout ? consecutiveTseTimeouts + 1 : 0;
@@ -478,16 +600,23 @@ public sealed class AudioPipelineCoordinator : IDisposable
             {
                 tseEligibleForTurn = false;
                 tseSessionId = null;
-            }
 
-            // Check Stage 3 safety-net decision on the raw stream ONLY when Stage 4 has hard-failed;
-            // a single transient chunk timeout while Stage 4 is active must not let raw background noise
-            // trigger a premature speaker_change cutoff.
-            if (hardFailure && safetyDecision is { SpeakerChangeDetected: true })
-            {
-                endpointReason = EndpointReasons.SpeakerChange;
-                discardTailOnFinish = true;
-                return true;
+                // Stage 4 hard-failed: engage Stage 3 WeSpeaker safety net on the raw stream now.
+                if (speakerStage is { IsAvailable: true })
+                {
+                    var safetyDecision = await speakerStage.EvaluateAsync(rawFloats.ToArray(), currentlyInSpeech: true, ct);
+                    if (safetyDecision.Checked && !speakerGateInvoked)
+                    {
+                        speakerGateInvoked = true;
+                        stagesExecuted.Add("speaker_gate");
+                    }
+                    if (safetyDecision.SpeakerChangeDetected)
+                    {
+                        endpointReason = EndpointReasons.SpeakerChange;
+                        discardTailOnFinish = true;
+                        return true;
+                    }
+                }
             }
 
             // Send raw PCM on the same open Wyoming TCP stream without reconnecting.
@@ -525,7 +654,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 bytesReceivedTotal += alignedBytes;
                 var chunkBytes = readBuffer.AsSpan(0, alignedBytes).ToArray();
 
-                // If Stage 4 GPU TSE session is already active, pipeline ~250 ms chunks in parallel!
+                // If Stage 4 TSE session is already active, pipeline ~250 ms chunks!
                 if (tseEligibleForTurn && tseSessionId is not null)
                 {
                     gpuPendingRaw.AddRange(chunkBytes);
@@ -544,7 +673,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     continue;
                 }
 
-                // CPU path (and initial onset window before GPU TSE anchor is established):
+                // CPU path (and initial onset window before Stage 4 anchor is established):
                 var chunkFloats = AudioDsp.Pcm16ToFloat32Array(chunkBytes);
                 foreach (var f in chunkFloats) rawFloats.Add(f);
 
@@ -560,11 +689,11 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 // Stream live to Wyoming STT as soon as speech starts (or immediately if VAD unavailable).
                 if (speechStarted)
                 {
-                    // Stream behind rolling mismatch_ms tail if Stage 3 is active (and GPU TSE not yet active).
+                    // Stream behind rolling mismatch_ms tail if Stage 3 is active (and Stage 4 not yet active).
                     await EnqueueForSttAsync(chunkBytes, chunkBytes, tailBudgetBytes: cpuTailBudgetBytes);
                 }
 
-                // Stage 3 Speaker-Gated VAD on ongoing speech (Proxmox CPU).
+                // Stage 3 Speaker-Gated VAD on ongoing speech (Proxmox CPU) when Stage 4 is not active.
                 if (!stopVad && speakerStage is { IsAvailable: true } && inSpeech)
                 {
                     var spDecision = await speakerStage.EvaluateAsync(rawFloats.ToArray(), inSpeech, ct);
@@ -583,10 +712,10 @@ public sealed class AudioPipelineCoordinator : IDisposable
 
                 if (stopVad) break;
 
-                // Once we have anchor_ms of audio and GPU TSE is eligible, initialize the Stage 4 session!
+                // Once we have anchor_ms of audio and Stage 4 TSE is eligible, initialize the Stage 4 session!
                 if (tseEligibleForTurn && tseSessionId is null && speechStarted && rawPcmForAnchor.Length >= minAnchorBytes)
                 {
-                    var anchorSlice = rawPcmForAnchor.GetBuffer().AsMemory(0, minAnchorBytes);
+                    var anchorSlice = rawPcmForAnchor.GetBuffer().AsMemory(0, (int)rawPcmForAnchor.Length);
                     using (enterGpuWork?.Invoke())
                     {
                         var sessionInitTimeout = TimeSpan.FromMilliseconds(Math.Max(cfg.AudioGpuTseTimeoutMs, 300));
@@ -606,18 +735,18 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     }
                     else
                     {
+                        tseCleanBufferIntact = true;
                         var (_, cachedEndpoint, cachedReport) = AgentTseState();
                         if (cachedReport is { SidecarRunning: false } && cachedEndpoint is not null)
                             ReportAgentTseStatus(cachedReport with { SidecarRunning = true }, cachedEndpoint);
-                        // Flush onset rolling tail now that GPU TSE is taking over cleanly.
+                        // Flush onset rolling tail now that Stage 4 TSE is taking over cleanly.
                         if (rollingTail.Count > 0)
                         {
                             await EnsureSttOpenAsync();
                             var onsetFlush = rollingTail.ToArray();
                             rollingTail.Clear();
                             retainedProcessed?.Write(onsetFlush, 0, onsetFlush.Length);
-                            await sttSession!.SendChunkAsync(onsetFlush, ct);
-                            bytesSentToStt += onsetFlush.Length;
+                            await SendChunkToSttAsync(onsetFlush);
                         }
                         if (unprocessedRollingTail is { Count: > 0 })
                         {
@@ -632,26 +761,26 @@ public sealed class AudioPipelineCoordinator : IDisposable
             if (bytesReceivedTotal >= maxBytes && endpointReason == EndpointReasons.UpstreamEof)
                 endpointReason = EndpointReasons.MaxListenTimeout;
 
-            // Flush any partial trailing GPU batch (< 250 ms) on normal end-of-turn.
+            // Flush any partial trailing Stage 4 batch (< 250 ms) on normal end-of-turn.
             if (!discardTailOnFinish && gpuPendingRaw.Count > 0)
             {
                 var tailBatch = gpuPendingRaw.ToArray();
                 gpuPendingRaw.Clear();
                 if (tseEligibleForTurn && tseSessionId is not null)
                     _ = await ProcessTseBatchAsync(tailBatch);
-                else if (sttSession is not null)
+                else if (sttSession is not null || desktopSttEligible)
                     await EnqueueForSttAsync(tailBatch, tailBatch, tailBudgetBytes: 0);
             }
 
             // Rolling tail handling on finish:
-            //  - Normal end-of-turn -> flush remaining tail to Wyoming STT.
+            //  - Normal end-of-turn -> flush remaining tail to STT.
             //  - speaker_change (Stage 3 cutoff) -> DISCARD rolling tail so interrupting speech never reaches Whisper!
             if (discardTailOnFinish)
             {
                 rollingTail.Clear();
                 unprocessedRollingTail?.Clear();
             }
-            else if (rollingTail.Count > 0 && sttSession is not null)
+            else if (rollingTail.Count > 0 && (sttSession is not null || desktopSttEligible))
             {
                 var finalTail = rollingTail.ToArray();
                 rollingTail.Clear();
@@ -662,8 +791,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     unprocessedRollingTail.Clear();
                     retainedUnprocessed?.Write(rawFinalTail, 0, rawFinalTail.Length);
                 }
-                await sttSession.SendChunkAsync(finalTail, ct);
-                bytesSentToStt += finalTail.Length;
+                await SendChunkToSttAsync(finalTail);
             }
 
             if (tseUsed) stagesExecuted.Add("gpu_tse");
@@ -674,9 +802,32 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 : 0;
 
             var sttFinishStarted = Stopwatch.GetTimestamp();
-            string transcript = sttSession is not null
-                ? await sttSession.FinishAsync(ct)
-                : "";
+            string transcript;
+            string sttBackend;
+
+            if (desktopSttEligible && (bytesSentToStt > 0 || (tseSessionId is not null && tseCleanBufferIntact)))
+            {
+                (transcript, sttBackend) = await RaceDesktopAndN100SttAsync(
+                    desktopEndpoint!,
+                    desktopToken,
+                    useSessionBuffer: tseSessionId is not null && tseCleanBufferIntact && !discardTailOnFinish,
+                    sessionId: tseSessionId,
+                    fallbackPcm: desktopSttAccumulator is { Length: > 0 } ? desktopSttAccumulator.ToArray() : [],
+                    sttSession: sttSession,
+                    language: request.Language,
+                    cfg: cfg,
+                    ct: ct);
+                if (sttBackend is "desktop_gpu" or "desktop_cpu")
+                    stagesExecuted.Add(sttBackend);
+            }
+            else
+            {
+                transcript = sttSession is not null
+                    ? await sttSession.FinishAsync(ct)
+                    : "";
+                sttBackend = "proxmox_n100";
+            }
+
             double upstreamSttMs = Math.Round(Stopwatch.GetElapsedTime(sttFinishStarted).TotalMilliseconds, 2);
 
             double? speakerGateMs = speakerGateInvoked && speakerStage is not null
@@ -695,7 +846,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 UpstreamSttMs: upstreamSttMs,
                 AudioBytesReceived: bytesReceivedTotal,
                 AudioBytesSentToStt: bytesSentToStt,
-                StagesExecuted: stagesExecuted.ToArray());
+                StagesExecuted: stagesExecuted.ToArray(),
+                SttBackend: sttBackend,
+                SmartTurnBackend: smartTurnBackend);
 
             byte[]? unprocessedClip = captureAudio && retainedUnprocessed is { Length: > 0 } ? retainedUnprocessed.ToArray() : null;
             byte[]? processedClip = captureAudio && tseUsed && retainedProcessed is { Length: > 0 } ? retainedProcessed.ToArray() : null;
@@ -709,25 +862,166 @@ public sealed class AudioPipelineCoordinator : IDisposable
         }
     }
 
+    private async Task<(string Text, string Backend)> RaceDesktopAndN100SttAsync(
+        string desktopEndpoint,
+        string? desktopToken,
+        bool useSessionBuffer,
+        string? sessionId,
+        byte[] fallbackPcm,
+        IUpstreamSttSession? sttSession,
+        string? language,
+        RuntimeSettings cfg,
+        CancellationToken ct)
+    {
+        using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        string mode = cfg.AudioDesktopSttGpuEnabled ? "gpu_then_cpu" : "cpu_only";
+        var desktopTimeout = TimeSpan.FromMilliseconds(cfg.AudioDesktopSttTimeoutMs);
+
+        async Task<DesktopSttResult?> RunDesktopAsync()
+        {
+            IDisposable? gpuLease = cfg.AudioDesktopSttGpuEnabled ? enterGpuWork?.Invoke() : null;
+            try
+            {
+                return await tseClient.FinishDesktopSttAsync(
+                    desktopEndpoint,
+                    desktopToken,
+                    useSessionBuffer ? sessionId : null,
+                    useSessionBuffer ? ReadOnlyMemory<byte>.Empty : fallbackPcm,
+                    language,
+                    mode,
+                    cfg.AudioDesktopSttModel,
+                    cfg.AudioDesktopSttMinFreeVramMiB,
+                    desktopTimeout,
+                    raceCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return null;
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                return null;
+            }
+            finally
+            {
+                gpuLease?.Dispose();
+            }
+        }
+
+        async Task<string?> RunN100Async()
+        {
+            if (sttSession is null) return null;
+            try
+            {
+                return await sttSession.FinishAsync(raceCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return null;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                log.LogWarning("Proxmox N100 STT race leg failed ({Type})", ex.GetType().Name);
+                return null;
+            }
+        }
+
+        var desktopTask = RunDesktopAsync();
+        var n100Task = RunN100Async();
+
+        var first = await Task.WhenAny(desktopTask, n100Task);
+        if (ReferenceEquals(first, desktopTask))
+        {
+            var desktopRes = await desktopTask;
+            if (desktopRes is not null && !string.IsNullOrWhiteSpace(desktopRes.Text))
+            {
+                raceCts.Cancel();
+                ObserveBackgroundTask(n100Task);
+                string winnerBackend = string.IsNullOrWhiteSpace(desktopRes.Backend)
+                    ? (cfg.AudioDesktopSttGpuEnabled ? "desktop_gpu" : "desktop_cpu")
+                    : desktopRes.Backend;
+                return (desktopRes.Text.Trim(), winnerBackend);
+            }
+
+            // Desktop failed, timed out, or returned empty -> seamlessly await already-running N100 leg!
+            var n100Text = await n100Task;
+            if (!string.IsNullOrWhiteSpace(n100Text))
+            {
+                string fallbackBackend = cfg.AudioDesktopSttGpuEnabled
+                    ? "desktop_gpu_fallback_n100"
+                    : "desktop_cpu_fallback_n100";
+                return (n100Text.Trim(), fallbackBackend);
+            }
+            return ("", "proxmox_n100");
+        }
+        else
+        {
+            var n100Text = await n100Task;
+            if (!string.IsNullOrWhiteSpace(n100Text))
+            {
+                // N100 finished with a valid transcript first -> win immediately, never wait for Desktop timeout!
+                raceCts.Cancel();
+                ObserveBackgroundTask(desktopTask);
+                return (n100Text.Trim(), "proxmox_n100");
+            }
+
+            // N100 failed or returned empty -> seamlessly await Desktop leg!
+            var desktopRes = await desktopTask;
+            if (desktopRes is not null && !string.IsNullOrWhiteSpace(desktopRes.Text))
+            {
+                string winnerBackend = string.IsNullOrWhiteSpace(desktopRes.Backend)
+                    ? (cfg.AudioDesktopSttGpuEnabled ? "desktop_gpu" : "desktop_cpu")
+                    : desktopRes.Backend;
+                return (desktopRes.Text.Trim(), winnerBackend);
+            }
+            return ("", "proxmox_n100");
+        }
+    }
+
+    private static void ObserveBackgroundTask(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            _ = task.Exception;
+            return;
+        }
+        _ = task.ContinueWith(static t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+    }
+
+    private static byte[] BuildTrailingPcm16(List<float> floats, int maxSamples)
+    {
+        int count = floats.Count;
+        if (count == 0) return [];
+        int take = Math.Min(count, maxSamples);
+        var slice = new float[take];
+        floats.CopyTo(count - take, slice, 0, take);
+        return AudioDsp.Float32ToPcm16Array(slice);
+    }
+
     private void RecordTurnOutcome(AudioStreamRequest request, AudioPipelineResult result, byte[]? unprocessedPcm = null, byte[]? processedPcm = null)
     {
         lock (statusGate)
         {
             lastEndpointReason = result.EndpointReason;
             lastEndpointLatencyMs = result.EndpointLatencyMs;
+            lastSttBackend = result.SttBackend ?? lastSttBackend;
+            if (result.SmartTurnBackend is not null)
+                lastSmartTurnBackend = result.SmartTurnBackend;
             lastTurnUtc = clock.GetUtcNow();
         }
 
         log.LogInformation(
-            "Audio STT turn completed: reason={Reason} listenMs={ListenMs} endpointLatencyMs={EndpointLatencyMs} smartTurnMs={SmartTurnMs} speakerGateMs={SpeakerGateMs} gpuTse={GpuTse} tseSkip={TseSkip} sttMs={SttMs} bytesIn={BytesIn} bytesOut={BytesOut}",
+            "Audio STT turn completed: reason={Reason} listenMs={ListenMs} endpointLatencyMs={EndpointLatencyMs} smartTurnMs={SmartTurnMs} smartTurnBackend={SmartTurnBackend} speakerGateMs={SpeakerGateMs} gpuTse={GpuTse} tseSkip={TseSkip} sttMs={SttMs} sttBackend={SttBackend} bytesIn={BytesIn} bytesOut={BytesOut}",
             result.EndpointReason,
             result.ListenMs,
             result.EndpointLatencyMs,
             result.SmartTurnMs,
+            result.SmartTurnBackend ?? "none",
             result.SpeakerGateMs,
             result.GpuTseUsed,
             result.GpuTseSkipReason ?? "none",
             result.UpstreamSttMs,
+            result.SttBackend ?? "proxmox_n100",
             result.AudioBytesReceived,
             result.AudioBytesSentToStt);
 
@@ -745,7 +1039,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
             result.UpstreamSttMs,
             request.VoiceSessionId,
             unprocessedPcm,
-            processedPcm));
+            processedPcm,
+            result.SttBackend,
+            result.SmartTurnBackend));
     }
 
     private IVadInferenceEngine CreateDefaultVadEngine()

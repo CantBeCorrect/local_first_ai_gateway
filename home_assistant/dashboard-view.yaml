@@ -48,8 +48,11 @@ views:
         - sensor.local_first_ai_gateway_voice_p50_gateway_ms
         - sensor.local_first_ai_gateway_voice_p95_gateway_ms
         - binary_sensor.local_first_ai_gateway_audio_gpu_tse_active
+        - binary_sensor.local_first_ai_gateway_audio_desktop_stt_ready
         - sensor.local_first_ai_gateway_audio_last_endpoint_reason
         - sensor.local_first_ai_gateway_audio_last_endpoint_latency_ms
+        - sensor.local_first_ai_gateway_audio_last_stt_backend
+        - sensor.local_first_ai_gateway_audio_last_smart_turn_backend
         agent:
         - binary_sensor.local_first_ai_gateway_agent_configured
         - binary_sensor.local_first_ai_gateway_agent_online
@@ -726,8 +729,14 @@ views:
         - switch.local_first_ai_gateway_audio_pipeline_enabled
         - switch.local_first_ai_gateway_audio_silero_vad_enabled
         - switch.local_first_ai_gateway_audio_smart_turn_enabled
+        - switch.local_first_ai_gateway_audio_smart_turn_desktop_enabled
         - switch.local_first_ai_gateway_audio_speaker_gate_enabled
         - switch.local_first_ai_gateway_audio_gpu_tse_enabled
+        - switch.local_first_ai_gateway_audio_desktop_stt_enabled
+        - switch.local_first_ai_gateway_audio_desktop_stt_gpu_enabled
+        - select.local_first_ai_gateway_audio_desktop_stt_model
+        - number.local_first_ai_gateway_audio_desktop_stt_timeout_ms
+        - number.local_first_ai_gateway_audio_desktop_stt_min_free_vram_mib
         - number.local_first_ai_gateway_audio_max_listen_seconds
         - number.local_first_ai_gateway_audio_silero_threshold_percent
         - number.local_first_ai_gateway_audio_silero_min_silence_ms

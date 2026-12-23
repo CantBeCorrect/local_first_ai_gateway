@@ -132,9 +132,10 @@ AudioPipelineCoordinator? audioPipeline = null;
 Task BeforeOllamaModelLoad(CancellationToken ct) {
     if (audioPipeline is null) return Task.CompletedTask;
     var (_, _, report) = audioPipeline.AgentTseState();
-    // CPU-based VoxLock TSE uses 0 MiB GPU VRAM and does not compete with Ollama model loads.
+    // CPU-based VoxLock TSE & SmartTurn use 0 MiB VRAM, but Desktop Whisper Vulkan GPU does use VRAM:
+    // release ONLY Whisper's GPU context without killing AudioTse.exe!
     if (string.Equals(report?.Provider, "VoxLock-CPU", StringComparison.OrdinalIgnoreCase))
-        return Task.CompletedTask;
+        return audioPipeline.UnloadDesktopWhisperGpuAsync(CurrentSettings(), "ollama_model_load", ct);
     return audioPipeline.NotifyModelLoadStartingAsync(CurrentSettings(), "ollama_model_load", ct);
 }
 var router = new HybridRouter(settings, client, upstream, localGate,
@@ -206,7 +207,9 @@ audioPipeline = new AudioPipelineCoordinator(
             cfg.VoiceTelemetryMaxRows,
             telemetry.VoiceSessionId,
             hasUnprocessed,
-            hasProcessed);
+            hasProcessed,
+            telemetry.SttBackend,
+            telemetry.SmartTurnBackend);
         if (cfg.AudioClipRetentionEnabled && !string.IsNullOrWhiteSpace(runKey) && (hasUnprocessed || hasProcessed))
             voiceAudioClips.Save(runKey, telemetry.UnprocessedPcm, telemetry.ProcessedPcm, cfg.AudioClipRetentionDays, cfg.AudioClipMaxCount, cfg.AudioClipMaxSeconds);
     },
@@ -725,7 +728,11 @@ app.MapPost("/gateway/manage/models/load", async (ModelLoadRequest request, Canc
                 before=await CaptureGamingColdLoad(canonical,token);
             }
             if(ProtectionStatus().BlockLocal) return Results.Conflict(new {error="Desktop GPU is currently protected.",evicted=evicted.ToArray()});
-            await audioPipeline.NotifyModelLoadStartingAsync(cfg, "manual_model_load", token);
+            var (_, _, preLoadReport) = audioPipeline.AgentTseState();
+            if (string.Equals(preLoadReport?.Provider, "VoxLock-CPU", StringComparison.OrdinalIgnoreCase))
+                await audioPipeline.UnloadDesktopWhisperGpuAsync(cfg, "manual_model_load", token);
+            else
+                await audioPipeline.NotifyModelLoadStartingAsync(cfg, "manual_model_load", token);
             using(var work=gpuWork.Enter()) await models.ChangeResidency(canonical,effectiveContext,keepAlive,token);
             if(before is not null) await ConfirmGamingColdLoad(before,token);
         } else if(request.KeepAliveSeconds is not null) {
@@ -981,7 +988,12 @@ app.MapPost("/gateway/agent/gpu-attribution", (GpuAttribution sample) => {
             if(losingLocalWarmup is {} work) { work.Cancel("external_gpu_activity"); losingLocalWarmup=null; }
         }
     }
-    if (externalBusy) _ = audioPipeline.NotifyModelLoadStartingAsync(cfg, "desktop_protection_external_busy", app.Lifetime.ApplicationStopping);
+    if (externalBusy) {
+        var (_, _, extReport) = audioPipeline.AgentTseState();
+        _ = string.Equals(extReport?.Provider, "VoxLock-CPU", StringComparison.OrdinalIgnoreCase)
+            ? audioPipeline.UnloadDesktopWhisperGpuAsync(cfg, "desktop_protection_external_busy", app.Lifetime.ApplicationStopping)
+            : audioPipeline.NotifyModelLoadStartingAsync(cfg, "desktop_protection_external_busy", app.Lifetime.ApplicationStopping);
+    }
     return Results.Json(new {received=true});
 });
 app.MapPost("/gateway/agent/audio-tse", (HttpContext ctx, AgentAudioTseReport report) => {
@@ -1012,8 +1024,9 @@ app.MapPost("/gateway/agent/audio-tse", (HttpContext ctx, AgentAudioTseReport re
 });
 app.MapGet("/gateway/manage/audio/status", () => Results.Json(audioPipeline.Status(CurrentSettings())));
 app.MapPost("/gateway/manage/audio/models/download", async (CancellationToken ct) => {
+    var cfg = CurrentSettings();
     var modelsResult = await audioModelManager.EnsureModelsDownloadedAsync(ct);
-    var winTseModel = await audioPipeline.DownloadWindowsTseModelAsync(configuredAudioTseEndpoint, agentToken, ct);
+    var winTseModel = await audioPipeline.DownloadWindowsTseModelAsync(configuredAudioTseEndpoint, agentToken, ct, cfg.AudioDesktopSttModel);
     return Results.Json(new { models = modelsResult, windowsTseModel = winTseModel, status = audioPipeline.Status(CurrentSettings()) });
 });
 app.MapPost("/gateway/audio/stt/stream", async (HttpContext ctx) => {

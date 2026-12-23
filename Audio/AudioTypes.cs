@@ -51,7 +51,9 @@ public sealed record AudioPipelineResult(
     double UpstreamSttMs,
     long AudioBytesReceived,
     long AudioBytesSentToStt,
-    string[] StagesExecuted);
+    string[] StagesExecuted,
+    string? SttBackend = null,
+    string? SmartTurnBackend = null);
 
 public sealed record AudioModelFileStatus(
     string Key,
@@ -71,7 +73,13 @@ public sealed record AudioStatusSnapshot(
     DateTimeOffset? LastTurnUtc,
     int ModelsReady,
     int ModelsTotal,
-    AudioModelFileStatus[] Models);
+    AudioModelFileStatus[] Models,
+    bool DesktopSttReady = false,
+    string? LastSttBackend = null,
+    string? LastSmartTurnBackend = null,
+    bool DesktopSmartTurnReady = false,
+    string? DesktopSttModel = null,
+    bool DesktopSttGpuLoaded = false);
 
 public sealed record AudioGpuTseEligibility(
     bool Eligible,
@@ -94,7 +102,9 @@ public sealed record AudioTelemetryRecord(
     double UpstreamSttMs,
     string? VoiceSessionId = null,
     byte[]? UnprocessedPcm = null,
-    byte[]? ProcessedPcm = null);
+    byte[]? ProcessedPcm = null,
+    string? SttBackend = null,
+    string? SmartTurnBackend = null);
 
 public static class AudioDsp
 {

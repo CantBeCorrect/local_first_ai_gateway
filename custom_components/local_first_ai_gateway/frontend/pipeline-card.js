@@ -253,8 +253,12 @@ const ALL_SEARCHABLE_GROUPS = [
       [`switch.${PFX}audio_pipeline_enabled`, 'Smart audio endpointing pipeline'],
       [`switch.${PFX}audio_silero_vad_enabled`, 'Stage 1 · Silero VAD'],
       [`switch.${PFX}audio_smart_turn_enabled`, 'Stage 2 · Smart Turn EOU'],
+      [`switch.${PFX}audio_smart_turn_desktop_enabled`, 'Stage 2 · Desktop Smart Turn offload'],
       [`switch.${PFX}audio_speaker_gate_enabled`, 'Stage 3 · Speaker-gated VAD'],
-      [`switch.${PFX}audio_gpu_tse_enabled`, 'Stage 4 · Windows GPU TSE'],
+      [`switch.${PFX}audio_gpu_tse_enabled`, 'Stage 4 · Windows VoxLock TSE'],
+      [`switch.${PFX}audio_desktop_stt_enabled`, 'Desktop Whisper STT (parallel race)'],
+      [`switch.${PFX}audio_desktop_stt_gpu_enabled`, 'Desktop Whisper GPU acceleration'],
+      [`select.${PFX}audio_desktop_stt_model`, 'Desktop Whisper GGML model'],
       [`select.${PFX}audio_speaker_anchor_mode`, 'Speaker voiceprint anchor mode'],
       [`text.${PFX}audio_upstream_stt_endpoint`, 'Upstream faster-whisper endpoint'],
       [`number.${PFX}audio_max_listen_seconds`, 'Max listen duration'],
@@ -269,6 +273,8 @@ const ALL_SEARCHABLE_GROUPS = [
       [`number.${PFX}audio_speaker_gate_timeout_ms`, 'Speaker gate inference timeout'],
       [`number.${PFX}audio_gpu_tse_timeout_ms`, 'GPU TSE per-chunk timeout'],
       [`number.${PFX}audio_gpu_tse_min_free_vram_mib`, 'GPU TSE min free VRAM'],
+      [`number.${PFX}audio_desktop_stt_timeout_ms`, 'Desktop Whisper timeout'],
+      [`number.${PFX}audio_desktop_stt_min_free_vram_mib`, 'Desktop Whisper min free VRAM'],
       [`number.${PFX}audio_upstream_stt_timeout_seconds`, 'Upstream STT timeout'],
       [`switch.${PFX}audio_clip_retention_enabled`, 'Retain voice audio clips (FLAC)'],
       [`number.${PFX}audio_clip_retention_days`, 'Audio clip retention period'],
@@ -372,6 +378,11 @@ const DEFAULTS = {
   "audio_clip_max_seconds": 32,
   "audio_clip_retention_days": 14,
   "audio_clip_retention_enabled": false,
+  "audio_desktop_stt_enabled": true,
+  "audio_desktop_stt_gpu_enabled": true,
+  "audio_desktop_stt_min_free_vram_mib": 1536,
+  "audio_desktop_stt_model": "large-v3-turbo-q5_0",
+  "audio_desktop_stt_timeout_ms": 2000,
   "audio_gpu_tse_enabled": true,
   "audio_gpu_tse_min_free_vram_mib": 1536,
   "audio_gpu_tse_timeout_ms": 150,
@@ -380,6 +391,7 @@ const DEFAULTS = {
   "audio_silero_min_silence_ms": 350,
   "audio_silero_threshold_percent": 50,
   "audio_silero_vad_enabled": true,
+  "audio_smart_turn_desktop_enabled": true,
   "audio_smart_turn_enabled": true,
   "audio_smart_turn_max_wait_ms": 1500,
   "audio_smart_turn_threshold_percent": 65,
@@ -648,6 +660,8 @@ const DRAWER_BY_KEY = new Map([
   ['audio_speaker_gate_timeout_ms', 'audio-tuning'],
   ['audio_gpu_tse_timeout_ms', 'audio-tuning'],
   ['audio_gpu_tse_min_free_vram_mib', 'audio-tuning'],
+  ['audio_desktop_stt_timeout_ms', 'audio-tuning'],
+  ['audio_desktop_stt_min_free_vram_mib', 'audio-tuning'],
   ['audio_upstream_stt_timeout_seconds', 'audio-tuning'],
   ['satellite_arbitration_audio_level_weight_percent', 'arb-audio-adv'],
   ['satellite_arbitration_audio_min_speech_ms', 'arb-audio-adv'],
@@ -687,8 +701,14 @@ const PARENT_GATE_BY_KEY = new Map([
   ['voice_preparation_cooldown_seconds', [`select.${PFX}voice_preparation_mode`]],
   ['audio_silero_vad_enabled', [`switch.${PFX}audio_pipeline_enabled`]],
   ['audio_smart_turn_enabled', [`switch.${PFX}audio_pipeline_enabled`]],
+  ['audio_smart_turn_desktop_enabled', [`switch.${PFX}audio_smart_turn_enabled`, `switch.${PFX}audio_pipeline_enabled`]],
   ['audio_speaker_gate_enabled', [`switch.${PFX}audio_pipeline_enabled`]],
   ['audio_gpu_tse_enabled', [`switch.${PFX}audio_pipeline_enabled`]],
+  ['audio_desktop_stt_enabled', [`switch.${PFX}audio_pipeline_enabled`]],
+  ['audio_desktop_stt_gpu_enabled', [`switch.${PFX}audio_desktop_stt_enabled`, `switch.${PFX}audio_pipeline_enabled`]],
+  ['audio_desktop_stt_model', [`switch.${PFX}audio_desktop_stt_enabled`, `switch.${PFX}audio_pipeline_enabled`]],
+  ['audio_desktop_stt_timeout_ms', [`switch.${PFX}audio_desktop_stt_enabled`, `switch.${PFX}audio_pipeline_enabled`]],
+  ['audio_desktop_stt_min_free_vram_mib', [`switch.${PFX}audio_desktop_stt_gpu_enabled`, `switch.${PFX}audio_desktop_stt_enabled`, `switch.${PFX}audio_pipeline_enabled`]],
   ['audio_speaker_anchor_mode', [`switch.${PFX}audio_pipeline_enabled`]],
   ['audio_upstream_stt_endpoint', [`switch.${PFX}audio_pipeline_enabled`]],
   ['audio_max_listen_seconds', [`switch.${PFX}audio_pipeline_enabled`]],
@@ -820,9 +840,15 @@ const HELP = {
   voice_telemetry_max_rows: 'Limit the number of voice performance records kept, even within the retention period.',
   audio_pipeline_enabled: 'Enable the 4-stage Smart STT endpointing and speaker-isolation pipeline on the Linux gateway.',
   audio_silero_vad_enabled: 'Stage 1 (Proxmox CPU): sub-millisecond Silero VAD speech/silence gate.',
-  audio_smart_turn_enabled: 'Stage 2 (Proxmox CPU): Smart Turn ONNX prosodic/semantic end-of-turn detector on pauses.',
-  audio_speaker_gate_enabled: 'Stage 3 (Proxmox CPU): WeSpeaker ECAPA-TDNN speaker-gated VAD to cut off background TV or other speakers.',
-  audio_gpu_tse_enabled: 'Stage 4 (Windows GPU DirectML): parallel Target Speaker Extraction when desktop is awake, LLM is resident, and VRAM headroom is safe.',
+  audio_smart_turn_enabled: 'Stage 2: Smart Turn v3.2 ONNX prosodic/semantic end-of-turn detector on pauses.',
+  audio_smart_turn_desktop_enabled: 'Offload Stage 2 Smart Turn v3.2 to the Windows Desktop CPU sidecar (~30 ms) when awake, with implicit fallback to Proxmox N100.',
+  audio_speaker_gate_enabled: 'Stage 3 (Proxmox CPU): WeSpeaker ECAPA-TDNN speaker-gated VAD to cut off background TV or other speakers when Stage 4 is inactive.',
+  audio_gpu_tse_enabled: 'Stage 4 (Windows CPU INT8 VoxLock): parallel 16 kHz causal Target Speaker Extraction when desktop is awake (0 MiB VRAM).',
+  audio_desktop_stt_enabled: 'Run Whisper STT on the Windows Desktop sidecar in parallel with Proxmox N100 when awake (first valid transcript wins; N100-only when asleep).',
+  audio_desktop_stt_gpu_enabled: 'Allow Desktop Whisper to use the discrete GPU via Vulkan (tries Desktop GPU then Desktop CPU); turn off for Desktop CPU only (0 MiB VRAM).',
+  audio_desktop_stt_model: 'Pinned GGML Whisper model downloaded and verified on Windows for Desktop STT.',
+  audio_desktop_stt_timeout_ms: 'Upper bound on the Desktop Whisper HTTP request (Proxmox N100 races in parallel and wins immediately if faster).',
+  audio_desktop_stt_min_free_vram_mib: 'Minimum free GPU VRAM required to run Desktop Whisper on GPU; below this threshold it automatically downgrades to Desktop CPU.',
   audio_speaker_anchor_mode: 'How Stage 3/4 obtains the target speaker voiceprint: onset_only (zero setup, works for guests), enrolled_preferred, or enrolled_only.',
   audio_upstream_stt_endpoint: 'Optional tcp://host:port override for upstream Wyoming faster-whisper. Leave blank to auto-use tcp://<ha-host>:10300.',
   audio_max_listen_seconds: 'Hard cap on capture duration so a noisy room never hangs listening indefinitely.',
@@ -1392,8 +1418,11 @@ class GatewayPipelineCard extends HTMLElement {
       `sensor.${PFX}voice_p50_gateway_ms`,
       `sensor.${PFX}voice_p95_gateway_ms`,
       `binary_sensor.${PFX}audio_gpu_tse_active`,
+      `binary_sensor.${PFX}audio_desktop_stt_ready`,
       `sensor.${PFX}audio_last_endpoint_reason`,
       `sensor.${PFX}audio_last_endpoint_latency_ms`,
+      `sensor.${PFX}audio_last_stt_backend`,
+      `sensor.${PFX}audio_last_smart_turn_backend`,
       `button.${PFX}audio_download_models`,
     ]);
     for (const g of ALL_SEARCHABLE_GROUPS) for (const [eid] of g.items) ids.add(eid);
@@ -2186,6 +2215,9 @@ class GatewayPipelineCard extends HTMLElement {
       ['p50 gateway', `sensor.${PFX}voice_p50_gateway_ms`],
       ['p95 gateway', `sensor.${PFX}voice_p95_gateway_ms`],
       ['Audio GPU TSE', `binary_sensor.${PFX}audio_gpu_tse_active`],
+      ['Desktop Whisper', `binary_sensor.${PFX}audio_desktop_stt_ready`],
+      ['Last STT backend', `sensor.${PFX}audio_last_stt_backend`],
+      ['Last Smart Turn', `sensor.${PFX}audio_last_smart_turn_backend`],
       ['Last endpoint', `sensor.${PFX}audio_last_endpoint_reason`],
       ['Endpoint latency', `sensor.${PFX}audio_last_endpoint_latency_ms`],
     ]) {
@@ -2253,13 +2285,19 @@ class GatewayPipelineCard extends HTMLElement {
     audioPanel.style.marginTop = '14px';
     const ah = el('div', null, 'panel-hdr');
     const tseWarm = isOn(hass, `binary_sensor.${PFX}audio_gpu_tse_active`);
+    const desktopSttReady = isOn(hass, `binary_sensor.${PFX}audio_desktop_stt_ready`);
+    const pillRow = el('div', null, 'toolbar');
+    pillRow.append(
+      el('span', !audioOn ? 'Bypassed' : tseWarm ? 'Desktop VoxLock warm' : 'Proxmox CPU active', `pill ${!audioOn ? '' : tseWarm ? 'cloud' : 'priv'}`),
+      el('span', desktopSttReady ? 'Desktop Whisper ready' : 'Whisper N100 only', `pill ${desktopSttReady ? 'cloud' : ''}`),
+    );
     ah.append(
       el('span', 'Smart Audio Endpointing & Speaker Isolation (4-Stage STT)', 'panel-title'),
-      el('span', !audioOn ? 'Bypassed' : tseWarm ? 'CPU + GPU TSE warm' : 'Proxmox CPU active', `pill ${!audioOn ? '' : tseWarm ? 'cloud' : 'priv'}`),
+      pillRow,
     );
     audioPanel.append(
       ah,
-      el('p', 'Select stt.local_first_ai_gateway_smart_stt in your Assist Pipeline and set Voice PE Finished speaking detection to relaxed. Stages 1–3 always run on Proxmox CPU with zero PC wake delay; Stage 4 runs in parallel on Windows GPU only when awake, LLM is resident, and VRAM headroom is safe.', 'muted'),
+      el('p', 'Select stt.local_first_ai_gateway_smart_stt in your Assist Pipeline and set Voice PE Finished speaking detection to relaxed. When the Desktop PC is awake, Stage 4 VoxLock, Stage 2 Smart Turn, and parallel first-wins Desktop Whisper (Vulkan GPU -> CPU) accelerate STT with zero wake delay when asleep.', 'muted'),
       this._renderField(`switch.${PFX}audio_pipeline_enabled`, 'Smart audio endpointing pipeline'),
     );
     if (audioOn) {
@@ -2267,8 +2305,12 @@ class GatewayPipelineCard extends HTMLElement {
       audioGrid.append(
         this._renderField(`switch.${PFX}audio_silero_vad_enabled`, 'Stage 1 · Silero VAD'),
         this._renderField(`switch.${PFX}audio_smart_turn_enabled`, 'Stage 2 · Smart Turn EOU'),
+        this._renderField(`switch.${PFX}audio_smart_turn_desktop_enabled`, 'Stage 2 · Desktop Smart Turn offload'),
         this._renderField(`switch.${PFX}audio_speaker_gate_enabled`, 'Stage 3 · Speaker-gated VAD'),
-        this._renderField(`switch.${PFX}audio_gpu_tse_enabled`, 'Stage 4 · Windows GPU TSE'),
+        this._renderField(`switch.${PFX}audio_gpu_tse_enabled`, 'Stage 4 · Windows VoxLock TSE'),
+        this._renderField(`switch.${PFX}audio_desktop_stt_enabled`, 'Desktop Whisper STT (parallel race)'),
+        this._renderField(`switch.${PFX}audio_desktop_stt_gpu_enabled`, 'Desktop Whisper GPU acceleration'),
+        this._renderField(`select.${PFX}audio_desktop_stt_model`, 'Desktop Whisper GGML model'),
         this._renderField(`select.${PFX}audio_speaker_anchor_mode`, 'Speaker voiceprint anchor mode'),
         this._renderField(`text.${PFX}audio_upstream_stt_endpoint`, 'Upstream faster-whisper endpoint'),
       );
@@ -2286,6 +2328,8 @@ class GatewayPipelineCard extends HTMLElement {
         [`number.${PFX}audio_speaker_gate_timeout_ms`, 'Speaker gate inference timeout'],
         [`number.${PFX}audio_gpu_tse_timeout_ms`, 'GPU TSE per-chunk timeout'],
         [`number.${PFX}audio_gpu_tse_min_free_vram_mib`, 'GPU TSE min free VRAM'],
+        [`number.${PFX}audio_desktop_stt_timeout_ms`, 'Desktop Whisper timeout'],
+        [`number.${PFX}audio_desktop_stt_min_free_vram_mib`, 'Desktop Whisper min free VRAM'],
         [`number.${PFX}audio_upstream_stt_timeout_seconds`, 'Upstream STT timeout'],
       ], true));
     }

@@ -40,8 +40,13 @@ var app = builder.Build();
 var logger = app.Logger;
 var modelManager = new TseModelManager(modelsDir);
 using var engine = new TseEngine();
+using var smartTurnEngine = new DesktopSmartTurnEngine();
+using var whisperEngine = new DesktopWhisperEngine();
 
-// Best-effort preload if VoxLock 16 kHz models are already verified on disk.
+string activeWhisperModelKey = modelManager.FindFirstReadyWhisperModelKey() ?? TseModelManager.DefaultWhisperModelKey;
+
+// Best-effort preload if VoxLock 16 kHz and Smart Turn v3.2 models are already verified on disk.
+// Whisper is loaded lazily on first /stt/finish so idle VRAM remains 0 MiB until needed.
 var initialStatus = modelManager.Inspect();
 if (initialStatus.Ready && initialStatus.Verified)
 {
@@ -53,6 +58,15 @@ if (initialStatus.Ready && initialStatus.Verified)
 else
 {
     logger.LogWarning("AudioTse VoxLock models not ready at startup: error={Error}", initialStatus.Error ?? "missing");
+}
+
+var initialSmartTurn = modelManager.InspectSmartTurn();
+if (initialSmartTurn.Ready && initialSmartTurn.Verified)
+{
+    if (smartTurnEngine.TryLoad(initialSmartTurn.Path))
+        logger.LogInformation("AudioTse SmartTurn-CPU preloaded.");
+    else
+        logger.LogWarning("AudioTse SmartTurn-CPU preload failed.");
 }
 
 // Loopback + fixed-time Bearer auth required on every endpoint.
@@ -78,23 +92,64 @@ app.Use(async (ctx, next) =>
     await next(ctx);
 });
 
-app.MapGet("/health", () =>
+app.MapGet("/health", (HttpContext ctx) =>
 {
     var model = modelManager.Inspect();
+    var smartTurn = modelManager.InspectSmartTurn();
+    var requestedWhisper = ctx.Request.Query["whisperModel"].ToString().Trim();
+    var whisperKey = string.IsNullOrEmpty(requestedWhisper) ? activeWhisperModelKey : TseModelManager.NormalizeWhisperModelKey(requestedWhisper);
+    var whisper = modelManager.InspectWhisper(whisperKey);
+    if (!whisper.Ready && string.IsNullOrEmpty(requestedWhisper))
+    {
+        var fallbackKey = modelManager.FindFirstReadyWhisperModelKey();
+        if (fallbackKey is not null)
+        {
+            whisperKey = fallbackKey;
+            whisper = modelManager.InspectWhisper(fallbackKey);
+        }
+    }
+
     return Results.Json(new
     {
         status = "ok",
         modelLoaded = engine.IsModelLoaded,
         modelReady = model.Ready && model.Verified,
         provider = engine.Provider,
-        adapter = engine.AdapterName
+        adapter = engine.AdapterName,
+        smartTurnLoaded = smartTurnEngine.IsLoaded,
+        smartTurnReady = smartTurn.Ready && smartTurn.Verified,
+        whisperReady = whisper.Ready && whisper.Verified,
+        whisperModel = whisperKey,
+        whisperGpuLoaded = whisperEngine.IsGpuLoaded,
+        whisperCpuLoaded = whisperEngine.IsCpuLoaded,
+        whisperGpuDevice = whisperEngine.SelectedGpuDeviceIndex,
+        whisperGpuAdapter = whisperEngine.SelectedGpuAdapterName
     });
 });
 
 app.MapPost("/models/download", async (HttpContext ctx) =>
 {
-    logger.LogInformation("AudioTse VoxLock 16kHz model download/verification requested.");
-    var status = await modelManager.EnsureDownloadedAsync(ctx.RequestAborted);
+    string requestedWhisper = activeWhisperModelKey;
+    try
+    {
+        using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+        var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+        if (!string.IsNullOrWhiteSpace(rawBody))
+        {
+            using var doc = JsonDocument.Parse(rawBody);
+            if (doc.RootElement.TryGetProperty("whisperModel", out var wm) && wm.ValueKind == JsonValueKind.String)
+            {
+                var candidate = wm.GetString()?.Trim();
+                if (!string.IsNullOrEmpty(candidate))
+                    requestedWhisper = candidate;
+            }
+        }
+    }
+    catch (JsonException) { }
+
+    logger.LogInformation("AudioTse model download/verification requested (whisperModel={WhisperModel}).", requestedWhisper);
+    var all = await modelManager.EnsureAllDownloadedAsync(requestedWhisper, ctx.RequestAborted);
+    var status = all.VoxLock;
     if (status.Ready && status.Verified && !engine.IsModelLoaded)
     {
         if (engine.TryLoadVoxLock(status.EnrollPath, status.ChunkPath))
@@ -102,6 +157,18 @@ app.MapPost("/models/download", async (HttpContext ctx) =>
         else
             logger.LogWarning("AudioTse VoxLock downloaded but load failed (provider={Provider})", engine.Provider);
     }
+
+    if (all.SmartTurn.Ready && all.SmartTurn.Verified && !smartTurnEngine.IsLoaded)
+    {
+        if (smartTurnEngine.TryLoad(all.SmartTurn.Path))
+            logger.LogInformation("AudioTse SmartTurn-CPU loaded after download.");
+        else
+            logger.LogWarning("AudioTse SmartTurn-CPU downloaded but load failed.");
+    }
+
+    if (all.Whisper.Ready && all.Whisper.Verified)
+        activeWhisperModelKey = all.Whisper.Key;
+
     return Results.Json(new
     {
         ready = status.Ready,
@@ -111,7 +178,15 @@ app.MapPost("/models/download", async (HttpContext ctx) =>
         error = status.Error,
         modelLoaded = engine.IsModelLoaded,
         provider = engine.Provider,
-        adapter = engine.AdapterName
+        adapter = engine.AdapterName,
+        smartTurnReady = all.SmartTurn.Ready && all.SmartTurn.Verified,
+        smartTurnLoaded = smartTurnEngine.IsLoaded,
+        smartTurnError = all.SmartTurn.Error,
+        whisperReady = all.Whisper.Ready && all.Whisper.Verified,
+        whisperModel = all.Whisper.Key,
+        whisperSizeBytes = all.Whisper.SizeBytes,
+        whisperSha256 = all.Whisper.Sha256,
+        whisperError = all.Whisper.Error
     });
 });
 
@@ -185,11 +260,132 @@ app.MapPost("/tse/chunk", async (HttpContext ctx) =>
     return Results.Bytes(cleaned, "application/octet-stream");
 });
 
+app.MapPost("/audio/smart-turn", async (HttpContext ctx) =>
+{
+    if (!smartTurnEngine.IsLoaded)
+    {
+        var stModel = modelManager.InspectSmartTurn();
+        if (!stModel.Ready || !stModel.Verified || !smartTurnEngine.TryLoad(stModel.Path))
+        {
+            return Results.Json(new { error = "smart_turn_unavailable", modelError = stModel.Error }, statusCode: 503);
+        }
+    }
+
+    var sessionId = ctx.Request.Headers["X-Tse-Session-Id"].ToString().Trim();
+    using var ms = new MemoryStream();
+    await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
+    if (ctx.RequestAborted.IsCancellationRequested)
+        return Results.StatusCode(499);
+
+    float[]? samples = null;
+    if (ms.Length >= 2)
+    {
+        var pcmBytes = ms.ToArray();
+        samples = TseEngine.Pcm16ToFloat32(pcmBytes);
+    }
+    else if (!string.IsNullOrEmpty(sessionId))
+    {
+        samples = engine.GetTrailingCleanedAudio(sessionId, DesktopSmartTurnEngine.MaxWindowSamples);
+    }
+
+    if (samples is null || samples.Length == 0)
+        return Results.BadRequest(new { error = "Audio PCM body or valid X-Tse-Session-Id is required." });
+
+    var (prob, elapsedMs) = await Task.Run(() => smartTurnEngine.Evaluate(samples), ctx.RequestAborted);
+    if (ctx.RequestAborted.IsCancellationRequested)
+        return Results.StatusCode(499);
+    if (prob < 0f || !float.IsFinite(prob))
+        return Results.Json(new { error = "smart_turn_failed" }, statusCode: 503);
+
+    return Results.Json(new
+    {
+        probability = prob,
+        elapsedMs,
+        backend = "desktop_cpu"
+    });
+});
+
+app.MapPost("/stt/finish", async (HttpContext ctx) =>
+{
+    var sessionId = ctx.Request.Headers["X-Tse-Session-Id"].ToString().Trim();
+    var language = ctx.Request.Headers["X-Stt-Language"].ToString().Trim();
+    var mode = ctx.Request.Headers["X-Stt-Mode"].ToString().Trim().ToLowerInvariant();
+    var requestedModel = ctx.Request.Headers["X-Stt-Model"].ToString().Trim();
+
+    if (string.IsNullOrEmpty(mode)) mode = "gpu_then_cpu";
+    bool allowGpu = mode is "gpu_then_cpu" or "gpu";
+    string modelKey = string.IsNullOrEmpty(requestedModel) ? activeWhisperModelKey : requestedModel;
+
+    var whisperModel = modelManager.InspectWhisper(modelKey);
+    if (!whisperModel.Ready || !whisperModel.Verified)
+    {
+        logger.LogWarning("AudioTse /stt/finish rejected: whisper model '{Model}' unavailable (error={Error})", modelKey, whisperModel.Error ?? "missing");
+        return Results.Json(new { error = "whisper_model_unavailable", model = modelKey, modelError = whisperModel.Error }, statusCode: 503);
+    }
+    activeWhisperModelKey = whisperModel.Key;
+
+    using var ms = new MemoryStream();
+    await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
+    if (ctx.RequestAborted.IsCancellationRequested)
+        return Results.StatusCode(499);
+
+    float[]? audio = null;
+    if (ms.Length >= 2)
+    {
+        audio = TseEngine.Pcm16ToFloat32(ms.ToArray());
+    }
+    else if (!string.IsNullOrEmpty(sessionId))
+    {
+        audio = engine.FlushAndGetSessionAudio(sessionId);
+    }
+
+    if (audio is null || audio.Length == 0)
+        return Results.BadRequest(new { error = "Audio PCM body or valid X-Tse-Session-Id is required." });
+
+    try
+    {
+        var result = await whisperEngine.TranscribeAsync(
+            audio,
+            string.IsNullOrEmpty(language) ? null : language,
+            whisperModel.Path,
+            allowGpu: allowGpu,
+            allowCpu: true,
+            ctx.RequestAborted);
+
+        if (ctx.RequestAborted.IsCancellationRequested)
+            return Results.StatusCode(499);
+        if (result is null)
+            return Results.Json(new { error = "whisper_transcription_failed" }, statusCode: 503);
+
+        logger.LogInformation("AudioTse /stt/finish completed: backend={Backend} model={Model} elapsedMs={ElapsedMs} samples={Samples} textLen={TextLen}",
+            result.Backend, whisperModel.Key, result.ElapsedMs, audio.Length, result.Text.Length);
+
+        return Results.Json(new
+        {
+            text = result.Text,
+            backend = result.Backend,
+            elapsedMs = result.ElapsedMs,
+            model = whisperModel.Key
+        });
+    }
+    catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+    {
+        return Results.StatusCode(499);
+    }
+});
+
+app.MapPost("/stt/unload-gpu", async (HttpContext ctx) =>
+{
+    await whisperEngine.UnloadGpuAsync(ctx.RequestAborted);
+    return Results.Json(new { unloaded = true, whisperGpuLoaded = whisperEngine.IsGpuLoaded });
+});
+
 app.MapPost("/tse/unload", (IHostApplicationLifetime lifetime) =>
 {
-    logger.LogInformation("AudioTse unload requested; releasing DirectML session and exiting.");
+    logger.LogInformation("AudioTse full unload requested; releasing all models and exiting.");
+    whisperEngine.UnloadAll();
+    smartTurnEngine.Unload();
     engine.Unload();
-    // Schedule immediate graceful exit after HTTP response flushes so D3D12/DirectML releases 100% of VRAM.
     _ = Task.Run(async () =>
     {
         await Task.Delay(25);

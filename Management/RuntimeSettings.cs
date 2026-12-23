@@ -37,8 +37,14 @@ public sealed record RuntimeSettings
     public bool AudioPipelineEnabled { get; init; } = true;
     public bool AudioSileroVadEnabled { get; init; } = true;
     public bool AudioSmartTurnEnabled { get; init; } = true;
+    public bool AudioSmartTurnDesktopEnabled { get; init; } = true;
     public bool AudioSpeakerGateEnabled { get; init; } = true;
     public bool AudioGpuTseEnabled { get; init; } = true;
+    public bool AudioDesktopSttEnabled { get; init; } = true;
+    public bool AudioDesktopSttGpuEnabled { get; init; } = true;
+    public string AudioDesktopSttModel { get; init; } = "large-v3-turbo-q5_0";
+    public int AudioDesktopSttTimeoutMs { get; init; } = 2000;
+    public int AudioDesktopSttMinFreeVramMiB { get; init; } = 1536;
     public int AudioMaxListenSeconds { get; init; } = 15;
     public int AudioSileroThresholdPercent { get; init; } = 50;
     public int AudioSileroMinSilenceMs { get; init; } = 350;
@@ -236,6 +242,9 @@ public sealed record RuntimeSettings
         Range(s.AudioSpeakerGateTimeoutMs,30,1000,nameof(s.AudioSpeakerGateTimeoutMs));
         Range(s.AudioGpuTseTimeoutMs,30,1000,nameof(s.AudioGpuTseTimeoutMs));
         Range(s.AudioGpuTseMinFreeVramMiB,512,16384,nameof(s.AudioGpuTseMinFreeVramMiB));
+        Range(s.AudioDesktopSttTimeoutMs,500,10000,nameof(s.AudioDesktopSttTimeoutMs));
+        Range(s.AudioDesktopSttMinFreeVramMiB,512,16384,nameof(s.AudioDesktopSttMinFreeVramMiB));
+        if(s.AudioDesktopSttModel is not ("large-v3-turbo-q5_0" or "medium-q5_0" or "small-q5_1")) throw new SettingsException("Audio desktop STT model must be large-v3-turbo-q5_0, medium-q5_0 or small-q5_1.");
         Range(s.AudioUpstreamSttTimeoutSeconds,2,30,nameof(s.AudioUpstreamSttTimeoutSeconds));
         Range(s.AudioClipRetentionDays,1,365,nameof(s.AudioClipRetentionDays));
         Range(s.AudioClipMaxCount,10,5000,nameof(s.AudioClipMaxCount));

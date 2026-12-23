@@ -24,6 +24,11 @@ public sealed class VoxLockSessionState(
     public int NumToDrop { get; set; }
     public bool Started { get; set; }
     public DateTimeOffset CreatedUtc { get; } = createdUtc;
+    /// <summary>
+    /// Full cleaned 16 kHz session audio (pre-seeded with onset anchor + every emitted VoxLock chunk,
+    /// capped at 35 s / 560,000 floats) so Desktop Smart Turn and Desktop Whisper need zero audio re-upload.
+    /// </summary>
+    public List<float> CleanedAudio { get; } = new(16_000 * 16);
 }
 
 /// <summary>
@@ -35,6 +40,8 @@ public sealed class VoxLockSessionState(
 /// </summary>
 public sealed class TseEngine : IDisposable
 {
+    private const int MaxSessionCleanedSamples = 16_000 * 35; // 35 seconds @ 16 kHz
+
     private readonly object gate = new();
     private InferenceSession? enrollSession;
     private InferenceSession? chunkSession;
@@ -153,6 +160,7 @@ public sealed class TseEngine : IDisposable
             // cold-start transient right in the middle of a word!
             if (anchor16k.Length > 0)
             {
+                AppendCleanedLocked(sess, anchor16k);
                 var discard = new List<float>(anchor16k.Length);
                 PushSamplesLocked(sess, anchor16k, discard);
             }
@@ -197,10 +205,71 @@ public sealed class TseEngine : IDisposable
             // If a very small chunk (< 16 ms) hasn't completed reflect-pad priming yet, return raw bytes
             // so the caller never treats a tiny tail packet as invalid_pcm.
             if (output.Count == 0)
+            {
+                AppendCleanedLocked(activeSession, samples);
                 return mixedPcm16;
+            }
 
+            AppendCleanedLocked(activeSession, output);
             return Float32ToPcm16(output);
         }
+    }
+
+    public float[]? GetTrailingCleanedAudio(string sessionId, int maxSamples)
+    {
+        if (string.IsNullOrEmpty(sessionId) || maxSamples <= 0) return null;
+        lock (gate)
+        {
+            if (disposed || activeSession is null || !string.Equals(activeSession.SessionId, sessionId, StringComparison.Ordinal))
+                return null;
+            int total = activeSession.CleanedAudio.Count;
+            if (total == 0) return [];
+            int take = Math.Min(total, maxSamples);
+            var slice = new float[take];
+            activeSession.CleanedAudio.CopyTo(total - take, slice, 0, take);
+            return slice;
+        }
+    }
+
+    public float[]? FlushAndGetSessionAudio(string sessionId)
+    {
+        if (string.IsNullOrEmpty(sessionId)) return null;
+        lock (gate)
+        {
+            if (disposed || activeSession is null || !string.Equals(activeSession.SessionId, sessionId, StringComparison.Ordinal))
+                return null;
+
+            if (activeSession.Started && chunkSession is not null)
+            {
+                var tailOutput = new List<float>(nFft * 2);
+                int end = activeSession.Buffer.Count;
+                for (int i = 0; i < pad; i++)
+                    activeSession.Buffer.Add(activeSession.Buffer[Math.Max(0, end - 2 - i)]);
+                RunChunksLocked(activeSession, tailOutput);
+                int tailCount = Math.Min(nFft, activeSession.OverlapAdd.Count);
+                for (int i = 0; i < tailCount; i++)
+                    tailOutput.Add(Normalize(activeSession, i) * outputGain);
+                activeSession.Started = false;
+                activeSession.Buffer.Clear();
+                activeSession.OverlapAdd.Clear();
+                activeSession.WindowSum.Clear();
+                activeSession.Offset = 0;
+
+                if (tailOutput.Count > 0)
+                    AppendCleanedLocked(activeSession, tailOutput);
+            }
+
+            return activeSession.CleanedAudio.ToArray();
+        }
+    }
+
+    private static void AppendCleanedLocked(VoxLockSessionState sess, IReadOnlyList<float> samples)
+    {
+        int remaining = MaxSessionCleanedSamples - sess.CleanedAudio.Count;
+        if (remaining <= 0) return;
+        int toCopy = Math.Min(remaining, samples.Count);
+        for (int i = 0; i < toCopy; i++)
+            sess.CleanedAudio.Add(samples[i]);
     }
 
     private void PushSamplesLocked(VoxLockSessionState sess, float[] samples, List<float> output)
@@ -385,7 +454,7 @@ public sealed class TseEngine : IDisposable
         return w;
     }
 
-    private static float[] Pcm16ToFloat32(ReadOnlySpan<byte> pcm)
+    public static float[] Pcm16ToFloat32(ReadOnlySpan<byte> pcm)
     {
         int n = pcm.Length / 2;
         var res = new float[n];

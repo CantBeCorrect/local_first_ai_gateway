@@ -547,8 +547,14 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `switch.local_first_ai_gateway_audio_pipeline_enabled`
 - `switch.local_first_ai_gateway_audio_silero_vad_enabled`
 - `switch.local_first_ai_gateway_audio_smart_turn_enabled`
+- `switch.local_first_ai_gateway_audio_smart_turn_desktop_enabled`
 - `switch.local_first_ai_gateway_audio_speaker_gate_enabled`
 - `switch.local_first_ai_gateway_audio_gpu_tse_enabled`
+- `switch.local_first_ai_gateway_audio_desktop_stt_enabled`
+- `switch.local_first_ai_gateway_audio_desktop_stt_gpu_enabled`
+- `select.local_first_ai_gateway_audio_desktop_stt_model`
+- `number.local_first_ai_gateway_audio_desktop_stt_timeout_ms`
+- `number.local_first_ai_gateway_audio_desktop_stt_min_free_vram_mib`
 - `number.local_first_ai_gateway_audio_max_listen_seconds`
 - `number.local_first_ai_gateway_audio_silero_threshold_percent`
 - `number.local_first_ai_gateway_audio_silero_min_silence_ms`
@@ -569,8 +575,11 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `number.local_first_ai_gateway_audio_clip_max_count`
 - `number.local_first_ai_gateway_audio_clip_max_seconds`
 - `binary_sensor.local_first_ai_gateway_audio_gpu_tse_active`
+- `binary_sensor.local_first_ai_gateway_audio_desktop_stt_ready`
 - `sensor.local_first_ai_gateway_audio_last_endpoint_reason`
 - `sensor.local_first_ai_gateway_audio_last_endpoint_latency_ms`
+- `sensor.local_first_ai_gateway_audio_last_stt_backend`
+- `sensor.local_first_ai_gateway_audio_last_smart_turn_backend`
 - `button.local_first_ai_gateway_audio_download_models`
 - `stt.local_first_ai_gateway_smart_stt` (Assist Pipeline Speech-to-Text entity)
 
