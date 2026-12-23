@@ -971,9 +971,26 @@ app.MapPost("/gateway/agent/gpu-attribution", (GpuAttribution sample) => {
 });
 app.MapPost("/gateway/agent/audio-tse", (HttpContext ctx, AgentAudioTseReport report) => {
     if (report.Port is < 1024 or > 65535) return Results.BadRequest(new { error = "Invalid audio TSE port." });
-    var remote = ctx.Connection.RemoteIpAddress;
-    if (remote?.IsIPv4MappedToIPv6 == true) remote = remote.MapToIPv4();
-    var host = remote is not null && !IPAddress.IsLoopback(remote) ? remote.ToString() : upstream.Host;
+    string host;
+    if (!string.IsNullOrWhiteSpace(report.ListenAddress) &&
+        IPAddress.TryParse(report.ListenAddress, out var parsedListen) &&
+        !IPAddress.IsLoopback(parsedListen) &&
+        !parsedListen.Equals(IPAddress.Any) &&
+        !parsedListen.Equals(IPAddress.IPv6Any))
+    {
+        host = parsedListen.ToString();
+    }
+    else if (!string.IsNullOrWhiteSpace(upstream.Host) &&
+             (!IPAddress.TryParse(upstream.Host, out var parsedUpstream) || !IPAddress.IsLoopback(parsedUpstream)))
+    {
+        host = upstream.Host;
+    }
+    else
+    {
+        var remote = ctx.Connection.RemoteIpAddress;
+        if (remote?.IsIPv4MappedToIPv6 == true) remote = remote.MapToIPv4();
+        host = remote is not null && !IPAddress.IsLoopback(remote) ? remote.ToString() : upstream.Host;
+    }
     var endpointUrl = $"http://{host}:{report.Port}";
     audioPipeline.ReportAgentTseStatus(report, endpointUrl);
     return Results.Json(new { received = true, endpointUrl });

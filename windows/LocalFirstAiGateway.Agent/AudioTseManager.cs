@@ -323,7 +323,8 @@ internal sealed class AudioTseManager : IDisposable
                         modelReady = isModelReady(),
                         sidecarRunning = sidecar.IsRunning,
                         freeVramMiB = freeVram,
-                        provider = "DirectML"
+                        provider = "DirectML",
+                        listenAddress = listenIp.ToString()
                     };
                     using var req = new HttpRequestMessage(HttpMethod.Post, cfg.GatewayUrl.TrimEnd('/') + "/gateway/agent/audio-tse")
                     {

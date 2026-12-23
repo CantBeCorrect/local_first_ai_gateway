@@ -10,7 +10,8 @@ public sealed record AgentAudioTseReport(
     bool ModelReady,
     bool SidecarRunning,
     long? FreeVramMiB = null,
-    string? Provider = null);
+    string? Provider = null,
+    string? ListenAddress = null);
 
 /// <summary>
 /// Orchestrates the 4-stage fail-open voice audio endpointing & speaker-isolation pipeline (Addendum 1):
