@@ -9,11 +9,15 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .api import GatewayApi
 from .const import (CONF_URL, CONF_TOKEN, CONF_QUEUE_INTERVAL, CONF_SETTINGS_INTERVAL,
                     CONF_STATUS_INTERVAL, DEFAULT_QUEUE_INTERVAL, DEFAULT_SETTINGS_INTERVAL, DEFAULT_STATUS_INTERVAL,
+                    CONF_ARBITRATION_TIMING, CONF_ARBITRATION_ENDPOINT_SIBLING_GRACE_MS,
+                    CONF_ARBITRATION_ENDPOINT_WAIT_MS, CONF_ARBITRATION_ENDPOINT_PRUNE_LOSERS,
                     CONF_ARBITRATION_WINDOW_MS,
                     CONF_ARBITRATION_PREFERRED_SATELLITES, CONF_ARBITRATION_PRESENCE_MODE,
                     CONF_ARBITRATION_PRESENCE_ENTITY, CONF_ARBITRATION_PRESENCE_MAX_AGE,
                     CONF_ARBITRATION_AUDIO_ENABLED, CONF_ARBITRATION_AUDIO_WAIT_MS,
                     CONF_ARBITRATION_AUDIO_TIE_EPSILON_DB,
+                    DEFAULT_ARBITRATION_TIMING, DEFAULT_ARBITRATION_ENDPOINT_SIBLING_GRACE_MS,
+                    DEFAULT_ARBITRATION_ENDPOINT_WAIT_MS, DEFAULT_ARBITRATION_ENDPOINT_PRUNE_LOSERS,
                     DEFAULT_ARBITRATION_WINDOW_MS,
                     DEFAULT_ARBITRATION_PRESENCE_MODE, DEFAULT_ARBITRATION_PRESENCE_MAX_AGE,
                     DEFAULT_ARBITRATION_AUDIO_ENABLED, DEFAULT_ARBITRATION_AUDIO_WAIT_MS,
@@ -55,7 +59,11 @@ def _voice_options_snapshot(options: Any) -> tuple[Any, ...]:
     arb_audio_enabled = bool(options.get(CONF_ARBITRATION_AUDIO_ENABLED, DEFAULT_ARBITRATION_AUDIO_ENABLED))
     arb_audio_wait_ms = int(options.get(CONF_ARBITRATION_AUDIO_WAIT_MS, DEFAULT_ARBITRATION_AUDIO_WAIT_MS))
     arb_audio_tie_db = int(options.get(CONF_ARBITRATION_AUDIO_TIE_EPSILON_DB, DEFAULT_ARBITRATION_AUDIO_TIE_EPSILON_DB))
-    return (satellites, estimate_only, voice_extended, arb_mode, arb_window, arb_preferred, arb_pres_mode, arb_pres_entity, arb_pres_age, arb_audio_enabled, arb_audio_wait_ms, arb_audio_tie_db)
+    arb_timing = str(options.get(CONF_ARBITRATION_TIMING, DEFAULT_ARBITRATION_TIMING))
+    arb_ep_grace_ms = int(options.get(CONF_ARBITRATION_ENDPOINT_SIBLING_GRACE_MS, DEFAULT_ARBITRATION_ENDPOINT_SIBLING_GRACE_MS))
+    arb_ep_wait_ms = int(options.get(CONF_ARBITRATION_ENDPOINT_WAIT_MS, DEFAULT_ARBITRATION_ENDPOINT_WAIT_MS))
+    arb_ep_prune = bool(options.get(CONF_ARBITRATION_ENDPOINT_PRUNE_LOSERS, DEFAULT_ARBITRATION_ENDPOINT_PRUNE_LOSERS))
+    return (satellites, estimate_only, voice_extended, arb_mode, arb_window, arb_preferred, arb_pres_mode, arb_pres_entity, arb_pres_age, arb_audio_enabled, arb_audio_wait_ms, arb_audio_tie_db, arb_timing, arb_ep_grace_ms, arb_ep_wait_ms, arb_ep_prune)
 
 
 async def async_setup(hass, config):
@@ -99,7 +107,7 @@ async def async_setup_entry(hass, entry):
     from .voice_sessions import VoiceSessionBridge
     from .repairs import register_repairs, report_arbitration_degraded
     snap = _voice_options_snapshot(entry.options)
-    satellites, estimate_only, voice_extended, arb_mode, arb_window, arb_preferred, arb_pres_mode, arb_pres_entity, arb_pres_age, arb_audio_enabled, arb_audio_wait_ms, arb_audio_tie_db = snap
+    satellites, estimate_only, voice_extended, arb_mode, arb_window, arb_preferred, arb_pres_mode, arb_pres_entity, arb_pres_age, arb_audio_enabled, arb_audio_wait_ms, arb_audio_tie_db, arb_timing, arb_ep_grace_ms, arb_ep_wait_ms, arb_ep_prune = snap
     runtime.voice_options_snapshot = snap
     if not satellites or arb_mode != "active":
         report_arbitration_degraded(hass, entry.entry_id, False)
@@ -143,6 +151,10 @@ async def async_setup_entry(hass, entry):
                 presence_stale_seconds=arb_pres_age,
                 audio_tie_epsilon=float(arb_audio_tie_db),
                 audio_metric_wait_ms=arb_audio_wait_ms if arb_audio_enabled else 0,
+                timing_mode=arb_timing,
+                endpoint_sibling_grace_ms=arb_ep_grace_ms,
+                endpoint_wait_ms=arb_ep_wait_ms if arb_audio_enabled else 0,
+                endpoint_prune_losers=arb_ep_prune,
             )
             event_sink = (
                 make_voice_bridge_event_sink(voice_bridge, entry.entry_id, sat_list, state_tracked=True)

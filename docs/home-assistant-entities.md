@@ -618,6 +618,10 @@ Open the gateway device or the **AI Gateway → Configuration** dashboard. Chang
 - `select.local_first_ai_gateway_voice_progress_cue_sound`
 - `switch.local_first_ai_gateway_voice_extended_run_events`
 - `select.local_first_ai_gateway_satellite_arbitration_mode`
+- `select.local_first_ai_gateway_satellite_arbitration_timing`
+- `number.local_first_ai_gateway_satellite_arbitration_endpoint_sibling_grace_ms`
+- `number.local_first_ai_gateway_satellite_arbitration_endpoint_wait_ms`
+- `switch.local_first_ai_gateway_satellite_arbitration_endpoint_prune_losers`
 - `number.local_first_ai_gateway_satellite_arbitration_window_ms`
 - `select.local_first_ai_gateway_satellite_arbitration_presence_mode`
 - `text.local_first_ai_gateway_satellite_arbitration_presence_entity`

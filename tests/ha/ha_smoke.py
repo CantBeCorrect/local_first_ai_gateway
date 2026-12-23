@@ -528,15 +528,27 @@ async def validate_option_entities():
     await entities["arbitration_presence_max_age_seconds"].async_set_native_value(30)
     assert entry.options["arbitration_presence_max_age_seconds"] == 30
     assert entities["arbitration_audio_enabled"].is_on is True
-    assert entities["arbitration_audio_wait_ms"].native_value == 450
+    assert entities["arbitration_audio_wait_ms"].native_value == 2000
     assert entities["arbitration_audio_tie_epsilon_db"].native_value == 3
     assert entities["arbitration_audio_snr_weight_percent"].native_value == 125
     assert entities["arbitration_audio_snr_cap_db"].native_value == 36
     assert entities["arbitration_audio_level_weight_percent"].native_value == 35
     assert entities["arbitration_audio_min_speech_ms"].native_value == 320
-    assert entities["arbitration_audio_min_quiet_ms"].native_value == 400
+    assert entities["arbitration_audio_min_quiet_ms"].native_value == 1500
     assert entities["arbitration_audio_monitor_max_ms"].native_value == 1600
     assert entities["arbitration_audio_noise_floor_dbfs"].native_value == -60
+    assert entities["arbitration_timing"].current_option == "mid_speech"
+    assert entities["arbitration_endpoint_sibling_grace_ms"].native_value == 500
+    assert entities["arbitration_endpoint_wait_ms"].native_value == 1200
+    assert entities["arbitration_endpoint_prune_losers"].is_on is True
+    await entities["arbitration_timing"].async_select_option("first_to_endpoint")
+    await entities["arbitration_endpoint_sibling_grace_ms"].async_set_native_value(750)
+    await entities["arbitration_endpoint_wait_ms"].async_set_native_value(1500)
+    await entities["arbitration_endpoint_prune_losers"].async_turn_off()
+    assert entry.options["arbitration_timing"] == "first_to_endpoint"
+    assert entry.options["arbitration_endpoint_sibling_grace_ms"] == 750
+    assert entry.options["arbitration_endpoint_wait_ms"] == 1500
+    assert entry.options["arbitration_endpoint_prune_losers"] is False
     await entities["arbitration_audio_wait_ms"].async_set_native_value(600)
     await entities["arbitration_audio_tie_epsilon_db"].async_set_native_value(5)
     await entities["arbitration_audio_snr_weight_percent"].async_set_native_value(110)
@@ -549,7 +561,7 @@ async def validate_option_entities():
     assert entry.options["arbitration_audio_snr_cap_db"] == 30
     assert entry.options["arbitration_audio_noise_floor_dbfs"] == -55
     assert entry.options["arbitration_audio_enabled"] is False
-    assert integration._voice_options_snapshot(entry.options)[9:12] == (False, 600, 5)
+    assert integration._voice_options_snapshot(entry.options)[9:16] == (False, 600, 5, "first_to_endpoint", 750, 1500, False)
     await entities["dynamic_presence_entity"].async_set_value("sensor.room")
     assert integration._voice_options_snapshot(entry.options)[7] == "sensor.room"
     await entities["arbitration_presence_entity"].async_set_value("sensor.other")
@@ -584,11 +596,14 @@ async def validate_option_entities():
         ("arbitration_presence_entity", "async_set_value", ("bad id",)),
         ("dynamic_reference_minutes", "async_set_native_value", (31,)),
         ("arbitration_presence_max_age_seconds", "async_set_native_value", (4,)),
-        ("arbitration_audio_wait_ms", "async_set_native_value", (2500,)),
+        ("arbitration_audio_wait_ms", "async_set_native_value", (5500,)),
         ("arbitration_audio_tie_epsilon_db", "async_set_native_value", (25,)),
         ("arbitration_audio_snr_weight_percent", "async_set_native_value", (250,)),
         ("arbitration_audio_snr_cap_db", "async_set_native_value", (60,)),
         ("arbitration_audio_noise_floor_dbfs", "async_set_native_value", (-20,)),
+        ("arbitration_timing", "async_select_option", ("bogus_mode",)),
+        ("arbitration_endpoint_sibling_grace_ms", "async_set_native_value", (3500,)),
+        ("arbitration_endpoint_wait_ms", "async_set_native_value", (5500,)),
     ):
         before = dict(entry.options)
         try:

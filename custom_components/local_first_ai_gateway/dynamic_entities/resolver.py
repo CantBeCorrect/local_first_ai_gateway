@@ -347,6 +347,19 @@ class View:
                 rows = [
                     r for r in rows if any(normalize_text(s) == q for s in (r.name, r.entity_id, *r.aliases))
                 ]
+                if len(rows) > 1 and write and all(r.device_id and r.device_id == rows[0].device_id for r in rows):
+                    # Single physical device exposing both a primary controllable entity and a companion
+                    # remote entity (e.g. media_player.google_tv_streamer + remote.google_tv_streamer):
+                    # prefer the single non-remote primary entity over asking the user to disambiguate one TV.
+                    non_remote = [r for r in rows if r.domain != "remote"]
+                    if len(non_remote) == 1:
+                        rows = non_remote
+                    else:
+                        for pref_domain in ("media_player", "light", "climate", "cover", "fan", "switch"):
+                            pref = [r for r in rows if r.domain == pref_domain]
+                            if len(pref) == 1:
+                                rows = pref
+                                break
                 if len(rows) > 1:
                     candidates = [describe(self.use(r)) for r in rows[: self.cfg.search_limit]]
                     raise Rejected("ambiguous_target", "ask_user", candidates=candidates)

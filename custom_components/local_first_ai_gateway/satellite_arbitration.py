@@ -279,6 +279,10 @@ class ArbitrationConfig:
     startup_guard_seconds: float = 2.0
     audio_tie_epsilon: float = 0.0
     audio_metric_wait_ms: int = 0
+    timing_mode: str = "mid_speech"
+    endpoint_sibling_grace_ms: int = 500
+    endpoint_wait_ms: int = 1200
+    endpoint_prune_losers: bool = True
     allow_pre_grant_promotion: bool = True
     early_finalize_when_all_members_seen: bool = True
     max_active_candidates: int = 128
@@ -306,8 +310,14 @@ class ArbitrationConfig:
             raise ValueError("fail_closed_gate_ttl_seconds must be >= 0")
         if self.audio_tie_epsilon < 0:
             raise ValueError("audio_tie_epsilon must be >= 0")
-        if not 0 <= self.audio_metric_wait_ms <= 2000:
-            raise ValueError("audio_metric_wait_ms must be between 0 and 2000")
+        if not 0 <= self.audio_metric_wait_ms <= 5000:
+            raise ValueError("audio_metric_wait_ms must be between 0 and 5000")
+        if self.timing_mode not in ("mid_speech", "first_to_endpoint"):
+            raise ValueError("timing_mode must be 'mid_speech' or 'first_to_endpoint'")
+        if not 0 <= self.endpoint_sibling_grace_ms <= 3000:
+            raise ValueError("endpoint_sibling_grace_ms must be between 0 and 3000")
+        if not 0 <= self.endpoint_wait_ms <= 5000:
+            raise ValueError("endpoint_wait_ms must be between 0 and 5000")
 
 
 @dataclass(frozen=True)
@@ -518,6 +528,7 @@ class SatelliteArbitrationCoordinator:
         self._gate_degraded_until: dict[str, float] = {}
         self._gate_error_reasons: dict[str, str] = {}
         self._live_audio_by_sat: dict[str, tuple[float, AudioQualitySignal]] = {}
+        self._active_audio_floor_by_sat: dict[str, tuple[float, float]] = {}
         self._state_changed_event: asyncio.Event = asyncio.Event()
 
         # Bounded diagnostics / counters (metadata only)
@@ -544,6 +555,8 @@ class SatelliteArbitrationCoordinator:
             "deferred_processing_marks": 0,
             "followup_separations": 0,
             "audio_metric_reports": 0,
+            "endpoint_resolutions": 0,
+            "endpoint_pruned_losers": 0,
         }
         self._winner_reasons: dict[str, int] = {}
         self._last_audio_status_by_group: dict[str, dict[str, Any]] = {}
@@ -582,6 +595,16 @@ class SatelliteArbitrationCoordinator:
         """Clear startup guard and transient audio metric once a satellite returns to idle."""
         self._startup_responding_sats.discard(satellite_key)
         self._live_audio_by_sat.pop(satellite_key, None)
+        self._active_audio_floor_by_sat.pop(satellite_key, None)
+
+    def mark_audio_stream_active(self, satellite_key: str, floor_score: float = -51.0) -> bool:
+        """Record that a satellite is actively streaming Smart STT PCM audio (even while still silent)."""
+        if self._closed or not satellite_key:
+            return False
+        now = self._clock()
+        self._active_audio_floor_by_sat[satellite_key] = (now, float(floor_score))
+        self._refresh_active_listening_locked(satellite_key, now)
+        return True
 
     def report_audio_metric(
         self,
@@ -617,8 +640,36 @@ class SatelliteArbitrationCoordinator:
         if target_rec is not None:
             target_rec.candidate = replace(target_rec.candidate, audio_metric=signal)
 
+        self._refresh_active_listening_locked(satellite_key, now)
         self._notify_waiters()
         return True
+
+    def refresh_active_listening(self, satellite_key: str) -> bool:
+        """Keep an active-listening grant alive while the satellite is verified still listening."""
+        if self._closed or not satellite_key:
+            return False
+        return self._refresh_active_listening_locked(satellite_key, self._clock())
+
+    def _refresh_active_listening_locked(self, satellite_key: str, now: float) -> bool:
+        refreshed = False
+        for grant in reversed(self._recent_grants):
+            if grant.winner_satellite_key != satellite_key:
+                continue
+            if grant.winner_finished_at is not None or grant.winner_processing_started_at is not None:
+                continue
+            if (now - grant.granted_at) > 30.0:
+                continue
+            winner_rec = self._records.get(grant.winner_run_id)
+            if (
+                winner_rec is None
+                or winner_rec.state != CandidateState.ADMISSION_GRANTED
+                or winner_rec.pending_processing_at is not None
+            ):
+                continue
+            grant.expires_at = max(grant.expires_at, now + self._config.recent_grant_ttl_seconds)
+            refreshed = True
+            break
+        return refreshed
 
     def _notify_waiters(self) -> None:
         ev = self._state_changed_event
@@ -671,6 +722,7 @@ class SatelliteArbitrationCoordinator:
             self._gate_error_reasons.clear()
             self._rate_buckets.clear()
             self._live_audio_by_sat.clear()
+            self._active_audio_floor_by_sat.clear()
             self._notify_waiters()
 
     async def submit_and_wait(self, candidate: ArbitrationCandidate) -> ArbitrationDecision:
@@ -686,7 +738,7 @@ class SatelliteArbitrationCoordinator:
 
         Single-satellite turns and already-processing winners return immediately with zero delay.
         """
-        if self._config.audio_metric_wait_ms <= 0:
+        if self._config.timing_mode == "first_to_endpoint" or self._config.audio_metric_wait_ms <= 0:
             return candidate
         async with self._lock:
             now = self._clock()
@@ -708,7 +760,11 @@ class SatelliteArbitrationCoordinator:
                 return candidate
             wait_s = self._config.audio_metric_wait_ms / 1000.0
             deadline = now + wait_s
-            if grant.expires_at > now + 0.01:
+            if self._is_active_listening_grant_locked(grant, now):
+                # Keep the active-listening grant alive across our own bounded speech wait so it
+                # cannot expire mid-wait before register_candidate compares the two satellites.
+                grant.expires_at = max(grant.expires_at, deadline + 0.25)
+            elif grant.expires_at > now + 0.01:
                 deadline = min(deadline, grant.expires_at - 0.01)
 
         while True:
@@ -911,7 +967,83 @@ class SatelliteArbitrationCoordinator:
                                     if live_sig is not None:
                                         candidate = replace(candidate, audio_metric=live_sig)
 
-                                late_match = self._match_recent_grant_locked(candidate, group_key, now)
+                                late_match = None
+                                if self._config.timing_mode == "first_to_endpoint":
+                                    # In first_to_endpoint mode, all woken satellites in the group listen concurrently
+                                    # until the first satellite finishes speaking (unless a winner is ALREADY processing).
+                                    proc_grant = self._find_processing_grant_locked(candidate, group_key, now)
+                                    if proc_grant is not None:
+                                        if self.active_enforcement_enabled:
+                                            self._counters["duplicate_suppressions"] += 1
+                                            decision = self._record_immediate_decision_locked(
+                                                candidate,
+                                                group_key=group_key,
+                                                outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
+                                                admitted=False,
+                                                winner_run_id=proc_grant.winner_run_id,
+                                                winner_satellite_key=proc_grant.winner_satellite_key,
+                                                winner_reason="recent_grant_guard",
+                                                reason="late_duplicate:winner_already_processing",
+                                                events_out=events_to_emit,
+                                                now=now,
+                                                cluster_id=proc_grant.cluster_id,
+                                            )
+                                            suppress_notify = (candidate, decision, group_key, now)
+                                        else:
+                                            self._counters["dry_run_observations"] += 1
+                                            self._counters["simulated_suppressions"] += 1
+                                            decision = self._record_immediate_decision_locked(
+                                                candidate,
+                                                group_key=group_key,
+                                                outcome=ArbitrationOutcome.OBSERVED_DRY_RUN,
+                                                admitted=True,
+                                                winner_run_id=proc_grant.winner_run_id,
+                                                winner_satellite_key=proc_grant.winner_satellite_key,
+                                                winner_reason="recent_grant_guard",
+                                                reason="dry_run_would_suppress_late_duplicate:winner_already_processing",
+                                                events_out=events_to_emit,
+                                                now=now,
+                                                cluster_id=proc_grant.cluster_id,
+                                            )
+                                    else:
+                                        session_id = candidate.session_id or f"arb-{candidate.run_id}"
+                                        record = _CandidateRecord(
+                                            candidate=candidate,
+                                            group_key=group_key,
+                                            session_id=session_id,
+                                            state=CandidateState.ADMISSION_GRANTED,
+                                            registered_at=now,
+                                            cluster_id=None,
+                                        )
+                                        self._records[candidate.run_id] = record
+                                        self._counters["admitted_count"] += 1
+                                        decision = ArbitrationDecision(
+                                            run_id=candidate.run_id,
+                                            satellite_key=candidate.satellite_key,
+                                            group_key=group_key,
+                                            outcome=ArbitrationOutcome.ADMITTED if self.active_enforcement_enabled else ArbitrationOutcome.OBSERVED_DRY_RUN,
+                                            admitted=True,
+                                            active_enforced=self.active_enforcement_enabled,
+                                            winner_run_id=candidate.run_id,
+                                            winner_satellite_key=candidate.satellite_key,
+                                            winner_reason="listening_first_to_endpoint",
+                                            reason="admitted:listening_first_to_endpoint",
+                                        )
+                                        record.decision = decision
+                                        self._notify_waiters()
+                                        events_to_emit.append(
+                                            self._build_event(
+                                                candidate=candidate,
+                                                session_id=session_id,
+                                                group_key=group_key,
+                                                phase="listening",
+                                                outcome=decision.outcome.value,
+                                                reason="listening_first_to_endpoint",
+                                                now=now,
+                                            )
+                                        )
+                                else:
+                                    late_match = self._match_recent_grant_locked(candidate, group_key, now)
                                 if late_match is not None:
                                     grant, match_kind, uncertainty, match_audio_comp, match_audio_skip = late_match
                                     if match_kind == "duplicate":
@@ -1164,6 +1296,490 @@ class SatelliteArbitrationCoordinator:
                     decision = rec.decision
         await self._emit_events(events_to_emit)
         return decision
+
+    async def resolve_endpoint_arbitration(
+        self,
+        satellite_key: str,
+        *,
+        run_id: str | None = None,
+        transcript_text: str | None = None,
+    ) -> ArbitrationDecision | None:
+        """Pre-intent arbitration gate for 'first_to_endpoint' mode.
+
+        Called when a satellite finishes STT (right before HA starts intent/LLM/TTS):
+        - In 'mid_speech' mode: immediate no-op (returns None).
+        - If a sibling just woke up within endpoint_sibling_grace_ms with no audio score yet,
+          waits up to endpoint_wait_ms for that sibling to report live SNR (exiting early once
+          it reports or if another sibling already beats this satellite).
+        - If this satellite ranks #1: admits immediately (0 ms straggler wait) and cancels all
+          other listening satellites in the group.
+        - If a still-listening sibling beats this satellite: suppresses this satellite without
+          touching the leader, and (when endpoint_prune_losers is True) immediately cancels
+          other clear acoustic losers (margin > audio_tie_epsilon) that already have valid audio.
+        """
+        if self._config.timing_mode != "first_to_endpoint":
+            return None
+
+        events_to_emit: list[VoiceRunEvent] = []
+        cancels_to_run: list[tuple[ArbitrationCandidate, str, str | None]] = []
+        admit_candidate: tuple[ArbitrationCandidate, str] | None = None
+        decision: ArbitrationDecision | None = None
+
+        async with self._lock:
+            now = self._clock()
+            self._prune_expired_locked(now)
+            if (
+                self._closed
+                or self._config.operator_disabled
+                or (not self._config.enabled and not self._config.dry_run)
+            ):
+                return None
+
+            rec = self._find_active_record_for_endpoint_locked(satellite_key, run_id)
+            if rec is None:
+                return None
+            if rec.state == CandidateState.SUPPRESSED_DUPLICATE and rec.decision is not None:
+                return rec.decision
+            if rec.state in (CandidateState.PROCESSING, CandidateState.RESPONDING):
+                return rec.decision
+
+            group_key = rec.group_key
+            if group_key is None:
+                return rec.decision
+
+            # Refresh this satellite's live audio metric.
+            self._attach_live_audio_locked(rec, now)
+
+            # If a sibling already won & started processing, suppress immediately.
+            proc_grant = self._find_processing_grant_locked(rec.candidate, group_key, now)
+            if proc_grant is not None:
+                if self.active_enforcement_enabled:
+                    self._counters["duplicate_suppressions"] += 1
+                    rec.state = CandidateState.SUPPRESSED_DUPLICATE
+                    decision = self._finalize_record_decision_locked(
+                        rec,
+                        outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
+                        admitted=False,
+                        winner_run_id=proc_grant.winner_run_id,
+                        winner_satellite_key=proc_grant.winner_satellite_key,
+                        winner_reason="recent_grant_guard",
+                        reason="late_duplicate:winner_already_processing",
+                        now=now,
+                        events_out=events_to_emit,
+                        phase="suppressed",
+                    )
+                    cancels_to_run.append((rec.candidate, group_key, proc_grant.winner_run_id))
+                else:
+                    self._counters["dry_run_observations"] += 1
+                    self._counters["simulated_suppressions"] += 1
+                    decision = self._finalize_record_decision_locked(
+                        rec,
+                        outcome=ArbitrationOutcome.OBSERVED_DRY_RUN,
+                        admitted=True,
+                        winner_run_id=proc_grant.winner_run_id,
+                        winner_satellite_key=proc_grant.winner_satellite_key,
+                        winner_reason="recent_grant_guard",
+                        reason="dry_run_would_suppress_late_duplicate:winner_already_processing",
+                        now=now,
+                        events_out=events_to_emit,
+                        phase="observed",
+                    )
+                self._notify_waiters()
+
+            # Empty/whitespace transcript must never cancel or beat a sibling that is still listening.
+            if decision is None and transcript_text is not None and not transcript_text.strip():
+                siblings_now = self._active_endpoint_siblings_locked(rec, group_key, now)
+                if siblings_now:
+                    rec.state = CandidateState.RELEASED
+                    decision = ArbitrationDecision(
+                        run_id=rec.candidate.run_id,
+                        satellite_key=rec.candidate.satellite_key,
+                        group_key=group_key,
+                        outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE if self.active_enforcement_enabled else ArbitrationOutcome.OBSERVED_DRY_RUN,
+                        admitted=not self.active_enforcement_enabled,
+                        active_enforced=self.active_enforcement_enabled,
+                        winner_reason="endpoint_empty_transcript",
+                        reason="suppressed_duplicate:endpoint_empty_transcript",
+                    )
+                    rec.decision = decision
+                    self._notify_waiters()
+
+            # Decide whether to wait for freshly-woken siblings (< endpoint_sibling_grace_ms) missing audio.
+            wait_started = now
+            wait_deadline = now + (self._config.endpoint_wait_ms / 1000.0)
+            grace_s = self._config.endpoint_sibling_grace_ms / 1000.0
+
+        if decision is None and self._config.endpoint_wait_ms > 0 and grace_s > 0:
+            while True:
+                async with self._lock:
+                    if self._closed:
+                        return None
+                    now = self._clock()
+                    rec_live = self._records.get(rec.candidate.run_id)
+                    if rec_live is None or rec_live.state == CandidateState.SUPPRESSED_DUPLICATE:
+                        return rec_live.decision if rec_live is not None else None
+                    if self._find_processing_grant_locked(rec_live.candidate, group_key, now) is not None:
+                        break
+                    self._attach_live_audio_locked(rec_live, now)
+                    siblings = self._active_endpoint_siblings_locked(rec_live, group_key, now)
+                    for sib in siblings:
+                        self._attach_live_audio_locked(sib, now)
+                    # If another sibling ALREADY clearly beats us on valid audio, no need to wait!
+                    my_sig = rec_live.candidate.audio_metric
+                    if my_sig is not None and my_sig.is_valid():
+                        already_beaten = False
+                        for sib in siblings:
+                            s_sig = sib.candidate.audio_metric
+                            if (
+                                s_sig is not None
+                                and s_sig.is_valid()
+                                and (s_sig.metric_kind, s_sig.scale_id) == (my_sig.metric_kind, my_sig.scale_id)
+                                and (s_sig.score - my_sig.score) > self._config.audio_tie_epsilon
+                            ):
+                                already_beaten = True
+                                break
+                        if already_beaten:
+                            break
+                    # Check if any freshly-woken sibling (woke within grace_s of wait_started) still lacks audio.
+                    fresh_missing = False
+                    for sib in siblings:
+                        if sib.candidate.audio_metric is not None:
+                            continue
+                        sib_onset = (
+                            sib.candidate.onset_monotonic
+                            if sib.candidate.onset_monotonic is not None
+                            else sib.candidate.monotonic_arrival
+                        )
+                        if (wait_started - sib_onset) <= grace_s:
+                            fresh_missing = True
+                            break
+                    if not fresh_missing:
+                        break
+                    remaining = wait_deadline - now
+                    if remaining <= 0:
+                        break
+                    ev = self._state_changed_event
+                await self._wait_for_change_or_timeout(ev, remaining)
+
+        if decision is None:
+            async with self._lock:
+                now = self._clock()
+                self._prune_expired_locked(now)
+                if self._closed:
+                    return None
+                rec = self._records.get(rec.candidate.run_id)
+                if rec is None:
+                    return None
+                if rec.state == CandidateState.SUPPRESSED_DUPLICATE and rec.decision is not None:
+                    return rec.decision
+                if rec.state in (CandidateState.PROCESSING, CandidateState.RESPONDING):
+                    return rec.decision
+
+                self._counters["endpoint_resolutions"] += 1
+                self._attach_live_audio_locked(rec, now)
+
+                proc_grant = self._find_processing_grant_locked(rec.candidate, group_key, now)
+                if proc_grant is not None:
+                    if self.active_enforcement_enabled:
+                        self._counters["duplicate_suppressions"] += 1
+                        rec.state = CandidateState.SUPPRESSED_DUPLICATE
+                        decision = self._finalize_record_decision_locked(
+                            rec,
+                            outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
+                            admitted=False,
+                            winner_run_id=proc_grant.winner_run_id,
+                            winner_satellite_key=proc_grant.winner_satellite_key,
+                            winner_reason="recent_grant_guard",
+                            reason="late_duplicate:winner_already_processing",
+                            now=now,
+                            events_out=events_to_emit,
+                            phase="suppressed",
+                        )
+                        cancels_to_run.append((rec.candidate, group_key, proc_grant.winner_run_id))
+                    else:
+                        self._counters["dry_run_observations"] += 1
+                        self._counters["simulated_suppressions"] += 1
+                        decision = self._finalize_record_decision_locked(
+                            rec,
+                            outcome=ArbitrationOutcome.OBSERVED_DRY_RUN,
+                            admitted=True,
+                            winner_run_id=proc_grant.winner_run_id,
+                            winner_satellite_key=proc_grant.winner_satellite_key,
+                            winner_reason="recent_grant_guard",
+                            reason="dry_run_would_suppress_late_duplicate:winner_already_processing",
+                            now=now,
+                            events_out=events_to_emit,
+                            phase="observed",
+                        )
+                    self._notify_waiters()
+                else:
+                    siblings = self._active_endpoint_siblings_locked(rec, group_key, now)
+                    for sib in siblings:
+                        self._attach_live_audio_locked(sib, now)
+
+                    # Do not let a brand-new sibling with no audio score yet (spared from pruning)
+                    # poison audio comparability among satellites that already have valid audio scores.
+                    rec_has_audio = rec.candidate.audio_metric is not None and rec.candidate.audio_metric.is_valid()
+                    audio_ready_siblings = [
+                        sib
+                        for sib in siblings
+                        if (sib.candidate.audio_metric is not None and sib.candidate.audio_metric.is_valid())
+                        or (
+                            sib.candidate.satellite_key in self._active_audio_floor_by_sat
+                            and (now - self._active_audio_floor_by_sat[sib.candidate.satellite_key][0]) <= 30.0
+                        )
+                    ]
+                    if rec_has_audio and audio_ready_siblings:
+                        cohort = [rec, *audio_ready_siblings]
+                    else:
+                        cohort = [rec, *siblings]
+                    ranking = self._rank_candidates_locked(cohort, now)
+                    # If rec won among audio-ready siblings AND there are still non-audio siblings
+                    # (e.g. non-Smart-STT devices), verify against the full cohort before declaring win.
+                    if (
+                        self._records[ranking.ordered_run_ids[0]] is rec
+                        and len(cohort) < (1 + len(siblings))
+                    ):
+                        full_ranking = self._rank_candidates_locked([rec, *siblings], now)
+                        if not ranking.audio_comparable:
+                            ranking = full_ranking
+                    self._last_audio_status_by_group[group_key] = {
+                        "audio_comparable": ranking.audio_comparable,
+                        "audio_skip_reason": ranking.audio_skip_reason,
+                        "observed_monotonic": now,
+                    }
+                    leader_rec = self._records[ranking.ordered_run_ids[0]]
+
+                    if leader_rec is rec:
+                        # This finishing satellite IS #1 -> admit immediately (0 ms straggler wait) and cancel all losers!
+                        self._winner_reasons[ranking.winner_reason] = self._winner_reasons.get(ranking.winner_reason, 0) + 1
+                        if self.active_enforcement_enabled:
+                            rec.state = CandidateState.PROCESSING
+                            decision = self._finalize_record_decision_locked(
+                                rec,
+                                outcome=ArbitrationOutcome.ADMITTED,
+                                admitted=True,
+                                winner_run_id=rec.candidate.run_id,
+                                winner_satellite_key=rec.candidate.satellite_key,
+                                winner_reason=ranking.winner_reason,
+                                audio_comparable=ranking.audio_comparable,
+                                audio_skip_reason=ranking.audio_skip_reason,
+                                reason=f"admitted:endpoint_winner:{ranking.winner_reason}",
+                                now=now,
+                                events_out=events_to_emit,
+                                phase="processing",
+                            )
+                            admit_candidate = (rec.candidate, group_key)
+                            w_onset = (
+                                rec.candidate.onset_monotonic
+                                if rec.candidate.onset_monotonic is not None
+                                else rec.candidate.monotonic_arrival
+                            )
+                            self._recent_grants.append(
+                                _RecentGrant(
+                                    cluster_id=f"ep-{rec.candidate.run_id}",
+                                    group_key=group_key,
+                                    winner_run_id=rec.candidate.run_id,
+                                    winner_satellite_key=rec.candidate.satellite_key,
+                                    granted_at=now,
+                                    expires_at=now + self._config.recent_grant_ttl_seconds,
+                                    onset_monotonic=w_onset,
+                                    wake_word_norm=normalize_phrase(rec.candidate.wake_word_phrase),
+                                    transcript_digest=rec.candidate.transcript_digest,
+                                    transcript_token_digests=rec.candidate.transcript_token_digests,
+                                    winner_processing_started_at=now,
+                                )
+                            )
+                            while len(self._recent_grants) > max(1, self._config.max_recent_grants):
+                                self._recent_grants.popleft()
+
+                            for sib in siblings:
+                                self._counters["duplicate_suppressions"] += 1
+                                sib.state = CandidateState.SUPPRESSED_DUPLICATE
+                                self._finalize_record_decision_locked(
+                                    sib,
+                                    outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
+                                    admitted=False,
+                                    winner_run_id=rec.candidate.run_id,
+                                    winner_satellite_key=rec.candidate.satellite_key,
+                                    winner_reason=ranking.winner_reason,
+                                    audio_comparable=ranking.audio_comparable,
+                                    audio_skip_reason=ranking.audio_skip_reason,
+                                    reason=f"suppressed_duplicate:endpoint_lost:{ranking.winner_reason}",
+                                    now=now,
+                                    events_out=events_to_emit,
+                                    phase="suppressed",
+                                )
+                                cancels_to_run.append((sib.candidate, group_key, rec.candidate.run_id))
+                        else:
+                            self._counters["dry_run_observations"] += 1
+                            decision = self._finalize_record_decision_locked(
+                                rec,
+                                outcome=ArbitrationOutcome.OBSERVED_DRY_RUN,
+                                admitted=True,
+                                winner_run_id=rec.candidate.run_id,
+                                winner_satellite_key=rec.candidate.satellite_key,
+                                winner_reason=ranking.winner_reason,
+                                audio_comparable=ranking.audio_comparable,
+                                audio_skip_reason=ranking.audio_skip_reason,
+                                reason=f"dry_run_would_win:endpoint:{ranking.winner_reason}",
+                                now=now,
+                                events_out=events_to_emit,
+                                phase="observed",
+                            )
+                            for _sib in siblings:
+                                self._counters["simulated_suppressions"] += 1
+                    else:
+                        # A still-listening satellite (leader_rec) beats this finishing satellite!
+                        # Suppress this finishing satellite without touching leader_rec, and prune clear acoustic losers.
+                        if self.active_enforcement_enabled:
+                            self._counters["duplicate_suppressions"] += 1
+                            rec.state = CandidateState.SUPPRESSED_DUPLICATE
+                            decision = self._finalize_record_decision_locked(
+                                rec,
+                                outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
+                                admitted=False,
+                                winner_run_id=leader_rec.candidate.run_id,
+                                winner_satellite_key=leader_rec.candidate.satellite_key,
+                                winner_reason=ranking.winner_reason,
+                                audio_comparable=ranking.audio_comparable,
+                                audio_skip_reason=ranking.audio_skip_reason,
+                                reason=f"suppressed_duplicate:endpoint_lost_to_listening_leader:{ranking.winner_reason}",
+                                now=now,
+                                events_out=events_to_emit,
+                                phase="suppressed",
+                            )
+                            cancels_to_run.append((rec.candidate, group_key, leader_rec.candidate.run_id))
+
+                            if self._config.endpoint_prune_losers:
+                                leader_sig = leader_rec.candidate.audio_metric
+                                if leader_sig is not None and leader_sig.is_valid():
+                                    for other in siblings:
+                                        if other is leader_rec or other is rec:
+                                            continue
+                                        other_sig = other.candidate.audio_metric
+                                        # Spare siblings with no audio score yet (e.g. just woke up).
+                                        if (
+                                            other_sig is None
+                                            or not other_sig.is_valid()
+                                            or (other_sig.metric_kind, other_sig.scale_id)
+                                            != (leader_sig.metric_kind, leader_sig.scale_id)
+                                        ):
+                                            continue
+                                        if (leader_sig.score - other_sig.score) > self._config.audio_tie_epsilon:
+                                            self._counters["duplicate_suppressions"] += 1
+                                            self._counters["endpoint_pruned_losers"] += 1
+                                            other.state = CandidateState.SUPPRESSED_DUPLICATE
+                                            self._finalize_record_decision_locked(
+                                                other,
+                                                outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
+                                                admitted=False,
+                                                winner_run_id=leader_rec.candidate.run_id,
+                                                winner_satellite_key=leader_rec.candidate.satellite_key,
+                                                winner_reason="calibrated_audio",
+                                                audio_comparable=True,
+                                                audio_skip_reason=None,
+                                                reason="suppressed_duplicate:pruned_clear_loser_against_leader:calibrated_audio",
+                                                now=now,
+                                                events_out=events_to_emit,
+                                                phase="suppressed",
+                                            )
+                                            cancels_to_run.append((other.candidate, group_key, leader_rec.candidate.run_id))
+                        else:
+                            self._counters["dry_run_observations"] += 1
+                            self._counters["simulated_suppressions"] += 1
+                            decision = self._finalize_record_decision_locked(
+                                rec,
+                                outcome=ArbitrationOutcome.OBSERVED_DRY_RUN,
+                                admitted=True,
+                                winner_run_id=leader_rec.candidate.run_id,
+                                winner_satellite_key=leader_rec.candidate.satellite_key,
+                                winner_reason=ranking.winner_reason,
+                                audio_comparable=ranking.audio_comparable,
+                                audio_skip_reason=ranking.audio_skip_reason,
+                                reason=f"dry_run_would_suppress:endpoint_lost_to_listening_leader:{ranking.winner_reason}",
+                                now=now,
+                                events_out=events_to_emit,
+                                phase="observed",
+                            )
+                    self._notify_waiters()
+
+        if admit_candidate is not None and hasattr(self._adapter, "admit_run"):
+            try:
+                await self._adapter.admit_run(*admit_candidate)
+            except Exception as exc:
+                async with self._lock:
+                    self._record_gate_error_locked(admit_candidate[1], f"admit_error:{type(exc).__name__}", self._clock())
+        for cand, grp, win_id in cancels_to_run:
+            if hasattr(self._adapter, "cancel_run"):
+                try:
+                    await self._adapter.cancel_run(cand, grp, winner_run_id=win_id)
+                except Exception as exc:
+                    async with self._lock:
+                        self._record_gate_error_locked(grp, f"cancel_error:{type(exc).__name__}", self._clock())
+        await self._emit_events(events_to_emit)
+        return decision
+
+    def _attach_live_audio_locked(self, rec: _CandidateRecord, now: float) -> None:
+        c = rec.candidate
+        onset = c.onset_monotonic if c.onset_monotonic is not None else c.monotonic_arrival
+        live = self._get_fresh_live_audio_locked(c.satellite_key, now, onset)
+        if live is not None and (c.audio_metric is None or live != c.audio_metric):
+            rec.candidate = replace(c, audio_metric=live)
+
+    def _find_active_record_for_endpoint_locked(
+        self,
+        satellite_key: str,
+        run_id: str | None,
+    ) -> _CandidateRecord | None:
+        if run_id is not None:
+            return self._records.get(run_id)
+        for rec in reversed(list(self._records.values())):
+            if rec.candidate.satellite_key == satellite_key and rec.state in (
+                CandidateState.ADMISSION_GRANTED,
+                CandidateState.COLLECTING,
+                CandidateState.SUPPRESSED_DUPLICATE,
+            ):
+                return rec
+        return None
+
+    def _find_processing_grant_locked(
+        self,
+        candidate: ArbitrationCandidate,
+        group_key: str,
+        now: float,
+    ) -> _RecentGrant | None:
+        for grant in reversed(self._recent_grants):
+            if grant.group_key != group_key:
+                continue
+            if grant.winner_satellite_key == candidate.satellite_key:
+                continue
+            if grant.winner_processing_started_at is None:
+                continue
+            if grant.winner_finished_at is None and (now - grant.granted_at) <= 30.0:
+                return grant
+            if now <= grant.expires_at:
+                return grant
+        return None
+
+    def _active_endpoint_siblings_locked(
+        self,
+        rec: _CandidateRecord,
+        group_key: str,
+        now: float,
+    ) -> list[_CandidateRecord]:
+        siblings: list[_CandidateRecord] = []
+        for other in self._records.values():
+            if other is rec or other.group_key != group_key:
+                continue
+            if other.candidate.satellite_key == rec.candidate.satellite_key:
+                continue
+            if other.state not in (CandidateState.ADMISSION_GRANTED, CandidateState.COLLECTING):
+                continue
+            if (now - other.registered_at) > 30.0:
+                continue
+            siblings.append(other)
+        return siblings
 
     async def abort_candidate(self, run_id: str, reason: str = "aborted") -> bool:
         """Abort a candidate BEFORE admission grant (enabling runner-up promotion if valid).
@@ -1481,7 +2097,11 @@ class SatelliteArbitrationCoordinator:
         if item is None:
             return None
         observed_at, sig = item
-        max_age = max(3.0, self._config.listening_overlap_window_seconds + 2.0)
+        max_age = max(
+            3.0,
+            self._config.listening_overlap_window_seconds + 2.0,
+            (self._config.audio_metric_wait_ms / 1000.0) + 2.0,
+        )
         if (now - observed_at) > max_age:
             self._live_audio_by_sat.pop(satellite_key, None)
             return None
@@ -1520,6 +2140,23 @@ class SatelliteArbitrationCoordinator:
         deadline = latest_reg + (self._config.audio_metric_wait_ms / 1000.0)
         return max(0.0, deadline - now)
 
+    def _is_active_listening_grant_locked(self, grant: _RecentGrant, now: float) -> bool:
+        """True while the granted winner is still actively in listening and freshly alive.
+
+        Kept alive beyond recent_grant_ttl_seconds by live audio heartbeats (report_audio_metric)
+        or HA observer state verification (refresh_active_listening), bounded by a 30 s safety cap.
+        """
+        if grant.winner_finished_at is not None or grant.winner_processing_started_at is not None:
+            return False
+        if now > grant.expires_at or (now - grant.granted_at) > 30.0:
+            return False
+        winner_rec = self._records.get(grant.winner_run_id)
+        return (
+            winner_rec is not None
+            and winner_rec.state == CandidateState.ADMISSION_GRANTED
+            and winner_rec.pending_processing_at is None
+        )
+
     def _find_preemptable_grant_locked(
         self,
         candidate: ArbitrationCandidate,
@@ -1529,7 +2166,8 @@ class SatelliteArbitrationCoordinator:
         cand_onset = candidate.onset_monotonic if candidate.onset_monotonic is not None else candidate.monotonic_arrival
         cand_wake = normalize_phrase(candidate.wake_word_phrase)
         for grant in reversed(self._recent_grants):
-            if grant.group_key != group_key or now > grant.expires_at:
+            active_listening = self._is_active_listening_grant_locked(grant, now)
+            if grant.group_key != group_key or (not active_listening and now > grant.expires_at):
                 continue
             if candidate.trigger_type in ("followup", "barge_in") and (
                 candidate.satellite_key == grant.winner_satellite_key
@@ -1540,14 +2178,7 @@ class SatelliteArbitrationCoordinator:
                 return None
             if candidate.satellite_key == grant.winner_satellite_key:
                 continue
-            if grant.winner_finished_at is not None or grant.winner_processing_started_at is not None:
-                continue
-            winner_rec = self._records.get(grant.winner_run_id)
-            if (
-                winner_rec is None
-                or winner_rec.state != CandidateState.ADMISSION_GRANTED
-                or winner_rec.pending_processing_at is not None
-            ):
+            if not active_listening:
                 continue
             onset_delta = abs(cand_onset - grant.onset_monotonic)
             if onset_delta <= self._config.wake_overlap_window_seconds:
@@ -1558,8 +2189,9 @@ class SatelliteArbitrationCoordinator:
                 return grant
             if candidate.transcript_digest and grant.transcript_digest:
                 return None
-            if onset_delta <= self._config.listening_overlap_window_seconds:
-                return grant
+            # An active-listening winner in the same overlap group (including open continuous-conversation
+            # follow-up listening > 2 s) must always be arbitrated against a newly waking sibling satellite.
+            return grant
         return None
 
     def _match_recent_grant_locked(
@@ -1572,7 +2204,8 @@ class SatelliteArbitrationCoordinator:
         cand_wake = normalize_phrase(candidate.wake_word_phrase)
 
         for grant in reversed(self._recent_grants):
-            if grant.group_key != group_key or now > grant.expires_at:
+            active_listening = self._is_active_listening_grant_locked(grant, now)
+            if grant.group_key != group_key or (not active_listening and now > grant.expires_at):
                 continue
 
             # Explicit follow-up / barge-in on the same satellite (or after wake window) starts a new turn.
@@ -1622,13 +2255,13 @@ class SatelliteArbitrationCoordinator:
                         return grant, "duplicate", "late_token_overlap_match", False, None
                     return grant, "uncertain_independent", "distinct_late_transcript", False, None
 
-            # Active-listening overlap across satellites (handles server-side wake-word verification lag
-            # such as Voice PE beta / Next-Gen Voice entering listening 0.3s-1.5s after VACA while
-            # the earlier satellite is still actively in listening or processing).
+            # Active-listening overlap across satellites (handles both server-side wake-word verification lag
+            # and continuous-conversation follow-up listening where Satellite A stays open > 2.5 s before
+            # Satellite B wakes on the same utterance).
             if (
                 candidate.satellite_key != grant.winner_satellite_key
                 and grant.winner_finished_at is None
-                and onset_delta <= self._config.listening_overlap_window_seconds
+                and (active_listening or onset_delta <= self._config.listening_overlap_window_seconds)
             ):
                 if grant.winner_processing_started_at is not None:
                     return grant, "duplicate", "winner_already_processing", False, None
@@ -1935,11 +2568,31 @@ class SatelliteArbitrationCoordinator:
             )
 
         # Step 1: Check if calibrated audio quality is comparable across ALL candidates.
+        # If at least one candidate has a valid Smart STT score and another candidate is missing
+        # audio ONLY because its active Smart STT stream has heard pure silence so far, synthesize
+        # its quiet-floor score so short utterances (< min_quiet_ms) win cleanly on Tier 1 audio.
         audio_comparable = True
         audio_skip_reason: str | None = None
         ref_kind_scale: tuple[str, str] | None = None
         for rec in records:
             sig = rec.candidate.audio_metric
+            if sig is not None and sig.is_valid() and sig.metric_kind.casefold() not in _DISALLOWED_AUDIO_METRIC_KINDS:
+                ref_kind_scale = (sig.metric_kind, sig.scale_id)
+                break
+
+        effective_audio_by_run: dict[str, AudioQualitySignal] = {}
+        ref_kind_scale_check: tuple[str, str] | None = None
+        for rec in records:
+            sig = rec.candidate.audio_metric
+            if sig is None and ref_kind_scale is not None:
+                floor_entry = self._active_audio_floor_by_sat.get(rec.candidate.satellite_key)
+                if floor_entry is not None and (now - floor_entry[0]) <= 30.0:
+                    sig = AudioQualitySignal(
+                        score=round(floor_entry[1], 2),
+                        metric_kind=ref_kind_scale[0],
+                        calibrated=True,
+                        scale_id=ref_kind_scale[1],
+                    )
             if sig is None:
                 audio_comparable = False
                 audio_skip_reason = "missing_audio_signal"
@@ -1953,12 +2606,13 @@ class SatelliteArbitrationCoordinator:
                 audio_skip_reason = "uncalibrated_or_invalid_audio"
                 break
             pair = (sig.metric_kind, sig.scale_id)
-            if ref_kind_scale is None:
-                ref_kind_scale = pair
-            elif pair != ref_kind_scale:
+            if ref_kind_scale_check is None:
+                ref_kind_scale_check = pair
+            elif pair != ref_kind_scale_check:
                 audio_comparable = False
                 audio_skip_reason = "mismatched_audio_scale_or_kind"
                 break
+            effective_audio_by_run[rec.candidate.run_id] = sig
 
         def presence_rank(rec: _CandidateRecord) -> int:
             ps = rec.candidate.presence_signal
@@ -1985,20 +2639,21 @@ class SatelliteArbitrationCoordinator:
         max_audio_score: float | None = None
         if audio_comparable:
             max_audio_score = max(
-                rec.candidate.audio_metric.score
+                effective_audio_by_run[rec.candidate.run_id].score
                 for rec in records
-                if rec.candidate.audio_metric is not None
+                if rec.candidate.run_id in effective_audio_by_run
             )
 
         def sort_key(rec: _CandidateRecord) -> tuple[Any, ...]:
-            if audio_comparable and rec.candidate.audio_metric is not None and max_audio_score is not None:
-                gap = max_audio_score - rec.candidate.audio_metric.score
+            eff_sig = effective_audio_by_run.get(rec.candidate.run_id)
+            if audio_comparable and eff_sig is not None and max_audio_score is not None:
+                gap = max_audio_score - eff_sig.score
                 if gap <= self._config.audio_tie_epsilon:
                     audio_tier = 0
                     audio_key = 0.0
                 else:
                     audio_tier = 1
-                    audio_key = -rec.candidate.audio_metric.score
+                    audio_key = -eff_sig.score
             else:
                 audio_tier = 0
                 audio_key = 0.0
@@ -2016,8 +2671,10 @@ class SatelliteArbitrationCoordinator:
         winner, runner_up = ordered[0], ordered[1]
 
         # Determine human-readable winner_reason by comparing winner vs runner_up at each tier.
-        if audio_comparable and winner.candidate.audio_metric and runner_up.candidate.audio_metric:
-            if (winner.candidate.audio_metric.score - runner_up.candidate.audio_metric.score) > self._config.audio_tie_epsilon:
+        w_eff = effective_audio_by_run.get(winner.candidate.run_id)
+        r_eff = effective_audio_by_run.get(runner_up.candidate.run_id)
+        if audio_comparable and w_eff and r_eff:
+            if (w_eff.score - r_eff.score) > self._config.audio_tie_epsilon:
                 reason = "calibrated_audio"
                 return _RankingResult(tuple(r.candidate.run_id for r in ordered), reason, audio_comparable, audio_skip_reason)
 
@@ -2222,8 +2879,13 @@ class SatelliteArbitrationCoordinator:
             self._records.pop(oldest_id, None)
 
     def _prune_expired_locked(self, now: float) -> None:
-        while self._recent_grants and now > self._recent_grants[0].expires_at:
-            self._recent_grants.popleft()
+        if self._recent_grants:
+            kept = deque(
+                g
+                for g in self._recent_grants
+                if now <= g.expires_at or self._is_active_listening_grant_locked(g, now)
+            )
+            self._recent_grants = kept
         grant_ttl = max(1.0, self._config.recent_grant_ttl_seconds * 2.0)
         expired_clusters = [
             cid for cid, cl in self._clusters.items() if cl.finalized and (now - cl.created_at) > grant_ttl

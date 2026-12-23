@@ -1,7 +1,10 @@
 """Smart Speech-to-Text entity backed by Local First AI Gateway's 4-stage audio pipeline."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterable
+from dataclasses import replace
+import time
 from urllib.parse import urlsplit
 
 from homeassistant.components.stt import (
@@ -236,7 +239,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
         min_quiet_ms = max(
             min_speech_ms,
             min(
-                1500,
+                4000,
                 int(
                     entry_options.get(
                         CONF_ARBITRATION_AUDIO_MIN_QUIET_MS,
@@ -246,7 +249,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             ),
         )
         monitor_max_ms = max(
-            min_quiet_ms,
+            min_speech_ms,
             min(
                 3000,
                 int(
@@ -270,11 +273,17 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             ),
         )
         # Dynamic speech-vs-silence score threshold (+6 dB above pure-silence floor; -45.0 at defaults).
-        quiet_score_threshold = round((0.5 + level_weight) * noise_floor_dbfs + 6.0, 2)
+        floor_score = round((0.5 + level_weight) * noise_floor_dbfs, 2)
+        quiet_score_threshold = round(floor_score + 6.0, 2)
 
         arbitration = getattr(self._entry.runtime_data, "arbitration", None)
         report_audio = (
             getattr(arbitration, "report_audio_metric", None)
+            if audio_arb_enabled and chosen_entity and arbitration is not None
+            else None
+        )
+        mark_stream_active = (
+            getattr(arbitration, "mark_audio_stream_active", None)
             if audio_arb_enabled and chosen_entity and arbitration is not None
             else None
         )
@@ -285,43 +294,76 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
         max_monitor_bytes = int(bytes_per_sec * (monitor_max_ms / 1000.0))
         audio_score_state: dict[str, float | None] = {"score": None}
 
+        def _normalize_audio_signal(sig):
+            # Clamp sub-threshold ambient room silence to floor_score so silence-vs-silence comparisons
+            # tie cleanly at 0 dB and fall through to Bermuda room presence instead of letting a louder
+            # background fridge/room floor preempt a quieter satellite before speech even begins.
+            if sig.score <= quiet_score_threshold and sig.score != floor_score:
+                return replace(sig, score=floor_score)
+            return sig
+
         async def _monitored_stream():
             buf = bytearray()
+            total_bytes = 0
             next_eval = min_speech_bytes
             reported_score: float | None = None
+            peak_speech_sig = None
+            stream_marked = False
+            stream_started = time.monotonic()
+            last_report_mono = stream_started
             async for chunk in stream:
                 if chunk:
                     yield chunk
-                    if len(buf) < max_monitor_bytes:
-                        take = min(len(chunk), max_monitor_bytes - len(buf))
-                        buf.extend(chunk[:take])
-                        if len(buf) >= next_eval:
-                            sig = estimate_pcm16_audio_quality(
-                                buf,
-                                sample_rate=sample_rate,
-                                snr_weight=snr_weight,
-                                snr_cap_db=snr_cap_db,
-                                level_weight=level_weight,
-                                noise_floor_dbfs=noise_floor_dbfs,
-                            )
-                            if sig is not None:
-                                should_report = False
-                                if reported_score is None:
-                                    # Report immediately on real speech (> quiet_score_threshold);
-                                    # hold pure room silence until min_quiet_ms so brief pauses don't lock a tie early.
-                                    if sig.score > quiet_score_threshold or len(buf) >= min_quiet_bytes:
-                                        should_report = True
-                                elif abs(sig.score - reported_score) >= 0.5:
+                    if not stream_marked and callable(mark_stream_active):
+                        stream_marked = True
+                        try:
+                            mark_stream_active(chosen_entity, floor_score)
+                        except Exception:
+                            pass
+                    total_bytes += len(chunk)
+                    buf.extend(chunk)
+                    if len(buf) > max_monitor_bytes:
+                        del buf[: len(buf) - max_monitor_bytes]
+                    if total_bytes >= next_eval and len(buf) >= min_speech_bytes:
+                        sig = estimate_pcm16_audio_quality(
+                            buf,
+                            sample_rate=sample_rate,
+                            snr_weight=snr_weight,
+                            snr_cap_db=snr_cap_db,
+                            level_weight=level_weight,
+                            noise_floor_dbfs=noise_floor_dbfs,
+                        )
+                        if sig is not None:
+                            is_speech = sig.score > quiet_score_threshold
+                            if is_speech and (peak_speech_sig is None or sig.score > peak_speech_sig.score):
+                                peak_speech_sig = sig
+                            # Preserve the utterance's peak speech SNR across trailing Smart Turn silence
+                            # so endpoint pauses never downgrade a clear close speaker to room silence.
+                            eff_sig = peak_speech_sig if peak_speech_sig is not None else _normalize_audio_signal(sig)
+                            now_mono = time.monotonic()
+                            elapsed_ms = (now_mono - stream_started) * 1000.0
+                            should_report = False
+                            if reported_score is None:
+                                # Report immediately on real speech (> quiet_score_threshold).
+                                # For room silence, require BOTH min_quiet_bytes AND min_quiet_ms of real
+                                # wall-clock time so a 20 ms pre-buffered post-wake silence burst never
+                                # locks in a premature silence comparison before speech starts.
+                                if is_speech or (total_bytes >= min_quiet_bytes and elapsed_ms >= min_quiet_ms):
                                     should_report = True
-                                if should_report:
-                                    reported_score = sig.score
-                                    audio_score_state["score"] = sig.score
-                                    if callable(report_audio):
-                                        try:
-                                            report_audio(chosen_entity, sig)
-                                        except Exception:
-                                            pass
-                            next_eval = len(buf) + step_bytes
+                            elif abs(eff_sig.score - reported_score) >= 0.5 or (now_mono - last_report_mono) >= 1.5:
+                                # Refresh on score changes or periodically during long listening
+                                # so the live audio metric never expires while the satellite is still listening.
+                                should_report = True
+                            if should_report:
+                                reported_score = eff_sig.score
+                                last_report_mono = now_mono
+                                audio_score_state["score"] = eff_sig.score
+                                if callable(report_audio):
+                                    try:
+                                        report_audio(chosen_entity, eff_sig)
+                                    except Exception:
+                                        pass
+                        next_eval = total_bytes + step_bytes
             # Short utterance ended before min_speech_bytes/min_quiet_bytes threshold.
             if reported_score is None and buf:
                 sig = estimate_pcm16_audio_quality(
@@ -333,10 +375,11 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                     noise_floor_dbfs=noise_floor_dbfs,
                 )
                 if sig is not None:
-                    audio_score_state["score"] = sig.score
+                    eff_sig = peak_speech_sig if peak_speech_sig is not None else _normalize_audio_signal(sig)
+                    audio_score_state["score"] = eff_sig.score
                     if callable(report_audio):
                         try:
-                            report_audio(chosen_entity, sig)
+                            report_audio(chosen_entity, eff_sig)
                         except Exception:
                             pass
 
@@ -362,6 +405,25 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
         text = doc.get("text")
         if not isinstance(text, str):
             return SpeechResult(None, SpeechResultState.ERROR)
+
+        # In first_to_endpoint arbitration mode, gate right before HA starts intent/LLM/TTS.
+        resolve_endpoint = (
+            getattr(arbitration, "resolve_endpoint_arbitration", None)
+            if chosen_entity and arbitration is not None
+            else None
+        )
+        if callable(resolve_endpoint):
+            try:
+                ep_decision = await resolve_endpoint(chosen_entity, transcript_text=text)
+            except Exception:
+                ep_decision = None
+            if (
+                ep_decision is not None
+                and not ep_decision.admitted
+                and getattr(arbitration, "active_enforcement_enabled", False)
+            ):
+                # Adapter already emitted duplicate_wake_up_detected; cancel this pipeline silently.
+                raise asyncio.CancelledError()
 
         self._last_result_meta = {
             "endpoint_reason": doc.get("endpointReason"),

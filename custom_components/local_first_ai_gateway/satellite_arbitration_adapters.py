@@ -16,6 +16,10 @@ from typing import Any, Callable
 from .const import (
     DEFAULT_ARBITRATION_AUDIO_TIE_EPSILON_DB,
     DEFAULT_ARBITRATION_AUDIO_WAIT_MS,
+    DEFAULT_ARBITRATION_ENDPOINT_PRUNE_LOSERS,
+    DEFAULT_ARBITRATION_ENDPOINT_SIBLING_GRACE_MS,
+    DEFAULT_ARBITRATION_ENDPOINT_WAIT_MS,
+    DEFAULT_ARBITRATION_TIMING,
 )
 from .satellite_arbitration import (
     ArbitrationCandidate,
@@ -464,6 +468,23 @@ class HaActiveSatelliteAdapter(SatelliteArbitrationAdapter):
             raise RuntimeError("pipeline_cancel_hook_missing")
 
         task = getattr(entity, "_pipeline_task", None)
+        if task is not None and task is asyncio.current_task():
+            # Called from inside the losing satellite's own STT coroutine: emit the silent
+            # duplicate_wake_up_detected event without awaiting self-cancellation (which would deadlock).
+            event_emitted = self._emit_duplicate_wake_event(entity)
+            self.actions.append(
+                {
+                    "action": "cancel",
+                    "run_id": candidate.run_id,
+                    "satellite_key": candidate.satellite_key,
+                    "group_key": group_key,
+                    "winner_run_id": winner_run_id,
+                    "event_emitted": event_emitted,
+                    "cancelled": True,
+                    "self_task": True,
+                }
+            )
+            return
         task_active = task is not None and (not callable(getattr(task, "done", None)) or not task.done())
         event_emitted = False
         cancelled = False
@@ -801,6 +822,13 @@ class HaSatelliteArbitrationObserver:
                     presence_max_age_seconds=self._presence_max_age_seconds,
                 )
                 trigger_type = "followup" if prev_phase == "responding" else "wake_word"
+                # Keep any sibling satellite that is genuinely still in HA 'listening' alive in arbitration
+                # (e.g. continuous-conversation follow-up listening > 2.5 s) so both never answer in parallel.
+                refresh_fn = getattr(self.coordinator, "refresh_active_listening", None)
+                if callable(refresh_fn):
+                    for other_eid, other_phase in list(self._last_phase_by_entity.items()):
+                        if other_eid != entity_id and other_phase == "listening":
+                            refresh_fn(other_eid)
                 candidate = ArbitrationCandidate(
                     run_id=run_id,
                     satellite_key=entity_id,
@@ -852,11 +880,18 @@ def build_arbitration_config(
     presence_stale_seconds: float = 120.0,
     audio_tie_epsilon: float = float(DEFAULT_ARBITRATION_AUDIO_TIE_EPSILON_DB),
     audio_metric_wait_ms: int = DEFAULT_ARBITRATION_AUDIO_WAIT_MS,
+    timing_mode: str = DEFAULT_ARBITRATION_TIMING,
+    endpoint_sibling_grace_ms: int = DEFAULT_ARBITRATION_ENDPOINT_SIBLING_GRACE_MS,
+    endpoint_wait_ms: int = DEFAULT_ARBITRATION_ENDPOINT_WAIT_MS,
+    endpoint_prune_losers: bool = DEFAULT_ARBITRATION_ENDPOINT_PRUNE_LOSERS,
     group_key: str = "default",
 ) -> ArbitrationConfig:
     """Build an ArbitrationConfig for dry_run or opt-in active early-cancellation mode."""
     clamped_ms = max(0, min(500, int(collection_window_ms)))
-    clamped_audio_wait_ms = max(0, min(2000, int(audio_metric_wait_ms)))
+    clamped_audio_wait_ms = max(0, min(5000, int(audio_metric_wait_ms)))
+    eff_timing = timing_mode if timing_mode in ("mid_speech", "first_to_endpoint") else DEFAULT_ARBITRATION_TIMING
+    clamped_ep_grace_ms = max(0, min(3000, int(endpoint_sibling_grace_ms)))
+    clamped_ep_wait_ms = max(0, min(5000, int(endpoint_wait_ms)))
     sat_tuple = tuple(dict.fromkeys(s for s in satellites if s))
     preferred_set = set(preferred_satellites or ())
     areas = satellite_areas or {}
@@ -885,6 +920,10 @@ def build_arbitration_config(
         presence_stale_seconds=max(0.0, float(presence_stale_seconds)),
         audio_tie_epsilon=max(0.0, float(audio_tie_epsilon)),
         audio_metric_wait_ms=clamped_audio_wait_ms,
+        timing_mode=eff_timing,
+        endpoint_sibling_grace_ms=clamped_ep_grace_ms,
+        endpoint_wait_ms=clamped_ep_wait_ms,
+        endpoint_prune_losers=bool(endpoint_prune_losers),
         groups=groups,
         satellites=sat_configs,
         entry_scope_id=entry_id,
