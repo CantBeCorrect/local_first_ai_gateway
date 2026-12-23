@@ -136,6 +136,8 @@ SETTINGS = [
     number("audio_silero_min_silence_ms", "Audio Silero min silence ms", "audioSileroMinSilenceMs", 100, 2000, "ms"),
     number("audio_smart_turn_threshold_percent", "Audio Smart Turn threshold percent", "audioSmartTurnThresholdPercent", 20, 95, "%"),
     number("audio_smart_turn_max_wait_ms", "Audio Smart Turn max wait ms", "audioSmartTurnMaxWaitMs", 200, 5000, "ms"),
+    number("audio_smart_turn_trailing_silence_ms", "Audio Smart Turn trailing silence ms", "audioSmartTurnTrailingSilenceMs", 0, 1000, "ms"),
+    number("audio_smart_turn_recheck_interval_ms", "Audio Smart Turn recheck interval ms", "audioSmartTurnRecheckIntervalMs", 0, 2000, "ms"),
     number("audio_smart_turn_timeout_ms", "Audio Smart Turn timeout ms", "audioSmartTurnTimeoutMs", 30, 1000, "ms"),
     number("audio_speaker_gate_threshold_percent", "Audio speaker gate threshold percent", "audioSpeakerGateThresholdPercent", 20, 90, "%"),
     number("audio_speaker_gate_anchor_ms", "Audio speaker gate anchor ms", "audioSpeakerGateAnchorMs", 400, 2000, "ms"),

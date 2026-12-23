@@ -51,6 +51,8 @@ async def validate_smart_stt_and_audio_entities():
         "audio_silero_min_silence_ms",
         "audio_smart_turn_threshold_percent",
         "audio_smart_turn_max_wait_ms",
+        "audio_smart_turn_trailing_silence_ms",
+        "audio_smart_turn_recheck_interval_ms",
         "audio_smart_turn_timeout_ms",
         "audio_speaker_gate_threshold_percent",
         "audio_speaker_gate_anchor_ms",

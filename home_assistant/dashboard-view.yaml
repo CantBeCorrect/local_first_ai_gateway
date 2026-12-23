@@ -742,6 +742,8 @@ views:
         - number.local_first_ai_gateway_audio_silero_min_silence_ms
         - number.local_first_ai_gateway_audio_smart_turn_threshold_percent
         - number.local_first_ai_gateway_audio_smart_turn_max_wait_ms
+        - number.local_first_ai_gateway_audio_smart_turn_trailing_silence_ms
+        - number.local_first_ai_gateway_audio_smart_turn_recheck_interval_ms
         - number.local_first_ai_gateway_audio_smart_turn_timeout_ms
         - number.local_first_ai_gateway_audio_speaker_gate_threshold_percent
         - number.local_first_ai_gateway_audio_speaker_gate_anchor_ms

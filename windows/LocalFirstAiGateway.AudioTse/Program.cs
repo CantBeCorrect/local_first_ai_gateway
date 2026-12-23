@@ -273,6 +273,9 @@ app.MapPost("/audio/smart-turn", async (HttpContext ctx) =>
     }
 
     var sessionId = ctx.Request.Headers["X-Tse-Session-Id"].ToString().Trim();
+    int trimTrailingSamples = int.TryParse(ctx.Request.Headers["X-Smart-Turn-Trim-Samples"].ToString().Trim(), out var parsedTrim)
+        ? Math.Max(0, parsedTrim)
+        : 0;
     using var ms = new MemoryStream();
     await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
     if (ctx.RequestAborted.IsCancellationRequested)
@@ -283,10 +286,15 @@ app.MapPost("/audio/smart-turn", async (HttpContext ctx) =>
     {
         var pcmBytes = ms.ToArray();
         samples = TseEngine.Pcm16ToFloat32(pcmBytes);
+        if (trimTrailingSamples > 0 && samples.Length > 512)
+        {
+            int trim = Math.Min(trimTrailingSamples, samples.Length - 512);
+            samples = samples[..^trim];
+        }
     }
     else if (!string.IsNullOrEmpty(sessionId))
     {
-        samples = engine.GetTrailingCleanedAudio(sessionId, DesktopSmartTurnEngine.MaxWindowSamples);
+        samples = engine.GetTrailingCleanedAudio(sessionId, DesktopSmartTurnEngine.MaxWindowSamples, trimTrailingSamples);
     }
 
     if (samples is null || samples.Length == 0)

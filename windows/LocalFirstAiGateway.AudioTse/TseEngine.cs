@@ -215,7 +215,7 @@ public sealed class TseEngine : IDisposable
         }
     }
 
-    public float[]? GetTrailingCleanedAudio(string sessionId, int maxSamples)
+    public float[]? GetTrailingCleanedAudio(string sessionId, int maxSamples, int trimTrailingSamples = 0)
     {
         if (string.IsNullOrEmpty(sessionId) || maxSamples <= 0) return null;
         lock (gate)
@@ -224,9 +224,11 @@ public sealed class TseEngine : IDisposable
                 return null;
             int total = activeSession.CleanedAudio.Count;
             if (total == 0) return [];
-            int take = Math.Min(total, maxSamples);
+            int trim = Math.Clamp(trimTrailingSamples, 0, Math.Max(0, total - 512));
+            int effectiveTotal = total - trim;
+            int take = Math.Min(effectiveTotal, maxSamples);
             var slice = new float[take];
-            activeSession.CleanedAudio.CopyTo(total - take, slice, 0, take);
+            activeSession.CleanedAudio.CopyTo(effectiveTotal - take, slice, 0, take);
             return slice;
         }
     }

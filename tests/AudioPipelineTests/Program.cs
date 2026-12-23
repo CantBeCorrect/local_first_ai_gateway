@@ -1040,6 +1040,8 @@ try
         Check(page2[0].Playback?.AudioSmartTurnProbability is double sp && Math.Abs(sp - 0.9446) < 0.0001 && page2[0].Playback?.AudioSmartTurnEvaluations == 2,
             $"VoiceRunTelemetryStore must persist and attach SmartTurnProbability and SmartTurnEvaluations (got prob={page2[0].Playback?.AudioSmartTurnProbability}, evals={page2[0].Playback?.AudioSmartTurnEvaluations})");
         Check(new RuntimeSettings().AudioSmartTurnMaxWaitMs == 3000, "Default AudioSmartTurnMaxWaitMs must be 3000 ms");
+        Check(new RuntimeSettings().AudioSmartTurnTrailingSilenceMs == 200, "Default AudioSmartTurnTrailingSilenceMs must be 200 ms");
+        Check(new RuntimeSettings().AudioSmartTurnRecheckIntervalMs == 300, "Default AudioSmartTurnRecheckIntervalMs must be 300 ms");
     }
 
     // 21. SmartTurnMaxWait distinction + SmartTurnProbability/Evaluations reporting when hold cap expires.
@@ -1061,7 +1063,8 @@ try
         var cfg = DefaultAudioSettings() with
         {
             AudioSileroMinSilenceMs = 300,
-            AudioSmartTurnMaxWaitMs = 400
+            AudioSmartTurnMaxWaitMs = 400,
+            AudioSmartTurnRecheckIntervalMs = 0
         };
         var res = await coord.ProcessAudioStreamAsync(
             new MemoryStream(pcm),
@@ -1119,6 +1122,51 @@ try
         Check(tailMean > silentMean + 0.1, $"Trailing speech frame must exceed silent left-pad frame (silent={silentMean:F3}, tail={tailMean:F3})");
     }
 
+    // 23. Initial trailing-silence trim (Pipecat ~200ms) + periodic re-evaluation during hold window.
+    {
+        var pcm = Concat(MakeTonePcm(800, 0.4f, 400), MakeSilencePcm(1500));
+        var stt = new FakeUpstreamStt("und welche lichter sind jetzt gerade an");
+        var smartTurn = new QueueSmartTurnEngine([0.04f, 0.85f]);
+
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            stt,
+            new FakeGpuTseClient(),
+            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => smartTurn,
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+
+        var cfg = DefaultAudioSettings() with
+        {
+            AudioSileroMinSilenceMs = 350,
+            AudioSmartTurnMaxWaitMs = 3000,
+            AudioSmartTurnTrailingSilenceMs = 200,
+            AudioSmartTurnRecheckIntervalMs = 300
+        };
+        var res = await coord.ProcessAudioStreamAsync(
+            new MemoryStream(pcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.living_room", "conv-recheck", "run-recheck", null),
+            cfg,
+            CancellationToken.None);
+
+        Check(res.EndpointReason == EndpointReasons.SmartTurn,
+            $"Expected smart_turn after recheck recovered from initial dip, got {res.EndpointReason}");
+        Check(res.SmartTurnEvaluations == 2,
+            $"Expected 2 Smart Turn evaluations (initial + recheck), got {res.SmartTurnEvaluations}");
+        Check(res.SmartTurnProbability is double p2 && Math.Abs(p2 - 0.85) < 0.001,
+            $"Expected final SmartTurnProbability≈0.85, got {res.SmartTurnProbability}");
+        Check(res.EndpointLatencyMs < 1100,
+            $"Expected early endpoint well before 3000ms max-wait, got {res.EndpointLatencyMs}ms");
+        Check(smartTurn.SeenLengths.Count == 2 && smartTurn.SeenLengths[0] < smartTurn.SeenLengths[1],
+            $"Expected Call #1 trimmed shorter than live Call #2 (got [{string.Join(",", smartTurn.SeenLengths)}])");
+        // Call #1 should have trimmed ~150 ms+ (speech 800 ms + 200 ms trailing = 1000 ms = 16000 samples,
+        // well below 800 + 350 = 1150 ms = 18400 samples).
+        Check(smartTurn.SeenLengths[0] is >= 15000 and <= 16640,
+            $"Expected Call #1 audio trimmed to ~200 ms trailing silence (~16000 samples), got {smartTurn.SeenLengths[0]}");
+    }
+
     Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel GPU TSE, Desktop Smart Turn, parallel Whisper race, SHA-256, telemetry, and settings tests passed.");
 }
 finally
@@ -1143,9 +1191,11 @@ sealed class QueueSmartTurnEngine(float[] probs) : ISmartTurnInferenceEngine
 {
     private int idx;
     public int Calls => idx;
+    public List<int> SeenLengths { get; } = [];
     public bool IsAvailable => true;
     public Task<float> PredictEndOfTurnAsync(ReadOnlyMemory<float> trailingAudio16k, CancellationToken ct)
     {
+        SeenLengths.Add(trailingAudio16k.Length);
         float p = probs[Math.Min(idx, probs.Length - 1)];
         idx++;
         return Task.FromResult(p);

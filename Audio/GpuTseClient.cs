@@ -77,6 +77,15 @@ public interface IGpuTseClient
         TimeSpan timeout,
         CancellationToken ct) => Task.FromResult<DesktopSmartTurnResponse?>(null);
 
+    Task<DesktopSmartTurnResponse?> EvaluateDesktopSmartTurnAsync(
+        string endpointUrl,
+        string? bearerToken,
+        string? sessionId,
+        ReadOnlyMemory<byte> trailingPcm16,
+        int trimTrailingSamples,
+        TimeSpan timeout,
+        CancellationToken ct) => EvaluateDesktopSmartTurnAsync(endpointUrl, bearerToken, sessionId, trailingPcm16, timeout, ct);
+
     Task<DesktopSttResult?> FinishDesktopSttAsync(
         string endpointUrl,
         string? bearerToken,
@@ -203,11 +212,21 @@ public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
         }
     }
 
+    public Task<DesktopSmartTurnResponse?> EvaluateDesktopSmartTurnAsync(
+        string endpointUrl,
+        string? bearerToken,
+        string? sessionId,
+        ReadOnlyMemory<byte> trailingPcm16,
+        TimeSpan timeout,
+        CancellationToken ct) =>
+        EvaluateDesktopSmartTurnAsync(endpointUrl, bearerToken, sessionId, trailingPcm16, 0, timeout, ct);
+
     public async Task<DesktopSmartTurnResponse?> EvaluateDesktopSmartTurnAsync(
         string endpointUrl,
         string? bearerToken,
         string? sessionId,
         ReadOnlyMemory<byte> trailingPcm16,
+        int trimTrailingSamples,
         TimeSpan timeout,
         CancellationToken ct)
     {
@@ -225,6 +244,8 @@ public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
             if (!string.IsNullOrEmpty(sessionId))
                 req.Headers.TryAddWithoutValidation("X-Tse-Session-Id", sessionId);
+            if (trimTrailingSamples > 0)
+                req.Headers.TryAddWithoutValidation("X-Smart-Turn-Trim-Samples", trimTrailingSamples.ToString());
             req.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", Math.Clamp((int)timeout.TotalMilliseconds, 30, 1000).ToString());
 
             using var resp = await http.SendAsync(req, cts.Token);

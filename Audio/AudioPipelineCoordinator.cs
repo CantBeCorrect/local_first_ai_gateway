@@ -367,6 +367,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         string? smartTurnBackend = cfg.AudioSmartTurnEnabled ? null : "disabled";
         bool speakerGateInvoked = false;
         bool smartTurnWaitingForContinuation = false;
+        double lastSmartTurnEvalSilenceMs = 0;
         double smartTurnHoldLimitMs = cfg.AudioSileroMinSilenceMs + cfg.AudioSmartTurnMaxWaitMs;
         double lastSpeechAudioMs = 0;
         double totalVadAudioMs = 0;
@@ -474,65 +475,85 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 lastSpeechAudioMs = vadUpdate.LastSpeechAudioMs;
                 speakerStage?.NoteSpeechStarted(Math.Max(0, rawFloats.Count - chunkFloats.Length));
             }
+            async Task<SmartTurnResult?> RunSmartTurnCheckAsync(int trimTrailingSamples)
+            {
+                SmartTurnResult? stResult = null;
+                float threshold = Math.Clamp(cfg.AudioSmartTurnThresholdPercent, 20, 95) / 100f;
+
+                // Try Desktop CPU Smart Turn first when awake and enabled (~25-40 ms vs >150 ms N100 timeout).
+                if (desktopSmartTurnEligible)
+                {
+                    var stStart = Stopwatch.GetTimestamp();
+                    bool useDesktopSession = tseSessionId is not null && tseCleanBufferIntact;
+                    ReadOnlyMemory<byte> trailingPcm = useDesktopSession
+                        ? ReadOnlyMemory<byte>.Empty
+                        : BuildTrailingPcm16(vadFloats, AudioConstants.SmartTurnMaxWindowSamples, trimTrailingSamples);
+                    var desktopResp = await tseClient.EvaluateDesktopSmartTurnAsync(
+                        desktopEndpoint!,
+                        desktopToken,
+                        useDesktopSession ? tseSessionId : null,
+                        trailingPcm,
+                        useDesktopSession ? trimTrailingSamples : 0,
+                        TimeSpan.FromMilliseconds(cfg.AudioSmartTurnTimeoutMs),
+                        ct);
+                    if (desktopResp is not null && float.IsFinite(desktopResp.Probability) && desktopResp.Probability is >= 0f and <= 1f)
+                    {
+                        double elapsedMs = Math.Round(Stopwatch.GetElapsedTime(stStart).TotalMilliseconds, 2);
+                        var outcome = desktopResp.Probability >= threshold ? SmartTurnOutcome.Complete : SmartTurnOutcome.Incomplete;
+                        stResult = new SmartTurnResult(outcome, desktopResp.Probability, elapsedMs);
+                        smartTurnBackend = string.IsNullOrWhiteSpace(desktopResp.Backend) ? "desktop_cpu" : desktopResp.Backend;
+                    }
+                }
+
+                // Implicit fallback to Proxmox N100 Smart Turn if Desktop was disabled, offline, errored, or timed out.
+                if (stResult is null && smartTurnStage is { IsAvailable: true })
+                {
+                    var audioForSt = BuildTrailingFloats(vadFloats, AudioConstants.SmartTurnMaxWindowSamples, trimTrailingSamples);
+                    stResult = await smartTurnStage.EvaluatePauseAsync(audioForSt, ct);
+                    smartTurnBackend = "proxmox_n100";
+                }
+
+                if (stResult is { } evaluated)
+                {
+                    smartTurnTotalMs = Math.Round((smartTurnTotalMs ?? 0) + evaluated.ElapsedMs, 2);
+                    if (!smartTurnInvoked)
+                    {
+                        smartTurnInvoked = true;
+                        stagesExecuted.Add("smart_turn");
+                    }
+
+                    if (evaluated.Outcome is SmartTurnOutcome.Complete or SmartTurnOutcome.Incomplete &&
+                        float.IsFinite(evaluated.Probability))
+                    {
+                        lastSmartTurnProbability = Math.Round(evaluated.Probability, 4);
+                        smartTurnEvaluations++;
+                    }
+                }
+
+                return stResult;
+            }
+
             if (vadUpdate.SpeechResumed)
+            {
                 smartTurnWaitingForContinuation = false;
+                lastSmartTurnEvalSilenceMs = 0;
+            }
 
             if (vadUpdate.HasDetectedSpeech)
             {
+                bool smartTurnAvailable = cfg.AudioSmartTurnEnabled && (desktopSmartTurnEligible || smartTurnStage is { IsAvailable: true });
                 if (vadUpdate.PauseThresholdReached)
                 {
-                    if (cfg.AudioSmartTurnEnabled && (desktopSmartTurnEligible || smartTurnStage is { IsAvailable: true }))
+                    if (smartTurnAvailable)
                     {
-                        SmartTurnResult? stResult = null;
-                        float threshold = Math.Clamp(cfg.AudioSmartTurnThresholdPercent, 20, 95) / 100f;
-
-                        // Try Desktop CPU Smart Turn first when awake and enabled (~25-40 ms vs >150 ms N100 timeout).
-                        if (desktopSmartTurnEligible)
-                        {
-                            var stStart = Stopwatch.GetTimestamp();
-                            bool useDesktopSession = tseSessionId is not null && tseCleanBufferIntact;
-                            ReadOnlyMemory<byte> trailingPcm = useDesktopSession
-                                ? ReadOnlyMemory<byte>.Empty
-                                : BuildTrailingPcm16(vadFloats, AudioConstants.SmartTurnMaxWindowSamples);
-                            var desktopResp = await tseClient.EvaluateDesktopSmartTurnAsync(
-                                desktopEndpoint!,
-                                desktopToken,
-                                useDesktopSession ? tseSessionId : null,
-                                trailingPcm,
-                                TimeSpan.FromMilliseconds(cfg.AudioSmartTurnTimeoutMs),
-                                ct);
-                            if (desktopResp is not null && float.IsFinite(desktopResp.Probability) && desktopResp.Probability is >= 0f and <= 1f)
-                            {
-                                double elapsedMs = Math.Round(Stopwatch.GetElapsedTime(stStart).TotalMilliseconds, 2);
-                                var outcome = desktopResp.Probability >= threshold ? SmartTurnOutcome.Complete : SmartTurnOutcome.Incomplete;
-                                stResult = new SmartTurnResult(outcome, desktopResp.Probability, elapsedMs);
-                                smartTurnBackend = string.IsNullOrWhiteSpace(desktopResp.Backend) ? "desktop_cpu" : desktopResp.Backend;
-                            }
-                        }
-
-                        // Implicit fallback to Proxmox N100 Smart Turn if Desktop was disabled, offline, errored, or timed out.
-                        if (stResult is null && smartTurnStage is { IsAvailable: true })
-                        {
-                            stResult = await smartTurnStage.EvaluatePauseAsync(vadFloats.ToArray(), ct);
-                            smartTurnBackend = "proxmox_n100";
-                        }
-
+                        // Trim excess trailing silence on the initial check to align with Smart Turn v3.2's
+                        // ~200 ms post-speech calibration (removing extra silence from min_silence_ms + chunking).
+                        double excessSilenceMs = Math.Max(0, vadUpdate.SilenceDurationMs - Math.Clamp(cfg.AudioSmartTurnTrailingSilenceMs, 0, 1000));
+                        int trimSamples = (int)Math.Round(excessSilenceMs * AudioConstants.SampleRate / 1000.0);
+                        lastSmartTurnEvalSilenceMs = vadUpdate.SilenceDurationMs;
+                        var stResult = await RunSmartTurnCheckAsync(trimSamples);
                         if (stResult is { } evaluated)
                         {
-                            smartTurnTotalMs = Math.Round((smartTurnTotalMs ?? 0) + evaluated.ElapsedMs, 2);
-                            if (!smartTurnInvoked)
-                            {
-                                smartTurnInvoked = true;
-                                stagesExecuted.Add("smart_turn");
-                            }
-
-                            if (evaluated.Outcome is SmartTurnOutcome.Complete or SmartTurnOutcome.Incomplete &&
-                                float.IsFinite(evaluated.Probability))
-                            {
-                                lastSmartTurnProbability = Math.Round(evaluated.Probability, 4);
-                                smartTurnEvaluations++;
-                            }
-
                             if (evaluated.Outcome == SmartTurnOutcome.Complete)
                             {
                                 endpointReason = EndpointReasons.SmartTurn;
@@ -557,10 +578,29 @@ public sealed class AudioPipelineCoordinator : IDisposable
                         return (true, vadUpdate.InSpeech);
                     }
                 }
-                else if (smartTurnWaitingForContinuation && !vadUpdate.InSpeech && vadUpdate.SilenceDurationMs >= smartTurnHoldLimitMs)
+                else if (smartTurnWaitingForContinuation && !vadUpdate.InSpeech)
                 {
-                    endpointReason = EndpointReasons.SmartTurnMaxWait;
-                    return (true, vadUpdate.InSpeech);
+                    if (vadUpdate.SilenceDurationMs >= smartTurnHoldLimitMs)
+                    {
+                        endpointReason = EndpointReasons.SmartTurnMaxWait;
+                        return (true, vadUpdate.InSpeech);
+                    }
+
+                    int recheckIntervalMs = Math.Clamp(cfg.AudioSmartTurnRecheckIntervalMs, 0, 2000);
+                    if (recheckIntervalMs > 0
+                        && smartTurnAvailable
+                        && (vadUpdate.SilenceDurationMs - lastSmartTurnEvalSilenceMs) >= recheckIntervalMs)
+                    {
+                        // Re-evaluate on the live growing silence buffer so a single-point probability dip
+                        // on Call #1 recovers quickly instead of holding until smart_turn_max_wait_ms.
+                        lastSmartTurnEvalSilenceMs = vadUpdate.SilenceDurationMs;
+                        var stResult = await RunSmartTurnCheckAsync(trimTrailingSamples: 0);
+                        if (stResult is { Outcome: SmartTurnOutcome.Complete })
+                        {
+                            endpointReason = EndpointReasons.SmartTurn;
+                            return (true, vadUpdate.InSpeech);
+                        }
+                    }
                 }
             }
 
@@ -999,14 +1039,22 @@ public sealed class AudioPipelineCoordinator : IDisposable
         _ = task.ContinueWith(static t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
     }
 
-    private static byte[] BuildTrailingPcm16(List<float> floats, int maxSamples)
+    private static float[] BuildTrailingFloats(List<float> floats, int maxSamples, int trimTrailingSamples = 0)
     {
         int count = floats.Count;
         if (count == 0) return [];
-        int take = Math.Min(count, maxSamples);
+        int trim = Math.Clamp(trimTrailingSamples, 0, Math.Max(0, count - AudioConstants.SileroFrameSamples));
+        int effectiveCount = count - trim;
+        int take = Math.Min(effectiveCount, maxSamples);
         var slice = new float[take];
-        floats.CopyTo(count - take, slice, 0, take);
-        return AudioDsp.Float32ToPcm16Array(slice);
+        floats.CopyTo(effectiveCount - take, slice, 0, take);
+        return slice;
+    }
+
+    private static byte[] BuildTrailingPcm16(List<float> floats, int maxSamples, int trimTrailingSamples = 0)
+    {
+        var slice = BuildTrailingFloats(floats, maxSamples, trimTrailingSamples);
+        return slice.Length == 0 ? [] : AudioDsp.Float32ToPcm16Array(slice);
     }
 
     private void RecordTurnOutcome(AudioStreamRequest request, AudioPipelineResult result, byte[]? unprocessedPcm = null, byte[]? processedPcm = null)
