@@ -398,39 +398,6 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
     async def test_query_and_remaining_candidate(self):
         out = await self.call("get_states", query="Deckenlampe")
         self.assertEqual(out["error"], "ambiguous_target")
-        # Same physical device exposing both media_player + remote with the same alias/name resolves to media_player!
-        tv_entities = [
-            idx_mod.EntityRecord(
-                entity_id="media_player.google_tv_streamer",
-                domain="media_player",
-                name="Living Room TV",
-                aliases=("Fernseher",),
-                capabilities=("turn_on", "turn_off"),
-                area_id="living",
-                area_name="Livingroom",
-                device_id="dev-tv-1",
-            ),
-            idx_mod.EntityRecord(
-                entity_id="remote.google_tv_streamer",
-                domain="remote",
-                name="Living Room TV",
-                aliases=("Fernseher",),
-                capabilities=("turn_on", "turn_off"),
-                area_id="living",
-                area_name="Livingroom",
-                device_id="dev-tv-1",
-            ),
-        ]
-        orig_index = self.s.index
-        self.s.index = idx_mod.EntityMetadataIndex(lambda: tv_entities)
-        self.s.index.rebuild_sync()
-        self.s.states["media_player.google_tv_streamer"] = ("off", {"friendly_name": "Living Room TV"})
-        self.s.states["remote.google_tv_streamer"] = ("off", {"friendly_name": "Living Room TV"})
-        tv_out = await self.call(action="turn_on", query="Fernseher")
-        self.assertTrue(tv_out["ok"], tv_out)
-        self.assertEqual(self.calls[-1][0], "media_player.google_tv_streamer")
-        self.calls.clear()
-        self.s.index = orig_index
         await self.call("get_states", entity_id="light.living_2")
         out = await self.call(action="turn_off", reference="remaining_candidates")
         self.assertTrue(out["ok"], out)
@@ -443,6 +410,39 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(result["groups"]), 1)
         result = await self.call("get_history", entity_id="sensor.heat", hours=1)
         self.assertIn("sensor.heat", json.dumps(result), result)
+
+    async def test_same_device_tv_disambiguation(self):
+        tv_entities = [
+            idx_mod.EntityRecord(
+                entity_id="media_player.google_tv_streamer",
+                domain="media_player",
+                name="Living Room TV",
+                aliases=("Fernseher",),
+                capabilities=("turn_on", "turn_off"),
+                area_id="living",
+                area_name="Livingroom",
+                device_id="dev-tv-1",
+                registry_id="media_player.google_tv_streamer",
+            ),
+            idx_mod.EntityRecord(
+                entity_id="remote.google_tv_streamer",
+                domain="remote",
+                name="Living Room TV",
+                aliases=("Fernseher",),
+                capabilities=("turn_on", "turn_off"),
+                area_id="living",
+                area_name="Livingroom",
+                device_id="dev-tv-1",
+                registry_id="remote.google_tv_streamer",
+            ),
+        ]
+        self.s.index = idx_mod.EntityMetadataIndex(lambda: tv_entities)
+        self.s.index.rebuild_sync()
+        self.set("media_player.google_tv_streamer", "off", friendly_name="Living Room TV")
+        self.set("remote.google_tv_streamer", "off", friendly_name="Living Room TV")
+        tv_out = await self.call(action="turn_on", query="Fernseher")
+        self.assertTrue(tv_out["ok"], tv_out)
+        self.assertEqual(self.calls[-1][0], "media_player.google_tv_streamer")
 
     async def test_history_window_correction_uses_home_midnight(self):
         self.now = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
