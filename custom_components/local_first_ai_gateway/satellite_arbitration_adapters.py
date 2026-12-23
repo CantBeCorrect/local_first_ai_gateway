@@ -637,16 +637,22 @@ def resolve_live_presence_signal(
                 is_instant_occupancy=True,
             )
 
-    # Step 2: live reading of configured presence entity (e.g. Bermuda area sensor)
+    # Step 2: live reading of configured presence entity (e.g. Bermuda area sensor or device_tracker)
     if not presence_entity_id:
         return None
     st = hass.states.get(presence_entity_id)
     if st is None:
         return None
     raw_state = str(getattr(st, "state", "") or "").strip()
-    if raw_state.casefold() in _UNSET_STATES:
+    if raw_state.casefold() in _UNSET_STATES or raw_state.casefold() in ("not_home", "away"):
         return None
-    ts = getattr(st, "last_updated", None) or getattr(st, "last_changed", None)
+    # Prefer HA's last_reported (refreshed on every tracker report even while staying in the same room)
+    # before falling back to last_updated / last_changed.
+    ts = (
+        getattr(st, "last_reported", None)
+        or getattr(st, "last_updated", None)
+        or getattr(st, "last_changed", None)
+    )
     age = 0.0
     if isinstance(ts, datetime):
         if ts.tzinfo is None:
@@ -654,19 +660,36 @@ def resolve_live_presence_signal(
         age = max(0.0, (utc_now - ts).total_seconds())
         if age > presence_max_age_seconds:
             return None
-    aid = area_by_name.get(raw_state.casefold())
+
+    # Resolve area from entity state (sensor.bermuda_*_area) OR attributes (device_tracker.bermuda_* where state="home").
+    attrs = getattr(st, "attributes", None) or {}
+    area_candidates: list[str] = [raw_state]
+    for attr_key in ("area_id", "area", "room"):
+        attr_val = attrs.get(attr_key)
+        if isinstance(attr_val, str) and attr_val.strip():
+            cand = attr_val.strip()
+            if cand.casefold() not in _UNSET_STATES and cand not in area_candidates:
+                area_candidates.append(cand)
+
+    aid: str | None = None
+    for cand in area_candidates:
+        aid = area_by_name.get(cand.casefold())
+        if aid is not None:
+            break
     if aid is None:
         # Allow matching against known satellite areas even in pure-Python mocks without area_registry.
-        for sat_aid, sat_fid in satellite_areas.values():
-            if sat_aid and sat_aid.casefold() == raw_state.casefold():
-                return PresenceSignal(
-                    area_id=sat_aid,
-                    floor_id=sat_fid,
-                    observed_monotonic=max(0.0, now_monotonic - age),
-                    source="ha_presence",
-                    is_resident=True,
-                    is_instant_occupancy=False,
-                )
+        for cand in area_candidates:
+            cand_cf = cand.casefold()
+            for sat_aid, sat_fid in satellite_areas.values():
+                if sat_aid and sat_aid.casefold() == cand_cf:
+                    return PresenceSignal(
+                        area_id=sat_aid,
+                        floor_id=sat_fid,
+                        observed_monotonic=max(0.0, now_monotonic - age),
+                        source="ha_presence",
+                        is_resident=True,
+                        is_instant_occupancy=False,
+                    )
         return None
     fid = area_by_id.get(aid, (aid, None))[1]
     return PresenceSignal(

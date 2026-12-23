@@ -1335,12 +1335,168 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         assert steady_noise is not None
         self.assertGreater(close_sig.score - steady_noise.score, 7.0)
 
-        # Configurable level_weight & noise_floor_dbfs parameters work as expected
+        # Warm close-talk mic (Echo Show / VACA proximity bass + high SNR) beats bright high-passed distant mic (Voice PE XMOS)
+        warm_close = array.array("h")
+        bright_distant = array.array("h")
+        sr = 16000
+        cycle = int(0.16 * sr)
+        quiet = int(0.06 * sr)
+        for i in range(int(0.80 * sr)):
+            pos = i % cycle
+            amp_c = 0.005 if pos < quiet else 0.25
+            # Warm mic: 80% fundamental/low-mid + 20% mid/high formants
+            vc = amp_c * (
+                0.80 * math.sin(2.0 * math.pi * 165.0 * i / sr)
+                + 0.15 * math.sin(2.0 * math.pi * 550.0 * i / sr)
+                + 0.05 * math.sin(2.0 * math.pi * 2200.0 * i / sr)
+            )
+            warm_close.append(max(-32767, min(32767, int(vc * 32767.0))))
+            amp_d = 0.018 if pos < quiet else 0.08
+            # Bright high-passed distant mic: low-cut + boosted upper-midrange + higher reverb floor
+            vd = amp_d * (
+                0.20 * math.sin(2.0 * math.pi * 400.0 * i / sr)
+                + 0.45 * math.sin(2.0 * math.pi * 1400.0 * i / sr)
+                + 0.35 * math.sin(2.0 * math.pi * 2900.0 * i / sr)
+            )
+            bright_distant.append(max(-32767, min(32767, int(vd * 32767.0))))
+        if sys.byteorder != "little":
+            warm_close.byteswap()
+            bright_distant.byteswap()
+        warm_close_sig = arb.estimate_pcm16_audio_quality(warm_close.tobytes())
+        bright_dist_sig = arb.estimate_pcm16_audio_quality(bright_distant.tobytes())
+        assert warm_close_sig is not None and bright_dist_sig is not None
+        self.assertGreater(warm_close_sig.score - bright_dist_sig.score, 10.0)
+
+        # Configurable snr_weight, snr_cap_db, level_weight & noise_floor_dbfs parameters work as expected
         custom_floor_silence = arb.estimate_pcm16_audio_quality(
             b"\x00\x00" * 6400, sample_rate=16000, level_weight=0.5, noise_floor_dbfs=-50.0
         )
         assert custom_floor_silence is not None
         self.assertAlmostEqual(custom_floor_silence.score, -50.0, places=2)
+        capped_sig = arb.estimate_pcm16_audio_quality(
+            synth_pcm(0.80, speech_amp=0.25, floor_amp=0.005), snr_weight=1.0, snr_cap_db=16.0
+        )
+        uncapped_sig = arb.estimate_pcm16_audio_quality(
+            synth_pcm(0.80, speech_amp=0.25, floor_amp=0.005), snr_weight=1.5, snr_cap_db=40.0
+        )
+        assert capped_sig is not None and uncapped_sig is not None
+        self.assertGreater(uncapped_sig.score - capped_sig.score, 20.0)
+
+    async def test_bermuda_device_tracker_area_attribute_and_last_reported_freshness(self) -> None:
+        """Bermuda device_tracker (state='home', attributes.area='Kitchen') resolves area via last_reported."""
+        from datetime import datetime, timedelta, timezone
+
+        now_utc = datetime(2026, 12, 23, 19, 53, 0, tzinfo=timezone.utc)
+        tracker_id = "device_tracker.bermuda_phone_tracker"
+        sat_areas = {
+            "assist_satellite.vaca": ("kitchen", "first"),
+            "assist_satellite.living_pe": ("livingroom", "first"),
+        }
+
+        # State unchanged for 10 minutes while user stayed in Kitchen, but last_reported updated 20s ago!
+        fresh_tracker = types.SimpleNamespace(
+            entity_id=tracker_id,
+            state="home",
+            attributes={"area": "Kitchen", "scanner": "esp32-6"},
+            last_changed=now_utc - timedelta(minutes=10),
+            last_updated=now_utc - timedelta(minutes=5),
+            last_reported=now_utc - timedelta(seconds=20),
+        )
+        hass_fresh = types.SimpleNamespace(states={tracker_id: fresh_tracker})
+        sig = adapters.resolve_live_presence_signal(
+            hass_fresh,
+            presence_mode="presence_only",
+            presence_entity_id=tracker_id,
+            satellite_areas=sat_areas,
+            now_monotonic=1000.0,
+            presence_max_age_seconds=120.0,
+            now_utc=now_utc,
+        )
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig.area_id, "kitchen")
+        self.assertEqual(sig.floor_id, "first")
+        self.assertFalse(sig.is_instant_occupancy)
+
+        # Truly stale last_reported (> 120s) or away ('not_home') returns None
+        stale_tracker = types.SimpleNamespace(
+            entity_id=tracker_id,
+            state="home",
+            attributes={"area": "Kitchen"},
+            last_changed=now_utc - timedelta(minutes=10),
+            last_updated=now_utc - timedelta(minutes=10),
+            last_reported=now_utc - timedelta(seconds=180),
+        )
+        self.assertIsNone(
+            adapters.resolve_live_presence_signal(
+                types.SimpleNamespace(states={tracker_id: stale_tracker}),
+                presence_mode="presence_only",
+                presence_entity_id=tracker_id,
+                satellite_areas=sat_areas,
+                now_monotonic=1000.0,
+                presence_max_age_seconds=120.0,
+                now_utc=now_utc,
+            )
+        )
+        away_tracker = types.SimpleNamespace(
+            entity_id=tracker_id,
+            state="not_home",
+            attributes={"area": "Kitchen"},
+            last_reported=now_utc - timedelta(seconds=5),
+        )
+        self.assertIsNone(
+            adapters.resolve_live_presence_signal(
+                types.SimpleNamespace(states={tracker_id: away_tracker}),
+                presence_mode="presence_only",
+                presence_entity_id=tracker_id,
+                satellite_areas=sat_areas,
+                now_monotonic=1000.0,
+                presence_max_age_seconds=120.0,
+                now_utc=now_utc,
+            )
+        )
+
+        # Verify ranking order: conclusive sound metrics beat Bermuda presence, while Bermuda breaks audio ties!
+        clock = VirtualClock(6000.0)
+        adapter = adapters.SimulatedNativeGateAdapter()
+        cfg = adapters.build_arbitration_config(
+            "entry-order",
+            ["assist_satellite.vaca", "assist_satellite.living_pe"],
+            mode="active",
+            collection_window_ms=150,
+            preferred_satellites=["assist_satellite.living_pe"],
+            satellite_areas=sat_areas,
+            audio_tie_epsilon=3.0,
+        )
+        coord = arb.SatelliteArbitrationCoordinator(cfg, adapter, clock=clock, sleep_fn=clock.sleep)
+        # User walked to Livingroom before Bermuda updated (still says kitchen), but Livingroom audio is +12 dB better -> audio wins!
+        bermuda_kitchen = arb.PresenceSignal(area_id="kitchen", floor_id="first", observed_monotonic=clock() - 5.0)
+        await coord.register_candidate(
+            arb.ArbitrationCandidate(
+                "r-ord-vaca",
+                "assist_satellite.vaca",
+                clock(),
+                1,
+                audio_metric=arb.AudioQualitySignal(score=-26.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+                presence_signal=bermuda_kitchen,
+            )
+        )
+        await coord.register_candidate(
+            arb.ArbitrationCandidate(
+                "r-ord-pe",
+                "assist_satellite.living_pe",
+                clock(),
+                1,
+                audio_metric=arb.AudioQualitySignal(score=-14.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"),
+                presence_signal=bermuda_kitchen,
+            )
+        )
+        clock.advance(0.20)
+        d_v = await coord.try_admit("r-ord-vaca")
+        d_p = await coord.try_admit("r-ord-pe")
+        self.assertTrue(d_p.admitted)
+        self.assertFalse(d_v.admitted)
+        self.assertEqual(d_p.winner_reason, "calibrated_audio")
 
     async def test_tier1_acoustic_snr_beats_preferred_satellite_in_cluster_and_late_overlap(self) -> None:
         """Close non-preferred satellite beats distant preferred satellite in both simultaneous and lagging overlaps."""

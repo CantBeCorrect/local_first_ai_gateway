@@ -119,16 +119,20 @@ def estimate_pcm16_audio_quality(
     pcm_bytes: bytes | bytearray | memoryview,
     sample_rate: int = 16000,
     *,
+    snr_weight: float = 1.25,
+    snr_cap_db: float = 36.0,
     level_weight: float = 0.35,
     noise_floor_dbfs: float = -60.0,
 ) -> AudioQualitySignal | None:
-    """Estimate acoustic voice proximity & clarity from raw 16-bit signed LE mono PCM.
+    """Estimate EQ-neutral acoustic voice proximity & SNR from raw 16-bit signed LE mono PCM.
 
     Splits audio into 20 ms frames, rejects narrowband tonal wake-word chimes and steady
     low-frequency hum (using the Cauchy-Schwarz spectral-spread ratio hf2 / hf1^2), then
-    combines capped high-pass speech modulation (0..12 dB), gain-invariant spectral clarity
-    (high-pass minus broadband RMS), and sustained pre-emphasized speech level (75th
-    percentile). Returns None when fewer than 240 ms of PCM is provided.
+    combines broadband speech-to-floor dynamic range (90th minus 10th percentile RMS,
+    invariant to both static mic EQ curves and gain/AGC) with level_weight-scaled broadband
+    speech loudness above the noise floor. Avoiding high-pass tilt penalties ensures warm
+    close-talk microphones (e.g. Echo Show / VACA) are never penalized against high-pass
+    DSP far-field microphones (e.g. Voice PE XMOS). Returns None when < 240 ms of PCM.
     """
     if sample_rate <= 0:
         return None
@@ -147,14 +151,13 @@ def estimate_pcm16_audio_quality(
 
     clamped_floor_dbfs = max(-96.0, min(-10.0, float(noise_floor_dbfs)))
     noise_floor_rms = 10.0 ** (clamped_floor_dbfs / 20.0)
+    clamped_snr_weight = max(0.5, min(2.0, float(snr_weight)))
+    clamped_snr_cap_db = max(12.0, min(48.0, float(snr_cap_db)))
     clamped_weight = max(0.0, min(1.0, float(level_weight)))
-    hp_weight = 0.5 + clamped_weight
-    clarity_weight = 1.0 - 0.5 * clamped_weight
+    floor_score = (0.5 + clamped_weight) * clamped_floor_dbfs
 
     inv_scale = 1.0 / 32768.0
     bb_rms: list[float] = []
-    hp_rms: list[float] = []
-    hp_denom = max(1, samples_per_frame - 1)
     for i in range(n_frames):
         start = i * samples_per_frame
         end = start + samples_per_frame
@@ -162,7 +165,6 @@ def estimate_pcm16_audio_quality(
         sq = 0.0
         d1_sq = 0.0
         d2_sq = 0.0
-        hp_sq = 0.0
         prev1 = 0
         prev2 = 0
         for j, s in enumerate(seg):
@@ -170,15 +172,12 @@ def estimate_pcm16_audio_quality(
             if j >= 1:
                 d1 = s - prev1
                 d1_sq += d1 * d1
-                hp = s - 0.95 * prev1
-                hp_sq += hp * hp
             if j >= 2:
                 d2 = s - 2 * prev1 + prev2
                 d2_sq += d2 * d2
             prev2 = prev1
             prev1 = s
         r = math.sqrt(sq / samples_per_frame) * inv_scale
-        hpr = math.sqrt(hp_sq / hp_denom) * inv_scale
         if sq > 0.0:
             hf1 = d1_sq / sq
             hf2 = d2_sq / sq
@@ -187,33 +186,36 @@ def estimate_pcm16_audio_quality(
             if r > 0.015 and hf1 < 0.25 and hf2 < 2.2 * (hf1 * hf1 + 1e-9):
                 continue
         bb_rms.append(r)
-        hp_rms.append(hpr)
 
     if len(bb_rms) < 4:
-        floor_score = round(hp_weight * clamped_floor_dbfs, 2)
         return AudioQualitySignal(
-            score=floor_score,
+            score=round(floor_score, 2),
             metric_kind=_PCM16_METRIC_KIND,
             calibrated=True,
             scale_id=_PCM16_SCALE_ID,
         )
 
     bb_rms.sort()
-    hp_rms.sort()
+    bb10 = _percentile(bb_rms, 0.10)
     bb75 = _percentile(bb_rms, 0.75)
-    hp10 = _percentile(hp_rms, 0.10)
-    hp75 = _percentile(hp_rms, 0.75)
-    hp90 = _percentile(hp_rms, 0.90)
-    if bb75 is None or hp10 is None or hp75 is None or hp90 is None:
+    bb90 = _percentile(bb_rms, 0.90)
+    if bb10 is None or bb75 is None or bb90 is None:
         return None
 
+    if bb90 <= noise_floor_rms:
+        return AudioQualitySignal(
+            score=round(floor_score, 2),
+            metric_kind=_PCM16_METRIC_KIND,
+            calibrated=True,
+            scale_id=_PCM16_SCALE_ID,
+        )
+
+    bb10_db = 20.0 * math.log10(max(bb10, noise_floor_rms))
     bb75_db = 20.0 * math.log10(max(bb75, noise_floor_rms))
-    hp10_db = 20.0 * math.log10(max(hp10, noise_floor_rms))
-    hp75_db = 20.0 * math.log10(max(hp75, noise_floor_rms))
-    hp90_db = 20.0 * math.log10(max(hp90, noise_floor_rms))
-    mod_db = min(12.0, max(0.0, hp90_db - hp10_db))
-    clarity_db = min(0.0, hp75_db - bb75_db)
-    score = round(mod_db + clarity_weight * clarity_db + hp_weight * hp75_db, 2)
+    bb90_db = 20.0 * math.log10(max(bb90, noise_floor_rms))
+    snr_db = min(clamped_snr_cap_db, max(0.0, bb90_db - bb10_db))
+    level_above_floor = max(0.0, bb75_db - clamped_floor_dbfs)
+    score = round(floor_score + clamped_snr_weight * snr_db + clamped_weight * level_above_floor, 2)
     return AudioQualitySignal(
         score=score,
         metric_kind=_PCM16_METRIC_KIND,

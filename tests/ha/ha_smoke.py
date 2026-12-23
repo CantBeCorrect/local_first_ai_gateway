@@ -530,6 +530,8 @@ async def validate_option_entities():
     assert entities["arbitration_audio_enabled"].is_on is True
     assert entities["arbitration_audio_wait_ms"].native_value == 450
     assert entities["arbitration_audio_tie_epsilon_db"].native_value == 3
+    assert entities["arbitration_audio_snr_weight_percent"].native_value == 125
+    assert entities["arbitration_audio_snr_cap_db"].native_value == 36
     assert entities["arbitration_audio_level_weight_percent"].native_value == 35
     assert entities["arbitration_audio_min_speech_ms"].native_value == 320
     assert entities["arbitration_audio_min_quiet_ms"].native_value == 400
@@ -537,10 +539,14 @@ async def validate_option_entities():
     assert entities["arbitration_audio_noise_floor_dbfs"].native_value == -60
     await entities["arbitration_audio_wait_ms"].async_set_native_value(600)
     await entities["arbitration_audio_tie_epsilon_db"].async_set_native_value(5)
+    await entities["arbitration_audio_snr_weight_percent"].async_set_native_value(110)
+    await entities["arbitration_audio_snr_cap_db"].async_set_native_value(30)
     await entities["arbitration_audio_noise_floor_dbfs"].async_set_native_value(-55)
     await entities["arbitration_audio_enabled"].async_turn_off()
     assert entry.options["arbitration_audio_wait_ms"] == 600
     assert entry.options["arbitration_audio_tie_epsilon_db"] == 5
+    assert entry.options["arbitration_audio_snr_weight_percent"] == 110
+    assert entry.options["arbitration_audio_snr_cap_db"] == 30
     assert entry.options["arbitration_audio_noise_floor_dbfs"] == -55
     assert entry.options["arbitration_audio_enabled"] is False
     assert integration._voice_options_snapshot(entry.options)[9:12] == (False, 600, 5)
@@ -580,6 +586,8 @@ async def validate_option_entities():
         ("arbitration_presence_max_age_seconds", "async_set_native_value", (4,)),
         ("arbitration_audio_wait_ms", "async_set_native_value", (2500,)),
         ("arbitration_audio_tie_epsilon_db", "async_set_native_value", (25,)),
+        ("arbitration_audio_snr_weight_percent", "async_set_native_value", (250,)),
+        ("arbitration_audio_snr_cap_db", "async_set_native_value", (60,)),
         ("arbitration_audio_noise_floor_dbfs", "async_set_native_value", (-20,)),
     ):
         before = dict(entry.options)

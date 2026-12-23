@@ -625,6 +625,8 @@ Open the gateway device or the **AI Gateway → Configuration** dashboard. Chang
 - `switch.local_first_ai_gateway_satellite_arbitration_audio_enabled`
 - `number.local_first_ai_gateway_satellite_arbitration_audio_wait_ms`
 - `number.local_first_ai_gateway_satellite_arbitration_audio_tie_epsilon_db`
+- `number.local_first_ai_gateway_satellite_arbitration_audio_snr_weight_percent`
+- `number.local_first_ai_gateway_satellite_arbitration_audio_snr_cap_db`
 - `number.local_first_ai_gateway_satellite_arbitration_audio_level_weight_percent`
 - `number.local_first_ai_gateway_satellite_arbitration_audio_min_speech_ms`
 - `number.local_first_ai_gateway_satellite_arbitration_audio_min_quiet_ms`

@@ -24,12 +24,16 @@ from .const import (
     CONF_ARBITRATION_AUDIO_MIN_SPEECH_MS,
     CONF_ARBITRATION_AUDIO_MONITOR_MAX_MS,
     CONF_ARBITRATION_AUDIO_NOISE_FLOOR_DBFS,
+    CONF_ARBITRATION_AUDIO_SNR_CAP_DB,
+    CONF_ARBITRATION_AUDIO_SNR_WEIGHT_PERCENT,
     DEFAULT_ARBITRATION_AUDIO_ENABLED,
     DEFAULT_ARBITRATION_AUDIO_LEVEL_WEIGHT_PERCENT,
     DEFAULT_ARBITRATION_AUDIO_MIN_QUIET_MS,
     DEFAULT_ARBITRATION_AUDIO_MIN_SPEECH_MS,
     DEFAULT_ARBITRATION_AUDIO_MONITOR_MAX_MS,
     DEFAULT_ARBITRATION_AUDIO_NOISE_FLOOR_DBFS,
+    DEFAULT_ARBITRATION_AUDIO_SNR_CAP_DB,
+    DEFAULT_ARBITRATION_AUDIO_SNR_WEIGHT_PERCENT,
 )
 from .entities import GatewayEntity
 from .satellite_arbitration import estimate_pcm16_audio_quality
@@ -177,6 +181,33 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
         audio_arb_enabled = bool(
             entry_options.get(CONF_ARBITRATION_AUDIO_ENABLED, DEFAULT_ARBITRATION_AUDIO_ENABLED)
         )
+        snr_weight = max(
+            0.5,
+            min(
+                2.0,
+                int(
+                    entry_options.get(
+                        CONF_ARBITRATION_AUDIO_SNR_WEIGHT_PERCENT,
+                        DEFAULT_ARBITRATION_AUDIO_SNR_WEIGHT_PERCENT,
+                    )
+                )
+                / 100.0,
+            ),
+        )
+        snr_cap_db = float(
+            max(
+                12,
+                min(
+                    48,
+                    int(
+                        entry_options.get(
+                            CONF_ARBITRATION_AUDIO_SNR_CAP_DB,
+                            DEFAULT_ARBITRATION_AUDIO_SNR_CAP_DB,
+                        )
+                    ),
+                ),
+            )
+        )
         level_weight = max(
             0.0,
             min(
@@ -268,6 +299,8 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                             sig = estimate_pcm16_audio_quality(
                                 buf,
                                 sample_rate=sample_rate,
+                                snr_weight=snr_weight,
+                                snr_cap_db=snr_cap_db,
                                 level_weight=level_weight,
                                 noise_floor_dbfs=noise_floor_dbfs,
                             )
@@ -294,6 +327,8 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                 sig = estimate_pcm16_audio_quality(
                     buf,
                     sample_rate=sample_rate,
+                    snr_weight=snr_weight,
+                    snr_cap_db=snr_cap_db,
                     level_weight=level_weight,
                     noise_floor_dbfs=noise_floor_dbfs,
                 )

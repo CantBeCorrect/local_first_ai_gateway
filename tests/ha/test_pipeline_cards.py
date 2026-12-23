@@ -160,6 +160,8 @@ def main():
             ['switch.' + P + 'satellite_arbitration_audio_enabled']: mk('on'),
             ['number.' + P + 'satellite_arbitration_audio_wait_ms']: mk('450', { min: 0, max: 2000, step: 50, unit_of_measurement: 'ms' }),
             ['number.' + P + 'satellite_arbitration_audio_tie_epsilon_db']: mk('3', { min: 0, max: 20, step: 1, unit_of_measurement: 'dB' }),
+            ['number.' + P + 'satellite_arbitration_audio_snr_weight_percent']: mk('125', { min: 50, max: 200, step: 5, unit_of_measurement: '%' }),
+            ['number.' + P + 'satellite_arbitration_audio_snr_cap_db']: mk('36', { min: 12, max: 48, step: 2, unit_of_measurement: 'dB' }),
             ['number.' + P + 'satellite_arbitration_audio_level_weight_percent']: mk('35', { min: 0, max: 100, step: 5, unit_of_measurement: '%' }),
             ['number.' + P + 'satellite_arbitration_audio_min_speech_ms']: mk('320', { min: 240, max: 1000, step: 20, unit_of_measurement: 'ms' }),
             ['number.' + P + 'satellite_arbitration_audio_min_quiet_ms']: mk('400', { min: 240, max: 1500, step: 20, unit_of_measurement: 'ms' }),
