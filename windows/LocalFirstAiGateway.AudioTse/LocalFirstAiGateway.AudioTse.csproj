@@ -7,13 +7,6 @@
     <AssemblyName>LocalFirstAiGateway.AudioTse</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.AI.DirectML" Version="1.15.4" GeneratePathProperty="true" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.20.1" />
-  </ItemGroup>
-  <ItemGroup>
-    <None Include="$(PkgMicrosoft_AI_DirectML)\bin\x64-win\DirectML.dll"
-          Link="DirectML.dll"
-          CopyToOutputDirectory="PreserveNewest"
-          CopyToPublishDirectory="PreserveNewest" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
   </ItemGroup>
 </Project>

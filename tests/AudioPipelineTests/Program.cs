@@ -763,6 +763,38 @@ try
         Check(!dRecover.SpeakerChangeDetected, "Speaker A recovery after single noisy window must reset mismatch");
     }
 
+    // 16. Stage 4 anchor must be collected strictly from VAD-active speech frames (never pre-speech silence/noise).
+    {
+        byte[]? capturedAnchor = null;
+        var anchorTse = new FakeGpuTseClient(markerByte: 0x33, onStartSession: a => capturedAnchor = a.ToArray());
+        using var coord = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("ok"),
+            anchorTse,
+            _ => new AudioGpuTseEligibility(true, null, "http://10.0.0.5:11435", "tok", 4096),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine());
+
+        var cfg = DefaultAudioSettings() with
+        {
+            AudioSpeakerGateEnabled = false,
+            AudioSmartTurnEnabled = false,
+            AudioGpuTseEnabled = true,
+            AudioSpeakerGateAnchorMs = 400
+        };
+        // 1000ms of pre-speech quiet noise (below VAD threshold 0.05) followed by 1000ms of loud speech + 600ms silence.
+        var pcm = Concat(MakeTonePcm(1000, 0.01f, 2000.0), MakeTonePcm(1000, 0.45f, 350.0), MakeSilencePcm(600));
+        var res = await coord.ProcessAudioStreamAsync(
+            new MemoryStream(pcm),
+            new AudioStreamRequest("de", 16000, null, "assist_satellite.office", null, "run-anchor"),
+            cfg,
+            CancellationToken.None);
+        Check(res.GpuTseUsed && capturedAnchor is not null && capturedAnchor.Length >= 400 * AudioConstants.BytesPerSecond / 1000,
+            "Stage 4 should start session after collecting anchor_ms of active speech");
+        float anchorRms = AudioDsp.ComputeRms(AudioDsp.Pcm16ToFloat32Array(capturedAnchor!));
+        Check(anchorRms > 0.15f, $"Stage 4 anchor must contain active speech (RMS>0.15), not pre-speech silence (got RMS={anchorRms:F4})");
+    }
+
     Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel GPU TSE, SHA-256, telemetry, and settings tests passed.");
 }
 finally
@@ -883,7 +915,7 @@ sealed class CallbackDisposable(Action onDispose) : IDisposable
     public void Dispose() => onDispose();
 }
 
-sealed class FakeGpuTseClient(int delayMs = 0, byte? markerByte = null, bool chunkOnlyDelay = false) : IGpuTseClient
+sealed class FakeGpuTseClient(int delayMs = 0, byte? markerByte = null, bool chunkOnlyDelay = false, Action<ReadOnlyMemory<byte>>? onStartSession = null) : IGpuTseClient
 {
     public int SessionCalls { get; private set; }
     public int ChunkCalls { get; private set; }
@@ -894,6 +926,7 @@ sealed class FakeGpuTseClient(int delayMs = 0, byte? markerByte = null, bool chu
     public async Task<string?> StartSessionAsync(string endpointUrl, string? bearerToken, ReadOnlyMemory<byte> anchorPcm16, float[]? anchorEmbedding, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
     {
         SessionCalls++;
+        onStartSession?.Invoke(anchorPcm16);
         if (delayMs > 0 && !chunkOnlyDelay)
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);

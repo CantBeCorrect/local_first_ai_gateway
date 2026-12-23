@@ -222,14 +222,17 @@ internal sealed class AudioTseManager : IDisposable
     {
         try
         {
-            var path = Path.Combine(
+            var dir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                 "LocalFirstAiGateway",
-                "audio-models",
-                "usef_tse_tfgridnet_whamr.onnx");
-            if (!File.Exists(path)) return false;
-            var info = new FileInfo(path);
-            return info.Length > 0 && info.Length <= 256L * 1024 * 1024;
+                "audio-models");
+            var enrollPath = Path.Combine(dir, "voxlock_enroll.onnx");
+            var chunkPath = Path.Combine(dir, "voxlock_chunk_int8.onnx");
+            if (!File.Exists(enrollPath) || !File.Exists(chunkPath)) return false;
+            var enrollInfo = new FileInfo(enrollPath);
+            var chunkInfo = new FileInfo(chunkPath);
+            return enrollInfo.Length > 0 && enrollInfo.Length <= 256L * 1024 * 1024
+                && chunkInfo.Length > 0 && chunkInfo.Length <= 256L * 1024 * 1024;
         }
         catch
         {
@@ -323,7 +326,7 @@ internal sealed class AudioTseManager : IDisposable
                         modelReady = isModelReady(),
                         sidecarRunning = sidecar.IsRunning,
                         freeVramMiB = freeVram,
-                        provider = "DirectML",
+                        provider = "VoxLock-CPU",
                         listenAddress = listenIp.ToString()
                     };
                     using var req = new HttpRequestMessage(HttpMethod.Post, cfg.GatewayUrl.TrimEnd('/') + "/gateway/agent/audio-tse")
@@ -529,6 +532,8 @@ internal sealed class AudioTseManager : IDisposable
                 msg.Content.Headers.TryAddWithoutValidation("Content-Type", ctHeader);
             if (incoming.Headers.TryGetValue("x-tse-session-id", out var sid))
                 msg.Headers.TryAddWithoutValidation("X-Tse-Session-Id", sid);
+            if (incoming.Headers.TryGetValue("x-tse-flush", out var flushHdr))
+                msg.Headers.TryAddWithoutValidation("X-Tse-Flush", flushHdr);
             msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
 
             using var resp = await sidecarHttp.SendAsync(msg, timeoutCts.Token);

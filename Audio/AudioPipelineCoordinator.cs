@@ -480,8 +480,10 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 tseSessionId = null;
             }
 
-            // Check Stage 3 safety-net decision on the raw stream before streaming!
-            if (safetyDecision is { SpeakerChangeDetected: true })
+            // Check Stage 3 safety-net decision on the raw stream ONLY when Stage 4 has hard-failed;
+            // a single transient chunk timeout while Stage 4 is active must not let raw background noise
+            // trigger a premature speaker_change cutoff.
+            if (hardFailure && safetyDecision is { SpeakerChangeDetected: true })
             {
                 endpointReason = EndpointReasons.SpeakerChange;
                 discardTailOnFinish = true;
@@ -543,15 +545,19 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 }
 
                 // CPU path (and initial onset window before GPU TSE anchor is established):
-                rawPcmForAnchor.Write(chunkBytes, 0, chunkBytes.Length);
                 var chunkFloats = AudioDsp.Pcm16ToFloat32Array(chunkBytes);
                 foreach (var f in chunkFloats) rawFloats.Add(f);
 
                 var (stopVad, inSpeech) = await EvaluateVadAndSmartTurnAsync(chunkFloats);
                 speakerStage?.ObserveAudio(chunkFloats, inSpeech);
 
-                // Stream live to Wyoming STT as soon as speech starts (or immediately if VAD unavailable).
+                // Collect Stage 4 enrollment anchor strictly from VAD-active speech frames so pre-speech
+                // silence or background TV/music never poisons the target speaker voiceprint!
                 bool speechStarted = vadStage is not { IsAvailable: true } || vadStage.HasDetectedSpeech;
+                if (inSpeech || vadStage is not { IsAvailable: true })
+                    rawPcmForAnchor.Write(chunkBytes, 0, chunkBytes.Length);
+
+                // Stream live to Wyoming STT as soon as speech starts (or immediately if VAD unavailable).
                 if (speechStarted)
                 {
                     // Stream behind rolling mismatch_ms tail if Stage 3 is active (and GPU TSE not yet active).
@@ -583,13 +589,14 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     var anchorSlice = rawPcmForAnchor.GetBuffer().AsMemory(0, minAnchorBytes);
                     using (enterGpuWork?.Invoke())
                     {
+                        var sessionInitTimeout = TimeSpan.FromMilliseconds(Math.Max(cfg.AudioGpuTseTimeoutMs, 300));
                         tseSessionId = await tseClient.StartSessionAsync(
                             tseEligibility.EndpointUrl!,
                             tseEligibility.BearerToken,
                             anchorSlice,
                             speakerStage?.AnchorEmbedding,
                             cfg.AudioGpuTseMinFreeVramMiB,
-                            tseTimeout,
+                            sessionInitTimeout,
                             ct);
                     }
                     if (tseSessionId is null)

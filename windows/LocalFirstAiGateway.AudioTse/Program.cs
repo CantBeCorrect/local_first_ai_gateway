@@ -9,7 +9,6 @@ if (!OperatingSystem.IsWindows()) return;
 
 int port = 11436;
 string? modelsDir = null;
-bool allowCpuFallback = false;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -17,8 +16,6 @@ for (int i = 0; i < args.Length; i++)
         port = p;
     else if (args[i] == "--models-dir" && i + 1 < args.Length)
         modelsDir = args[i + 1];
-    else if (args[i] == "--allow-cpu-fallback")
-        allowCpuFallback = true;
 }
 
 var token = Environment.GetEnvironmentVariable("LFAG_TSE_TOKEN");
@@ -44,18 +41,18 @@ var logger = app.Logger;
 var modelManager = new TseModelManager(modelsDir);
 using var engine = new TseEngine();
 
-// Best-effort preload if model is already verified on disk.
+// Best-effort preload if VoxLock 16 kHz models are already verified on disk.
 var initialStatus = modelManager.Inspect();
 if (initialStatus.Ready && initialStatus.Verified)
 {
-    if (engine.TryLoad(initialStatus.FilePath, allowCpuFallback))
-        logger.LogInformation("AudioTse model preloaded via provider={Provider}, adapter={Adapter}", engine.Provider, engine.AdapterName ?? "unknown");
+    if (engine.TryLoadVoxLock(initialStatus.EnrollPath, initialStatus.ChunkPath))
+        logger.LogInformation("AudioTse VoxLock 16kHz preloaded via provider={Provider}, adapter={Adapter}", engine.Provider, engine.AdapterName ?? "unknown");
     else
-        logger.LogWarning("AudioTse model preload failed (provider={Provider})", engine.Provider);
+        logger.LogWarning("AudioTse VoxLock preload failed (provider={Provider})", engine.Provider);
 }
 else
 {
-    logger.LogWarning("AudioTse model not ready at startup: error={Error}", initialStatus.Error ?? "missing");
+    logger.LogWarning("AudioTse VoxLock models not ready at startup: error={Error}", initialStatus.Error ?? "missing");
 }
 
 // Loopback + fixed-time Bearer auth required on every endpoint.
@@ -90,21 +87,20 @@ app.MapGet("/health", () =>
         modelLoaded = engine.IsModelLoaded,
         modelReady = model.Ready && model.Verified,
         provider = engine.Provider,
-        adapter = engine.AdapterName,
-        deviceId = engine.DeviceId
+        adapter = engine.AdapterName
     });
 });
 
 app.MapPost("/models/download", async (HttpContext ctx) =>
 {
-    logger.LogInformation("AudioTse model download/verification requested.");
+    logger.LogInformation("AudioTse VoxLock 16kHz model download/verification requested.");
     var status = await modelManager.EnsureDownloadedAsync(ctx.RequestAborted);
     if (status.Ready && status.Verified && !engine.IsModelLoaded)
     {
-        if (engine.TryLoad(status.FilePath, allowCpuFallback))
-            logger.LogInformation("AudioTse model loaded after download via provider={Provider}, adapter={Adapter}", engine.Provider, engine.AdapterName ?? "unknown");
+        if (engine.TryLoadVoxLock(status.EnrollPath, status.ChunkPath))
+            logger.LogInformation("AudioTse VoxLock 16kHz loaded after download via provider={Provider}, adapter={Adapter}", engine.Provider, engine.AdapterName ?? "unknown");
         else
-            logger.LogWarning("AudioTse model downloaded but load failed (provider={Provider})", engine.Provider);
+            logger.LogWarning("AudioTse VoxLock downloaded but load failed (provider={Provider})", engine.Provider);
     }
     return Results.Json(new
     {
@@ -115,8 +111,7 @@ app.MapPost("/models/download", async (HttpContext ctx) =>
         error = status.Error,
         modelLoaded = engine.IsModelLoaded,
         provider = engine.Provider,
-        adapter = engine.AdapterName,
-        deviceId = engine.DeviceId
+        adapter = engine.AdapterName
     });
 });
 
@@ -153,16 +148,20 @@ app.MapPost("/tse/session", async (HttpContext ctx) =>
     if (!engine.IsModelLoaded)
     {
         var model = modelManager.Inspect();
-        if (!model.Ready || !model.Verified || !engine.TryLoad(model.FilePath, allowCpuFallback))
+        if (!model.Ready || !model.Verified || !engine.TryLoadVoxLock(model.EnrollPath, model.ChunkPath))
         {
             logger.LogWarning("AudioTse session rejected: model unavailable (error={ModelError}, provider={Provider})", model.Error ?? "load_failed", engine.Provider);
             return Results.Json(new { error = "tse_model_unavailable", modelError = model.Error }, statusCode: 503);
         }
-        logger.LogInformation("AudioTse model loaded on demand via provider={Provider}, adapter={Adapter}", engine.Provider, engine.AdapterName ?? "unknown");
+        logger.LogInformation("AudioTse VoxLock 16kHz loaded on demand via provider={Provider}, adapter={Adapter}", engine.Provider, engine.AdapterName ?? "unknown");
     }
 
-    var sessionId = engine.StartSession(anchorBytes, body.AnchorEmbedding);
-    logger.LogInformation("AudioTse session started (provider={Provider}, adapter={Adapter}, anchorBytes={AnchorBytes})", engine.Provider, engine.AdapterName ?? "unknown", anchorBytes.Length);
+    var sessionId = engine.StartSession(anchorBytes, body.AnchorEmbedding, ctx.RequestAborted);
+    if (ctx.RequestAborted.IsCancellationRequested)
+        return Results.StatusCode(499);
+    if (string.IsNullOrEmpty(sessionId))
+        return Results.Json(new { error = "tse_unavailable" }, statusCode: 503);
+    logger.LogInformation("AudioTse VoxLock session started (provider={Provider}, adapter={Adapter}, anchorBytes={AnchorBytes})", engine.Provider, engine.AdapterName ?? "unknown", anchorBytes.Length);
     return Results.Json(new { sessionId, ready = true, provider = engine.Provider, adapter = engine.AdapterName });
 });
 
@@ -172,11 +171,12 @@ app.MapPost("/tse/chunk", async (HttpContext ctx) =>
     if (string.IsNullOrEmpty(sessionId))
         return Results.BadRequest(new { error = "X-Tse-Session-Id header required." });
 
+    bool flush = string.Equals(ctx.Request.Headers["X-Tse-Flush"].ToString().Trim(), "true", StringComparison.OrdinalIgnoreCase);
     using var ms = new MemoryStream();
     await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
     if (ctx.RequestAborted.IsCancellationRequested)
         return Results.StatusCode(499);
-    var cleaned = engine.ProcessChunk(sessionId, ms.ToArray(), ctx.RequestAborted);
+    var cleaned = engine.ProcessChunk(sessionId, ms.ToArray(), ctx.RequestAborted, flush);
     if (ctx.RequestAborted.IsCancellationRequested)
         return Results.StatusCode(499);
     if (cleaned is null)
