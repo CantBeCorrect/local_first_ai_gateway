@@ -344,7 +344,7 @@ function voiceSummary(row) {
       const stLbl = p.audioSmartTurnBackend === 'desktop_cpu' ? 'Smart Turn Desktop CPU' : p.audioSmartTurnBackend === 'proxmox_n100' ? 'Smart Turn N100' : 'Smart Turn ' + p.audioSmartTurnBackend;
       parts.push(stLbl);
     }
-    if (p.audioGpuTseUsed === true) parts.push('Stage 4 VoxLock TSE');
+    if (p.audioGpuTseUsed === true) parts.push('Stage 4 GPU TSE');
     else if (p.audioGpuTseSkipReason) parts.push('Stage 4 skipped (' + p.audioGpuTseSkipReason + ')');
     if (p.audioUpstreamSttMs != null || p.audioSttBackend) {
       const sttLbl = p.audioSttBackend === 'desktop_gpu' ? 'Desktop GPU'

@@ -400,7 +400,7 @@ def main():
         page.get_by_text("Desktop Whisper ready", exact=True).wait_for()
         page.get_by_label("Desktop Whisper GGML model", exact=True).select_option("medium-q5_0")
         assert page.evaluate("serviceCalls.some(c => c.domain==='select' && c.data.option==='medium-q5_0')")
-        page.get_by_label("Desktop Whisper GPU acceleration", exact=True).uncheck()
+        page.get_by_role("switch", name="Desktop Whisper GPU acceleration", exact=True).click()
         assert page.evaluate("serviceCalls.some(c => c.domain==='switch' && c.service==='turn_off' && c.data.entity_id==='switch.local_first_ai_gateway_audio_desktop_stt_gpu_enabled')")
         page.get_by_role("button", name="Download / verify ONNX audio models").wait_for()
 
