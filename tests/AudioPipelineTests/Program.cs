@@ -454,6 +454,27 @@ try
         var store = new VoiceRunTelemetryStore(dbPath, NullLogger.Instance);
         var clipStore = new VoiceAudioClipStore(clipsPath, NullLogger.Instance);
 
+        var background = new VoiceAudioClipStore(Path.Combine(tempDir, "async.sqlite3"), NullLogger.Instance);
+        var clipCfg = DefaultAudioSettings() with { AudioClipRetentionEnabled=true };
+        var snapshot = new AudioTelemetryRecord(null,null,null,"synthetic",0,0,null,null,false,null,0,
+            UnprocessedPcm:new byte[32000]);
+        await using(var writer=new VoiceClipWriter(background,NullLogger.Instance,2,65536))
+        {
+            Check(!writer.TryQueue("off",snapshot,clipCfg with {AudioClipRetentionEnabled=false}), "Disabled retention");
+            Check(!writer.TryQueue("full",snapshot with {UnprocessedPcm=new byte[66000]},clipCfg), "Queue byte limit");
+            Check(writer.TryQueue("gone",snapshot,clipCfg), "Queue acceptance");
+            writer.Delete("gone");
+            Check(!writer.TryQueue("gone",snapshot,clipCfg), "Late event after delete");
+            Check(writer.TryQueue("keep",snapshot,clipCfg), "Unrelated capture");
+        }
+        Check(background.TryGetAudioClip("gone","unprocessed",14,100)==null, "Deleted clip resurrected");
+        Check(background.TryGetAudioClip("keep","unprocessed",14,100)!=null, "Shutdown did not drain queue");
+        await using(var writer=new VoiceClipWriter(background,NullLogger.Instance))
+        {
+            writer.Delete(null);
+            Check(!writer.TryQueue("late",snapshot,clipCfg), "Full delete did not cancel pending capture");
+        }
+
         // 9a. Correlation by voiceRunId and by (satellite, voiceSessionId), plus AttachPlayback audio fields & clips.
         var satHash = "abcdef1234567890abcdef1234567890";
         var key1 = store.RecordAudioTurn(satHash, "run-audio-1", EndpointReasons.SmartTurn, 1520.4, 368.0, 24.5, 19.2, true, null, 132.8, 14, 5000, "sess-1", true, true);

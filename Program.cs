@@ -104,6 +104,7 @@ PerformanceStamp Stamp() => Volatile.Read(ref activeStamp);
 var history = new RequestHistory(builder.Configuration["Management:HistoryFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".history.sqlite3", log) { Stamp = Stamp, Series = new(false) { RetentionDays=retentionDays } };
 var voiceRuns = new VoiceRunTelemetryStore(builder.Configuration["Management:VoiceRunsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-runs.sqlite3", log) { Stamp = Stamp, Series = new(true) { RetentionDays=retentionDays } };
 var voiceAudioClips = new VoiceAudioClipStore(builder.Configuration["Management:VoiceAudioClipsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-audio-clips.sqlite3", log);
+await using var clipWriter = new VoiceClipWriter(voiceAudioClips,log);
 var voicePrep = new VoicePreparationCoordinator();
 var deferred = new DeferredStore(builder.Configuration["Management:DeferredFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".deferred.json", log);
 // Active durable attempts stay registered until their transport drains. Guarded by admission.
@@ -217,7 +218,7 @@ audioPipeline = new AudioPipelineCoordinator(
             telemetry.SmartTurnProbability,
             telemetry.SmartTurnEvaluations);
         if (cfg.AudioClipRetentionEnabled && !string.IsNullOrWhiteSpace(runKey) && (hasUnprocessed || hasProcessed))
-            voiceAudioClips.Save(runKey, telemetry.UnprocessedPcm, telemetry.ProcessedPcm, cfg.AudioClipRetentionDays, cfg.AudioClipMaxCount, cfg.AudioClipMaxSeconds);
+            clipWriter.TryQueue(runKey,telemetry,cfg);
     },
     enterGpuWork: gpuWork.Enter,
     agentBearerTokenProvider: () => agentToken);
@@ -424,7 +425,8 @@ app.MapGet("/gateway/manage/voice/runs", (int? limit, int? offset, string? route
     var cfg = CurrentSettings();
     if (limit is < 1 or > 200 || offset is < 0 or > 100000 || new[] { route, outcome, profile, model }.Any(v => v is { Length: > 128 }))
         return Results.BadRequest(new { error = "Invalid voice runs filter." });
-    return Results.Json(voiceRuns.List(limit ?? 50, offset ?? 0, route, outcome, profile, model, cfg.VoiceTelemetryRetentionDays, cfg.VoiceTelemetryMaxRows));
+    return Results.Json(voiceRuns.List(limit ?? 50, offset ?? 0, route, outcome, profile, model, cfg.VoiceTelemetryRetentionDays, cfg.VoiceTelemetryMaxRows,
+        voiceAudioClips, cfg.AudioClipRetentionDays, cfg.AudioClipMaxCount));
 });
 app.MapGet("/gateway/manage/voice/runs/{runKey}/audio/{variant}", (HttpContext ctx, string runKey, string variant) => {
     if (string.IsNullOrWhiteSpace(runKey) || runKey.Length > 256 || runKey.Any(char.IsControl))
@@ -439,13 +441,13 @@ app.MapGet("/gateway/manage/voice/runs/{runKey}/audio/{variant}", (HttpContext c
 });
 app.MapDelete("/gateway/manage/voice/runs", (bool? confirm) => {
     if (confirm != true) return Results.BadRequest(new { error = "Explicit confirmation required." });
-    voiceAudioClips.Delete(null);
+    clipWriter.Delete(null);
     return Results.Json(new { deleted = voiceRuns.Delete(null) });
 });
 app.MapDelete("/gateway/manage/voice/runs/{runKey}", (string runKey) => {
     if (string.IsNullOrWhiteSpace(runKey) || runKey.Length > 256 || runKey.Any(char.IsControl))
         return Results.BadRequest(new { error = "Invalid voice run key." });
-    voiceAudioClips.Delete(runKey);
+    clipWriter.Delete(runKey);
     return Results.Json(new { deleted = voiceRuns.Delete(runKey) });
 });
 app.MapPost("/gateway/manage/tool-route-check", async (HttpContext ctx) => {
@@ -518,6 +520,9 @@ IResult ApplySettings(SettingsDocument submitted) {
         nextRouter.PreserveCalibrationFrom(router, localLatency, voiceLatency);
         if(settings.LocalModel!=updated.Settings.LocalModel || !settings.Profiles.SequenceEqual(updated.Settings.Profiles)) Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks);
         power.CancelManualRestore();
+        if (!updated.Settings.AudioClipRetentionEnabled || settings.AudioClipRetentionDays!=updated.Settings.AudioClipRetentionDays
+            || settings.AudioClipMaxSeconds!=updated.Settings.AudioClipMaxSeconds || settings.AudioClipMaxCount!=updated.Settings.AudioClipMaxCount)
+            clipWriter.CancelPending();
         settings = updated.Settings; residentModels=nextResidentModels; scheduler = nextScheduler; defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
         router = nextRouter; pollLifetime = nextLifetime; readinessPoll = router.PollAsync();
         oldLifetime.Cancel(); _ = oldPoll.ContinueWith(_ => oldLifetime.Dispose(), TaskScheduler.Default);
@@ -872,7 +877,7 @@ app.MapPost("/gateway/manage/performance", async (PerformanceFilter query, Cance
         var report=new PerformanceReport(query, Stamp());
         history.CollectPerformance(report,ct);
         voiceRuns.CollectPerformance(report,ct);
-        return Results.Json(report.Result());
+        return Results.Json(report.Result(clipWriter.Status()));
     } finally { performanceReader.Release(); }
 });
 app.MapPut("/gateway/manage/history/{id:guid}/feedback", (Guid id,TurnFeedback feedback) => {
@@ -912,14 +917,14 @@ app.MapDelete("/gateway/manage/history/{id:guid}", (Guid id) => {
     try {
         var runKey = history.GetVoiceRunKey(id);
         var deleted = history.Delete(id);
-        if (!string.IsNullOrWhiteSpace(runKey)) voiceAudioClips.Delete(runKey);
+        if (!string.IsNullOrWhiteSpace(runKey)) clipWriter.Delete(runKey);
         return Results.Json(new {deleted});
     }
     catch (Exception ex) when(ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
 });
 app.MapDelete("/gateway/manage/history", (bool? confirm) => {
     if(confirm!=true) return Results.BadRequest(new {error="Explicit confirmation required."});
-    try { conversations.Clear(); voiceAudioClips.Delete(null); return Results.Json(new {deleted=history.Delete(null)}); }
+    try { conversations.Clear(); clipWriter.Delete(null); return Results.Json(new {deleted=history.Delete(null)}); }
     catch (Exception ex) when(ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException) { return Results.Json(new {error="History unavailable."},statusCode:503); }
 });
 app.MapGet("/gateway/manage/pricing", () => { var cfg=CurrentSettings(); return Results.Json(pricing.Status(cfg,exchangeRates.View(cfg))); });
@@ -1085,7 +1090,7 @@ app.MapPost("/gateway/audio/stt/stream", async (HttpContext ctx) => {
         string.IsNullOrEmpty(conversationId) ? null : conversationId,
         string.IsNullOrEmpty(voiceRunId) ? null : voiceRunId,
         string.IsNullOrEmpty(upstreamSttHeader) ? null : upstreamSttHeader,
-        string.IsNullOrEmpty(voiceSessionId) ? null : voiceSessionId);
+        string.IsNullOrEmpty(voiceSessionId) ? null : voiceSessionId, clipWriter.Generation);
     try {
         var result = await audioPipeline.ProcessAudioStreamAsync(ctx.Request.Body, req, cfg, ctx.RequestAborted);
         return Results.Json(result);
@@ -1119,7 +1124,7 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
     return Results.Json(new { ollamaReachable = reachable, assistContextV1 = observedRouter.Enabled, queue = snapshot.Queue,
         active = workActive || powerPending, desktopWorkActive,
         localModelReady = observedRouter.LatestReady, warmupStage = observedRouter.WarmupStage, runnerContext=observedRouter.RunnerStatus(),
-        cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), audio=audioPipeline.Status(observed), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
+        cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), audio=audioPipeline.Status(observed),audioPersistence=clipWriter.Status(), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {

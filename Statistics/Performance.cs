@@ -242,7 +242,7 @@ public sealed class PerformanceReport(PerformanceFilter query, PerformanceStamp?
         destination.Merge(metrics);
         latest[group]=Math.Max(day,latest.GetValueOrDefault(group));
     }
-    public object Result()
+    public object Result(object? recordings = null)
     {
         var choices=groups.Keys.OrderBy(k=>k==Workload.Missing).ThenByDescending(k=>latest[k])
             .ThenByDescending(k=>Version.TryParse(k.TrimStart('v'),out var v)?v:null).ThenByDescending(k=>k).ToArray();
@@ -252,6 +252,6 @@ public sealed class PerformanceReport(PerformanceFilter query, PerformanceStamp?
         var evidence=comparable.Where(pair=>pair.Key.Fields()[query.GroupBy]==a)
             .OrderByDescending(pair=>pair.Value.Counts.GetValueOrDefault("requests")+pair.Value.Counts.GetValueOrDefault("runs"))
             .Take(100).Select(pair=>new {workload=pair.Key,counts=pair.Value.Counts}).ToArray();
-        return new { options, active, evidence, choices=choices.Take(200), current=a, previous=b, after=Side(a), before=Side(b) };
+        return new { options, active, evidence, recordings, choices=choices.Take(200), current=a, previous=b, after=Side(a), before=Side(b) };
     }
 }

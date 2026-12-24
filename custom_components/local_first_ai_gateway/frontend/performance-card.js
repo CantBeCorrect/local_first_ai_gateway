@@ -90,6 +90,11 @@
         if(seq!==this.seq) return;
         const report=result.response;
         this.controls(card, report);
+        if (report.recordings) {
+          const {saved,pending,dropped,failed,cancelled}=report.recordings;
+          card.append(el('p', 'Diagnostic recordings since startup · '+saved+' saved · '+pending+' pending · '+
+            dropped+' dropped · '+failed+' failed · '+cancelled+' canceled'));
+        }
         status.textContent='Requests and voice runs are counted separately. Missing measurements are excluded.';
         if(!report.after) {card.append(el('p','No matching measurements. Clear filters or collect more requests.'));return;}
         this.renderTable(card,report);

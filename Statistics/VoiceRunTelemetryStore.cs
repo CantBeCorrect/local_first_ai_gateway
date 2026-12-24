@@ -332,7 +332,6 @@ public sealed class VoiceRunTelemetryStore
         Param(cmd, "$route", record.Route);
         Param(cmd, "$model", record.ActualModel);
         Param(cmd, "$outcome", record.GatewayOutcome ?? record.ArbitrationOutcome);
-        if (record.Stamp is null) record = record with { Stamp = Stamp?.Invoke() };
         Param(cmd, "$payload", JsonSerializer.Serialize(record, json));
         cmd.ExecuteNonQuery();
     }
@@ -656,7 +655,9 @@ public sealed class VoiceRunTelemetryStore
         }
     }
 
-    public object List(int limit, int offset, string? route, string? outcome, string? profile, string? model, int days, int maxRows)
+    public object List(int limit, int offset, string? route, string? outcome, string? profile, string? model, int days, int maxRows,
+        VoiceAudioClipStore? clips = null, int clipDays = VoiceAudioClipStore.DefaultRetentionDays,
+        int clipMaxRows = VoiceAudioClipStore.DefaultMaxClips)
     {
         lock (gate) try
         {
@@ -675,6 +676,15 @@ public sealed class VoiceRunTelemetryStore
                 if (r is not null && (profile is null || string.Equals(r.Profile, profile, StringComparison.Ordinal))) all.Add(r);
             }
             var page = all.Skip(offset).Take(limit).ToArray();
+            if (clips is not null)
+            {
+                var ready = clips.HasClips(page.Select(item => item.RunKey), clipDays, clipMaxRows);
+                for (int i = 0; i < page.Length; i++)
+                {
+                    var flags = ready.GetValueOrDefault(page[i].RunKey);
+                    page[i] = page[i] with { AudioHasUnprocessedClip = flags.HasUnprocessed, AudioHasProcessedClip = flags.HasProcessed };
+                }
+            }
             int? nextOffset = offset + limit < all.Count ? offset + limit : null;
             return new { runs = page, nextOffset, summary = Summarize(all) };
         }

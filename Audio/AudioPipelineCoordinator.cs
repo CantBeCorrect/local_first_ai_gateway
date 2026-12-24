@@ -1134,7 +1134,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             result.SttBackend,
             result.SmartTurnBackend,
             result.SmartTurnProbability,
-            result.SmartTurnEvaluations));
+            result.SmartTurnEvaluations, request.CaptureGeneration));
     }
 
     private IVadInferenceEngine CreateDefaultVadEngine()

@@ -38,7 +38,7 @@ public sealed record AudioStreamRequest(
     string? ConversationId,
     string? VoiceRunId,
     string? UpstreamSttEndpointOverride,
-    string? VoiceSessionId = null);
+    string? VoiceSessionId = null, long CaptureGeneration = 0);
 
 public sealed record AudioPipelineResult(
     string Text,
@@ -109,7 +109,7 @@ public sealed record AudioTelemetryRecord(
     string? SttBackend = null,
     string? SmartTurnBackend = null,
     double? SmartTurnProbability = null,
-    int? SmartTurnEvaluations = null);
+    int? SmartTurnEvaluations = null, long CaptureGeneration = 0);
 
 public static class AudioDsp
 {

@@ -86,15 +86,16 @@ public sealed class VoiceAudioClipStore
         cmd.ExecuteNonQuery();
     }
 
-    public void Save(string runKey, byte[]? unprocessedPcm, byte[]? processedPcm, int days, int maxClips, int maxClipSeconds = DefaultMaxClipSeconds)
+    public bool Save(string runKey, byte[]? unprocessedPcm, byte[]? processedPcm, int days, int maxClips, int maxClipSeconds = DefaultMaxClipSeconds, Func<bool>? allowed = null)
     {
-        if (string.IsNullOrWhiteSpace(runKey)) return;
+        if (string.IsNullOrWhiteSpace(runKey)) return false;
         byte[]? rawFlac = EncodeBoundedFlac(unprocessedPcm, maxClipSeconds);
         byte[]? procFlac = EncodeBoundedFlac(processedPcm, maxClipSeconds);
-        if (rawFlac is null && procFlac is null) return;
+        if (rawFlac is null && procFlac is null) return false;
 
         lock (gate) try
         {
+            if (allowed?.Invoke() == false) return false;
             using var connection = Open();
             using var cmd = connection.CreateCommand();
             cmd.CommandText = "INSERT INTO voice_audio_clips(run_key, updated_at, unprocessed_pcm, processed_pcm) VALUES ($key, $updated, $raw, $proc) " +
@@ -105,10 +106,12 @@ public sealed class VoiceAudioClipStore
             Param(cmd, "$proc", procFlac);
             cmd.ExecuteNonQuery();
             Prune(connection, days, maxClips);
+            return true;
         }
         catch (Exception e) when (StorageError(e))
         {
             log.LogWarning("Voice audio clip write failed ({Type})", e.GetType().Name);
+            return false;
         }
     }
 
