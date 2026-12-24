@@ -23,6 +23,7 @@ TEST_DIR = Path(__file__).resolve().parent
 # Longest suites first to avoid leaving one slow test at the end of the run.
 # Retain the former per-suite timeout limits; no automatic retries.
 SUITES = (
+    ('voice_dedup_http_regression.py', 180),
     ('eventually_http_regression.py', 300),
     ('gaming_eviction_http_regression.py', 180),
     ('voice_streaming_http_regression.py', 180),

@@ -10,13 +10,13 @@ import sys
 import urllib.error
 import urllib.request
 
-PROFILES = ('instant', 'balanced', 'background', 'private', 'private-interactive')
+
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('url', help='Gateway base URL, without /api or /v1')
-    p.add_argument('--profile', choices=PROFILES)
+    p.add_argument('--profile', help='Profile advertised by /gateway/profiles')
     p.add_argument('--allow-cloud', action='store_true', help='Permit an explicitly cloud-eligible synthetic test to incur API charges')
     p.add_argument('--timeout', type=int, default=300)
     args = p.parse_args()
@@ -42,7 +42,8 @@ def main():
             print(f'{path}: {type(error).__name__}', file=sys.stderr)
             return 0, {}, None
     failed = False
-    for path in ('/health', '/gateway/status', '/api/version', '/api/tags', '/gateway/profiles'):
+    profiles = set()
+    for path in ('/health', '/gateway/status', '/api/version', '/gateway/profiles', '/api/tags'):
         code, h, doc = call(path)
         print(f'{path}: HTTP {code}', f'cache={h.get("X-Gateway-Cache", "-")}')
         if code != 200 or doc is None:
@@ -52,13 +53,16 @@ def main():
             print('  ', {k: doc.get(k) for k in ('ollamaReachable','localModelReady','warmupStage','cloudEnabled','queue','active')})
         elif path == '/api/tags':
             models = {m.get('model') or m.get('name') for m in doc.get('models', [])}
-            missing = {f'gateway-{name}:latest' for name in PROFILES} - models
+            missing = {f'gateway-{name}:latest' for name in sorted(profiles)} - models
             print('  missing aliases:', ', '.join(sorted(missing)) or 'none')
             failed |= bool(missing)
         elif path == '/gateway/profiles':
             for profile in doc:
+                alias = profile.get('model', '')
+                if alias.startswith('gateway-') and alias.endswith(':latest'):
+                    profiles.add(alias[8:-7])
                 print('  ', {k: profile.get(k) for k in ('model','localWaitSeconds','allowCloud','cloudEnabled')})
-    for profile in PROFILES:
+    for profile in sorted(profiles):
         alias = f'gateway-{profile}:latest'
         code, h, doc = call('/api/show', {'model':alias})
         print(f'/api/show {alias}: HTTP {code} cache={h.get("X-Gateway-Cache", "-")}',
@@ -67,9 +71,11 @@ def main():
     if failed:
         print('Metadata preflight failed. Check gateway configuration, HA reachability, and prime metadata once with desktop awake. No inference sent.')
         return 1
+    if args.profile and args.profile not in profiles:
+        p.error('Unknown profile. Available: ' + (', '.join(sorted(profiles)) or 'none (routing disabled)'))
     if args.profile:
         alias = f'gateway-{args.profile}:latest'
-        headers = {} if args.allow_cloud and not args.profile.startswith('private') else {'X-Gateway-Privacy':'local-only'}
+        headers = {} if args.allow_cloud and not args.profile.startswith('private') and args.profile != 'voice-private' else {'X-Gateway-Privacy':'local-only'}
         code, h, doc = call('/api/chat', {'model':alias,'messages':[{'role':'user','content':'Reply with GATEWAY_OK only.'}], 'stream':False,'options':{'num_ctx':4096}}, headers, args.timeout)
         route = h.get('X-Gateway-Route','unknown')
         print(f'Inference: HTTP {code}, route={route}, request={h.get("X-Gateway-Request-Id","-")}')

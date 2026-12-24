@@ -299,6 +299,30 @@ public sealed class HybridRouter
     public bool Matches(string? model) => MatchesModel(model, LocalModel);
     public static bool MatchesModel(string? model, string? target) => !string.IsNullOrEmpty(model) && !string.IsNullOrEmpty(target) &&
         string.Equals(ModelLibrary.Canonical(model), ModelLibrary.Canonical(target), StringComparison.OrdinalIgnoreCase);
+    // Carry only latency identities across an idle settings swap. Never transfer live
+    // readiness, credentials, conversation affinity or a warm-up task to the new router.
+    private readonly Dictionary<string, (Guid Epoch, string? Digest, int? Context)> pendingEpochs = new(StringComparer.Ordinal);
+
+    public void PreserveCalibrationFrom(HybridRouter previous, LocalLatencyTracker local, VoiceOfferLatencyTracker voice)
+    {
+        var retained = ConfiguredLocalModels().ToHashSet(StringComparer.Ordinal);
+        lock (previous.sync)
+        {
+            foreach (var model in previous.ConfiguredLocalModels())
+            {
+                if (!retained.Contains(model) || cfg.WarmupContextTokens != previous.cfg.WarmupContextTokens)
+                {
+                    local.InvalidateModel(model);
+                    voice.InvalidateModel(model);
+                    continue;
+                }
+                var old = previous.modelStates.GetValueOrDefault(model);
+                if (old is not null && previous.IsStateReadyLocked(old) && old.ReadinessFailures == 0)
+                    pendingEpochs[model] = (old.ResidencyEpoch, old.LoadedDigest, old.LoadedContext);
+            }
+        }
+    }
+
     public async Task PollAsync()
     {
         if (!Enabled) return;
@@ -354,7 +378,8 @@ public sealed class HybridRouter
                                 runnerContext?.Invalidate(state.CanonicalModel, dig);
                                 invalidated.Add(state.CanonicalModel);
                             }
-                            state.ResidencyEpoch = Guid.NewGuid();
+                            state.ResidencyEpoch = isReady && pendingEpochs.TryGetValue(state.CanonicalModel, out var saved)
+                                && saved.Context == ctx && saved.Digest == dig ? saved.Epoch : Guid.NewGuid();
                         }
                         state.ReadinessFailures = 0;
                         state.ConfirmedUnloaded = !isReady;
@@ -374,6 +399,7 @@ public sealed class HybridRouter
                     }
                 }
                 defaultReady = IsStateReadyLocked(DefaultStateLocked());
+                pendingEpochs.Clear();
             }
         }
         foreach(var model in invalidated) onModelInvalidated?.Invoke(model);

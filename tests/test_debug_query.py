@@ -27,6 +27,7 @@ class MockState:
 
 def make_handler(state: MockState):
     now_iso = datetime.now(timezone.utc).isoformat()
+    log_stamp = now_iso[:19].replace("T", " ")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -165,8 +166,8 @@ def make_handler(state: MockState):
             if path == "/api/error_log":
                 return self._send_text(
                     200,
-                    "2026-12-22 10:00:00.100 WARNING (MainThread) [custom_components.local_first_ai_gateway] slow context build\n"
-                    "2026-12-22 10:00:01.000 INFO (MainThread) [homeassistant.components.sensor] unrelated\n",
+                    f"{log_stamp}.100 WARNING (MainThread) [custom_components.local_first_ai_gateway] slow context build\n"
+                    f"{log_stamp}.000 INFO (MainThread) [homeassistant.components.sensor] unrelated\n",
                 )
             if path == "/api/states":
                 return self._send_json(

@@ -102,6 +102,25 @@ def main():
             process=start()
             try:
                 assert call(route,auth=False)[0]==401
+                ready.set()
+                def epoch():
+                    return call('/gateway/status')[1]['runnerContext']['models'][0]
+                until(lambda: epoch()['ready'])
+                original_epoch = epoch()['residencyEpoch']
+                change = read()
+                change['settings']['historyRetentionDays'] = 7
+                put(change)
+                until(lambda: epoch()['ready'])
+                assert epoch()['residencyEpoch'] == original_epoch
+                change = read()
+                change['settings']['warmupContextTokens'] = 4096
+                put(change)
+                until(lambda: epoch()['ready'])
+                assert epoch()['residencyEpoch'] != original_epoch
+                stop(process)
+                ready.clear()
+                state.unlink()
+                process=start()
                 original=read(); assert original['revision']==0
                 assert original['settings']['providers'][0]['models'][0]['model']=='legacy-model'
                 assert original['settings']['providers'][0]['apiKey'] is None

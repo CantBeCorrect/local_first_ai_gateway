@@ -247,8 +247,8 @@ class GatewayClient:
     def history_content(self, request_id: str) -> tuple[int, Any, str | None]:
         return self.http.request("GET", f"/gateway/manage/history/{request_id}/content")
 
-    def voice_runs(self, *, limit: int = 100, offset: int = 0) -> tuple[int, Any, str | None]:
-        return self.http.request("GET", "/gateway/manage/voice/runs", params={"limit": limit, "offset": offset})
+    def voice_runs(self, *, limit: int = 100, offset: int = 0, profile: str | None = None) -> tuple[int, Any, str | None]:
+        return self.http.request("GET", "/gateway/manage/voice/runs", params={"limit": limit, "offset": offset, "profile": profile})
 
     def logs(
         self,
@@ -870,7 +870,7 @@ def cmd_perf(args: argparse.Namespace, gw: GatewayClient, ha: HaClient) -> int:
     if args.profile:
         rows = [r for r in rows if r.get("profile") == args.profile]
 
-    _, vr_doc, _ = gw.voice_runs(limit=200)
+    _, vr_doc, _ = gw.voice_runs(limit=200, profile=args.profile)
     vr_list = (vr_doc.get("runs") if isinstance(vr_doc, dict) else []) or []
     if since_dt is not None:
         vr_list = [v for v in vr_list if (parse_utc(v.get("createdAt")) or datetime.now(timezone.utc)) >= since_dt]

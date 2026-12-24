@@ -505,7 +505,8 @@ IResult ApplySettings(SettingsDocument submitted) {
         var oldLifetime = pollLifetime; var oldPoll = readinessPoll;
         if (!updated.Settings.PowerManagementEnabled) power.Disable();
         voicePrep.CancelPending("settings_changed"); voicePrep.ResetCooldown();
-        conversations.Clear(); localLatency.Clear(); voiceLatency.Clear(); // Settings changes invalidate routing affinity and prior correlation.
+        conversations.Clear(); // Always re-evaluate privacy and affinity after a settings change.
+        nextRouter.PreserveCalibrationFrom(router, localLatency, voiceLatency);
         if(settings.LocalModel!=updated.Settings.LocalModel || !settings.Profiles.SequenceEqual(updated.Settings.Profiles)) Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks);
         power.CancelManualRestore();
         settings = updated.Settings; residentModels=nextResidentModels; scheduler = nextScheduler; defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
