@@ -831,6 +831,41 @@ class GatewayHistoryCard extends HTMLElement {
     for (const url of this._audioUrls) { try { URL.revokeObjectURL(url); } catch {} }
     this._audioUrls.clear();
   }
+  _feedback(row) {
+    const form=element('div',null,'toolbar feedback');
+    const choices={correct:'Correct',wrong_satellite:'Wrong satellite',cut_off:'Speech cut off',
+      transcription:'Incorrect transcription',wrong_entity:'Wrong entity',wrong_action:'Incorrect action',
+      wrong_answer:'Incorrect answer',slow:'Too slow',duplicate:'Duplicate response',other:'Other'};
+    const select=element('select');
+    select.setAttribute('aria-label','Rate this request');
+    select.add(new Option('Unrated','clear'));
+    for (const [value,text] of Object.entries(choices)) select.add(new Option(text,value));
+    select.value=row.rating||'clear';
+    const target=element('input');
+    target.placeholder='Intended entity ID (optional)';
+    target.setAttribute('aria-label','Intended entity or satellite');
+    const status=element('span',row.intendedKey?'Target recorded':'','muted');
+    status.setAttribute('role','status');
+    const update=()=>{target.hidden=!['wrong_entity','wrong_satellite'].includes(select.value);};
+    select.onchange=()=>{target.value='';status.textContent='';update();};
+    update();
+    const save=this.button('Save feedback',async()=>{
+      const rating=select.value;
+      const intended=target.hidden?'':target.value.trim();
+      save.disabled=select.disabled=target.disabled=true;
+      try {
+        const response=await this.service('rate_request',{request_id:row.id,rating,...(intended?{intended}:{})});
+        if(!response.saved) throw Error();
+        row.rating=rating==='clear'?null:rating;
+        delete row.intendedKey;
+        target.value='';
+        status.textContent=rating==='clear'?'Feedback cleared':intended?'Saved with target':'Feedback saved';
+      } catch { status.textContent='Could not save. Check the target and request history.'; }
+      finally {save.disabled=select.disabled=target.disabled=false;}
+    });
+    form.append(select,target,save,status);
+    return form;
+  }
   _audioControls(row) {
     const p = row.playback;
     if (!p || (!p.audioHasUnprocessedClip && !p.audioHasProcessedClip)) return null;
@@ -1150,6 +1185,7 @@ class GatewayHistoryCard extends HTMLElement {
           if(convAudio) section.append(convAudio);
           if(message?.promptText) appendText(section,'You',message.promptText,'message user');
           if(message?.responseText) appendText(section,'Assistant',message.responseText,'message');
+          if(message) section.append(this._feedback(row));
         }
         if(!section.childElementCount) continue;
         const header=element('div',null,'toolbar');
@@ -1185,7 +1221,7 @@ class GatewayHistoryCard extends HTMLElement {
       for(const row of rows) {
         const detail=element('details',null,'request');
         detail.append(buildTurnSummary(row, this.cost(row.estimatedApiCostUsd)));
-        detail.append(decision(row));
+        detail.append(decision(row),this._feedback(row));
         if (row.playback?.listeningToProcessingMs != null) {
           detail.append(element('p','Listening includes your speech and transcription. Stage 4 VoxLock and Stage 2 Smart Turn overlap audio capture; HA intent overlaps the gateway LLM request.','muted'));
         }

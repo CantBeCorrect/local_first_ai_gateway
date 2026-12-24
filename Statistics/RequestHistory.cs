@@ -271,6 +271,14 @@ public sealed class RequestObservation
 public sealed record HistoryPage(HistoryRow[] Requests, int? NextOffset, string DisplayCurrency,
     decimal? UsdToDisplay, DateOnly? ExchangeRateDate);
 
+public sealed record TurnFeedback(string? Rating, string? IntendedKey = null)
+{
+    public bool Valid() => (Rating is null or "correct" or "wrong_satellite" or "cut_off"
+        or "transcription" or "wrong_entity" or "wrong_action" or "wrong_answer" or "slow" or "duplicate" or "other")
+        && (IntendedKey is null || (Rating is "wrong_satellite" or "wrong_entity"
+            && IntendedKey.Length == 64 && IntendedKey.All(Uri.IsHexDigit)));
+}
+
 public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOffset? StartedAt,
     DateTimeOffset CompletedAt, string Endpoint, string? ConversationId, string? Source,
     string? RequestedModel, string Profile, string? Priority, bool CloudAllowed,
@@ -283,7 +291,7 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     string? ModelDigest=null,int? EffectiveContext=null,string? ContextSource=null,Guid? ResidencyEpoch=null,string? VoiceRunKey=null,string? VoiceCorrelationQuality=null,
     IReadOnlyList<RetainedToolCall>? ToolCalls=null, IReadOnlyList<RetainedToolResult>? ToolResults=null, double? QueueStartSeconds=null, double? ReadinessStartSeconds=null,
     string? SatelliteKey=null, Guid? DuplicateOf=null, double? DuplicateDelayMs=null, PlaybackDiagnostics? Playback=null,
-    bool? PreambleSuppressed=null, bool? UnexecutedPromiseDetected=null, bool? ReadOnlyNudgeAttempted=null, bool? ReadOnlyNudgeRecovered=null, PerformanceStamp? Stamp=null, bool? WithTools=null) {
+    bool? PreambleSuppressed=null, bool? UnexecutedPromiseDetected=null, bool? ReadOnlyNudgeAttempted=null, bool? ReadOnlyNudgeRecovered=null, PerformanceStamp? Stamp=null, bool? WithTools=null, TurnFeedback? Feedback=null) {
     public double? PromptCacheHitPercent => Route=="local" && InputTokens is >0 && PromptEvalCachedCount is long cached && cached>=0 && cached<=InputTokens ? 100d*cached/InputTokens.Value:null;
     public double? UncachedPromptTokensPerSecond => PromptCacheHitPercent is not null && ReportedPromptEvalSeconds is >0 && InputTokens is long count && PromptEvalCachedCount is long c ? (count-c)/ReportedPromptEvalSeconds.Value:null;
 }
@@ -481,6 +489,20 @@ public sealed class RequestHistory
             return JsonSerializer.Deserialize<HistoryRow>(payload,json)?.VoiceRunKey;
         } catch(Exception e) when(StorageError(e)||e is JsonException) { return null; }
     }
+    public bool Rate(Guid id, TurnFeedback feedback)
+    {
+        if (!feedback.Valid()) return false;
+        lock (gate)
+        {
+            using var db = Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "UPDATE request_history SET payload=json_set(payload,'$.feedback',json($rating)) WHERE id=$id";
+            Param(cmd,"$rating",feedback.Rating is null ? "null" : JsonSerializer.Serialize(feedback,json));
+            Param(cmd,"$id",id.ToString());
+            return cmd.ExecuteNonQuery()==1;
+        }
+    }
+
     public int Delete(Guid? id) {
         lock(gate) { modelPerformanceAt=0; modelPerformanceCache=[]; using var connection=Open(); using var cmd=connection.CreateCommand();
             if (id is null) Series.Clear(connection);

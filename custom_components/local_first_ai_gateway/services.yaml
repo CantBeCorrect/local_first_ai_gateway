@@ -663,3 +663,23 @@ get_debug_snapshot:
     config_entry_id:
       selector:
         text:
+
+rate_request:
+  name: Rate a request
+  description: Store one local rating on a history entry or clear an earlier rating.
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    request_id:
+      required: true
+      selector:
+        text:
+    rating:
+      required: true
+      selector:
+        select:
+          options: [correct, wrong_satellite, cut_off, transcription, wrong_entity, wrong_action, wrong_answer, slow, duplicate, other, clear]
+    intended:
+      selector:
+        entity:

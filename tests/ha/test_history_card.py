@@ -36,6 +36,7 @@ def main():
             if(req.service==='get_history_content')return {response:{id:data.request_id,hasContent:true,promptText:'<img src=x onerror=alert(1)>',responseText:'retained synthetic response',toolCalls:[{name:'read_test',arguments:'{"entity":"lamp"}'}],toolResults:[{name:'read_test',content:'<img src=x onerror=alert(2)> tool result'}]}};
             if(req.service==='get_history_audio')return {response:{id:data.request_id,variant:data.variant,contentType:'audio/wav',bytes:48,audioBase64:'UklGRigAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQQAAAABAgME'}};
             if(req.service==='export_conversation_debug')return {response:{schemaVersion:1,exportedAt:'2026-12-19T12:00:00Z',conversations:[{gatewayConversationId:data.conversation_id||null,source:data.source||null,gateway:{requests:window.records.filter(r=>data.conversation_id?r.conversationId===data.conversation_id:(data.request_ids||[]).includes(r.id)),unlinkedVoiceRuns:[]},homeAssistant:{assistPipelineDebug:{available:true,matchedRuns:[{pipelineRunId:'ap-run-1',correlation:{method:'conversation_id_hash',confidence:'exact'}}]}}}]}};
+            if(req.service==='rate_request')return {response:{saved:true}};
             if(req.service==='delete_history'){window.records=data.request_id?window.records.filter(r=>r.id!==data.request_id):[];return {response:{deleted:1}};}
             throw Error('Unexpected request');
           }};
@@ -121,6 +122,12 @@ def main():
         assert second_req.get_by_role('button', name='Play original audio (Stages 1–3)').count() == 1
         assert second_req.get_by_role('button', name='Play Stage 4 audio').count() == 0
         second_req.locator('> summary').click()
+        rating = page.locator('.request[open] .feedback').first
+        rating.get_by_label('Rate this request').select_option('wrong_satellite')
+        rating.get_by_label('Intended entity or satellite').fill('assist_satellite.study')
+        rating.get_by_text('Save feedback').click()
+        rating.get_by_text('Saved with target').wait_for()
+        assert page.evaluate('calls.at(-1).service_data.intended') == 'assist_satellite.study'
         page.get_by_text('Shared warm-up ID', exact=True).wait_for()
         page.get_by_text('Handover mode', exact=True).wait_for()
         page.get_by_text('Local prepared after', exact=True).wait_for()

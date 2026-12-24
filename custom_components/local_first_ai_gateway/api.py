@@ -240,6 +240,12 @@ class GatewayApi:
                       "toolSchemaPrep", "ttsStreaming", "phononFirstAudio", "satellitePlayback")
         def safe_row(row):
             value = {k: row[k] for k in fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
+            feedback = row.get("feedback")
+            if isinstance(feedback, dict) and isinstance(feedback.get("rating"), str):
+                value["rating"] = feedback["rating"][:32]
+                key = feedback.get("intendedKey")
+                if isinstance(key, str) and len(key)==64 and all(c in "0123456789abcdef" for c in key):
+                    value["intendedKey"] = key
             playback = row.get("playback")
             if isinstance(playback, dict):
                 safe_playback = {k: playback[k] for k in (

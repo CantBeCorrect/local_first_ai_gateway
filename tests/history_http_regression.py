@@ -101,6 +101,17 @@ def main():
                 assert call('/gateway/manage/history')[0] == 401
                 assert 'synthetic-private-marker' not in json.dumps(history())
                 assert not first['hasContent']
+                feedback_path='/gateway/manage/history/' + first['id'] + '/feedback'
+                def rate(label, auth=admin_auth):
+                    return call(feedback_path, {'rating':label}, auth, 'PUT')[0]
+                assert rate('correct',inference_auth)==401
+                assert rate('free text')==400
+                assert rate('cut_off')==200
+                assert row(first['id'])['feedback']['rating']=='cut_off'
+                assert rate('correct')==200
+                counts=call('/gateway/manage/performance', {}, admin_auth)[1]['after']['counts']
+                assert counts['rated']==counts['rating_correct']==1
+                assert rate(None)==200 and row(first['id'])['feedback'] is None
                 content_path = '/gateway/manage/history/' + first['id'] + '/content'
                 assert call(content_path, headers=inference_auth)[0] == 401
                 assert call(content_path, headers=admin_auth)[1]['promptText'] is None

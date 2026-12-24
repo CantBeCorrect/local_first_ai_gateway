@@ -109,6 +109,11 @@ public sealed class PerformanceSeries(bool voice)
         var key = Workload.For(r.Stamp,r.Profile,r.ActualModel,r.ModelDigest,r.SatelliteKey,
             r.ReportedLoadSeconds is double load ? load>.5 : null,isVoice,r.WithTools,null,null,r.Route);
         m.Count("requests");
+        if (r.Feedback is { Rating: string rating } feedback && feedback.Valid())
+        {
+            m.Count("rated");
+            m.Count("rating_"+rating);
+        }
         m.Count("completed",r.Outcome=="completed");
         m.Count("failed",r.Outcome=="failed");
         m.Count("local",r.Route=="local" && r.Outcome=="completed");

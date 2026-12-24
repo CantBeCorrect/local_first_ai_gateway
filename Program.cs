@@ -875,6 +875,10 @@ app.MapPost("/gateway/manage/performance", async (PerformanceFilter query, Cance
         return Results.Json(report.Result());
     } finally { performanceReader.Release(); }
 });
+app.MapPut("/gateway/manage/history/{id:guid}/feedback", (Guid id,TurnFeedback feedback) => {
+    if (!feedback.Valid()) return Results.BadRequest(new {error="Invalid feedback."});
+    return history.Rate(id,feedback) ? Results.Json(new {saved=true}) : Results.NotFound(new {error="Request expired."});
+});
 app.MapGet("/gateway/manage/history", (int? limit,int? offset,string? conversation,string? source,string? route,string? outcome) => {
     var cfg=CurrentSettings();
     if(limit is <1 or >200 || offset is <0 or >100000 || new[]{conversation,source,route,outcome}.Any(v=>v is {Length:>128})) return Results.BadRequest(new {error="Invalid history filter."});

@@ -364,6 +364,19 @@ def register_services(hass):
                     response = await hass.services.async_call("conversation", "process", {"agent_id": entity_id, "text": "Reply with the text GATEWAY_OK. Do not use any tools or control any devices."}, blocking=True, return_response=True, context=call.context)
                     passed = isinstance(response, dict) and "GATEWAY_OK" in str(response.get("response", {}).get("speech", {}).get("plain", {}).get("speech", ""))
                 return {"passed": passed, "entity_id": entity_id}
+            if call.service == "rate_request":
+                if not call.context.user_id:
+                    raise HomeAssistantError("Only signed-in administrators can submit feedback.")
+                from .voice_sessions import satellite_key
+                rating = call.data["rating"]
+                intended = call.data.get("intended")
+                if intended and (rating not in ("wrong_satellite", "wrong_entity")
+                                 or hass.states.get(intended) is None
+                                 or (rating == "wrong_satellite" and not intended.startswith("assist_satellite."))):
+                    raise HomeAssistantError("Select an existing Home Assistant target.")
+                return await api.request("/gateway/manage/history/" + api.deferred_id(call.data["request_id"]) + "/feedback",
+                                         method="PUT", data={"rating": None if rating=="clear" else rating,
+                                         "intendedKey": satellite_key(entry.entry_id, intended) if intended else None})
             if call.service == "performance_report":
                 if not call.context.user_id:
                     raise HomeAssistantError("Only signed-in administrators can view performance.")
@@ -478,6 +491,10 @@ def register_services(hass):
         "set_profile_model_order": vol.Schema(base | {vol.Required("profile"): vol.In(["instant", "interactive", "balanced", "voice", "background", "eventually"]), vol.Required("model_order"): [cv.string], vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
         "test_ai_task": vol.Schema(base | {vol.Required("entity_id"): cv.entity_id, vol.Required("confirm"): cv.boolean}),
         "test_conversation": vol.Schema(base | {vol.Required("entity_id"): cv.entity_id, vol.Required("confirm"): cv.boolean}),
+        "rate_request": vol.Schema(base | {vol.Required("request_id"): cv.string,
+            vol.Required("rating"): vol.In(("clear", "correct", "wrong_satellite", "cut_off", "transcription",
+                                          "wrong_entity", "wrong_action", "wrong_answer", "slow", "duplicate", "other")),
+            vol.Optional("intended"): cv.entity_id}),
         "performance_report": vol.Schema(base | {vol.Optional("query", default=dict): {
             vol.Optional("days"): vol.All(int, vol.Range(min=1, max=730)),
             vol.Optional("groupBy"): cv.string,

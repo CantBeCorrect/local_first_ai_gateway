@@ -145,6 +145,12 @@
       add('Local answers',rate('local',s=>s.counts.completed),'%',1,s=>s.counts.completed||0);
       add('Cloud contacted',rate('dispatched',requests),'%',0,requests);
       add('Failed requests',rate('failed',requests),'%',-1,requests);
+      add('Rated requests',s=>s.counts.rated||0);
+      add('Unrated requests',s=>requests(s)-(s.counts.rated||0));
+      add('Correct among rated',rate('rating_correct',s=>s.counts.rated),'%',1,s=>s.counts.rated||0);
+      for(const key of new Set([...Object.keys(before?.counts||{}),...Object.keys(after.counts)])) {
+        if(key.startsWith('rating_') && key!=='rating_correct') add('Reported · '+key.slice(7).replaceAll('_',' '),s=>s.counts[key]||0);
+      }
       add('Duplicate requests suppressed',s=>s.counts.suppressed||0);
       add('Estimated cost / 100 requests',s=>requests(s)&&!s.counts.unknownCost?100*s.costUsd/requests(s):null,' USD',-1,requests);
       for (const [key,label] of Object.entries(timings)) {
