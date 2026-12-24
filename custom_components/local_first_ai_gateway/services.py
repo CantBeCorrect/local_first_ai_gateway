@@ -387,6 +387,16 @@ def register_services(hass):
                 satellites = entity_ids(entry.options.get("voice_satellites"))
                 from .voice_sessions import satellite_key
                 result["labels"] = {satellite_key(entry.entry_id, s): s for s in satellites}
+                from .recommendations import recommendations
+                evidence = result.pop("evidence", [])
+                document = runtime.settings.data or {}
+                active = result.get("active") or {}
+                dyn = getattr(runtime, "dynamic_entities", None)
+                if runtime.settings.last_update_success and active.get("revision") == document.get("revision"):
+                    result["suggestions"] = recommendations(
+                        evidence, document.get("settings", {}), entry.options, result["labels"],
+                        dyn.metrics.snapshot()["counters"] if dyn else None,
+                    )
                 return result
             if call.service == "list_history":
                 page = await api.history(call.data["limit"], call.data["offset"], **{k: call.data[k] for k in ("conversation", "source", "route", "outcome") if k in call.data})

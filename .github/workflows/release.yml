@@ -18,6 +18,7 @@ jobs:
       - name: Signed release regression tests
         run: |
           python3 tests/test_debug_query.py
+          python3 tests/ha/test_recommendations.py
           python3 tests/release/test_signatures.py
           python3 tests/release/test_release_promotion.py
       - name: Release validation isolation

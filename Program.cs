@@ -869,7 +869,7 @@ app.MapPost("/gateway/manage/performance", async (PerformanceFilter query, Cance
         return Results.BadRequest(new {error="Invalid performance comparison."});
     if (!await performanceReader.WaitAsync(0,ct)) return Results.Conflict(new {error="Report already running."});
     try {
-        var report=new PerformanceReport(query);
+        var report=new PerformanceReport(query, Stamp());
         history.CollectPerformance(report,ct);
         voiceRuns.CollectPerformance(report,ct);
         return Results.Json(report.Result());

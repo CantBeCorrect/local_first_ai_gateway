@@ -93,9 +93,37 @@
         status.textContent='Requests and voice runs are counted separately. Missing measurements are excluded.';
         if(!report.after) {card.append(el('p','No matching measurements. Clear filters or collect more requests.'));return;}
         this.renderTable(card,report);
+        this.renderSuggestions(card,report);
       } catch {
         if(seq===this.seq) status.textContent='Performance unavailable. Check gateway and integration versions, then refresh.';
       }
+    }
+    renderSuggestions(card,report) {
+      const area=el('div'), hidden=new Set();
+      const scope=[this.cfg.config_entry_id||'default',report.active?.release,report.active?.revision].join('.');
+      const key='lfag.dismissed.'+scope;
+      try { for(const value of JSON.parse(localStorage.getItem(key)||'[]')) hidden.add(value); } catch {}
+      const save=()=>{try {localStorage.setItem(key,JSON.stringify([...hidden]));} catch {}};
+      const render=()=>{
+        area.replaceChildren(el('h3','Suggested trials'),
+          el('p','Read-only advice for the current configuration. Change one setting manually, then compare revisions. Ratings only describe requests you reviewed.'));
+        let shown=0;
+        for(const tip of report.suggestions||[]) {
+          if(hidden.has(tip.setting)) continue;
+          shown++;
+          const item=el('article');
+          item.append(el('strong',tip.title),el('p',tip.scope+' · '+tip.confidence+' confidence'),
+            el('p',tip.evidence+' '+tip.benefit),el('strong',tip.current+' → '+tip.trial),
+            el('p',tip.tradeoff+' '+tip.verify));
+          const controls=el('div',null,'controls'), link=el('a','Open setting');
+          link.href='ai-gateway-configuration?setting='+encodeURIComponent(tip.setting);
+          controls.append(link,button('Dismiss',()=>{hidden.add(tip.setting);save();render();}));
+          item.append(controls);area.append(item);
+        }
+        if(!shown) area.append(el('p','No active suggestion. A trial requires at least 10 comparable observations, 3 matches and a 20% match rate.'));
+        if(hidden.size) area.append(button('Restore dismissed suggestions',()=>{hidden.clear();save();render();}));
+      };
+      render();card.append(area);
     }
     controls(card,r) {
       const q=this.query, controls=el('div',null,'controls');

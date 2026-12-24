@@ -101,6 +101,11 @@ public sealed class PerformanceSeries(bool voice)
             m.Time("tts",v.TtsToFirstAudioMs);
             m.Count("reevaluated",v.AudioSmartTurnEvaluations > 1);
             m.Count("turns",v.AudioSmartTurnEvaluations > 0);
+            m.Count("speechTurns",v.AudioEndpointReason is not null);
+            m.Count("speakerChanges",v.AudioEndpointReason=="speaker_change");
+            m.Count("maxWait",v.AudioEndpointReason=="smart_turn_max_wait");
+            m.Count("sttMeasured",v.AudioUpstreamSttMs.HasValue);
+            m.Count("slowStt",v.AudioUpstreamSttMs>=1000);
             m.Count("isolated",v.AudioGpuTseUsed==true);
             return (w,m);
         }
@@ -210,12 +215,13 @@ public sealed class PerformanceSeries(bool voice)
     }
 }
 
-public sealed class PerformanceReport(PerformanceFilter query)
+public sealed class PerformanceReport(PerformanceFilter query, PerformanceStamp? active=null)
 {
     public long FirstDay { get; } = DateTimeOffset.UtcNow.ToUnixTimeSeconds()/86400-query.Days+1;
     private readonly Dictionary<string,HashSet<string>> options=new();
     private readonly Dictionary<string,Measurements> groups=new();
     private readonly Dictionary<string,long> latest=new();
+    private readonly Dictionary<Workload,Measurements> comparable=new();
     public void Add(long day, Workload key, Measurements metrics)
     {
         var fields=key.Fields();
@@ -225,6 +231,12 @@ public sealed class PerformanceReport(PerformanceFilter query)
             if(values.Count<200) values.Add(value);
         }
         if(query.Filters?.Any(f=>fields.GetValueOrDefault(f.Key)!=f.Value)==true) return;
+        if (active!=null && key.Release==active.Release && key.Revision==active.Revision.ToString()
+            && key.Schema==active.Schema && key.Integration==active.Integration && key.Agent==(active.Agent??Workload.Missing))
+        {
+            if(!comparable.TryGetValue(key,out var sample)) comparable[key]=sample=new();
+            sample.Merge(metrics);
+        }
         var group=fields[query.GroupBy];
         if(!groups.TryGetValue(group,out var destination)) groups[group]=destination=new();
         destination.Merge(metrics);
@@ -237,6 +249,9 @@ public sealed class PerformanceReport(PerformanceFilter query)
         string? a=query.Current ?? choices.FirstOrDefault();
         string? b=query.Previous ?? choices.FirstOrDefault(k=>k!=a && k!=Workload.Missing);
         object? Side(string? name)=>name!=null && groups.TryGetValue(name,out var m) ? m.Report() : null;
-        return new { options, choices=choices.Take(200), current=a, previous=b, after=Side(a), before=Side(b) };
+        var evidence=comparable.Where(pair=>pair.Key.Fields()[query.GroupBy]==a)
+            .OrderByDescending(pair=>pair.Value.Counts.GetValueOrDefault("requests")+pair.Value.Counts.GetValueOrDefault("runs"))
+            .Take(100).Select(pair=>new {workload=pair.Key,counts=pair.Value.Counts}).ToArray();
+        return new { options, active, evidence, choices=choices.Take(200), current=a, previous=b, after=Side(a), before=Side(b) };
     }
 }

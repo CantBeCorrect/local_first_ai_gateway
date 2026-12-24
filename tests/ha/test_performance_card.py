@@ -20,7 +20,9 @@ with sync_playwright() as pw:
         calls.push(req);
         const sample={times:{total:{n:36,p50:320,p95:910}},counts:{requests:36,completed:35,local:34},costUsd:0.03};
         return {response:{choices:['v2','v1'],options:{profile:['voice','private'],model:['<img src=x>']},
-          current:'v2',previous:'v1',after:sample,before:sample}};
+          suggestions:[{setting:'keep_alive_seconds',title:'Reduce model loads',scope:'voice',
+          confidence:'Limited',evidence:'3 of 10',current:'10 s',trial:'20 s',benefit:'Fewer loads',
+          tradeoff:'More VRAM',verify:'Compare after saving'}],current:'v2',previous:'v1',after:sample,before:sample}};
       }};
       panel.hass=ha; document.querySelector('main').append(panel);
     }""")
@@ -31,6 +33,11 @@ with sync_playwright() as pw:
     page.get_by_label("Profile",exact=True).select_option("voice")
     assert page.evaluate("calls.at(-1).service_data.query.filters.profile")=="voice"
     assert page.evaluate("calls.at(-1).service_data.config_entry_id")=="only"
+    page.get_by_text("Dismiss", exact=True).click()
+    assert not page.get_by_text("Reduce model loads").count()
+    page.get_by_text("Restore dismissed suggestions").click()
+    page.get_by_text("Reduce model loads").wait_for()
+    assert page.evaluate("calls.every(c => c.service==='performance_report')")
     assert not page.locator("img").count()
     page.evaluate("panel.hass=ha")
     assert not page.locator("table").count()
