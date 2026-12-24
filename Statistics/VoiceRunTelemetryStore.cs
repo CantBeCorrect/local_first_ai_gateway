@@ -71,6 +71,7 @@ public sealed record VoiceRunEventInput(
 
 public sealed record VoiceRunRecord
 {
+    public PerformanceStamp? Stamp { get; init; }
     public string RunKey { get; init; } = "";
     public string SatelliteKey { get; init; } = "";
     public string SessionId { get; init; } = "";
@@ -277,6 +278,7 @@ public sealed class VoiceRunTelemetryStore
                 cmd.CommandText = "PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS voice_runs (run_key TEXT PRIMARY KEY, satellite TEXT NOT NULL, session_id TEXT NOT NULL, run_id TEXT, updated_at INTEGER NOT NULL, phase TEXT NOT NULL, route TEXT, model TEXT, outcome TEXT, payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS ix_voice_runs_updated ON voice_runs(updated_at DESC, run_key DESC); CREATE INDEX IF NOT EXISTS ix_voice_runs_session ON voice_runs(satellite, session_id, updated_at DESC);";
                 cmd.ExecuteNonQuery();
                 if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                Series.Initialize(connection);
                 initialized = true;
             }
             using var pragma = connection.CreateCommand();
@@ -290,13 +292,21 @@ public sealed class VoiceRunTelemetryStore
     private static void Param(SqliteCommand cmd, string key, object? value) => cmd.Parameters.AddWithValue(key, value ?? DBNull.Value);
     private static bool StorageError(Exception e) => e is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException or TypeInitializationException or DllNotFoundException;
 
+    public Func<PerformanceStamp>? Stamp { get; init; }
+    public PerformanceSeries Series { get; init; } = new(true);
+
+    public void CollectPerformance(PerformanceReport report, CancellationToken ct)
+    {
+        if (!File.Exists(path)) return;
+        lock (gate) { if (!initialized) Open().Dispose(); }
+        using var db = Open();
+        Series.Collect(db, report, ct);
+    }
+
     private void Prune(SqliteConnection connection, int days, int maxRows)
     {
-        using var cmd = connection.CreateCommand();
-        cmd.CommandText = "DELETE FROM voice_runs WHERE updated_at < $cutoff; DELETE FROM voice_runs WHERE run_key IN (SELECT run_key FROM voice_runs ORDER BY updated_at DESC, run_key DESC LIMIT -1 OFFSET $max);";
-        Param(cmd, "$cutoff", clock.GetUtcNow().AddDays(-days).ToUnixTimeMilliseconds());
-        Param(cmd, "$max", maxRows);
-        cmd.ExecuteNonQuery();
+        var now = clock.GetUtcNow();
+        Series.Prune(connection, "run_key", now.AddDays(-days).ToUnixTimeMilliseconds(), maxRows, now);
     }
 
     private VoiceRunRecord? ReadRecord(SqliteConnection connection, string runKey)
@@ -322,6 +332,7 @@ public sealed class VoiceRunTelemetryStore
         Param(cmd, "$route", record.Route);
         Param(cmd, "$model", record.ActualModel);
         Param(cmd, "$outcome", record.GatewayOutcome ?? record.ArbitrationOutcome);
+        if (record.Stamp is null) record = record with { Stamp = Stamp?.Invoke() };
         Param(cmd, "$payload", JsonSerializer.Serialize(record, json));
         cmd.ExecuteNonQuery();
     }
@@ -371,7 +382,7 @@ public sealed class VoiceRunTelemetryStore
                 SatelliteKey = ev.Satellite,
                 SessionId = ev.Session,
                 RunId = ev.RunId,
-                CreatedAt = now
+                CreatedAt = now, Stamp = Stamp?.Invoke()
             }) with
             {
                 GroupKey = ev.GroupKey ?? existing?.GroupKey,
@@ -481,7 +492,7 @@ public sealed class VoiceRunTelemetryStore
                 RunId = !string.IsNullOrWhiteSpace(voiceRunId) ? voiceRunId : null,
                 Phase = "processing",
                 Quality = "measured",
-                CreatedAt = now
+                CreatedAt = now, Stamp = Stamp?.Invoke()
             }) with
             {
                 UpdatedAt = now,
@@ -551,6 +562,7 @@ public sealed class VoiceRunTelemetryStore
                 GatewayRequestId = row.Id,
                 PipelinePath = existing.PipelinePath ?? "llm",
                 Route = row.Route,
+                Profile = row.Profile,
                 ActualModel = row.ActualModel,
                 ModelDigest = row.ModelDigest,
                 EffectiveContext = row.EffectiveContext,
@@ -758,6 +770,7 @@ public sealed class VoiceRunTelemetryStore
             if (!File.Exists(path)) return 0;
             using var connection = Open();
             using var cmd = connection.CreateCommand();
+            if (runKey is null) Series.Clear(connection);
             cmd.CommandText = runKey is null ? "DELETE FROM voice_runs" : "DELETE FROM voice_runs WHERE run_key=$key";
             if (runKey is not null) Param(cmd, "$key", runKey);
             return cmd.ExecuteNonQuery();

@@ -364,6 +364,17 @@ def register_services(hass):
                     response = await hass.services.async_call("conversation", "process", {"agent_id": entity_id, "text": "Reply with the text GATEWAY_OK. Do not use any tools or control any devices."}, blocking=True, return_response=True, context=call.context)
                     passed = isinstance(response, dict) and "GATEWAY_OK" in str(response.get("response", {}).get("speech", {}).get("plain", {}).get("speech", ""))
                 return {"passed": passed, "entity_id": entity_id}
+            if call.service == "performance_report":
+                if not call.context.user_id:
+                    raise HomeAssistantError("Only signed-in administrators can view performance.")
+                result = await api.request("/gateway/manage/performance", method="POST",
+                                           data=call.data["query"], timeout=30)
+                if not isinstance(result, dict) or not isinstance(result.get("options"), dict):
+                    raise HomeAssistantError("Invalid performance report.")
+                satellites = entity_ids(entry.options.get("voice_satellites"))
+                from .voice_sessions import satellite_key
+                result["labels"] = {satellite_key(entry.entry_id, s): s for s in satellites}
+                return result
             if call.service == "list_history":
                 page = await api.history(call.data["limit"], call.data["offset"], **{k: call.data[k] for k in ("conversation", "source", "route", "outcome") if k in call.data})
                 satellites = [s for s in entity_ids(entry.options.get("voice_satellites"))
@@ -467,6 +478,13 @@ def register_services(hass):
         "set_profile_model_order": vol.Schema(base | {vol.Required("profile"): vol.In(["instant", "interactive", "balanced", "voice", "background", "eventually"]), vol.Required("model_order"): [cv.string], vol.Required("revision"): vol.All(vol.Coerce(int), vol.Range(min=0)), vol.Required("confirm"): cv.boolean}),
         "test_ai_task": vol.Schema(base | {vol.Required("entity_id"): cv.entity_id, vol.Required("confirm"): cv.boolean}),
         "test_conversation": vol.Schema(base | {vol.Required("entity_id"): cv.entity_id, vol.Required("confirm"): cv.boolean}),
+        "performance_report": vol.Schema(base | {vol.Optional("query", default=dict): {
+            vol.Optional("days"): vol.All(int, vol.Range(min=1, max=730)),
+            vol.Optional("groupBy"): cv.string,
+            vol.Optional("current"): cv.string,
+            vol.Optional("previous"): cv.string,
+            vol.Optional("filters"): {cv.string: cv.string},
+        }}),
         "list_history": vol.Schema(base | {vol.Optional("limit", default=50): vol.All(vol.Coerce(int), vol.Range(min=1,max=200)),
             vol.Optional("offset", default=0): vol.All(vol.Coerce(int), vol.Range(min=0,max=100000)),
             **{vol.Optional(k): cv.string for k in ("conversation", "source", "route", "outcome")}}),

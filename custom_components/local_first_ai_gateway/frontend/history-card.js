@@ -1023,7 +1023,16 @@ class GatewayHistoryCard extends HTMLElement {
     this.conversationMode=this.button('Conversation log',()=>this.switchView('conversation'));
     modes.append(this.technicalMode,this.conversationMode);
     this.insights = this._insightPanel();
-    this.card.append(modes, this.insights);
+    const dashboard = element('div');
+    modes.append(this.button('Performance', () => {
+      if (dashboard.childElementCount) { dashboard.replaceChildren(); return; }
+      const panel = element('local-first-ai-gateway-performance');
+      if (!panel.setConfig) { this.status.textContent = 'Reload Home Assistant to load the Performance card.'; return; }
+      panel.setConfig({config_entry_id:this.config.config_entry_id});
+      panel.hass = this._hass;
+      dashboard.append(panel);
+    }));
+    this.card.append(modes, dashboard, this.insights);
     const filters=element('div',null,'toolbar'); this.card.append(filters);
     this.controls={};
     const select=(key,label,options)=>{const wrapper=element('label',label);const control=element('select');for(const [v,t] of options){const o=element('option',t);o.value=v;control.append(o);}control.value=this.filters[key]||'';wrapper.append(control);filters.append(wrapper);this.controls[key]=control;};

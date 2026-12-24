@@ -6,6 +6,7 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import HomeAssistant
 from .const import DOMAIN
 
+PERFORMANCE_URL = "/local_first_ai_gateway/frontend/performance-card.js"
 URL = "/local_first_ai_gateway/frontend/history-card.js"
 PROVIDERS_URL = "/local_first_ai_gateway/frontend/providers-card.js"
 MODELS_URL = "/local_first_ai_gateway/frontend/models-card.js"
@@ -56,6 +57,7 @@ async def async_register_frontend(hass):
         return
     path = Path(__file__).parent / "frontend" / "history-card.js"
     await hass.http.async_register_static_paths([
+        StaticPathConfig(PERFORMANCE_URL, str(path.with_name("performance-card.js")), False),
         StaticPathConfig(URL, str(path), False),
         StaticPathConfig(PROVIDERS_URL, str(path.with_name("providers-card.js")), False),
         StaticPathConfig(MODELS_URL, str(path.with_name("models-card.js")), False),
@@ -63,6 +65,7 @@ async def async_register_frontend(hass):
         StaticPathConfig(OVERVIEW_URL, str(path.with_name("overview-card.js")), False),
         StaticPathConfig(PIPELINE_URL, str(path.with_name("pipeline-card.js")), False),
     ])
+    add_extra_js_url(hass, PERFORMANCE_URL + "?v=" + get_version())
     add_extra_js_url(hass, MODULE_URL)
     add_extra_js_url(hass, PROVIDERS_MODULE_URL)
     add_extra_js_url(hass, MODELS_MODULE_URL)

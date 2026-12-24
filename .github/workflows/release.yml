@@ -144,6 +144,7 @@ jobs:
             "$GATEWAY_CHROMIUM_PATH" --version
           fi
           python tests/ha/test_history_card.py
+          python tests/ha/test_performance_card.py
           python tests/ha/test_models_card.py
           python tests/ha/test_pipeline_cards.py
   windows_agent:

@@ -84,6 +84,17 @@ async def async_setup_entry(hass, entry):
     from .voice_progress_cue import VoiceProgressCueManager, register_progress_cue_sounds
     register_progress_cue_sounds(hass)
     api = GatewayApi(async_get_clientsession(hass), entry.data[CONF_URL], entry.data[CONF_TOKEN])
+    from .frontend import get_version
+    from .dynamic_entities.scope import effective_dynamic_tool_schema
+
+    def update_headers(options):
+        api.telemetry_headers = {
+            "X-Gateway-Integration": "v" + get_version(),
+            "X-Gateway-Entity-Schema": effective_dynamic_tool_schema(options)
+            if options.get("dynamic_entity_api_enabled") else "off",
+        }
+
+    update_headers(entry.options)
     runtime = RuntimeData(
         GatewayCoordinator(hass, entry, api, "settings", entry.options.get(CONF_SETTINGS_INTERVAL, DEFAULT_SETTINGS_INTERVAL)),
         GatewayCoordinator(hass, entry, api, "queue", entry.options.get(CONF_QUEUE_INTERVAL, DEFAULT_QUEUE_INTERVAL)),
@@ -207,6 +218,7 @@ async def async_setup_entry(hass, entry):
     runtime.dynamic_entities = await DynamicEntityRuntime.async_attach(hass, entry.entry_id, dyn_cfg, api=api)
 
     async def _async_options_updated(hass_inner, updated_entry):
+        update_headers(updated_entry.options)
         rt = getattr(updated_entry, "runtime_data", None)
         if rt is None:
             return

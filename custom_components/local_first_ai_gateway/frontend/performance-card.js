@@ -1,0 +1,162 @@
+// Standalone Lovelace card, also opened on demand by the existing History card.
+(() => {
+  const name = 'local-first-ai-gateway-performance';
+  const dimensions = {release:'Gateway version',revision:'Configuration revision',integration:'Integration',
+    agent:'Windows agent',schema:'Entity API',profile:'Profile',model:'Model',digest:'Model digest',
+    satellite:'Satellite',load:'Model load',kind:'Request type',tools:'Tools supplied',
+    stt:'Transcription',turn:'Smart Turn backend',route:'Answer route'};
+  const timings = {speechToAudio:'Speech end → first audio',endpoint:'End detection',smartTurn:'Smart Turn',
+    stt:'Transcription',context:'Entity context',tts:'TTS → first audio',total:'Completed requests',
+    firstText:'First streamed text',queue:'Queue',load:'Model loading'};
+  function el(tag, text, cls) {
+    const node = document.createElement(tag);
+    if (text != null) node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  }
+  function button(label, fn) {
+    const b = el('button',label);
+    b.onclick = fn;
+    return b;
+  }
+  function select(label, options, selected, change) {
+    const box = el('label',label);
+    const input = el('select');
+    input.setAttribute('aria-label',label);
+    for (const [value,text] of options) input.add(new Option(text,value));
+    input.value = selected;
+    input.onchange = () => change(input.value);
+    box.append(input);
+    return box;
+  }
+  const format = (n,unit='') => Number.isFinite(n)
+    ? n.toLocaleString(undefined,{maximumFractionDigits:unit===' USD'?4:1})+unit : '—';
+  const css = `
+  :host{display:block;color:var(--primary-text-color)}
+  ha-card{display:block;padding:18px;margin:12px 0}
+  header,.controls{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+  header{justify-content:space-between}
+  h2,h3{font-weight:550;margin:.45em 0} h2{font-size:1.28rem} h3{font-size:1.05rem}
+  p,label,summary{line-height:1.55;color:var(--secondary-text-color);font-size:.89rem}
+  button,select{font:inherit;background:var(--card-background-color);border:1px solid var(--divider-color,#aaa);
+    color:inherit;border-radius:8px;cursor:pointer;padding:7px;max-width:210px}
+  select{display:block;color:var(--primary-text-color);margin-top:3px}
+  button,summary{cursor:pointer;color:var(--primary-color);font-weight:550}
+  details{margin:12px 0}summary{padding:6px 0}
+  section{overflow:auto}table{border-collapse:collapse;width:100%;font-size:.91rem;font-variant-numeric:tabular-nums}
+  td,th{padding:10px 6px;border-bottom:1px solid var(--divider-color,#ddd);text-align:right;white-space:nowrap}
+  th{max-width:190px;text-overflow:ellipsis;overflow:hidden}
+  td:first-child,th:first-child{text-align:left}
+  .good{color:var(--success-color,#238354)} .bad{color:var(--warning-color,#bc6216)}
+  .note{border-left:3px solid var(--primary-color);padding:4px 12px}
+  article{padding:14px 0;border-top:1px solid var(--divider-color)}
+  `;
+  class PerformanceCard extends HTMLElement {
+    constructor() {super(); this.attachShadow({mode:'open'}); this.seq=0;}
+    setConfig(cfg) {
+      this.cfg=cfg;
+      this.query={groupBy:'release',days:90,filters:{}};
+      this.loaded=false;
+      this.start();
+    }
+    connectedCallback() {this.start();}
+    disconnectedCallback() {this.loaded=false; this.seq++;}
+    set hass(value) {
+      if (value?.user?.id!==this._hass?.user?.id || value?.user?.is_admin!==this._hass?.user?.is_admin) {
+        this.seq++; this.loaded=false; this.shadowRoot.replaceChildren();
+      }
+      this._hass=value;
+      this.start();
+    }
+    start() {
+      if (!this.isConnected || !this.cfg || !this._hass || this.loaded) return;
+      this.loaded=true;
+      if (!this._hass.user?.is_admin) { this.shadowRoot.replaceChildren(el('p','Administrator access required.')); return; }
+      this.refresh();
+    }
+    async refresh() {
+      const seq=++this.seq;
+      const card=el('ha-card'), header=el('header');
+      header.append(el('h2','Performance'),button('Refresh',()=>this.refresh()));
+      const status=el('p','Reading local measurements…');
+      status.setAttribute('role','status');
+      card.append(header,status);
+      this.shadowRoot.replaceChildren(el('style',css),card);
+      try {
+        const data={query:this.query};
+        if(this.cfg.config_entry_id) data.config_entry_id=this.cfg.config_entry_id;
+        const result=await this._hass.callWS({type:'call_service',domain:'local_first_ai_gateway',
+          service:'performance_report',service_data:data,return_response:true});
+        if(seq!==this.seq) return;
+        const report=result.response;
+        this.controls(card, report);
+        status.textContent='Requests and voice runs are counted separately. Missing measurements are excluded.';
+        if(!report.after) {card.append(el('p','No matching measurements. Clear filters or collect more requests.'));return;}
+        this.renderTable(card,report);
+      } catch {
+        if(seq===this.seq) status.textContent='Performance unavailable. Check gateway and integration versions, then refresh.';
+      }
+    }
+    controls(card,r) {
+      const q=this.query, controls=el('div',null,'controls');
+      const reset=()=>{delete q.current; delete q.previous; this.refresh();};
+      controls.append(select('Compare by',Object.entries(dimensions),q.groupBy,v=>{
+        q.groupBy=v; delete q.filters[v]; reset();
+      }),select('Window',[1,7,14,30,90,180,365,730].map(d=>[d,d+' days']),q.days,v=>{q.days=Number(v);reset();}));
+      const choices=r.choices.map(v=>[v,r.labels?.[v]||v]);
+      if(choices.length) {
+        controls.append(select('Current',choices,r.current,v=>{q.current=v;delete q.previous;this.refresh();}));
+        controls.append(select('Baseline',[['','Automatic'],...choices.filter(([v])=>v!==r.current)],r.previous||'',v=>{
+          if(v) q.previous=v; else delete q.previous;
+          this.refresh();
+        }));
+      }
+      const filters=el('details'), group=el('div',null,'controls');
+      filters.open=Object.keys(q.filters).length>0;
+      filters.append(el('summary','Filter comparable workloads'),group);
+      for(const [key,title] of Object.entries(dimensions)) {
+        const options=r.options[key]||[];
+        if(q.groupBy===key || (!options.length && !q.filters[key])) continue;
+        group.append(select(title,[['','All'],...options.sort().map(v=>[v,r.labels?.[v]||v])],q.filters[key]||'',v=>{
+          if(v) q.filters[key]=v; else delete q.filters[key];
+          reset();
+        }));
+      }
+      group.append(button('Clear filters',()=>{q.filters={};reset();}));
+      card.append(controls,filters);
+    }
+    renderTable(card,r) {
+      const before=r.before, after=r.after, table=el('table'), head=el('tr');
+      for(const h of ['Metric',r.labels?.[r.previous]||r.previous||'Baseline',r.labels?.[r.current]||r.current,'Change']) head.append(el('th',h));
+      table.append(head);
+      const add=(label,get,unit='',direction=0,sample=null)=>{
+        const tr=el('tr'), a=before?get(before):null, b=get(after);
+        const delta=Number.isFinite(a)&&Number.isFinite(b)?b-a:null;
+        const count=side=>sample&&side?' · n='+sample(side):'';
+        const enough=before&&sample&&sample(before)>=30&&sample(after)>=30;
+        tr.append(el('td',label),el('td',format(a,unit)+count(before)),el('td',format(b,unit)+count(after)),
+          el('td',(delta>0?'+':'')+format(delta,unit==='%'?' pp':unit),
+            enough&&delta&&direction?(direction*delta>0?'good':'bad'):''));
+        table.append(tr);
+      };
+      const requests=s=>s.counts.requests||0, runs=s=>s.counts.runs||0;
+      const rate=(key,den)=>s=>den(s)?100*(s.counts[key]||0)/den(s):null;
+      add('Requests',requests); add('Voice runs',runs);
+      add('Local answers',rate('local',s=>s.counts.completed),'%',1,s=>s.counts.completed||0);
+      add('Cloud contacted',rate('dispatched',requests),'%',0,requests);
+      add('Failed requests',rate('failed',requests),'%',-1,requests);
+      add('Duplicate requests suppressed',s=>s.counts.suppressed||0);
+      add('Estimated cost / 100 requests',s=>requests(s)&&!s.counts.unknownCost?100*s.costUsd/requests(s):null,' USD',-1,requests);
+      for (const [key,label] of Object.entries(timings)) {
+        if(!after.times[key]&&!before?.times[key]) continue;
+        for (const p of ['p50','p95']) add(label+' · '+p,s=>s.times[key]?.[p],' ms',-1,s=>s.times[key]?.n||0);
+      }
+      const wrap=el('section');wrap.append(table);
+      card.append(el('p',before?'Compare similar workloads. Changes with fewer than 30 samples per side are uncolored.':'Collect a second version or choose another comparison. Older records may have unknown versions.','note'),wrap,
+        el('p','Durations are rounded to 10 ms. P50 is the median. P95 covers 95% of timed events. Cost is omitted if cloud pricing is incomplete.'));
+    }
+  }
+  if(!customElements.get(name)) customElements.define(name,PerformanceCard);
+  window.customCards=window.customCards||[];
+  if(!window.customCards.some(c=>c.type===name))window.customCards.push({type:name,name:'AI Gateway performance',description:'Compare versions and workloads'});
+})();

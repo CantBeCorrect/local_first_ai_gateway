@@ -83,11 +83,13 @@ class GatewayApi:
         self.session = session
         self.url = normalize_url(url)
         self._token = token
+        self.telemetry_headers = {}
 
     async def request(self, path, *, method="GET", data=None, timeout=10):
         headers = {"Accept": "application/json"}
         if path.startswith("/gateway/manage/"):
             headers["Authorization"] = f"Bearer {self._token}"
+            headers.update(self.telemetry_headers)
         try:
             async with self.session.request(method, self.url + path, headers=headers,
                                             json=data, timeout=aiohttp.ClientTimeout(total=timeout),

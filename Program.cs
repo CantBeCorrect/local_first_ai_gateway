@@ -97,8 +97,12 @@ var toolRouteLedger = new ToolCallRouteLedger();
 var localLatency = new LocalLatencyTracker();
 var voiceLatency = new VoiceOfferLatencyTracker();
 var runnerContext=new RunnerContext(Path.TrimEndingDirectorySeparator(cacheDir)+".runner-context.json",log);
-var history = new RequestHistory(builder.Configuration["Management:HistoryFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".history.sqlite3", log);
-var voiceRuns = new VoiceRunTelemetryStore(builder.Configuration["Management:VoiceRunsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-runs.sqlite3", log);
+var release = installedVersion ?? "v" + typeof(PerformanceStamp).Assembly.GetName().Version!.ToString(3);
+var retentionDays = Math.Clamp(builder.Configuration.GetValue("Management:PerformanceRetentionDays",90), 0, 730);
+var activeStamp = new PerformanceStamp(release,store.Current.Revision,null,null,null);
+PerformanceStamp Stamp() => Volatile.Read(ref activeStamp);
+var history = new RequestHistory(builder.Configuration["Management:HistoryFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".history.sqlite3", log) { Stamp = Stamp, Series = new(false) { RetentionDays=retentionDays } };
+var voiceRuns = new VoiceRunTelemetryStore(builder.Configuration["Management:VoiceRunsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-runs.sqlite3", log) { Stamp = Stamp, Series = new(true) { RetentionDays=retentionDays } };
 var voiceAudioClips = new VoiceAudioClipStore(builder.Configuration["Management:VoiceAudioClipsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-audio-clips.sqlite3", log);
 var voicePrep = new VoicePreparationCoordinator();
 var deferred = new DeferredStore(builder.Configuration["Management:DeferredFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".deferred.json", log);
@@ -264,6 +268,10 @@ app.Use(async (ctx, next) => {
             !CryptographicOperations.FixedTimeEquals(tokenHash, SHA256.HashData(Encoding.UTF8.GetBytes(value[7..])))) {
             await Error(ctx, 401, "Management authentication required."); return;
         }
+        var version = ctx.Request.Headers["X-Gateway-Integration"].ToString();
+        var schema = ctx.Request.Headers["X-Gateway-Entity-Schema"].ToString();
+        if (Operations.ValidRelease(version) && schema is "simple" or "standard" or "extended" or "off")
+            lock (admission) Volatile.Write(ref activeStamp,activeStamp with { Integration=version, Schema=schema });
         await next(ctx); return;
     }
     if (ctx.Request.Path.StartsWithSegments("/gateway/agent")) { await next(ctx); return; }
@@ -313,7 +321,7 @@ app.Use(async (ctx, next) => {
             scheduler.EstimateVoiceSpeech(voice.Satellite,voice.Id,observation.AnswerWordCount ?? (int)Math.Min(240,observation.OutputTokens.GetValueOrDefault()*0.8));
         if (observation is not null && !ctx.Items.ContainsKey("durable-admission-released")) {
             var row = observation.Complete(ctx.Response.StatusCode,ctx.RequestAborted.IsCancellationRequested,failed);
-            if (observed.HistoryEnabled) history.Record(row,observed.HistoryRetentionDays,observed.HistoryMaxRows);
+            if (observed.HistoryEnabled) history.Record(row with { WithTools = observation.HasToolsInput },observed.HistoryRetentionDays,observed.HistoryMaxRows);
             if (observation.VoiceRunKey is not null) {
                 voiceRuns.CorrelateGatewayRequest(row, observation.VoiceRunKey, observation.VoiceCorrelationQuality ?? "inferred_unique", observation.IsContinuation, observation.HasToolsInput, observed.VoiceTelemetryRetentionDays, observed.VoiceTelemetryMaxRows);
             }
@@ -502,6 +510,7 @@ IResult ApplySettings(SettingsDocument submitted) {
         var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds), preemptDeferredForInstant:updated.Settings.PreemptDeferredForInstant,preemptBufferedForInstant:updated.Settings.PreemptBufferedForInstant,instantQueueReserve:updated.Settings.InstantQueueReserve,voiceHoldSeconds:updated.Settings.VoiceConversationHoldSeconds,voiceSessionMaxSeconds:updated.Settings.VoiceSessionMaxSeconds);
         try { store.Commit(updated); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
+        Volatile.Write(ref activeStamp,activeStamp with { Revision=updated.Revision });
         var oldLifetime = pollLifetime; var oldPoll = readinessPoll;
         if (!updated.Settings.PowerManagementEnabled) power.Disable();
         voicePrep.CancelPending("settings_changed"); voicePrep.ResetCooldown();
@@ -851,6 +860,20 @@ app.MapGet("/gateway/manage/logs", (string? source, string? level, string? since
     if (!LogRingBuffer.TryParseSince(until, now, out var untilUtc))
         return Results.BadRequest(new { error = "Invalid 'until' timestamp or duration." });
     return Results.Json(logBuffer.Query(source, level, sinceUtc, untilUtc, contains, category, limit ?? 200));
+});
+using var performanceReader = new SemaphoreSlim(1,1);
+app.MapPost("/gateway/manage/performance", async (PerformanceFilter query, CancellationToken ct) => {
+    var fields = Workload.For(null,null,null,null,null,null,false,null,null,null,null).Fields();
+    if (query.Days is < 1 or > 730 || query.GroupBy is null || !fields.ContainsKey(query.GroupBy)
+        || query.Filters?.Any(f=>!fields.ContainsKey(f.Key) || f.Value is null or { Length: > 256 })==true)
+        return Results.BadRequest(new {error="Invalid performance comparison."});
+    if (!await performanceReader.WaitAsync(0,ct)) return Results.Conflict(new {error="Report already running."});
+    try {
+        var report=new PerformanceReport(query);
+        history.CollectPerformance(report,ct);
+        voiceRuns.CollectPerformance(report,ct);
+        return Results.Json(report.Result());
+    } finally { performanceReader.Release(); }
 });
 app.MapGet("/gateway/manage/history", (int? limit,int? offset,string? conversation,string? source,string? route,string? outcome) => {
     var cfg=CurrentSettings();
@@ -2128,6 +2151,7 @@ async Task<IResult> AgentEndpoint(HttpContext ctx, bool authorize) {
             var directive=power.Heartbeat(settings, report, PowerBusy() || operations.Blocked || ProtectionStatus().BlockLocal,operations.DelayForWindowsUpdate(settings,installedVersion));
             operations.ObserveProtocol(true);
             deferredLocalSignal.Pulse();
+            if (Operations.ValidRelease(report.AgentVersion)) Volatile.Write(ref activeStamp,activeStamp with { Agent=report.AgentVersion });
             var notify=operations.ShouldNotifyWindows(settings,installedVersion,report.AgentVersion,directive.RestoreAction=="none");
             // Do not delay or cancel already authorized power operations for a mere check.
             return Results.Json(directive with { CheckForUpdate=notify && directive.RestoreAction=="none" });

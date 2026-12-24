@@ -23,7 +23,7 @@ assert comparison["profiles"] == {"voice-private": {"override": "small", "pool":
 assert comparison["revision"] == 8 and "never-expose" not in str(comparison)
 assert callable(services.register_services)
 service_defs = yaml.safe_load((ROOT / "custom_components/local_first_ai_gateway/services.yaml").read_text())
-assert set(service_defs) == {"manage_cloud_target", "manage_entity_list", "pipeline_snapshots", "run_health_check", "apply_pipeline_changes", "submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "get_history_audio", "export_conversation_debug", "get_debug_snapshot", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model", "get_dynamic_entity_lists", "set_dynamic_entity_lists"}
+assert set(service_defs) == {"performance_report", "manage_cloud_target", "manage_entity_list", "pipeline_snapshots", "run_health_check", "apply_pipeline_changes", "submit_deferred", "list_deferred", "get_deferred_result", "cancel_deferred", "delete_deferred", "list_history", "delete_history", "manage_waiting_request", "clear_waiting_queue", "get_history_content", "get_history_audio", "export_conversation_debug", "get_debug_snapshot", "desktop_power", "list_provider_configuration", "set_cloud_target_enabled", "set_profile_model_order", "test_ai_task", "test_conversation", "revalidate_metadata", "load_model", "unload_model", "get_dynamic_entity_lists", "set_dynamic_entity_lists"}
 hass = Mock()
 services.register_services(hass)
 power_schema = next(call.kwargs["schema"] for call in hass.services.async_register.call_args_list
@@ -240,7 +240,7 @@ async def validate_frontend_registration():
         await module.async_register_frontend(hass)
         await module.async_register_frontend(hass)
         hass.http.async_register_static_paths.assert_awaited_once()
-        assert add_url.call_count == 6
+        assert add_url.call_count == 7
         assert module.MODULE_URL.endswith("?v=" + manifest["version"])
         assert module.PROVIDERS_MODULE_URL.endswith("?v=" + manifest["version"])
         add_url.assert_any_call(hass, module.MODULE_URL)

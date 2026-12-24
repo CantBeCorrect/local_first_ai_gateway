@@ -107,6 +107,16 @@ delete_deferred:
       selector:
         text:
 
+performance_report:
+  name: Compare performance
+  description: Compare observed gateway workloads without running inference.
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    query:
+      selector:
+        object:
 list_history:
   name: List request history
   description: Return a page of metadata-only inference history. Filter by explicit or inferred conversation ID, source, route or outcome.

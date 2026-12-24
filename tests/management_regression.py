@@ -106,6 +106,11 @@ def main():
                 def epoch():
                     return call('/gateway/status')[1]['runnerContext']['models'][0]
                 until(lambda: epoch()['ready'])
+                perf='/gateway/manage/performance'
+                assert call(perf,{},auth=False)[0]==401
+                assert call(perf,{'days':0})[0]==400
+                assert call(perf,{'groupBy':'secret'})[0]==400
+                assert call(perf,{'filters':{'profile':'voice'}})[0]==200
                 original_epoch = epoch()['residencyEpoch']
                 change = read()
                 change['settings']['historyRetentionDays'] = 7

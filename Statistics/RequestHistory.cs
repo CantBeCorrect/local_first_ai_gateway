@@ -283,7 +283,7 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     string? ModelDigest=null,int? EffectiveContext=null,string? ContextSource=null,Guid? ResidencyEpoch=null,string? VoiceRunKey=null,string? VoiceCorrelationQuality=null,
     IReadOnlyList<RetainedToolCall>? ToolCalls=null, IReadOnlyList<RetainedToolResult>? ToolResults=null, double? QueueStartSeconds=null, double? ReadinessStartSeconds=null,
     string? SatelliteKey=null, Guid? DuplicateOf=null, double? DuplicateDelayMs=null, PlaybackDiagnostics? Playback=null,
-    bool? PreambleSuppressed=null, bool? UnexecutedPromiseDetected=null, bool? ReadOnlyNudgeAttempted=null, bool? ReadOnlyNudgeRecovered=null) {
+    bool? PreambleSuppressed=null, bool? UnexecutedPromiseDetected=null, bool? ReadOnlyNudgeAttempted=null, bool? ReadOnlyNudgeRecovered=null, PerformanceStamp? Stamp=null, bool? WithTools=null) {
     public double? PromptCacheHitPercent => Route=="local" && InputTokens is >0 && PromptEvalCachedCount is long cached && cached>=0 && cached<=InputTokens ? 100d*cached/InputTokens.Value:null;
     public double? UncachedPromptTokensPerSecond => PromptCacheHitPercent is not null && ReportedPromptEvalSeconds is >0 && InputTokens is long count && PromptEvalCachedCount is long c ? (count-c)/ReportedPromptEvalSeconds.Value:null;
 }
@@ -321,6 +321,7 @@ public sealed class RequestHistory
                 cmd.ExecuteNonQuery();
                 MigrateStreamingColumns(connection);
                 if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                Series.Initialize(connection);
                 initialized = true;
             }
             using var pragma = connection.CreateCommand(); pragma.CommandText = "PRAGMA secure_delete=ON"; pragma.ExecuteNonQuery();
@@ -360,10 +361,21 @@ public sealed class RequestHistory
     }
     private static void Param(SqliteCommand cmd, string key, object? value) => cmd.Parameters.AddWithValue(key, value ?? DBNull.Value);
     private static bool StorageError(Exception e) => e is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException or TypeInitializationException or DllNotFoundException;
-    private void Prune(SqliteConnection connection, int days, int maxRows) {
-        using var cmd = connection.CreateCommand();
-        cmd.CommandText = "DELETE FROM request_history WHERE completed < $cutoff; DELETE FROM request_history WHERE id IN (SELECT id FROM request_history ORDER BY completed DESC,id DESC LIMIT -1 OFFSET $max);";
-        Param(cmd,"$cutoff",DateTimeOffset.UtcNow.AddDays(-days).ToUnixTimeMilliseconds()); Param(cmd,"$max",maxRows); cmd.ExecuteNonQuery();
+    public Func<PerformanceStamp>? Stamp { get; init; }
+    public PerformanceSeries Series { get; init; } = new(false);
+
+    public void CollectPerformance(PerformanceReport report, CancellationToken ct)
+    {
+        if (!File.Exists(path)) return;
+        lock (gate) { if (!initialized) Open().Dispose(); }
+        using var db = Open();
+        Series.Collect(db, report, ct);
+    }
+
+    private void Prune(SqliteConnection connection, int days, int maxRows)
+    {
+        var now = DateTimeOffset.UtcNow;
+        Series.Prune(connection, "id", now.AddDays(-days).ToUnixTimeMilliseconds(), maxRows, now);
     }
     public void Record(HistoryRow row, int days, int maxRows) {
         lock (gate) try {
@@ -371,6 +383,7 @@ public sealed class RequestHistory
             cmd.CommandText = "INSERT INTO request_history(id,completed,conversation,source,route,outcome,payload,delivery_mode,commit_route,commit_reason,first_visible_upstream_text_seconds,first_downstream_text_seconds,first_usable_tool_offer_seconds,arbitration_wait_seconds,buffered_delay_seconds,terminal_status,post_commit_failure_reason,cloud_dispatch_count) VALUES ($id,$completed,$conversation,$source,$route,$outcome,$payload,$delivery_mode,$commit_route,$commit_reason,$first_visible_upstream_text_seconds,$first_downstream_text_seconds,$first_usable_tool_offer_seconds,$arbitration_wait_seconds,$buffered_delay_seconds,$terminal_status,$post_commit_failure_reason,$cloud_dispatch_count)";
             Param(cmd,"$id",row.Id.ToString()); Param(cmd,"$completed",row.CompletedAt.ToUnixTimeMilliseconds());
             Param(cmd,"$conversation",row.ConversationId); Param(cmd,"$source",row.Source); Param(cmd,"$route",row.Route); Param(cmd,"$outcome",row.Outcome);
+            row = row with { Stamp = row.Stamp ?? Stamp?.Invoke() };
             Param(cmd,"$payload",JsonSerializer.Serialize(row,json));
             Param(cmd,"$delivery_mode",row.DeliveryMode); Param(cmd,"$commit_route",row.CommitRoute); Param(cmd,"$commit_reason",row.CommitReason);
             Param(cmd,"$first_visible_upstream_text_seconds",row.FirstVisibleUpstreamTextSeconds);
@@ -470,6 +483,7 @@ public sealed class RequestHistory
     }
     public int Delete(Guid? id) {
         lock(gate) { modelPerformanceAt=0; modelPerformanceCache=[]; using var connection=Open(); using var cmd=connection.CreateCommand();
+            if (id is null) Series.Clear(connection);
             cmd.CommandText=id is null ? "DELETE FROM request_history" : "DELETE FROM request_history WHERE id=$id";
             if(id is Guid value) Param(cmd,"$id",value.ToString()); return cmd.ExecuteNonQuery(); }
     }

@@ -11,6 +11,29 @@ try {
     var path=Path.Combine(folder,"history.sqlite3");
     var store=new RequestHistory(path,NullLogger.Instance);
     HistoryRow Row(Guid id,DateTimeOffset time,string conversation) => new(id,time,time,time,"/api/chat",conversation,"synthetic", "gateway-instant:latest","instant","interactive",true,"cloud","mock","mock-model","local_busy",0.1,0.2,0.3,100,10,0.001m,1,200,"completed");
+    var perfStore = new RequestHistory(Path.Combine(folder,"perf.sqlite3"),NullLogger.Instance);
+    var baselineStamp = new PerformanceStamp("v1.14.0",9,"v1.14.0",null,"standard");
+    var previous = Row(Guid.NewGuid(), DateTimeOffset.UtcNow.AddDays(-31),"should-not-leak") with {
+        PromptText="private marker", Stamp=baselineStamp, Profile="voice", CloudDispatchCount=1 };
+    perfStore.Record(previous,30,100);
+    perfStore.Record(previous with {Id=Guid.NewGuid(),CompletedAt=DateTimeOffset.UtcNow,
+        Stamp=baselineStamp with {Release="v1.14.1"}, TotalSeconds=1.234},30,100);
+    JsonElement Report(PerformanceFilter filter)
+    {
+        var report=new PerformanceReport(filter);
+        perfStore.CollectPerformance(report, CancellationToken.None);
+        return JsonSerializer.SerializeToElement(report.Result(),new JsonSerializerOptions(JsonSerializerDefaults.Web));
+    }
+    var comparison=Report(new());
+    if(comparison.ToString().Contains("private marker") || comparison.ToString().Contains("should-not-leak")
+        || comparison.GetProperty("before").GetProperty("counts").GetProperty("requests").GetInt32()!=1
+        || comparison.GetProperty("after").GetProperty("times").GetProperty("total").GetProperty("p95").GetInt32()!=1230)
+        throw new Exception("Performance aggregation or release attribution failed");
+    if (Report(new(Days:7)).GetProperty("before").ValueKind!=JsonValueKind.Null
+        || Report(new(Filters:new() {["profile"]="private"})).GetProperty("after").ValueKind!=JsonValueKind.Null)
+        throw new Exception("Performance filtering failed");
+    perfStore.Delete(null);
+    if(Report(new()).GetProperty("after").ValueKind!=JsonValueKind.Null) throw new Exception("Performance clear failed");
     var first=Guid.NewGuid(); var second=Guid.NewGuid(); var expired=Guid.NewGuid();
     store.Record(Row(first,DateTimeOffset.UtcNow.AddSeconds(-5),"a"),30,100);
     store.Record(Row(second,DateTimeOffset.UtcNow,"b"),30,100);

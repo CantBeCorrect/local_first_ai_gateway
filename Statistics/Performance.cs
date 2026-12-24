@@ -1,0 +1,237 @@
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+
+namespace LocalFirstAiGateway.Statistics;
+
+public record PerformanceStamp(string Release, long Revision, string? Integration, string? Agent, string? Schema);
+public record PerformanceFilter(string? Current = null, string? Previous = null, Dictionary<string,string>? Filters = null,
+    int Days = 90, string GroupBy = "release");
+
+// Group only on operational dimensions. Never put prompts, transcripts, action arguments,
+// device targets, request identifiers or conversation IDs into long-lived aggregates.
+public sealed record Workload(string Release, string Revision, string Integration, string Agent, string Schema,
+    string Profile, string Model, string Digest, string Satellite, string Load, string Kind, string Tools,
+    string Stt, string Turn, string Route)
+{
+    public const string Missing = "unknown";
+    public static Workload For(PerformanceStamp? stamp, string? profile, string? model, string? digest,
+        string? satellite, bool? cold, bool voice, bool? tools, string? stt, string? turn, string? route) =>
+        new(stamp?.Release ?? Missing, stamp?.Revision.ToString() ?? Missing, stamp?.Integration ?? Missing,
+            stamp?.Agent ?? Missing, stamp?.Schema ?? Missing, profile ?? Missing, model ?? Missing, digest ?? Missing,
+            satellite ?? Missing, cold switch { true => "cold", false => "warm", _ => Missing },
+            voice ? "voice" : "regular", tools?.ToString() ?? Missing, stt ?? Missing, turn ?? Missing, route ?? Missing);
+    public Dictionary<string,string> Fields() => new()
+    {
+        ["release"]=Release, ["revision"]=Revision, ["integration"]=Integration, ["agent"]=Agent,
+        ["schema"]=Schema, ["profile"]=Profile, ["model"]=Model, ["digest"]=Digest, ["satellite"]=Satellite,
+        ["load"]=Load, ["kind"]=Kind, ["tools"]=Tools, ["stt"]=Stt, ["turn"]=Turn, ["route"]=Route
+    };
+}
+
+// Merge distributions, never percentiles. Rounding to 10 ms keeps archived histograms small.
+public sealed class Measurements
+{
+    public Dictionary<string,long> Counts { get; set; } = new();
+    public Dictionary<string,Dictionary<int,long>> Times { get; set; } = new();
+    public decimal Cost { get; set; }
+    public void Count(string key, bool include = true, long n = 1)
+    {
+        if (include) Counts[key] = Counts.GetValueOrDefault(key) + n;
+    }
+    public void Time(string key, double? ms, long n=1)
+    {
+        if (ms is not double value || !double.IsFinite(value) || value < 0 || value > 86400000) return;
+        if (!Times.TryGetValue(key, out var hist)) Times[key] = hist = new();
+        int bucket = (int)Math.Round(value/10)*10;
+        hist[bucket] = hist.GetValueOrDefault(bucket) + n;
+    }
+    public void Merge(Measurements other)
+    {
+        foreach (var (key,n) in other.Counts) Count(key,true,n);
+        foreach (var (key,hist) in other.Times)
+            foreach (var (bucket,n) in hist) Time(key,bucket,n);
+        Cost += other.Cost;
+    }
+    private static object Percentiles(Dictionary<int,long> hist)
+    {
+        long total = hist.Values.Sum();
+        var ordered = hist.OrderBy(x => x.Key).ToArray();
+        int Rank(double p)
+        {
+            long remaining=(long)Math.Ceiling(p*total);
+            foreach (var (ms,count) in ordered) if ((remaining-=count)<=0) return ms;
+            return 0;
+        }
+        return new { n=total, p50=Rank(.5), p95=Rank(.95) };
+    }
+    public object Report() => new { counts=Counts, times=Times.ToDictionary(p=>p.Key,p=>Percentiles(p.Value)), costUsd=Cost };
+}
+
+public sealed class PerformanceSeries(bool voice)
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private string Archive => voice ? "voice_totals" : "request_totals";
+    private string Table => voice ? "voice_runs" : "request_history";
+    private string Timestamp => voice ? "updated_at" : "completed";
+    private string Payload => voice ? "payload" :
+        "json_remove(payload,'$.promptText','$.responseText','$.toolCalls','$.toolResults','$.failureDetail')";
+    public int RetentionDays { get; init; } = 90;
+    public void Initialize(SqliteConnection db)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = $"CREATE TABLE IF NOT EXISTS {Archive}(day INTEGER, dimensions TEXT, metrics TEXT, PRIMARY KEY(day,dimensions))";
+        cmd.ExecuteNonQuery();
+    }
+
+    private (Workload,Measurements) Project(string json)
+    {
+        var m = new Measurements();
+        if (voice)
+        {
+            var v = JsonSerializer.Deserialize<VoiceRunRecord>(json,Json)!;
+            var w = Workload.For(v.Stamp,v.Profile,v.ActualModel,v.ModelDigest,v.SatelliteKey,v.ColdLoad,true,
+                v.HasTools,v.AudioSttBackend,v.AudioSmartTurnBackend,v.Route);
+            m.Count("runs");
+            m.Count("voiceErrors", v.ErrorStage is not null);
+            m.Time("speechToAudio",v.EndToEndSpeechEndToAudioMs);
+            m.Time("endpoint",v.AudioEndpointLatencyMs ?? v.EndOfUtteranceDetectionMs);
+            m.Time("stt",v.AudioUpstreamSttMs);
+            m.Time("smartTurn",v.AudioSmartTurnMs);
+            m.Time("context",v.HaContextBuildMs);
+            m.Time("tts",v.TtsToFirstAudioMs);
+            m.Count("reevaluated",v.AudioSmartTurnEvaluations > 1);
+            m.Count("turns",v.AudioSmartTurnEvaluations > 0);
+            m.Count("isolated",v.AudioGpuTseUsed==true);
+            return (w,m);
+        }
+        var r = JsonSerializer.Deserialize<HistoryRow>(json,Json)!;
+        bool isVoice = r.VoiceRunKey != null || r.Profile is "voice" or "voice-private";
+        var key = Workload.For(r.Stamp,r.Profile,r.ActualModel,r.ModelDigest,r.SatelliteKey,
+            r.ReportedLoadSeconds is double load ? load>.5 : null,isVoice,r.WithTools,null,null,r.Route);
+        m.Count("requests");
+        m.Count("completed",r.Outcome=="completed");
+        m.Count("failed",r.Outcome=="failed");
+        m.Count("local",r.Route=="local" && r.Outcome=="completed");
+        m.Count("cloud",r.Route=="cloud" && r.Outcome=="completed");
+        m.Count("dispatched",r.CloudDispatchCount>0 || r.Route=="cloud");
+        m.Count("suppressed",r.DuplicateOf!=null);
+        m.Count("unknownCost",r.EstimatedApiCostUsd==null && (r.Route=="cloud" || r.CloudDispatchCount>0));
+        m.Cost=r.EstimatedApiCostUsd ?? 0;
+        if (r.Outcome=="completed")
+        {
+            m.Time("total",r.TotalSeconds*1000);
+            m.Time("queue",r.QueueWaitSeconds*1000);
+            m.Time("load",r.ReportedLoadSeconds*1000);
+            m.Time("firstText",r.FirstDownstreamTextSeconds*1000);
+            m.Count("lateLocal",r.Route=="cloud" && r.Handover?.FallbackTrigger=="first_content_timeout"
+                && r.Handover.LocalOutcome is "discarded_valid" or "discarded_after_first_content");
+            m.Count("heavyLoad",r.ReportedLoadSeconds>=1 && r.ReportedLoadSeconds>=r.TotalSeconds*.3);
+            m.Count("queued",r.QueueWaitSeconds>=.5 && r.QueueWaitSeconds>=r.TotalSeconds*.25);
+        }
+        return (key,m);
+    }
+
+    // Fold only automatically expiring rows into daily totals. Explicit deletions bypass this path.
+    public void Prune(SqliteConnection db, string id, long cutoff, int maxRows, DateTimeOffset now)
+    {
+        long firstDay = now.ToUnixTimeSeconds()/86400 - RetentionDays + 1;
+        using var tx=db.BeginTransaction();
+        using var cmd=db.CreateCommand();
+        cmd.Transaction=tx;
+        cmd.CommandText=$"DELETE FROM {Archive} WHERE day < $day";
+        cmd.Parameters.AddWithValue("$day",firstDay);
+        cmd.ExecuteNonQuery();
+        cmd.CommandText=$"""
+            DELETE FROM {Table} WHERE {Timestamp} < $cutoff OR {id} IN
+              (SELECT {id} FROM {Table} ORDER BY {Timestamp} DESC,{id} DESC LIMIT -1 OFFSET $max)
+            RETURNING {Timestamp}, {Payload}
+            """;
+        cmd.Parameters.AddWithValue("$cutoff",cutoff);
+        cmd.Parameters.AddWithValue("$max",maxRows);
+        var totals = new Dictionary<(long,string),Measurements>();
+        using (var read=cmd.ExecuteReader())
+        {
+            while (read.Read())
+            {
+                long day=read.GetInt64(0)/86400000;
+                if(day<firstDay || RetentionDays==0) continue;
+                try
+                {
+                    var (work,metrics)=Project(read.GetString(1));
+                    var key=(day,JsonSerializer.Serialize(work,Json));
+                    if(totals.TryGetValue(key,out var existing)) existing.Merge(metrics);
+                    else totals[key]=metrics;
+                }
+                catch(JsonException) { /* A damaged measurement must never prevent expiration. */ }
+            }
+        }
+        foreach(var ((day,key),metrics) in totals)
+        {
+            cmd.Parameters.Clear();
+            cmd.Parameters.AddWithValue("$day",day);
+            cmd.Parameters.AddWithValue("$key",key);
+            cmd.CommandText=$"SELECT metrics FROM {Archive} WHERE day=$day AND dimensions=$key";
+            if(cmd.ExecuteScalar() is string previous) metrics.Merge(JsonSerializer.Deserialize<Measurements>(previous,Json)!);
+            cmd.CommandText=$"INSERT OR REPLACE INTO {Archive} VALUES ($day,$key,$metrics)";
+            cmd.Parameters.AddWithValue("$metrics",JsonSerializer.Serialize(metrics,Json));
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    public void Collect(SqliteConnection db, PerformanceReport report, CancellationToken ct)
+    {
+        using var cmd=db.CreateCommand();
+        cmd.CommandText=$"""
+            SELECT {Timestamp}/86400000, NULL, {Payload} FROM {Table} WHERE {Timestamp} >= $since
+            UNION ALL SELECT day,dimensions,metrics FROM {Archive} WHERE day >= $day
+            """;
+        cmd.Parameters.AddWithValue("$since",report.FirstDay*86400000);
+        cmd.Parameters.AddWithValue("$day",report.FirstDay);
+        using var read=cmd.ExecuteReader();
+        while(read.Read())
+        {
+            ct.ThrowIfCancellationRequested();
+            var (key,value)=read.IsDBNull(1) ? Project(read.GetString(2)) :
+                (JsonSerializer.Deserialize<Workload>(read.GetString(1),Json)!,JsonSerializer.Deserialize<Measurements>(read.GetString(2),Json)!);
+            report.Add(read.GetInt64(0),key,value);
+        }
+    }
+    public void Clear(SqliteConnection db)
+    {
+        using var command=db.CreateCommand();
+        command.CommandText=$"DELETE FROM {Archive}";
+        command.ExecuteNonQuery();
+    }
+}
+
+public sealed class PerformanceReport(PerformanceFilter query)
+{
+    public long FirstDay { get; } = DateTimeOffset.UtcNow.ToUnixTimeSeconds()/86400-query.Days+1;
+    private readonly Dictionary<string,HashSet<string>> options=new();
+    private readonly Dictionary<string,Measurements> groups=new();
+    private readonly Dictionary<string,long> latest=new();
+    public void Add(long day, Workload key, Measurements metrics)
+    {
+        var fields=key.Fields();
+        foreach(var (name,value) in fields)
+        {
+            if(!options.TryGetValue(name,out var values)) options[name]=values=new();
+            if(values.Count<200) values.Add(value);
+        }
+        if(query.Filters?.Any(f=>fields.GetValueOrDefault(f.Key)!=f.Value)==true) return;
+        var group=fields[query.GroupBy];
+        if(!groups.TryGetValue(group,out var destination)) groups[group]=destination=new();
+        destination.Merge(metrics);
+        latest[group]=Math.Max(day,latest.GetValueOrDefault(group));
+    }
+    public object Result()
+    {
+        var choices=groups.Keys.OrderBy(k=>k==Workload.Missing).ThenByDescending(k=>latest[k])
+            .ThenByDescending(k=>Version.TryParse(k.TrimStart('v'),out var v)?v:null).ThenByDescending(k=>k).ToArray();
+        string? a=query.Current ?? choices.FirstOrDefault();
+        string? b=query.Previous ?? choices.FirstOrDefault(k=>k!=a && k!=Workload.Missing);
+        object? Side(string? name)=>name!=null && groups.TryGetValue(name,out var m) ? m.Report() : null;
+        return new { options, choices=choices.Take(200), current=a, previous=b, after=Side(a), before=Side(b) };
+    }
+}
