@@ -7,6 +7,54 @@ ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = ROOT / "custom_components/local_first_ai_gateway/frontend"
 
 
+def check_search_scroll(browser, mobile):
+    """Exercise nested Lovelace scrolling, including a hidden conditional setting."""
+    page = browser.new_page(viewport={"width": 390 if mobile else 1280, "height": 780},
+                            is_mobile=mobile, has_touch=mobile)
+    page.set_content('<meta name="viewport" content="width=device-width, initial-scale=1"><main></main>')
+    page.add_script_tag(path=str(FRONTEND / "pipeline-card.js"), type="module")
+    page.wait_for_function("() => !!customElements.get('local-first-ai-gateway-pipeline')")
+    page.evaluate("""() => {
+        const root = document.querySelector('main').attachShadow({mode:'open'});
+        root.innerHTML = '<div style="height:600px;overflow:auto;margin-top:48px"></div>';
+        const panel = root.firstChild;
+        const card = document.createElement('local-first-ai-gateway-pipeline');
+        card.setConfig({});
+        card.hass = {user:{id:'test',is_admin:true},states:{
+          'switch.local_first_ai_gateway_audio_clip_retention_enabled':{state:'off'},
+          'number.local_first_ai_gateway_audio_clip_queue_capacity':{state:'8', attributes:{min:1,max:64}}
+        }};
+        panel.append(card);
+    }""")
+    card = page.locator("local-first-ai-gateway-pipeline")
+    search = card.get_by_label("Search pipeline settings")
+    search.fill("audio_clip_queue_capacity")
+    option = card.locator('.search-option[data-setting$="audio_clip_queue_capacity"]')
+    if mobile:
+        option.tap()
+    else:
+        option.click()
+    field = card.locator('.field.search-highlight.arrived[data-setting$="audio_clip_queue_capacity"]')
+    field.wait_for(timeout=6000)
+    assert field.evaluate("""el => {
+        const box = el.getBoundingClientRect();
+        const panel = el.getRootNode().host.parentElement;
+        const view = panel.getBoundingClientRect();
+        return panel.scrollTop > 0 && box.top >= view.top && box.bottom <= view.bottom;
+    }""")
+    assert field.get_by_role("spinbutton").input_value() == "8"
+    assert card.get_by_role("switch", name="Retain voice audio clips (FLAC)").get_attribute("aria-checked") == "false"
+    delay, duration = field.evaluate("""el => {
+        const style = getComputedStyle(el, '::after');
+        return [parseFloat(style.animationDelay), parseFloat(style.animationDuration)];
+    }""")
+    assert 4.9 <= delay <= 5 and duration == 10
+    # Simulate a state refresh halfway through the fade.
+    card.evaluate("el => { el._selection.arrived -= 10000; el.render(true); }")
+    assert 0.35 < field.evaluate("el => +getComputedStyle(el,'::after').opacity") <= 0.51
+    page.close()
+
+
 def main():
     with sync_playwright() as pw:
         args = {"headless": True}
@@ -602,6 +650,8 @@ def main():
         assert not snapshots.count()
         assert model.is_disabled() and model.input_value() == "new:7b"
         assert not errors, errors
+        for mobile in (False, True):
+            check_search_scroll(browser, mobile)
         browser.close()
     print("Browser overview, queue, pipeline configurator, and dynamic entities card tests passed.")
 

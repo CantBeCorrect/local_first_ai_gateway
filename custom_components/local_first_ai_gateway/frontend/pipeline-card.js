@@ -2,6 +2,8 @@
  * Pure DOM rendering (no innerHTML). Calls native HA entity services (switch/select/number/text/button). */
 const DOMAIN = 'local_first_ai_gateway';
 const PFX = 'local_first_ai_gateway_';
+const HIGHLIGHT_HOLD_MS = 5000;
+const HIGHLIGHT_FADE_MS = 10000;
 
 const el = (tag, text, cls) => {
   const n = document.createElement(tag);
@@ -755,6 +757,11 @@ const DRAWER_BY_KEY = new Map([
   ['maintenance_lease_seconds', 'upd-adv'],
 ]);
 const PARENT_GATE_BY_KEY = new Map([
+  ...['voice_first_content_milliseconds', 'voice_adaptive_first_content_enabled', 'voice_progress_extension_scope']
+    .map(key => [key, [`select.${PFX}voice_routing_mode`]]),
+  ...['satellite_arbitration_endpoint_sibling_grace_ms', 'satellite_arbitration_endpoint_wait_ms',
+    'satellite_arbitration_endpoint_prune_losers', 'satellite_arbitration_window_ms']
+    .map(key => [key, [`select.${PFX}satellite_arbitration_timing`]]),
   ['cloud_native_streaming_enabled', [`switch.${PFX}cloud_enabled`]],
   ['cloud_timeout_seconds', [`switch.${PFX}cloud_enabled`]],
   ['cloud_concurrency', [`switch.${PFX}cloud_enabled`]],
@@ -764,8 +771,8 @@ const PARENT_GATE_BY_KEY = new Map([
   ['local_fallback_milliseconds', [`switch.${PFX}speculative_handover_enabled`, `switch.${PFX}cloud_enabled`]],
   ['adaptive_first_content_enabled', [`switch.${PFX}speculative_handover_enabled`, `switch.${PFX}cloud_enabled`]],
   ['adaptive_first_content_max_milliseconds', [`switch.${PFX}speculative_handover_enabled`, `switch.${PFX}cloud_enabled`]],
-  ['voice_adaptive_first_content_max_milliseconds', [`switch.${PFX}voice_adaptive_first_content_enabled`]],
-  ['voice_active_progress_max_milliseconds', [`select.${PFX}voice_progress_extension_scope`]],
+  ['voice_adaptive_first_content_max_milliseconds', [`switch.${PFX}voice_adaptive_first_content_enabled`, `select.${PFX}voice_routing_mode`]],
+  ['voice_active_progress_max_milliseconds', [`select.${PFX}voice_progress_extension_scope`, `select.${PFX}voice_routing_mode`]],
   ['voice_preparation_profile', [`select.${PFX}voice_preparation_mode`]],
   ['voice_preparation_context_tokens', [`select.${PFX}voice_preparation_mode`]],
   ['voice_preparation_ttl_seconds', [`select.${PFX}voice_preparation_mode`]],
@@ -803,7 +810,7 @@ const PARENT_GATE_BY_KEY = new Map([
   ['audio_clip_max_count', [`switch.${PFX}audio_clip_retention_enabled`]],
   ['audio_clip_max_seconds', [`switch.${PFX}audio_clip_retention_enabled`]],
   ...CLIP_QUEUE_FIELDS.map(([eid]) => [settingKey(eid), [`switch.${PFX}audio_clip_retention_enabled`]]),
-  ['satellite_arbitration_audio_wait_ms', [`switch.${PFX}satellite_arbitration_audio_enabled`]],
+  ['satellite_arbitration_audio_wait_ms', [`switch.${PFX}satellite_arbitration_audio_enabled`, `select.${PFX}satellite_arbitration_timing`]],
   ['satellite_arbitration_audio_tie_epsilon_db', [`switch.${PFX}satellite_arbitration_audio_enabled`]],
   ['satellite_arbitration_audio_snr_weight_percent', [`switch.${PFX}satellite_arbitration_audio_enabled`]],
   ['satellite_arbitration_audio_snr_cap_db', [`switch.${PFX}satellite_arbitration_audio_enabled`]],
@@ -1263,11 +1270,23 @@ const PIPELINE_STYLE = `
   .search-opt-state.is-muted { color: var(--secondary-text-color); font-weight: 500; }
   .search-empty { padding: 10px 12px; font-size: 0.82rem; color: var(--secondary-text-color); }
   .field.search-highlight {
-    background: color-mix(in srgb, var(--primary-color, #03a9f4) 14%, transparent);
-    outline: 2px solid color-mix(in srgb, var(--primary-color, #03a9f4) 75%, transparent);
-    outline-offset: 2px; border-radius: 8px; padding-inline: 8px;
-    transition: background 0.3s, outline-color 0.3s;
+    position: relative;
+    scroll-margin-block: 72px;
   }
+  .field.search-highlight::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    outline-offset: 3px;
+    pointer-events: none;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--primary-color, #03a9f4) 14%, transparent);
+    outline: 2px solid var(--primary-color, #03a9f4);
+  }
+  .field.search-highlight.arrived::after {
+    animation: search-fade ${HIGHLIGHT_FADE_MS}ms linear var(--highlight-delay) both;
+  }
+  @keyframes search-fade { from { opacity: 1; } to { opacity: 0; } }
   input[type="search"], input[type="text"], input[type="number"], select {
     font: inherit; font-size: 0.85rem; color: var(--primary-text-color);
     background: var(--card-background-color, var(--ha-card-background));
@@ -1399,10 +1418,7 @@ class GatewayPipelineCard extends HTMLElement {
     this.searchQuery = '';
     this.searchOpen = false;
     this.searchActiveIndex = -1;
-    this.highlightedSetting = null;
-    this._highlightFallbackGates = [];
-    this._pendingScrollHighlight = false;
-    this._highlightTimer = null;
+    this._selection = null;
     this.advanced = false;
     this.review = false;
     this.openDrawers = new Set();
@@ -1482,8 +1498,7 @@ class GatewayPipelineCard extends HTMLElement {
 
   disconnectedCallback() {
     document.removeEventListener('pointerdown', this._onDocPointerDown);
-    clearTimeout(this._highlightTimer);
-    this._highlightTimer = null;
+    this._clearSelection();
     this.lastFingerprint = '';
     this.shadowRoot.replaceChildren();
   }
@@ -2241,6 +2256,7 @@ class GatewayPipelineCard extends HTMLElement {
       const cloudOk = !p.privateOnly && this._enabled(`switch.${PFX}${p.id}_allow_cloud`);
       btn.append(el('span', null, `pdot ${cloudOk ? 'cloud' : 'priv'}`), el('span', p.label));
       btn.addEventListener('click', () => {
+        this._clearSelection();
         this.activeProfile = p.id;
         this.render(true);
       });
@@ -2826,42 +2842,118 @@ class GatewayPipelineCard extends HTMLElement {
     });
   }
 
+  _clearSelection() {
+    this._stopScroll?.();
+    clearTimeout(this._highlightTimer);
+    this._selection = null;
+  }
+
   _navigateToSetting(item, doRender = true) {
-    if (item.advanced && !this.advanced) this.advanced = true;
+    this._clearSelection();
+    // Close the on-screen keyboard before measuring the new layout.
+    this.shadowRoot.activeElement?.blur();
+    if (item.advanced) this.advanced = true;
     this.activeTab = item.tab;
     if (item.profileId) this.activeProfile = item.profileId;
     if (item.drawerId) this.openDrawers.add(item.drawerId);
     this.searchOpen = false;
     this.searchActiveIndex = -1;
-    this.highlightedSetting = item.eid;
-    this._highlightFallbackGates = item.parentGates || [];
-    this._pendingScrollHighlight = true;
+    this._selection = { item, arrived: null };
     if (doRender) this.render(true);
   }
 
   _applyHighlight() {
-    if (!this.highlightedSetting) return;
-    let target = this.shadowRoot.querySelector(`.field[data-setting="${this.highlightedSetting}"]`);
-    if (!target && this._highlightFallbackGates?.length) {
-      for (const gateEid of this._highlightFallbackGates) {
-        target = this.shadowRoot.querySelector(`.field[data-setting="${gateEid}"]`);
-        if (target) break;
-      }
+    this._stopScroll?.();
+    const selection = this._selection;
+    if (!selection) return;
+    const { item } = selection;
+    const field = eid => this.shadowRoot.querySelector(`.field[data-setting="${eid}"]`);
+    let target = field(item.eid);
+    if (!target) {
+      // Reveal a conditional setting beside its parent without switching features on.
+      const parent = item.parentGates.map(field).find(Boolean);
+      if (!parent) return;
+      target = this._renderField(item.eid, item.label);
+      target.querySelector('.field-info').append(el('div',
+        'Shown by search. Check the settings above to see when this value applies.', 'field-help'));
+      parent.after(target);
     }
-    if (!target) return;
+
+    // HA replaces the card contents on state updates. Resume the same fade
+    // without pulling the user back to the result on each update.
+    const show = () => {
+      const elapsed = performance.now() - selection.arrived;
+      if (elapsed >= HIGHLIGHT_HOLD_MS + HIGHLIGHT_FADE_MS) return;
+      target.style.setProperty('--highlight-delay', (HIGHLIGHT_HOLD_MS - elapsed) + 'ms');
+      target.classList.add('search-highlight', 'arrived');
+    };
+    if (selection.arrived !== null) {
+      show();
+      return;
+    }
     target.classList.add('search-highlight');
-    if (this._pendingScrollHighlight) {
-      this._pendingScrollHighlight = false;
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      clearTimeout(this._highlightTimer);
-      const highlightedEid = this.highlightedSetting;
+    this._scrollToResult(target, () => {
+      selection.arrived = performance.now();
+      show();
       this._highlightTimer = setTimeout(() => {
-        if (this.highlightedSetting !== highlightedEid) return;
-        this.highlightedSetting = null;
-        this._highlightFallbackGates = [];
-        this.shadowRoot?.querySelectorAll('.field.search-highlight').forEach((n) => n.classList.remove('search-highlight'));
-      }, 3500);
-    }
+        field(item.eid)?.classList.remove('search-highlight', 'arrived');
+      }, HIGHLIGHT_HOLD_MS + HIGHLIGHT_FADE_MS);
+    });
+  }
+
+  _scrollToResult(target, onArrival) {
+    // scrollIntoView walks the scrollable ancestors across HA shadow roots.
+    // Wait for drawers and the review panel to lay out before starting.
+    const viewport = window.visualViewport;
+    let frame, retry, settle;
+    const center = behavior => {
+      observer.disconnect();
+      target.scrollIntoView({ behavior, block: 'center', inline: 'nearest' });
+      observer.observe(target);
+    };
+    const resize = () => {
+      clearTimeout(settle);
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => center('instant'));
+    };
+    const observer = new IntersectionObserver(entries => {
+      if (!target.isConnected) return;
+      clearTimeout(settle);
+      const entry = entries[entries.length - 1];
+      if (!entry.isIntersecting) return;
+      const visible = entry.intersectionRect.height;
+      const required = Math.min(entry.boundingClientRect.height, viewport?.height || innerHeight) / 2;
+      if (visible < required) return;
+      // A smooth scroll may still be moving after the field first enters view.
+      clearTimeout(retry);
+      let top = target.getBoundingClientRect().top;
+      const check = () => {
+        if (!target.isConnected) return;
+        const next = target.getBoundingClientRect().top;
+        if (Math.abs(next - top) > 1) {
+          top = next;
+          settle = setTimeout(check, 100);
+          return;
+        }
+        this._stopScroll();
+        onArrival();
+      };
+      settle = setTimeout(check, 100);
+    }, { threshold: [0, 0.25, 0.5, 0.75, 1] });
+    this._stopScroll = () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(retry);
+      clearTimeout(settle);
+      observer.disconnect();
+      viewport?.removeEventListener('resize', resize);
+      this._stopScroll = null;
+    };
+    frame = requestAnimationFrame(() => {
+      center(matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth');
+      viewport?.addEventListener('resize', resize);
+      // Some mobile webviews interrupt a smooth scroll when dismissing the keyboard.
+      retry = setTimeout(() => center('instant'), 1200);
+    });
   }
 
   render(force = false) {
@@ -2999,6 +3091,7 @@ class GatewayPipelineCard extends HTMLElement {
       const tb = el('button', label, `tab${this.activeTab === id ? ' active' : ''}`);
       tb.type = 'button';
       tb.addEventListener('click', () => {
+        this._clearSelection();
         this.activeTab = id;
         this.searchQuery = '';
         this.searchOpen = false;
@@ -3015,8 +3108,8 @@ class GatewayPipelineCard extends HTMLElement {
 
     this.shadowRoot.replaceChildren(style, card);
     this._renderSearchDropdown();
-    this._applyHighlight();
     this._refreshReview();
+    this._applyHighlight();
   }
 
   _renderBody(hass) {

@@ -16,6 +16,7 @@ The gateway supports native Ollama and OpenAI-compatible APIs for streaming chat
 | Use case | How the gateway handles it |
 | --- | --- |
 | 🎙️ **Multi-room Assist** | When several satellites hear the same command, the integration selects one to handle it. Dynamic Home Control lets Assist act on exposed entities. |
+| ⏱️ **Adaptive voice routing** | The gateway learns how long a loaded local model takes to return usable text or a tool call. When cloud fallback is enabled, it adjusts the wait within your configured limits. This can avoid unnecessary cloud calls, at the cost of a longer wait if the local model stalls. |
 | ⚡ **Shared GPU** | Give Assist priority over queued summarization jobs. Defer background text requests and keep them across gateway restarts. |
 | 🔒 **Private automations** | Route sensor event summaries or personal notifications through a private profile while allowing cloud fallback for general chat. |
 | 💤 **On-demand inference** | Use the optional Windows agent to start Ollama before login, prevent sleep during inference, and restore sleep when work finishes and user activity checks pass. |
@@ -105,7 +106,7 @@ In the [synthetic scaling test](tests/ha/test_dynamic_index_ranking.py), a home 
 
 Open **History → Performance** to compare gateway versions or configuration revisions. Filter by satellite, model, load state or Assist schema to check where a delay came from. For example, a local answer can still involve a cloud request, and a long pause can mean Smart Turn correctly waited for you to finish speaking.
 
-By default, the gateway keeps individual voice runs for 14 days, requests for 30 days and daily performance summaries for 90 days from the original measurement. Adjust the limits in the Pipeline card under **Advanced → Voice & Assist**. [Routing calibration](docs/v1.16-upgrade.md#what-routing-calibration-changes) uses recent warm timings held in memory. It can change when the gateway contacts the cloud, independently of the reporting archive.
+By default, the gateway keeps individual voice runs for 14 days, requests for 30 days and daily performance summaries for 90 days from the original measurement. Adjust the limits in the Pipeline card under **Advanced → Voice & Assist**. [Adaptive voice routing](docs/v1.16-upgrade.md#what-routing-calibration-changes) learns from ordinary requests without sending extra prompts. It times spoken follow-ups separately from replies to Home Assistant tool results. The gateway keeps these recent timings in memory and starts learning again after a restart. The reporting archive is independent.
 
 Rate individual replies to flag cutoffs, incorrect actions or the wrong satellite. The dashboard suggests trials with evidence and trade-offs. **You decide which settings to change.** See the [upgrade and performance guide](docs/v1.16-upgrade.md) for examples, storage limits and deletion behavior.
 
