@@ -107,6 +107,8 @@ def main():
             ['number.' + P + 'audio_max_listen_seconds']: mk('15', { min: 3, max: 60, unit_of_measurement: 's' }),
             ['number.' + P + 'audio_silero_threshold_percent']: mk('50', { min: 10, max: 95, unit_of_measurement: '%' }),
             ['number.' + P + 'audio_silero_min_silence_ms']: mk('350', { min: 100, max: 2000, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'audio_silero_min_speech_ms']: mk('160', { min: 0, max: 1000, unit_of_measurement: 'ms' }),
+            ['number.' + P + 'audio_silero_min_speech_rms_dbfs']: mk('-42', { min: -70, max: -20, unit_of_measurement: 'dBFS' }),
             ['number.' + P + 'audio_smart_turn_threshold_percent']: mk('65', { min: 20, max: 95, unit_of_measurement: '%' }),
             ['number.' + P + 'audio_smart_turn_max_wait_ms']: mk('3000', { min: 200, max: 5000, unit_of_measurement: 'ms' }),
             ['number.' + P + 'audio_smart_turn_trailing_silence_ms']: mk('200', { min: 0, max: 1000, unit_of_measurement: 'ms' }),

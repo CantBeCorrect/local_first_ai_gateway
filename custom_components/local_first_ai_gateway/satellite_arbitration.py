@@ -123,6 +123,7 @@ def estimate_pcm16_audio_quality(
     snr_cap_db: float = 36.0,
     level_weight: float = 0.35,
     noise_floor_dbfs: float = -60.0,
+    reference_floor_dbfs: float | None = None,
 ) -> AudioQualitySignal | None:
     """Estimate EQ-neutral acoustic voice proximity & SNR from raw 16-bit signed LE mono PCM.
 
@@ -213,7 +214,11 @@ def estimate_pcm16_audio_quality(
     bb10_db = 20.0 * math.log10(max(bb10, noise_floor_rms))
     bb75_db = 20.0 * math.log10(max(bb75, noise_floor_rms))
     bb90_db = 20.0 * math.log10(max(bb90, noise_floor_rms))
-    snr_db = min(clamped_snr_cap_db, max(0.0, bb90_db - bb10_db))
+    effective_floor_db = bb10_db
+    if reference_floor_dbfs is not None and math.isfinite(reference_floor_dbfs):
+        clamped_ref = max(clamped_floor_dbfs, min(-10.0, float(reference_floor_dbfs)))
+        effective_floor_db = min(bb10_db, clamped_ref)
+    snr_db = min(clamped_snr_cap_db, max(0.0, bb90_db - effective_floor_db))
     level_above_floor = max(0.0, bb75_db - clamped_floor_dbfs)
     score = round(floor_score + clamped_snr_weight * snr_db + clamped_weight * level_above_floor, 2)
     return AudioQualitySignal(
@@ -222,6 +227,41 @@ def estimate_pcm16_audio_quality(
         calibrated=True,
         scale_id=_PCM16_SCALE_ID,
     )
+
+
+def estimate_pcm16_quiet_floor_dbfs(
+    pcm_bytes: bytes | bytearray | memoryview,
+    sample_rate: int = 16000,
+    *,
+    noise_floor_dbfs: float = -60.0,
+) -> float | None:
+    """Return the 10th-percentile broadband frame RMS (dBFS) for tracking a satellite's ambient noise floor."""
+    if sample_rate <= 0:
+        return None
+    raw_len = len(pcm_bytes) & ~1
+    if raw_len < 2:
+        return None
+    samples_per_frame = max(1, (sample_rate * _PCM16_FRAME_MS) // 1000)
+    n_frames = (raw_len // 2) // samples_per_frame
+    if n_frames < 4:
+        return None
+    samples = array.array("h")
+    samples.frombytes(memoryview(pcm_bytes)[: n_frames * samples_per_frame * 2])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    clamped_floor_dbfs = max(-96.0, min(-10.0, float(noise_floor_dbfs)))
+    noise_floor_rms = 10.0 ** (clamped_floor_dbfs / 20.0)
+    inv_scale = 1.0 / 32768.0
+    bb_rms: list[float] = []
+    for i in range(n_frames):
+        seg = samples[i * samples_per_frame : (i + 1) * samples_per_frame]
+        sq = sum(s * s for s in seg)
+        bb_rms.append(math.sqrt(sq / samples_per_frame) * inv_scale)
+    bb_rms.sort()
+    bb10 = _percentile(bb_rms, 0.10)
+    if bb10 is None:
+        return None
+    return round(20.0 * math.log10(max(bb10, noise_floor_rms)), 2)
 
 
 @dataclass(frozen=True)

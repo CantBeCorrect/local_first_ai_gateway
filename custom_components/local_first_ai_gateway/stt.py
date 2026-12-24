@@ -39,7 +39,7 @@ from .const import (
     DEFAULT_ARBITRATION_AUDIO_SNR_WEIGHT_PERCENT,
 )
 from .entities import GatewayEntity
-from .satellite_arbitration import estimate_pcm16_audio_quality
+from .satellite_arbitration import estimate_pcm16_audio_quality, estimate_pcm16_quiet_floor_dbfs
 from .voice_sessions import satellite_key
 
 SUPPORTED_LANGUAGES = [
@@ -89,6 +89,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
         self._entry = entry
         self._last_result_meta: dict[str, object] = {}
         self._claimed_runs: set[str] = set()
+        self._ambient_floor_by_sat: dict[str, tuple[float, float]] = {}
 
     @property
     def supported_languages(self) -> list[str]:
@@ -311,6 +312,44 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             stream_marked = False
             stream_started = time.monotonic()
             last_report_mono = stream_started
+            # Track the quietest broadband floor seen for this satellite so continuous close speech
+            # (with no silence gaps inside the rolling window) never compresses bb90 - bb10!
+            turn_floor_db: float | None = None
+            if chosen_entity:
+                cached_floor = self._ambient_floor_by_sat.get(chosen_entity)
+                if cached_floor is not None and (stream_started - cached_floor[0]) <= 600.0:
+                    turn_floor_db = cached_floor[1]
+
+            def _eval_with_floor(window_bytes: bytearray):
+                nonlocal turn_floor_db
+                cur_floor = estimate_pcm16_quiet_floor_dbfs(
+                    window_bytes,
+                    sample_rate=sample_rate,
+                    noise_floor_dbfs=noise_floor_dbfs,
+                )
+                now_f = time.monotonic()
+                if cur_floor is not None:
+                    if turn_floor_db is None or cur_floor < turn_floor_db:
+                        turn_floor_db = cur_floor
+                    # Update cross-turn baseline whenever this window contains quiet room frames
+                    # (below -38 dBFS) so rising ambient noise (e.g. TV turned on) also refreshes cleanly.
+                    if chosen_entity and cur_floor <= -38.0:
+                        prev = self._ambient_floor_by_sat.get(chosen_entity)
+                        if prev is None or (now_f - prev[0]) > 600.0:
+                            self._ambient_floor_by_sat[chosen_entity] = (now_f, cur_floor)
+                        else:
+                            smoothed = round(0.7 * prev[1] + 0.3 * cur_floor, 2)
+                            self._ambient_floor_by_sat[chosen_entity] = (now_f, smoothed)
+                return estimate_pcm16_audio_quality(
+                    window_bytes,
+                    sample_rate=sample_rate,
+                    snr_weight=snr_weight,
+                    snr_cap_db=snr_cap_db,
+                    level_weight=level_weight,
+                    noise_floor_dbfs=noise_floor_dbfs,
+                    reference_floor_dbfs=turn_floor_db,
+                )
+
             async for chunk in stream:
                 if chunk:
                     yield chunk
@@ -325,14 +364,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                     if len(buf) > max_monitor_bytes:
                         del buf[: len(buf) - max_monitor_bytes]
                     if total_bytes >= next_eval and len(buf) >= min_speech_bytes:
-                        sig = estimate_pcm16_audio_quality(
-                            buf,
-                            sample_rate=sample_rate,
-                            snr_weight=snr_weight,
-                            snr_cap_db=snr_cap_db,
-                            level_weight=level_weight,
-                            noise_floor_dbfs=noise_floor_dbfs,
-                        )
+                        sig = _eval_with_floor(buf)
                         if sig is not None:
                             is_speech = sig.score > quiet_score_threshold
                             if is_speech and (peak_speech_sig is None or sig.score > peak_speech_sig.score):
@@ -366,14 +398,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                         next_eval = total_bytes + step_bytes
             # Short utterance ended before min_speech_bytes/min_quiet_bytes threshold.
             if reported_score is None and buf:
-                sig = estimate_pcm16_audio_quality(
-                    buf,
-                    sample_rate=sample_rate,
-                    snr_weight=snr_weight,
-                    snr_cap_db=snr_cap_db,
-                    level_weight=level_weight,
-                    noise_floor_dbfs=noise_floor_dbfs,
-                )
+                sig = _eval_with_floor(buf)
                 if sig is not None:
                     eff_sig = peak_speech_sig if peak_speech_sig is not None else _normalize_audio_signal(sig)
                     audio_score_state["score"] = eff_sig.score

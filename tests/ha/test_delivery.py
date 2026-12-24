@@ -74,7 +74,7 @@ other_top_level: keep
         self.assertFalse(views[0].get('subview', False))
         self.assertTrue(all(v.get('subview') for v in views[1:]))
         ids = set(inventory())
-        self.assertEqual(len(ids), 398)
+        self.assertEqual(len(ids), 400)
         options = option_specs()
         self.assertEqual(len(options), 56)
         self.assertEqual(len({s.key for s in options}), len(options))
@@ -82,7 +82,7 @@ other_top_level: keep
         rows = re.findall(ENTITY_PATTERN, VIEW)
         for spec in options:
             self.assertEqual(rows.count(option_id(spec)), 1, spec.key)
-        self.assertEqual(len(setting_specs()), 211)
+        self.assertEqual(len(setting_specs()), 213)
         self.assertEqual(set(re.findall(ENTITY_PATTERN, VIEW)), ids)
         docs = (ROOT / 'docs/home-assistant-entities.md').read_text().split('## Complete default native entity ID index (v1.1)', 1)[1]
         self.assertEqual(set(re.findall(ENTITY_PATTERN, docs)), ids)

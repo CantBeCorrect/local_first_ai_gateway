@@ -558,6 +558,8 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `number.local_first_ai_gateway_audio_max_listen_seconds`
 - `number.local_first_ai_gateway_audio_silero_threshold_percent`
 - `number.local_first_ai_gateway_audio_silero_min_silence_ms`
+- `number.local_first_ai_gateway_audio_silero_min_speech_ms`
+- `number.local_first_ai_gateway_audio_silero_min_speech_rms_dbfs`
 - `number.local_first_ai_gateway_audio_smart_turn_threshold_percent`
 - `number.local_first_ai_gateway_audio_smart_turn_max_wait_ms`
 - `number.local_first_ai_gateway_audio_smart_turn_trailing_silence_ms`

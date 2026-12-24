@@ -24,6 +24,7 @@ public sealed class VoxLockSessionState(
     public int NumToDrop { get; set; }
     public bool Started { get; set; }
     public DateTimeOffset CreatedUtc { get; } = createdUtc;
+    public DateTimeOffset LastUsedUtc { get; set; } = createdUtc;
     /// <summary>
     /// Full cleaned 16 kHz session audio (pre-seeded with onset anchor + every emitted VoxLock chunk,
     /// capped at 35 s / 560,000 floats) so Desktop Smart Turn and Desktop Whisper need zero audio re-upload.
@@ -41,6 +42,8 @@ public sealed class VoxLockSessionState(
 public sealed class TseEngine : IDisposable
 {
     private const int MaxSessionCleanedSamples = 16_000 * 35; // 35 seconds @ 16 kHz
+    private const int MaxConcurrentSessions = 8;
+    private static readonly TimeSpan SessionIdleTtl = TimeSpan.FromSeconds(45);
 
     private readonly object gate = new();
     private InferenceSession? enrollSession;
@@ -62,7 +65,7 @@ public sealed class TseEngine : IDisposable
 
     private string provider = "unloaded";
     private string? adapterName;
-    private VoxLockSessionState? activeSession;
+    private readonly Dictionary<string, VoxLockSessionState> sessions = new(StringComparer.Ordinal);
     private bool disposed;
 
     public bool IsModelLoaded { get { lock (gate) return enrollSession is not null && chunkSession is not null; } }
@@ -152,9 +155,11 @@ public sealed class TseEngine : IDisposable
             if (ct.IsCancellationRequested || disposed || enrollSession is null || chunkSession is null)
                 return null;
 
+            var now = DateTimeOffset.UtcNow;
+            PruneSessionsLocked(now);
             var voice = EnrollLocked(anchor16k);
             var id = Guid.NewGuid().ToString("N");
-            var sess = new VoxLockSessionState(id, voice, stateLength, DateTimeOffset.UtcNow);
+            var sess = new VoxLockSessionState(id, voice, stateLength, now);
             // Pre-prime the causal STFT ring buffer and LSTM states (h, c) on the anchor audio so
             // the very first post-anchor chunk at t=anchor_ms has warm speaker context and zero
             // cold-start transient right in the middle of a word!
@@ -164,8 +169,39 @@ public sealed class TseEngine : IDisposable
                 var discard = new List<float>(anchor16k.Length);
                 PushSamplesLocked(sess, anchor16k, discard);
             }
-            activeSession = sess;
+            sessions[id] = sess;
             return id;
+        }
+    }
+
+    private void PruneSessionsLocked(DateTimeOffset now)
+    {
+        if (sessions.Count == 0) return;
+        List<string>? expired = null;
+        foreach (var (sid, st) in sessions)
+        {
+            if ((now - st.LastUsedUtc) > SessionIdleTtl)
+                (expired ??= []).Add(sid);
+        }
+        if (expired is not null)
+        {
+            foreach (var sid in expired)
+                sessions.Remove(sid);
+        }
+        while (sessions.Count >= MaxConcurrentSessions)
+        {
+            string? oldestId = null;
+            DateTimeOffset oldestUtc = DateTimeOffset.MaxValue;
+            foreach (var (sid, st) in sessions)
+            {
+                if (st.LastUsedUtc < oldestUtc)
+                {
+                    oldestUtc = st.LastUsedUtc;
+                    oldestId = sid;
+                }
+            }
+            if (oldestId is null) break;
+            sessions.Remove(oldestId);
         }
     }
 
@@ -177,40 +213,41 @@ public sealed class TseEngine : IDisposable
         lock (gate)
         {
             if (ct.IsCancellationRequested) return null;
-            if (disposed || activeSession is null || !string.Equals(activeSession.SessionId, sessionId, StringComparison.Ordinal))
+            if (disposed || !sessions.TryGetValue(sessionId, out var sess))
                 return null;
             if (chunkSession is null)
                 return null;
+            sess.LastUsedUtc = DateTimeOffset.UtcNow;
 
             var samples = Pcm16ToFloat32(mixedPcm16);
             var output = new List<float>(samples.Length + nFft);
-            PushSamplesLocked(activeSession, samples, output);
+            PushSamplesLocked(sess, samples, output);
 
-            if (flush && activeSession.Started)
+            if (flush && sess.Started)
             {
-                int end = activeSession.Buffer.Count;
+                int end = sess.Buffer.Count;
                 for (int i = 0; i < pad; i++)
-                    activeSession.Buffer.Add(activeSession.Buffer[Math.Max(0, end - 2 - i)]);
-                RunChunksLocked(activeSession, output);
-                int tailCount = Math.Min(nFft, activeSession.OverlapAdd.Count);
+                    sess.Buffer.Add(sess.Buffer[Math.Max(0, end - 2 - i)]);
+                RunChunksLocked(sess, output);
+                int tailCount = Math.Min(nFft, sess.OverlapAdd.Count);
                 for (int i = 0; i < tailCount; i++)
-                    output.Add(Normalize(activeSession, i) * outputGain);
-                activeSession.Started = false;
-                activeSession.Buffer.Clear();
-                activeSession.OverlapAdd.Clear();
-                activeSession.WindowSum.Clear();
-                activeSession.Offset = 0;
+                    output.Add(Normalize(sess, i) * outputGain);
+                sess.Started = false;
+                sess.Buffer.Clear();
+                sess.OverlapAdd.Clear();
+                sess.WindowSum.Clear();
+                sess.Offset = 0;
             }
 
             // If a very small chunk (< 16 ms) hasn't completed reflect-pad priming yet, return raw bytes
             // so the caller never treats a tiny tail packet as invalid_pcm.
             if (output.Count == 0)
             {
-                AppendCleanedLocked(activeSession, samples);
+                AppendCleanedLocked(sess, samples);
                 return mixedPcm16;
             }
 
-            AppendCleanedLocked(activeSession, output);
+            AppendCleanedLocked(sess, output);
             return Float32ToPcm16(output);
         }
     }
@@ -220,15 +257,16 @@ public sealed class TseEngine : IDisposable
         if (string.IsNullOrEmpty(sessionId) || maxSamples <= 0) return null;
         lock (gate)
         {
-            if (disposed || activeSession is null || !string.Equals(activeSession.SessionId, sessionId, StringComparison.Ordinal))
+            if (disposed || !sessions.TryGetValue(sessionId, out var sess))
                 return null;
-            int total = activeSession.CleanedAudio.Count;
+            sess.LastUsedUtc = DateTimeOffset.UtcNow;
+            int total = sess.CleanedAudio.Count;
             if (total == 0) return [];
             int trim = Math.Clamp(trimTrailingSamples, 0, Math.Max(0, total - 512));
             int effectiveTotal = total - trim;
             int take = Math.Min(effectiveTotal, maxSamples);
             var slice = new float[take];
-            activeSession.CleanedAudio.CopyTo(effectiveTotal - take, slice, 0, take);
+            sess.CleanedAudio.CopyTo(effectiveTotal - take, slice, 0, take);
             return slice;
         }
     }
@@ -238,30 +276,31 @@ public sealed class TseEngine : IDisposable
         if (string.IsNullOrEmpty(sessionId)) return null;
         lock (gate)
         {
-            if (disposed || activeSession is null || !string.Equals(activeSession.SessionId, sessionId, StringComparison.Ordinal))
+            if (disposed || !sessions.TryGetValue(sessionId, out var sess))
                 return null;
+            sessions.Remove(sessionId);
 
-            if (activeSession.Started && chunkSession is not null)
+            if (sess.Started && chunkSession is not null)
             {
                 var tailOutput = new List<float>(nFft * 2);
-                int end = activeSession.Buffer.Count;
+                int end = sess.Buffer.Count;
                 for (int i = 0; i < pad; i++)
-                    activeSession.Buffer.Add(activeSession.Buffer[Math.Max(0, end - 2 - i)]);
-                RunChunksLocked(activeSession, tailOutput);
-                int tailCount = Math.Min(nFft, activeSession.OverlapAdd.Count);
+                    sess.Buffer.Add(sess.Buffer[Math.Max(0, end - 2 - i)]);
+                RunChunksLocked(sess, tailOutput);
+                int tailCount = Math.Min(nFft, sess.OverlapAdd.Count);
                 for (int i = 0; i < tailCount; i++)
-                    tailOutput.Add(Normalize(activeSession, i) * outputGain);
-                activeSession.Started = false;
-                activeSession.Buffer.Clear();
-                activeSession.OverlapAdd.Clear();
-                activeSession.WindowSum.Clear();
-                activeSession.Offset = 0;
+                    tailOutput.Add(Normalize(sess, i) * outputGain);
+                sess.Started = false;
+                sess.Buffer.Clear();
+                sess.OverlapAdd.Clear();
+                sess.WindowSum.Clear();
+                sess.Offset = 0;
 
                 if (tailOutput.Count > 0)
-                    AppendCleanedLocked(activeSession, tailOutput);
+                    AppendCleanedLocked(sess, tailOutput);
             }
 
-            return activeSession.CleanedAudio.ToArray();
+            return sess.CleanedAudio.ToArray();
         }
     }
 
@@ -302,7 +341,7 @@ public sealed class TseEngine : IDisposable
     {
         lock (gate)
         {
-            activeSession = null;
+            sessions.Clear();
             if (enrollSession is not null)
             {
                 try { enrollSession.Dispose(); } catch { }

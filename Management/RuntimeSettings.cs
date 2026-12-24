@@ -48,6 +48,8 @@ public sealed record RuntimeSettings
     public int AudioMaxListenSeconds { get; init; } = 15;
     public int AudioSileroThresholdPercent { get; init; } = 50;
     public int AudioSileroMinSilenceMs { get; init; } = 350;
+    public int AudioSileroMinSpeechMs { get; init; } = 160;
+    public int AudioSileroMinSpeechRmsDbfs { get; init; } = -42;
     public int AudioSmartTurnThresholdPercent { get; init; } = 65;
     public int AudioSmartTurnMaxWaitMs { get; init; } = 3000;
     public int AudioSmartTurnTrailingSilenceMs { get; init; } = 200;
@@ -235,6 +237,8 @@ public sealed record RuntimeSettings
         Range(s.AudioMaxListenSeconds,3,60,nameof(s.AudioMaxListenSeconds));
         Range(s.AudioSileroThresholdPercent,10,95,nameof(s.AudioSileroThresholdPercent));
         Range(s.AudioSileroMinSilenceMs,100,2000,nameof(s.AudioSileroMinSilenceMs));
+        Range(s.AudioSileroMinSpeechMs,0,1000,nameof(s.AudioSileroMinSpeechMs));
+        Range(s.AudioSileroMinSpeechRmsDbfs,-70,-20,nameof(s.AudioSileroMinSpeechRmsDbfs));
         Range(s.AudioSmartTurnThresholdPercent,20,95,nameof(s.AudioSmartTurnThresholdPercent));
         Range(s.AudioSmartTurnMaxWaitMs,200,5000,nameof(s.AudioSmartTurnMaxWaitMs));
         Range(s.AudioSmartTurnTrailingSilenceMs,0,1000,nameof(s.AudioSmartTurnTrailingSilenceMs));

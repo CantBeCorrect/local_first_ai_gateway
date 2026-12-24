@@ -49,6 +49,8 @@ async def validate_smart_stt_and_audio_entities():
         "audio_max_listen_seconds",
         "audio_silero_threshold_percent",
         "audio_silero_min_silence_ms",
+        "audio_silero_min_speech_ms",
+        "audio_silero_min_speech_rms_dbfs",
         "audio_smart_turn_threshold_percent",
         "audio_smart_turn_max_wait_ms",
         "audio_smart_turn_trailing_silence_ms",

@@ -162,11 +162,14 @@ public sealed class SileroVadStage
     private readonly IVadInferenceEngine engine;
     private readonly float threshold;
     private readonly double minSilenceMs;
+    private readonly double minSpeechMs;
+    private readonly float minSpeechRms;
     private readonly float[] pendingFrame = new float[AudioConstants.SileroFrameSamples];
     private int pendingCount;
     private bool inSpeech;
     private bool hasDetectedSpeech;
     private bool pauseNotifiedForCurrentSilence;
+    private double pendingSpeechMs;
     private double speechDurationMs;
     private double silenceDurationMs;
     private double totalAudioMs;
@@ -183,11 +186,18 @@ public sealed class SileroVadStage
     public double LastSpeechAudioMs => lastSpeechAudioMs;
     public float LastProbability => lastProbability;
 
-    public SileroVadStage(IVadInferenceEngine engine, int thresholdPercent, int minSilenceMs)
+    public SileroVadStage(
+        IVadInferenceEngine engine,
+        int thresholdPercent,
+        int minSilenceMs,
+        int minSpeechMs = 0,
+        int minSpeechRmsDbfs = -96)
     {
         this.engine = engine;
         threshold = Math.Clamp(thresholdPercent, 10, 95) / 100f;
         this.minSilenceMs = Math.Clamp(minSilenceMs, 100, 2000);
+        this.minSpeechMs = Math.Clamp(minSpeechMs, 0, 1000);
+        minSpeechRms = minSpeechRmsDbfs <= -95 ? 0f : MathF.Pow(10f, Math.Clamp(minSpeechRmsDbfs, -90, -10) / 20f);
     }
 
     public VadUpdate ProcessFloatSamples(ReadOnlySpan<float> samples)
@@ -235,22 +245,43 @@ public sealed class SileroVadStage
                 lastProbability = prob;
                 if (prob > maxProb) maxProb = prob;
 
-                bool isSpeechFrame = prob >= threshold;
+                float frameRms = minSpeechRms > 0f ? AudioDsp.ComputeRms(pendingFrame) : 1f;
+                bool isSpeechFrame = prob >= threshold && frameRms >= minSpeechRms;
                 if (isSpeechFrame)
                 {
-                    if (!inSpeech && hasDetectedSpeech)
-                        speechResumed = true;
-                    inSpeech = true;
-                    hasDetectedSpeech = true;
-                    speechDurationMs += AudioConstants.SileroFrameMs;
-                    silenceDurationMs = 0;
-                    pauseNotifiedForCurrentSilence = false;
-                    lastSpeechAudioMs = totalAudioMs;
+                    if (!hasDetectedSpeech)
+                    {
+                        pendingSpeechMs += AudioConstants.SileroFrameMs;
+                        inSpeech = true;
+                        if (pendingSpeechMs >= minSpeechMs)
+                        {
+                            hasDetectedSpeech = true;
+                            speechDurationMs += pendingSpeechMs;
+                            silenceDurationMs = 0;
+                            pauseNotifiedForCurrentSilence = false;
+                            lastSpeechAudioMs = totalAudioMs;
+                        }
+                    }
+                    else
+                    {
+                        if (!inSpeech)
+                            speechResumed = true;
+                        inSpeech = true;
+                        speechDurationMs += AudioConstants.SileroFrameMs;
+                        silenceDurationMs = 0;
+                        pauseNotifiedForCurrentSilence = false;
+                        lastSpeechAudioMs = totalAudioMs;
+                    }
                 }
                 else
                 {
                     inSpeech = false;
-                    if (hasDetectedSpeech)
+                    if (!hasDetectedSpeech)
+                    {
+                        // Brief click/pop below minSpeechMs resets cleanly and never latches speech.
+                        pendingSpeechMs = 0;
+                    }
+                    else
                     {
                         silenceDurationMs += AudioConstants.SileroFrameMs;
                         if (!pauseNotifiedForCurrentSilence && silenceDurationMs >= minSilenceMs)

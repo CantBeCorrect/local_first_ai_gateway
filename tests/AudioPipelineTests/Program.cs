@@ -1167,6 +1167,52 @@ try
             $"Expected Call #1 audio trimmed to ~200 ms trailing silence (~16000 samples), got {smartTurn.SeenLengths[0]}");
     }
 
+    // 24. Silero min_speech_ms + min_speech_rms_dbfs gate blocks brief clicks & quiet room-hum hallucinations.
+    {
+        Check(new RuntimeSettings().AudioSileroMinSpeechMs == 160, "Default AudioSileroMinSpeechMs must be 160 ms");
+        Check(new RuntimeSettings().AudioSileroMinSpeechRmsDbfs == -42, "Default AudioSileroMinSpeechRmsDbfs must be -42 dBFS");
+
+        // 24a: 96 ms click + 600 ms silence -> below 160 ms min speech -> NEVER latches speech or calls Whisper!
+        var clickPcm = Concat(MakeTonePcm(96, 0.35f, 500), MakeSilencePcm(600));
+        var sttClick = new FakeUpstreamStt("Vielen Dank.");
+        using var coordClick = new AudioPipelineCoordinator(
+            modelMgr,
+            sttClick,
+            new FakeGpuTseClient(),
+            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.98f]),
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+        var resClick = await coordClick.ProcessAudioStreamAsync(
+            new MemoryStream(clickPcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.kitchen", "conv-click", "run-click", null),
+            DefaultAudioSettings(),
+            CancellationToken.None);
+        Check(resClick.AudioBytesSentToStt == 0 && string.IsNullOrEmpty(resClick.Text),
+            $"96ms click must be blocked by min_speech_ms=160 (got bytesOut={resClick.AudioBytesSentToStt}, text='{resClick.Text}')");
+
+        // 24b: 500 ms very quiet room hum (-50 dBFS, amp=0.003) -> even if VAD prob=0.95, RMS < -42 dBFS blocks it!
+        var humPcm = Concat(MakeTonePcm(500, 0.003f, 200), MakeSilencePcm(500));
+        var sttHum = new FakeUpstreamStt("Ja.");
+        using var coordHum = new AudioPipelineCoordinator(
+            modelMgr,
+            sttHum,
+            new FakeGpuTseClient(),
+            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            NullLogger.Instance,
+            vadEngineFactory: () => new AlwaysSpeechVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.98f]),
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+        var resHum = await coordHum.ProcessAudioStreamAsync(
+            new MemoryStream(humPcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.kitchen", "conv-hum", "run-hum", null),
+            DefaultAudioSettings(),
+            CancellationToken.None);
+        Check(resHum.AudioBytesSentToStt == 0 && string.IsNullOrEmpty(resHum.Text),
+            $"-50 dBFS hum must be blocked by min_speech_rms_dbfs=-42 (got bytesOut={resHum.AudioBytesSentToStt}, text='{resHum.Text}')");
+    }
+
     Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel GPU TSE, Desktop Smart Turn, parallel Whisper race, SHA-256, telemetry, and settings tests passed.");
 }
 finally
@@ -1183,6 +1229,14 @@ sealed class EnergyVadEngine : IVadInferenceEngine
 {
     public bool IsAvailable => true;
     public float EvaluateFrame(ReadOnlySpan<float> frame512) => AudioDsp.ComputeRms(frame512) > 0.05f ? 0.95f : 0.02f;
+    public void Reset() { }
+    public void Dispose() { }
+}
+
+sealed class AlwaysSpeechVadEngine : IVadInferenceEngine
+{
+    public bool IsAvailable => true;
+    public float EvaluateFrame(ReadOnlySpan<float> frame512) => 0.95f;
     public void Reset() { }
     public void Dispose() { }
 }

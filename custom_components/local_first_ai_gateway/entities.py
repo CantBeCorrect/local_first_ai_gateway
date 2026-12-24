@@ -134,6 +134,8 @@ SETTINGS = [
     number("audio_max_listen_seconds", "Audio max listen seconds", "audioMaxListenSeconds", 3, 60, "s"),
     number("audio_silero_threshold_percent", "Audio Silero threshold percent", "audioSileroThresholdPercent", 10, 95, "%"),
     number("audio_silero_min_silence_ms", "Audio Silero min silence ms", "audioSileroMinSilenceMs", 100, 2000, "ms"),
+    number("audio_silero_min_speech_ms", "Audio Silero min speech ms", "audioSileroMinSpeechMs", 0, 1000, "ms"),
+    number("audio_silero_min_speech_rms_dbfs", "Audio Silero min speech RMS dBFS", "audioSileroMinSpeechRmsDbfs", -70, -20, "dBFS"),
     number("audio_smart_turn_threshold_percent", "Audio Smart Turn threshold percent", "audioSmartTurnThresholdPercent", 20, 95, "%"),
     number("audio_smart_turn_max_wait_ms", "Audio Smart Turn max wait ms", "audioSmartTurnMaxWaitMs", 200, 5000, "ms"),
     number("audio_smart_turn_trailing_silence_ms", "Audio Smart Turn trailing silence ms", "audioSmartTurnTrailingSilenceMs", 0, 1000, "ms"),

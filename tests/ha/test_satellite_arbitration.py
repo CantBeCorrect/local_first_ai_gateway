@@ -2132,6 +2132,37 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         ep_a = await coord.resolve_endpoint_arbitration("assist_satellite.near_a", transcript_text="gute nacht")
         self.assertTrue(ep_a.admitted)
 
+    def test_continuous_close_speech_uses_reference_floor_to_beat_distant_pausing_mic(self) -> None:
+        """Continuous close speech (-20 dBFS, no silent gaps) must beat distant pausing speech (-35 dBFS) via ambient floor."""
+        import array, math
+
+        def make_speech_like_pcm(amp: float, duration_ms: int, pause_ms: int = 0) -> bytes:
+            sr = 16000
+            out = array.array("h")
+            n_sp = int(sr * duration_ms / 1000)
+            for i in range(n_sp):
+                t = i / sr
+                # Multi-harmonic broadband speech-like signal (not rejected as pure tone).
+                v = amp * (0.45 * math.sin(2 * math.pi * 260 * t) + 0.35 * math.sin(2 * math.pi * 1180 * t) + 0.20 * math.sin(2 * math.pi * 2900 * t))
+                out.append(max(-32767, min(32767, int(v * 32767))))
+            n_q = int(sr * pause_ms / 1000)
+            for i in range(n_q):
+                # Faint room noise (~-52 dBFS)
+                v = 0.0025 * math.sin(2 * math.pi * 1700 * (i / sr))
+                out.append(int(v * 32767))
+            return out.tobytes()
+
+        # Close mic: continuous speech with ZERO pauses in the window (bb10 compressed inside speech!).
+        close_pcm = make_speech_like_pcm(amp=0.18, duration_ms=1000, pause_ms=0)
+        # Far mic: 14 dB quieter, but has pauses so bb10 hits room floor (-52 dBFS).
+        far_pcm = make_speech_like_pcm(amp=0.036, duration_ms=700, pause_ms=300)
+
+        close_sig = arb.estimate_pcm16_audio_quality(close_pcm, reference_floor_dbfs=-52.0)
+        far_sig = arb.estimate_pcm16_audio_quality(far_pcm, reference_floor_dbfs=-52.0)
+        self.assertIsNotNone(close_sig)
+        self.assertIsNotNone(far_sig)
+        self.assertGreater(close_sig.score - far_sig.score, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

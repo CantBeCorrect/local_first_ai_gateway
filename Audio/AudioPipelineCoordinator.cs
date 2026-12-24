@@ -275,7 +275,12 @@ public sealed class AudioPipelineCoordinator : IDisposable
         var stagesExecuted = new List<string>(5);
         using var vadEngine = cfg.AudioSileroVadEnabled ? vadEngineFactory() : null;
         var vadStage = vadEngine is not null
-            ? new SileroVadStage(vadEngine, cfg.AudioSileroThresholdPercent, cfg.AudioSileroMinSilenceMs)
+            ? new SileroVadStage(
+                vadEngine,
+                cfg.AudioSileroThresholdPercent,
+                cfg.AudioSileroMinSilenceMs,
+                cfg.AudioSileroMinSpeechMs,
+                cfg.AudioSileroMinSpeechRmsDbfs)
             : null;
         if (vadStage is { IsAvailable: true }) stagesExecuted.Add("silero_vad");
 
@@ -340,6 +345,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
         IUpstreamSttSession? sttSession = null;
         bool sttOpenFailed = false;
         var rollingTail = new List<byte>(Math.Max(4096, cpuTailBudgetBytes + 4096));
+        int preSpeechCapBytes = (Math.Max(cfg.AudioSileroMinSpeechMs + 128, 320) * AudioConstants.BytesPerSecond / 1000) & ~1;
+        var preSpeechRing = new List<byte>(preSpeechCapBytes + 4096);
+        bool preSpeechFlushed = false;
         bool captureAudio = cfg.AudioClipRetentionEnabled;
         var unprocessedRollingTail = captureAudio ? new List<byte>(Math.Max(4096, cpuTailBudgetBytes + 4096)) : null;
         using var retainedUnprocessed = captureAudio ? new MemoryStream() : null;
@@ -611,7 +619,6 @@ public sealed class AudioPipelineCoordinator : IDisposable
         {
             var rawBatchFloats = AudioDsp.Pcm16ToFloat32Array(rawBatch);
             foreach (var f in rawBatchFloats) rawFloats.Add(f);
-            speakerStage?.ObserveAudio(rawBatchFloats, inSpeech: true);
 
             // While Stage 4 (VoxLock) is actively isolating the target speaker on Desktop, skip redundant
             // Proxmox N100 Stage 3 WeSpeaker ONNX inference (~1.3 s N100 CPU contention saved per turn).
@@ -634,7 +641,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 // so overlapping background/TV speech cannot keep Silero open!
                 var cleanedFloats = AudioDsp.Pcm16ToFloat32Array(cleanedBytes);
                 await EnqueueForSttAsync(cleanedBytes, rawBatch, tailBudgetBytes: 0);
-                var (stopNow, _) = await EvaluateVadAndSmartTurnAsync(cleanedFloats);
+                var (stopNow, vadInSpeech) = await EvaluateVadAndSmartTurnAsync(cleanedFloats);
+                // Tag Stage 3's standby speech buffer with ACTUAL VAD speech activity (never silence!).
+                speakerStage?.ObserveAudio(rawBatchFloats, inSpeech: vadInSpeech);
                 return stopNow;
             }
 
@@ -649,28 +658,30 @@ public sealed class AudioPipelineCoordinator : IDisposable
             {
                 tseEligibleForTurn = false;
                 tseSessionId = null;
-
-                // Stage 4 hard-failed: engage Stage 3 WeSpeaker safety net on the raw stream now.
-                if (speakerStage is { IsAvailable: true })
-                {
-                    var safetyDecision = await speakerStage.EvaluateAsync(rawFloats.ToArray(), currentlyInSpeech: true, ct);
-                    if (safetyDecision.Checked && !speakerGateInvoked)
-                    {
-                        speakerGateInvoked = true;
-                        stagesExecuted.Add("speaker_gate");
-                    }
-                    if (safetyDecision.SpeakerChangeDetected)
-                    {
-                        endpointReason = EndpointReasons.SpeakerChange;
-                        discardTailOnFinish = true;
-                        return true;
-                    }
-                }
             }
 
             // Send raw PCM on the same open Wyoming TCP stream without reconnecting.
             await EnqueueForSttAsync(rawBatch, rawBatch, tailBudgetBytes: hardFailure ? cpuTailBudgetBytes : 0);
-            var (stopAfterRaw, _) = await EvaluateVadAndSmartTurnAsync(rawBatchFloats);
+            var (stopAfterRaw, rawInSpeech) = await EvaluateVadAndSmartTurnAsync(rawBatchFloats);
+            speakerStage?.ObserveAudio(rawBatchFloats, inSpeech: rawInSpeech);
+
+            if (hardFailure && !stopAfterRaw && rawInSpeech && speakerStage is { IsAvailable: true })
+            {
+                // Stage 4 hard-failed: engage Stage 3 WeSpeaker safety net on active speech only.
+                var safetyDecision = await speakerStage.EvaluateAsync(rawFloats.ToArray(), currentlyInSpeech: true, ct);
+                if (safetyDecision.Checked && !speakerGateInvoked)
+                {
+                    speakerGateInvoked = true;
+                    stagesExecuted.Add("speaker_gate");
+                }
+                if (safetyDecision.SpeakerChangeDetected)
+                {
+                    endpointReason = EndpointReasons.SpeakerChange;
+                    discardTailOnFinish = true;
+                    return true;
+                }
+            }
+
             return stopAfterRaw;
         }
 
@@ -736,8 +747,27 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     rawPcmForAnchor.Write(chunkBytes, 0, chunkBytes.Length);
 
                 // Stream live to Wyoming STT as soon as speech starts (or immediately if VAD unavailable).
-                if (speechStarted)
+                // Keep a tiny bounded pre-speech ring so min_speech_ms confirmation never clips the first syllable,
+                // while short background clicks (< min_speech_ms) are discarded without ever reaching Whisper!
+                if (!speechStarted)
                 {
+                    preSpeechRing.AddRange(chunkBytes);
+                    if (preSpeechRing.Count > preSpeechCapBytes)
+                    {
+                        int drop = (preSpeechRing.Count - preSpeechCapBytes) & ~1;
+                        if (drop > 0) preSpeechRing.RemoveRange(0, drop);
+                    }
+                }
+                else
+                {
+                    if (!preSpeechFlushed && preSpeechRing.Count > 0)
+                    {
+                        preSpeechFlushed = true;
+                        var leadBytes = preSpeechRing.ToArray();
+                        preSpeechRing.Clear();
+                        await EnqueueForSttAsync(leadBytes, leadBytes, tailBudgetBytes: cpuTailBudgetBytes);
+                    }
+                    preSpeechFlushed = true;
                     // Stream behind rolling mismatch_ms tail if Stage 3 is active (and Stage 4 not yet active).
                     await EnqueueForSttAsync(chunkBytes, chunkBytes, tailBudgetBytes: cpuTailBudgetBytes);
                 }
@@ -767,7 +797,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     var anchorSlice = rawPcmForAnchor.GetBuffer().AsMemory(0, (int)rawPcmForAnchor.Length);
                     using (enterGpuWork?.Invoke())
                     {
-                        var sessionInitTimeout = TimeSpan.FromMilliseconds(Math.Max(cfg.AudioGpuTseTimeoutMs, 300));
+                        var sessionInitTimeout = TimeSpan.FromMilliseconds(Math.Max(cfg.AudioGpuTseTimeoutMs * 2, 500));
                         tseSessionId = await tseClient.StartSessionAsync(
                             tseEligibility.EndpointUrl!,
                             tseEligibility.BearerToken,
