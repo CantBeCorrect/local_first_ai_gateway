@@ -18,6 +18,7 @@ def main():
         errors = []
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.set_content('<main></main>')
+        page.add_script_tag(path=str(CARD.with_name('performance-card.js')))
         page.add_script_tag(path=str(CARD))
         page.evaluate('''() => {
           window.calls=[];
@@ -36,6 +37,7 @@ def main():
             if(req.service==='get_history_content')return {response:{id:data.request_id,hasContent:true,promptText:'<img src=x onerror=alert(1)>',responseText:'retained synthetic response',toolCalls:[{name:'read_test',arguments:'{"entity":"lamp"}'}],toolResults:[{name:'read_test',content:'<img src=x onerror=alert(2)> tool result'}]}};
             if(req.service==='get_history_audio')return {response:{id:data.request_id,variant:data.variant,contentType:'audio/wav',bytes:48,audioBase64:'UklGRigAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQQAAAABAgME'}};
             if(req.service==='export_conversation_debug')return {response:{schemaVersion:1,exportedAt:'2026-12-19T12:00:00Z',conversations:[{gatewayConversationId:data.conversation_id||null,source:data.source||null,gateway:{requests:window.records.filter(r=>data.conversation_id?r.conversationId===data.conversation_id:(data.request_ids||[]).includes(r.id)),unlinkedVoiceRuns:[]},homeAssistant:{assistPipelineDebug:{available:true,matchedRuns:[{pipelineRunId:'ap-run-1',correlation:{method:'conversation_id_hash',confidence:'exact'}}]}}}]}};
+            if(req.service==='performance_report')return {response:{options:{},choices:[],after:null}};
             if(req.service==='rate_request')return {response:{saved:true}};
             if(req.service==='delete_history'){window.records=data.request_id?window.records.filter(r=>r.id!==data.request_id):[];return {response:{deleted:1}};}
             throw Error('Unexpected request');
@@ -80,6 +82,11 @@ def main():
         insights.get_by_text('Review evidence').click()
         assert insights.get_by_text('Budget 750 ms', exact=False).count() == 3
         assert page.evaluate('calls.every(c=>c.service==="list_history")')
+        performance = page.get_by_role('button', name='Performance', exact=True)
+        performance.click()
+        page.get_by_text('No matching measurements.', exact=False).wait_for()
+        assert page.evaluate("calls.at(-1).service === 'performance_report'")
+        performance.click()
         page.get_by_text('Performance insights').click()
         page.get_by_text('Filter this conversation').click()
         page.get_by_text('2 requests on this page').wait_for()

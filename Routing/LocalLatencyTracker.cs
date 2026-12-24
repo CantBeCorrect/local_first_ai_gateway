@@ -2,18 +2,18 @@ using System.Text.Json.Nodes;
 namespace LocalFirstAiGateway.Routing;
 
 // Volatile, bounded learning: never store prompt text, client identifiers or raw
-// options. Separate model/context/workload/size buckets; reset on config changes.
+// options. Separate model/context/workload/size buckets and invalidate changed models.
 public sealed class LocalLatencyTracker(TimeProvider? timeProvider=null) {
     private readonly TimeProvider clock=timeProvider??TimeProvider.System;
     private readonly object gate=new();
-    public sealed record Key(string Model,int Context,int SizeBucket,bool Tools,bool Structured,bool Thinking,bool Continuation,string Digest="");
+    public sealed record Key(string Model,int Context,int SizeBucket,bool Tools,bool Structured,bool Thinking,bool Continuation,string Digest="",bool ToolResult=false);
     private sealed record Sample(DateTimeOffset At,double Milliseconds);
     private readonly Dictionary<Key,Queue<Sample>> buckets=new();
     public static Key? For(string model,int? context,int bytes,JsonObject input,bool continuation,string? digest=null) {
         if(string.IsNullOrWhiteSpace(model) || context is not int n || n<=0 || bytes<=0) return null;
         int bucket=1; while(bucket<bytes && bucket<1<<29) bucket*=2;
         return new(model,n,bucket,input["tools"] is JsonArray {Count:>0},input["format"] is not null,
-            input["think"]?.ToString()!="false",continuation,digest??"");
+            input["think"]?.ToString()!="false",continuation,digest??"",VoiceOfferLatencyTracker.IsToolFollowup(input));
     }
     public void Clear() {lock(gate) buckets.Clear();}
     public void InvalidateModel(string model) {

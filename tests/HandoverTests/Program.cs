@@ -285,6 +285,12 @@ Check(voiceTracker.Budget(vkey,750,2000)==(750,2),"cold load sample ignored");
 voiceTracker.Observe(vkey,0.9,0.0,true);
 Check(voiceTracker.Budget(vkey,750,2000)==(1420,3),"3 warm samples adapt voice budget within cap");
 Check(voiceTracker.Budget(vkey,0,2000)==(0,0),"zero floor never turns into positive wait");
+var resultInput=toolInput.DeepClone().AsObject();
+resultInput["messages"]=new JsonArray(new JsonObject { ["role"]="tool" });
+var resultKey=VoiceOfferLatencyTracker.For(target1,500,resultInput,false);
+Check(resultKey?.ToolResult==true && voiceTracker.Budget(resultKey,750,2000)==(750,0),"tool results use a separate calibration sample");
+Check(LocalLatencyTracker.For("m",4096,500,resultInput,true)!=LocalLatencyTracker.For("m",4096,500,toolInput,true),
+    "text and tool result follow-ups use separate budgets");
 var target2=target1 with {ResidencyEpoch=Guid.NewGuid()};
 Check(voiceTracker.Budget(VoiceOfferLatencyTracker.For(target2,500,toolInput,false),750,2000)==(750,0),"new residency epoch isolates latency bucket");
 

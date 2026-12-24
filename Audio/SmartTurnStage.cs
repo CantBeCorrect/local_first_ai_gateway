@@ -182,18 +182,11 @@ public sealed class SmartTurnStage
         try
         {
             var inferenceTask = engine.PredictEndOfTurnAsync(trailingAudio16k, timeoutCts.Token);
-            var completed = await Task.WhenAny(inferenceTask, Task.Delay(timeout, ct));
+            // Bound even engines that ignore cancellation. Share the deadline with
+            // the inference engine and propagate upstream cancellation immediately.
+            float prob = await inferenceTask.WaitAsync(timeoutCts.Token);
             double elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-
-            if (!ReferenceEquals(completed, inferenceTask))
-            {
-                timeoutCts.Cancel();
-                return new(SmartTurnOutcome.TimedOut, 0f, Math.Round(elapsedMs, 2));
-            }
-
-            float prob = await inferenceTask;
-            elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-            if (prob < 0f || !float.IsFinite(prob))
+            if (prob is < 0f or > 1f || !float.IsFinite(prob))
                 return new(SmartTurnOutcome.Unavailable, 0f, Math.Round(elapsedMs, 2));
 
             var outcome = prob >= threshold ? SmartTurnOutcome.Complete : SmartTurnOutcome.Incomplete;

@@ -128,7 +128,14 @@ def main():
                 until(lambda: state(job)=='completed');assert get(job)['result']=='answer: stored private prompt'
                 assert 'stored private prompt' not in json.dumps(call(base)[1])
                 assert 'stored private prompt' not in json.dumps(call('/gateway/status',auth=False)[1])
-                assert call(base+'/'+job,method='DELETE')[0]==200
+                # Completion is persisted before the transport releases its admission lease.
+                def deleted_after_drain():
+                    code, response = call(base+'/'+job, method='DELETE')
+                    if code == 409 and response.get('error') == 'Job transport still draining.':
+                        return False
+                    assert code == 200 and response['deleted'], (code, response)
+                    return True
+                until(deleted_after_drain)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                     held.clear();release.clear()
                     foreground=pool.submit(call,'/api/generate',{'model':'fake:latest','prompt':'foreground hold','stream':False})

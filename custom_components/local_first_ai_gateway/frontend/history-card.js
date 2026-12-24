@@ -707,6 +707,10 @@ function buildTurnSummary(row, costText) {
       pills.append(chip);
     };
 
+    if (row.route === 'local' && row.cloudDispatchCount > 0) {
+      addPill('Cloud also contacted', 'warn', 'The gateway sent a cloud request before selecting the local answer.');
+    }
+    if (row.toolRounds > 0) addPill('Tool rounds · ' + row.toolRounds, 'stage');
     if (row.reason === 'duplicate_utterance_suppressed') {
       addPill('Duplicate suppressed' + (row.duplicateDelayMs != null ? ` (${fmtNum(row.duplicateDelayMs)} ms)` : ''), 'warn');
     }
@@ -714,6 +718,9 @@ function buildTurnSummary(row, costText) {
       if (p.listeningToProcessingMs != null) {
         addPill('Listen ' + fmtSec(p.listeningToProcessingMs / 1000), 'audio');
       }
+      if (p.pauses?.holds) addPill('Pause holds · '+p.pauses.holds+' · Resumed · '+p.pauses.resumes, 'stage');
+      if (p.pauses?.timeouts) addPill('Smart Turn timeout · '+p.pauses.timeouts, 'warn');
+      if (p.pauses?.desktopMisses) addPill('Desktop turn check unavailable · '+p.pauses.desktopMisses, 'warn');
       if (p.audioEndpointReason) {
         const ep = fmtEndpointLabel(p.audioEndpointReason);
         const isSmartTurn = p.audioEndpointReason === 'smart_turn' || p.audioEndpointReason === 'smart_turn_max_wait';
@@ -858,6 +865,7 @@ class GatewayHistoryCard extends HTMLElement {
         if(!response.saved) throw Error();
         row.rating=rating==='clear'?null:rating;
         delete row.intendedKey;
+        this.dashboard?.firstElementChild?.refresh();
         target.value='';
         status.textContent=rating==='clear'?'Feedback cleared':intended?'Saved with target':'Feedback saved';
       } catch { status.textContent='Could not save. Check the target and request history.'; }
@@ -1058,7 +1066,7 @@ class GatewayHistoryCard extends HTMLElement {
     this.conversationMode=this.button('Conversation log',()=>this.switchView('conversation'));
     modes.append(this.technicalMode,this.conversationMode);
     this.insights = this._insightPanel();
-    const dashboard = element('div');
+    const dashboard = this.dashboard = element('div');
     modes.append(this.button('Performance', () => {
       if (dashboard.childElementCount) { dashboard.replaceChildren(); return; }
       const panel = element('local-first-ai-gateway-performance');
@@ -1321,6 +1329,7 @@ class GatewayHistoryCard extends HTMLElement {
   }
   async remove(id) {
     try {await this.service('delete_history',{confirm:true,...(id?{request_id:id}:{})});
+      this.dashboard?.replaceChildren();
       this.insights.open = false;
       const next = this._insightPanel();
       this.insights.replaceWith(next);

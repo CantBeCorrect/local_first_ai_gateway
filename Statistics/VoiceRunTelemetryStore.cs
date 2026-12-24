@@ -1,4 +1,5 @@
 using System.Text.Json;
+using LocalFirstAiGateway.Audio;
 using Microsoft.Data.Sqlite;
 using LocalFirstAiGateway.Routing;
 using LocalFirstAiGateway.Scheduling;
@@ -26,7 +27,7 @@ public sealed record PlaybackDiagnostics(string Phase, string Quality, string? A
     string? AudioGpuTseSkipReason = null, double? AudioUpstreamSttMs = null,
     bool? AudioHasUnprocessedClip = null, bool? AudioHasProcessedClip = null,
     string? AudioSttBackend = null, string? AudioSmartTurnBackend = null,
-    double? AudioSmartTurnProbability = null, int? AudioSmartTurnEvaluations = null);
+    double? AudioSmartTurnProbability = null, int? AudioSmartTurnEvaluations = null, PauseDiagnostics? Pauses = null);
 
 public sealed record VoiceRunEventInput(
     string Satellite,
@@ -175,6 +176,7 @@ public sealed record VoiceRunRecord
     public string? AudioSmartTurnBackend { get; init; }
     public double? AudioSmartTurnProbability { get; init; }
     public int? AudioSmartTurnEvaluations { get; init; }
+    public PauseDiagnostics? Pauses { get; init; }
 
     private static double? DeltaMs(double? start, double? end)
     {
@@ -450,7 +452,7 @@ public sealed class VoiceRunTelemetryStore
         string? sttBackend = null,
         string? smartTurnBackend = null,
         double? smartTurnProbability = null,
-        int? smartTurnEvaluations = null)
+        int? smartTurnEvaluations = null, PauseDiagnostics? pauses = null)
     {
         var now = clock.GetUtcNow();
         lock (gate) try
@@ -510,7 +512,8 @@ public sealed class VoiceRunTelemetryStore
                 AudioSmartTurnProbability = smartTurnProbability.HasValue && double.IsFinite(smartTurnProbability.Value)
                     ? Math.Round(smartTurnProbability.Value, 4)
                     : existing?.AudioSmartTurnProbability,
-                AudioSmartTurnEvaluations = smartTurnEvaluations ?? existing?.AudioSmartTurnEvaluations
+                AudioSmartTurnEvaluations = smartTurnEvaluations ?? existing?.AudioSmartTurnEvaluations,
+                Pauses = pauses ?? existing?.Pauses
             };
             Upsert(connection, record);
             Prune(connection, days, maxRows);
@@ -568,7 +571,8 @@ public sealed class VoiceRunTelemetryStore
                 ContextSource = row.ContextSource,
                 ColdLoad = row.ReportedLoadSeconds is double load ? load > 0.5 : null,
                 IsContinuation = isContinuation,
-                HasTools = hasTools,
+                HasTools = row.WithTools ?? hasTools,
+                ToolRoundCount = row.ToolRounds,
                 GatewayPreDispatchMs = Ms(row.PreDispatchSeconds),
                 GatewayQueueWaitMs = Ms(row.QueueWaitSeconds),
                 GatewayReadyWaitMs = Ms(row.LocalReadyWaitSeconds),
@@ -641,7 +645,7 @@ public sealed class VoiceRunTelemetryStore
                     run.AudioGpuTseSkipReason, run.AudioUpstreamSttMs,
                     hasUnprocessedClip, hasProcessedClip,
                     run.AudioSttBackend, run.AudioSmartTurnBackend,
-                    run.AudioSmartTurnProbability, run.AudioSmartTurnEvaluations);
+                    run.AudioSmartTurnProbability, run.AudioSmartTurnEvaluations, run.Pauses);
                 foreach (var (row, i) in group)
                 {
                     if (row.SatelliteKey != null && row.SatelliteKey != run.SatelliteKey) continue;

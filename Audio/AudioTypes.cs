@@ -40,6 +40,8 @@ public sealed record AudioStreamRequest(
     string? UpstreamSttEndpointOverride,
     string? VoiceSessionId = null, long CaptureGeneration = 0);
 
+public sealed record PauseDiagnostics(int Holds, int Resumes, int Timeouts, int DesktopMisses);
+
 public sealed record AudioPipelineResult(
     string Text,
     string EndpointReason,
@@ -56,7 +58,7 @@ public sealed record AudioPipelineResult(
     string? SttBackend = null,
     string? SmartTurnBackend = null,
     double? SmartTurnProbability = null,
-    int? SmartTurnEvaluations = null);
+    int? SmartTurnEvaluations = null, PauseDiagnostics? Pauses = null);
 
 public sealed record AudioModelFileStatus(
     string Key,
@@ -109,7 +111,7 @@ public sealed record AudioTelemetryRecord(
     string? SttBackend = null,
     string? SmartTurnBackend = null,
     double? SmartTurnProbability = null,
-    int? SmartTurnEvaluations = null, long CaptureGeneration = 0);
+    int? SmartTurnEvaluations = null, long CaptureGeneration = 0, PauseDiagnostics? Pauses = null);
 
 public static class AudioDsp
 {

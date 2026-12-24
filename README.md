@@ -101,6 +101,12 @@ Native Assist includes an overview of exposed entities in the initial prompt and
 
 In the [synthetic scaling test](tests/ha/test_dynamic_index_ranking.py), a home with **1,000 entities** used **2,038 bytes** of initial context in hybrid mode with a 2,048-byte budget, compared with **97,185 bytes** for a simulated full Assist inventory. That’s **97.9% less initial entity context**. The test measures serialized bytes only. End-to-end voice latency also depends on tool calls, model warm-up, and transcription.
 
+### Measuring an existing installation
+
+Open **History → Performance** to compare gateway versions or configuration revisions. Filter by satellite, model, load state or Assist schema to check where a delay came from. For example, a local answer can still involve a cloud request, and a long pause can mean Smart Turn correctly waited for you to finish speaking.
+
+Rate individual replies to flag cutoffs, incorrect actions or the wrong satellite. The dashboard suggests trials with evidence and trade-offs. **You decide which settings to change.** See the [upgrade and performance guide](docs/v1.16-upgrade.md) for examples, storage limits and deletion behavior.
+
 ## Voice pipeline
 
 The optional [audio pipeline](Audio/AudioPipelineCoordinator.cs) detects when an Assist command ends, isolates the intended speaker, and transcribes the audio.

@@ -7,6 +7,7 @@
     stt:'Transcription',turn:'Smart Turn backend',route:'Answer route'};
   const timings = {speechToAudio:'Speech end → first audio',endpoint:'End detection',smartTurn:'Smart Turn',
     stt:'Transcription',context:'Entity context',tts:'TTS → first audio',total:'Completed requests',
+    toolOffer:'First usable tool offer',budget:'Local first content budget',offerLag:'Local offer after cloud dispatch',
     firstText:'First streamed text',queue:'Queue',load:'Model loading'};
   function el(tag, text, cls) {
     const node = document.createElement(tag);
@@ -90,6 +91,7 @@
         if(seq!==this.seq) return;
         const report=result.response;
         this.controls(card, report);
+        this.renderSession(card,report);
         if (report.recordings) {
           const {saved,pending,dropped,failed,cancelled}=report.recordings;
           card.append(el('p', 'Diagnostic recordings since startup · '+saved+' saved · '+pending+' pending · '+
@@ -158,6 +160,47 @@
       group.append(button('Clear filters',()=>{q.filters={};reset();}));
       card.append(controls,filters);
     }
+    renderSession(card,r) {
+      if (!r.pairs?.length && !r.entities && !r.corrections?.length) return;
+      const area=el('details');
+      area.append(el('summary','Satellite decisions and Assist tools'));
+      const label=key=>r.labels?.[key]||key;
+      for(const row of r.corrections||[]) {
+        area.append(el('p','Rated wrong satellite · '+label(row.actual)+' → '+label(row.intended)+' · '+row.count+
+          ' in the selected group (retained requests only)'));
+      }
+      area.append(el('p','The following observations cover this Home Assistant session. Comparison filters do not apply.'));
+      if (r.pairs?.length) {
+        area.append(el('h3','Recent competing satellites'));
+        for(const pair of r.pairs) {
+          const item=el('article'), d=pair.latest;
+          item.append(el('strong',label(pair.left)+' vs '+label(pair.right)+(pair.observed?' · dry run':'')),
+            el('p',pair.shared+' competitions · '+pair.leftWins+' vs '+pair.rightWins+' wins · '+
+              pair.comparable+' with comparable audio'),
+            el('p',Object.entries(pair.reasons).map(([k,n])=>k.replaceAll('_',' ')+' × '+n).join(' · ')));
+          const details=['Last winner '+label(d.winner),d.reason.replaceAll('_',' '),
+            'other candidate waited '+format(d.waitMs,' ms')];
+          if (d.winnerArrivalDeltaMs!=null) details.push('winner arrived '+format(Math.abs(d.winnerArrivalDeltaMs),' ms')+
+            (d.winnerArrivalDeltaMs>0?' later':d.winnerArrivalDeltaMs<0?' earlier':' apart'));
+          if (d.kind) details.push(d.kind+' · winner '+format(d.winnerScore)+' vs '+format(d.otherScore));
+          if (d.skip) details.push('audio skipped · '+d.skip.replaceAll('_',' '));
+          item.append(el('p',details.join(' · ')));
+          area.append(item);
+        }
+      }
+      if (r.entities) {
+        const c=r.entities.counters, t=r.entities.latency_ms;
+        area.append(el('h3','Assist entity API'),
+          el('p',c.tool_invocations+' tool calls · '+c.errors+' errors · '+c.truncated_responses+' truncated results'),
+          el('p',c.ambiguous_matches+' ambiguous searches · '+c.no_matches+' empty searches · '+
+            c.ambiguous_targets+' ambiguous targets · search P95 '+format(t.search_p95,' ms')),
+          el('p',c.reference_errors+' failed calls among '+c.references+' using a reference to a previous selection'),
+          el('p',c.accepted_targets+' targets accepted · '+c.verified_targets+' state changes verified · '+
+            c.failed_targets+' failed · '+c.unknown_targets+' unknown outcomes'),
+          el('p','Service acceptance alone does not confirm the requested state. Replayed results are excluded from target counts.'));
+      }
+      card.append(area);
+    }
     renderTable(card,r) {
       const before=r.before, after=r.after, table=el('table'), head=el('tr');
       for(const h of ['Metric',r.labels?.[r.previous]||r.previous||'Baseline',r.labels?.[r.current]||r.current,'Change']) head.append(el('th',h));
@@ -185,6 +228,17 @@
         if(key.startsWith('rating_') && key!=='rating_correct') add('Reported · '+key.slice(7).replaceAll('_',' '),s=>s.counts[key]||0);
       }
       add('Duplicate requests suppressed',s=>s.counts.suppressed||0);
+      const extras={localOnly:'Cloud disallowed',continued:'Conversation continuations',races:'Both routes attempted',
+        localAfterDispatch:'Local answers after cloud contact',waitExpired:'Local first content timeouts',
+        queueExpired:'Local queue timeouts',stalled:'Generation stalls',lateLocal:'Late local candidates',
+        nearMiss:'Usable local offer within 100 ms of dispatch',toolFollowup:'Requests with tool results',
+        repeatedTools:'Requests after multiple tool rounds',nudged:'Read-only retries',recovered:'Read-only recoveries',
+        pauseRuns:'Runs with pause diagnostics',held:'Held for possible continuation',resumed:'Speech resumed after hold',
+        heldRecheck:'Rechecked without resumption',maxWait:'Maximum wait reached',turnTimeout:'Smart Turn timeout',
+        desktopMiss:'Desktop turn check unavailable',speakerChanges:'Stopped on speaker change',isolated:'Speaker isolation used'};
+      for(const [key,label] of Object.entries(extras)) {
+        if(before?.counts[key] || after.counts[key]) add(label,s=>s.counts[key]||0);
+      }
       add('Estimated cost / 100 requests',s=>requests(s)&&!s.counts.unknownCost?100*s.costUsd/requests(s):null,' USD',-1,requests);
       for (const [key,label] of Object.entries(timings)) {
         if(!after.times[key]&&!before?.times[key]) continue;

@@ -7,6 +7,7 @@
     <Compile Include="../../Routing/NativeChatStreamScanner.cs" Link="NativeChatStreamScanner.cs" />
     <Compile Include="../../Routing/VoiceNarrationClassifier.cs" Link="VoiceNarrationClassifier.cs" />
     <Compile Include="../../Routing/VoiceOfferLatencyTracker.cs" Link="VoiceOfferLatencyTracker.cs" />
+    <Compile Include="../../Routing/LocalLatencyTracker.cs" Link="LocalLatencyTracker.cs" />
     <Compile Include="../../Routing/CloudStreamCapture.cs" Link="CloudStreamCapture.cs" />
     <Compile Include="../../Routing/OpenAiChatCandidate.cs" Link="OpenAiChatCandidate.cs" />
     <Compile Include="../../Routing/ConversationPrivacy.cs" Link="ConversationPrivacy.cs" />

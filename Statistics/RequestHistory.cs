@@ -134,6 +134,7 @@ public sealed class RequestObservation
     public int Attempts { get; private set; }
     public bool? DispatchSucceeded { get; private set; }
     public bool HasToolsInput { get; private set; }
+    private int? toolRounds;
     private readonly bool captureContent;
     private string? promptText, responseText;
     private const int MaxToolEntries = 16, MaxToolValueLength = 2048, MaxToolLabelLength = 256;
@@ -178,6 +179,21 @@ public sealed class RequestObservation
 
     public void ObserveInput(JsonObject input) {
         HasToolsInput = input["tools"] is JsonArray { Count: > 0 };
+        // Count tool result batches in this turn, even when text capture is disabled.
+        if (input["messages"] is JsonArray conversation)
+        {
+            int rounds = 0;
+            bool inBatch = false;
+            for (int i = conversation.Count - 1; i >= 0; --i)
+            {
+                if (conversation[i] is not JsonObject message) break;
+                var role = BoundedText(message["role"], 16);
+                if (role == "user") break;
+                if (role == "tool" && !inBatch) rounds++;
+                inBatch = role == "tool";
+            }
+            toolRounds = rounds;
+        }
         if(!captureContent) return;
         if(Endpoint=="/api/generate") promptText=BoundedText(input["prompt"]);
         if(Endpoint!="/api/chat" || input["messages"] is not JsonArray {Count: >0} messages) return;
@@ -266,7 +282,7 @@ public sealed class RequestObservation
         aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null || toolCalls is not null || toolResults is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens,PromptEvalCachedCount,
         DeliveryMode, CommitRoute, CommitReason, FirstVisibleUpstreamTextSeconds, FirstDownstreamTextSeconds, FirstUsableToolOfferSeconds, ArbitrationWaitSeconds, BufferedDelaySeconds, TerminalStatus, PostCommitFailureReason, CloudDispatchCount,
         ModelDigest, EffectiveContext, ContextSource, ResidencyEpoch, VoiceRunKey, VoiceCorrelationQuality, toolCalls, toolResults, QueueStartSeconds, ReadinessStartSeconds, SatelliteKey, DuplicateOf, DuplicateDelayMs,
-        PreambleSuppressed: PreambleSuppressed, UnexecutedPromiseDetected: UnexecutedPromiseDetected, ReadOnlyNudgeAttempted: ReadOnlyNudgeAttempted, ReadOnlyNudgeRecovered: ReadOnlyNudgeRecovered);
+        PreambleSuppressed: PreambleSuppressed, UnexecutedPromiseDetected: UnexecutedPromiseDetected, ReadOnlyNudgeAttempted: ReadOnlyNudgeAttempted, ReadOnlyNudgeRecovered: ReadOnlyNudgeRecovered, ToolRounds: toolRounds, Continued: IsContinuation);
 }
 public sealed record HistoryPage(HistoryRow[] Requests, int? NextOffset, string DisplayCurrency,
     decimal? UsdToDisplay, DateOnly? ExchangeRateDate);
@@ -291,7 +307,7 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     string? ModelDigest=null,int? EffectiveContext=null,string? ContextSource=null,Guid? ResidencyEpoch=null,string? VoiceRunKey=null,string? VoiceCorrelationQuality=null,
     IReadOnlyList<RetainedToolCall>? ToolCalls=null, IReadOnlyList<RetainedToolResult>? ToolResults=null, double? QueueStartSeconds=null, double? ReadinessStartSeconds=null,
     string? SatelliteKey=null, Guid? DuplicateOf=null, double? DuplicateDelayMs=null, PlaybackDiagnostics? Playback=null,
-    bool? PreambleSuppressed=null, bool? UnexecutedPromiseDetected=null, bool? ReadOnlyNudgeAttempted=null, bool? ReadOnlyNudgeRecovered=null, PerformanceStamp? Stamp=null, bool? WithTools=null, TurnFeedback? Feedback=null) {
+    bool? PreambleSuppressed=null, bool? UnexecutedPromiseDetected=null, bool? ReadOnlyNudgeAttempted=null, bool? ReadOnlyNudgeRecovered=null, PerformanceStamp? Stamp=null, bool? WithTools=null, TurnFeedback? Feedback=null, int? ToolRounds=null, bool? Continued=null) {
     public double? PromptCacheHitPercent => Route=="local" && InputTokens is >0 && PromptEvalCachedCount is long cached && cached>=0 && cached<=InputTokens ? 100d*cached/InputTokens.Value:null;
     public double? UncachedPromptTokensPerSecond => PromptCacheHitPercent is not null && ReportedPromptEvalSeconds is >0 && InputTokens is long count && PromptEvalCachedCount is long c ? (count-c)/ReportedPromptEvalSeconds.Value:null;
 }

@@ -34,9 +34,10 @@ def recommendations(samples, settings, options, labels, dynamic=None):
                     "Give a speaker more time to continue.", "Completed commands may wait longer.",
                     "Compare cutoff reports and end detection time.", " ms")
             ms = settings.get("audioSmartTurnRecheckIntervalMs", 300)
-            if ms > 100 and not c.get("rating_cut_off") and settings.get("audioSmartTurnEnabled"):
+            if (ms > 100 and not c.get("rating_cut_off") and not c.get("resumed")
+                    and not c.get("turnTimeout") and settings.get("audioSmartTurnEnabled")):
                 add("audio_smart_turn_recheck_interval_ms", "Recheck incomplete turns sooner",
-                    c.get("reevaluated", 0), c.get("turns", 0), "Smart Turn runs needed multiple evaluations.",
+                    c.get("heldRecheck", 0), c.get("pauseRuns", 0), "runs rechecked a pause without speech resuming.",
                     ms, ms-100, "An ambiguous pause may resolve earlier.", "More CPU work and possible cutoffs.",
                     "Compare end detection P95 and reported cutoffs.", " ms")
             ms = settings.get("audioSpeakerGateMismatchMs", 600)
@@ -63,8 +64,8 @@ def recommendations(samples, settings, options, labels, dynamic=None):
             maximum = min(10000, settings.get("voiceAdaptiveFirstContentMaxMilliseconds", 2000))
             if 0 < ms < maximum:
                 add("voice_first_content_milliseconds" if override < 0 else "voice_local_fallback_milliseconds",
-                    "Test a longer local wait", c.get("lateLocal", 0), c.get("cloud", 0),
-                    "cloud replies had a late usable local candidate.", ms, min(maximum, ms+100),
+                    "Test a longer local wait", c.get("nearMiss", 0), c.get("cloud", 0),
+                    "cloud replies had a usable local candidate within 100 ms of dispatch.", ms, min(maximum, ms+100),
                     "Some local replies could arrive before cloud dispatch.", "Fallback may be delayed.",
                     "Compare cloud contacts and speech-to-audio P95.", " ms")
         seconds = settings.get("keepAliveSeconds", 60)

@@ -32,6 +32,26 @@ try {
     if (Report(new(Days:7)).GetProperty("before").ValueKind!=JsonValueKind.Null
         || Report(new(Filters:new() {["profile"]="private"})).GetProperty("after").ValueKind!=JsonValueKind.Null)
         throw new Exception("Performance filtering failed");
+    var offer = new AttemptTimeline(0, .01, .8, null, .82, null, null, null);
+    var offerTiming = new HandoverMetrics("speculative", .8, .03, 0, false, false, true, true, 0m, "valid",
+        LocalOutcome:"discarded_valid", FallbackTrigger:"first_content_timeout", LocalTimeline:offer,
+        CloudTimeline:offer with { Dispatch=.75 }, FirstContentBudgetMilliseconds:750);
+    foreach (var lag in new[]{.05, .25})
+        perfStore.Record(previous with {Id=Guid.NewGuid(),CompletedAt=DateTimeOffset.UtcNow, Stamp=baselineStamp with {Revision=10},
+            Handover=offerTiming with {LocalTimeline=offer with {Offer=.75+lag}}},30,100);
+    var report16 = Report(new(GroupBy:"revision"));
+    var counters = report16.GetProperty("after").GetProperty("counts");
+    if (report16.GetProperty("current").GetString()!="10" || counters.GetProperty("nearMiss").GetInt32()!=1
+        || counters.GetProperty("waitExpired").GetInt32()!=2) throw new Exception("Routing comparison lost dispatch timing");
+    var correction=previous with {Id=Guid.NewGuid(),CompletedAt=DateTimeOffset.UtcNow,SatelliteKey=new string('a',64),
+        Feedback=new("wrong_satellite",new string('b',64))};
+    perfStore.Record(correction,30,100);
+    if(Report(new(Current:"v1.14.0")).GetProperty("corrections").GetArrayLength()!=1)
+        throw new Exception("Missing satellite correction");
+    perfStore.Record(correction with {Id=Guid.NewGuid(),CompletedAt=DateTimeOffset.UtcNow.AddDays(-40)},30,100);
+    perfStore.Delete(correction.Id);
+    if(Report(new(Current:"v1.14.0")).ToString().Contains(new string('b',64)))
+        throw new Exception("Archived feedback retained an intended target");
     perfStore.Delete(null);
     if(Report(new()).GetProperty("after").ValueKind!=JsonValueKind.Null) throw new Exception("Performance clear failed");
     var first=Guid.NewGuid(); var second=Guid.NewGuid(); var expired=Guid.NewGuid();
@@ -113,7 +133,7 @@ try {
     var disabledObservation=new RequestObservation(context);
     disabledObservation.ObserveInput(toolNext);
     disabledObservation.ObserveAnswer(toolAnswer);
-    if(disabledObservation.Complete(200,false,false).HasContent)
+    if(disabledObservation.Complete(200,false,false) is not {HasContent:false, ToolRounds:1})
         throw new Exception("Tool capture bypassed opt-in");
     var toolMatch=tracker.Begin(toolNext,"scope");
     if(toolMatch?.Id!=toolStart.Id) throw new Exception("Canonical tool continuation not grouped");
@@ -468,6 +488,24 @@ try {
     if(digestLatency.Budget(k1,500,5000).Samples!=3 || digestLatency.Budget(k2,500,5000).Samples!=0) throw new Exception("Digest partition failed in LocalLatencyTracker");
     digestLatency.InvalidateModel("qwen3.5:9b");
     if(digestLatency.Budget(k1,500,5000).Samples!=0 || digestLatency.Budget(kOther,500,5000).Samples!=3) throw new Exception("Model latency invalidation affected unrelated model");
+    // A later telemetry update from a new build must not relabel an old run.
+    var pausesPath=Path.Combine(folder,"pauses.sqlite3");
+    var oldVoice=new VoiceRunTelemetryStore(pausesPath,NullLogger.Instance);
+    var satId=new string('a',64);
+    oldVoice.RecordAudioTurn(satId,"old","silero_silence",500,210,null,null,false,null,150,14,100);
+    var newVoice=new VoiceRunTelemetryStore(pausesPath,NullLogger.Instance) { Stamp=()=>baselineStamp };
+    newVoice.RecordAudioTurn(satId,"old","silero_silence",501,211,null,null,false,null,150,14,100);
+    newVoice.RecordAudioTurn(satId,"new","smart_turn",900,310,25,null,false,null,130,14,100,
+        sttBackend:"proxmox_n100",smartTurnEvaluations:2,pauses:new(1,1,0,1));
+    var voiceReport=new PerformanceReport(new(),baselineStamp);
+    newVoice.CollectPerformance(voiceReport,CancellationToken.None);
+    var voiceSummary=JsonSerializer.SerializeToElement(voiceReport.Result());
+    var voiceCounts=voiceSummary.GetProperty("after").GetProperty("counts");
+    if (voiceCounts.GetProperty("runs").GetInt32()!=1 || voiceCounts.GetProperty("resumed").GetInt32()!=1 ||
+        voiceCounts.GetProperty("desktopMiss").GetInt32()!=1 || voiceCounts.TryGetProperty("heldRecheck",out _) ||
+        voiceSummary.GetProperty("previous").ValueKind!=JsonValueKind.Null ||
+        !voiceSummary.GetProperty("choices").ToString().Contains("unknown"))
+        throw new Exception("Mixed legacy and versioned voice runs or lost pause measurements");
     var voiceStorePath=Path.Combine(folder,"voice-runs.sqlite3");
     var voiceClock=new TestClock();
     var voiceStore=new VoiceRunTelemetryStore(voiceStorePath,NullLogger.Instance,voiceClock);

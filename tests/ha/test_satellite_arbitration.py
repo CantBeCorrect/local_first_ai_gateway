@@ -203,6 +203,11 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(d_near.admitted)
         self.assertTrue(d_near.audio_comparable)
         self.assertEqual(d_near.winner_reason, "calibrated_audio")
+        pair, = coord.performance_snapshot()
+        self.assertEqual((pair["left"], pair["leftWins"], pair["shared"]), ("sat.kitchen", 1, 1))
+        self.assertEqual(pair["latest"]["winnerScore"], 22.5)
+        self.assertEqual(pair["latest"]["winnerArrivalDeltaMs"], 60.0)
+        self.assertNotIn("run-far", str(pair))
 
     async def test_missing_audio_not_treated_as_zero_falls_back_to_presence(self) -> None:
         clock = VirtualClock(200.0)

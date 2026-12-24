@@ -74,7 +74,7 @@ public sealed class PerformanceSeries(bool voice)
     private string Table => voice ? "voice_runs" : "request_history";
     private string Timestamp => voice ? "updated_at" : "completed";
     private string Payload => voice ? "payload" :
-        "json_remove(payload,'$.promptText','$.responseText','$.toolCalls','$.toolResults','$.failureDetail')";
+        "CASE WHEN json_valid(payload) THEN json_remove(payload,'$.promptText','$.responseText','$.toolCalls','$.toolResults','$.failureDetail','$.handover.localFailureDetail') END";
     public int RetentionDays { get; init; } = 90;
     public void Initialize(SqliteConnection db)
     {
@@ -83,8 +83,9 @@ public sealed class PerformanceSeries(bool voice)
         cmd.ExecuteNonQuery();
     }
 
-    private (Workload,Measurements) Project(string json)
+    private (Workload,Measurements) Project(string json, out string? intended)
     {
+        intended = null;
         var m = new Measurements();
         if (voice)
         {
@@ -99,6 +100,15 @@ public sealed class PerformanceSeries(bool voice)
             m.Time("smartTurn",v.AudioSmartTurnMs);
             m.Time("context",v.HaContextBuildMs);
             m.Time("tts",v.TtsToFirstAudioMs);
+            if (v.Pauses is { } p)
+            {
+                m.Count("pauseRuns");
+                m.Count("held", p.Holds > 0);
+                m.Count("resumed", p.Resumes > 0);
+                m.Count("heldRecheck", p.Holds > 0 && p.Resumes == 0 && p.Timeouts == 0 && v.AudioSmartTurnEvaluations > 1);
+                m.Count("turnTimeout", p.Timeouts > 0);
+                m.Count("desktopMiss", p.DesktopMisses > 0);
+            }
             m.Count("reevaluated",v.AudioSmartTurnEvaluations > 1);
             m.Count("turns",v.AudioSmartTurnEvaluations > 0);
             m.Count("speechTurns",v.AudioEndpointReason is not null);
@@ -116,6 +126,7 @@ public sealed class PerformanceSeries(bool voice)
         m.Count("requests");
         if (r.Feedback is { Rating: string rating } feedback && feedback.Valid())
         {
+            if (rating == "wrong_satellite") intended = feedback.IntendedKey;
             m.Count("rated");
             m.Count("rating_"+rating);
         }
@@ -125,6 +136,29 @@ public sealed class PerformanceSeries(bool voice)
         m.Count("cloud",r.Route=="cloud" && r.Outcome=="completed");
         m.Count("dispatched",r.CloudDispatchCount>0 || r.Route=="cloud");
         m.Count("suppressed",r.DuplicateOf!=null);
+        m.Count("localOnly", !r.CloudAllowed);
+        m.Count("continued", r.Continued == true);
+        m.Count("toolFollowup", r.ToolRounds > 0);
+        m.Count("repeatedTools", r.ToolRounds > 1);
+        m.Count("nudged", r.ReadOnlyNudgeAttempted == true);
+        m.Count("recovered", r.ReadOnlyNudgeRecovered == true);
+        m.Count("localAfterDispatch", r.Outcome == "completed" && r.Route == "local" && r.CloudDispatchCount > 0);
+        m.Time("toolOffer", r.FirstUsableToolOfferSeconds * 1000);
+        if (r.Handover is { } h)
+        {
+            m.Time("budget", h.FirstContentBudgetMilliseconds);
+            m.Count("races", h.LocalAttempted && h.CloudAttempted);
+            m.Count("waitExpired", h.FallbackTrigger == "first_content_timeout");
+            m.Count("queueExpired", h.FallbackTrigger == "local_queue_timeout");
+            m.Count("stalled", h.FallbackTrigger == "generation_stalled");
+            if (h.LocalTimeline?.Offer is double offer && h.CloudTimeline?.Dispatch is double sent
+                && offer >= sent && h.FallbackTrigger == "first_content_timeout")
+            {
+                m.Time("offerLag", (offer - sent) * 1000);
+                m.Count("nearMiss", r.CloudAllowed && r.Route == "cloud" && r.Outcome == "completed"
+                    && h.LocalOutcome is "discarded_valid" or "discarded_after_first_content" && offer - sent <= .1);
+            }
+        }
         m.Count("unknownCost",r.EstimatedApiCostUsd==null && (r.Route=="cloud" || r.CloudDispatchCount>0));
         m.Cost=r.EstimatedApiCostUsd ?? 0;
         if (r.Outcome=="completed")
@@ -152,8 +186,9 @@ public sealed class PerformanceSeries(bool voice)
         cmd.Parameters.AddWithValue("$day",firstDay);
         cmd.ExecuteNonQuery();
         cmd.CommandText=$"""
-            DELETE FROM {Table} WHERE {Timestamp} < $cutoff OR {id} IN
-              (SELECT {id} FROM {Table} ORDER BY {Timestamp} DESC,{id} DESC LIMIT -1 OFFSET $max)
+            DELETE FROM {Table} WHERE {id} IN
+              (SELECT {id} FROM {Table} WHERE {Timestamp} < $cutoff
+               UNION ALL SELECT {id} FROM (SELECT {id} FROM {Table} ORDER BY {Timestamp} DESC,{id} DESC LIMIT -1 OFFSET $max))
             RETURNING {Timestamp}, {Payload}
             """;
         cmd.Parameters.AddWithValue("$cutoff",cutoff);
@@ -164,10 +199,10 @@ public sealed class PerformanceSeries(bool voice)
             while (read.Read())
             {
                 long day=read.GetInt64(0)/86400000;
-                if(day<firstDay || RetentionDays==0) continue;
+                if(day<firstDay || RetentionDays==0 || read.IsDBNull(1) || read.GetString(1)=="null") continue;
                 try
                 {
-                    var (work,metrics)=Project(read.GetString(1));
+                    var (work,metrics)=Project(read.GetString(1), out _);
                     var key=(day,JsonSerializer.Serialize(work,Json));
                     if(totals.TryGetValue(key,out var existing)) existing.Merge(metrics);
                     else totals[key]=metrics;
@@ -197,14 +232,20 @@ public sealed class PerformanceSeries(bool voice)
             UNION ALL SELECT day,dimensions,metrics FROM {Archive} WHERE day >= $day
             """;
         cmd.Parameters.AddWithValue("$since",report.FirstDay*86400000);
-        cmd.Parameters.AddWithValue("$day",report.FirstDay);
+        cmd.Parameters.AddWithValue("$day",Math.Max(report.FirstDay, DateTimeOffset.UtcNow.ToUnixTimeSeconds()/86400-RetentionDays+1));
         using var read=cmd.ExecuteReader();
         while(read.Read())
         {
             ct.ThrowIfCancellationRequested();
-            var (key,value)=read.IsDBNull(1) ? Project(read.GetString(2)) :
-                (JsonSerializer.Deserialize<Workload>(read.GetString(1),Json)!,JsonSerializer.Deserialize<Measurements>(read.GetString(2),Json)!);
-            report.Add(read.GetInt64(0),key,value);
+            if (read.IsDBNull(2) || read.GetString(2)=="null") continue;
+            try
+            {
+                string? intended = null;
+                var (key,value)=read.IsDBNull(1) ? Project(read.GetString(2), out intended) :
+                    (JsonSerializer.Deserialize<Workload>(read.GetString(1),Json)!,JsonSerializer.Deserialize<Measurements>(read.GetString(2),Json)!);
+                report.Add(read.GetInt64(0),key,value,intended);
+            }
+            catch (JsonException) { /* Skip malformed measurements without losing the entire report. */ }
         }
     }
     public void Clear(SqliteConnection db)
@@ -222,7 +263,9 @@ public sealed class PerformanceReport(PerformanceFilter query, PerformanceStamp?
     private readonly Dictionary<string,Measurements> groups=new();
     private readonly Dictionary<string,long> latest=new();
     private readonly Dictionary<Workload,Measurements> comparable=new();
-    public void Add(long day, Workload key, Measurements metrics)
+    // Corrections are visible only as long as their original request is retained.
+    private readonly Dictionary<(string Group,string Actual,string Intended),int> corrections=new();
+    public void Add(long day, Workload key, Measurements metrics, string? intended = null)
     {
         var fields=key.Fields();
         foreach(var (name,value) in fields)
@@ -238,6 +281,11 @@ public sealed class PerformanceReport(PerformanceFilter query, PerformanceStamp?
             sample.Merge(metrics);
         }
         var group=fields[query.GroupBy];
+        if (intended != null && key.Satellite != Workload.Missing && intended != key.Satellite)
+        {
+            var pair=(group,key.Satellite,intended);
+            corrections[pair]=corrections.GetValueOrDefault(pair)+1;
+        }
         if(!groups.TryGetValue(group,out var destination)) groups[group]=destination=new();
         destination.Merge(metrics);
         latest[group]=Math.Max(day,latest.GetValueOrDefault(group));
@@ -245,6 +293,7 @@ public sealed class PerformanceReport(PerformanceFilter query, PerformanceStamp?
     public object Result(object? recordings = null)
     {
         var choices=groups.Keys.OrderBy(k=>k==Workload.Missing).ThenByDescending(k=>latest[k])
+            .ThenByDescending(k=>query.GroupBy=="revision" && long.TryParse(k,out var revision)?revision:0)
             .ThenByDescending(k=>Version.TryParse(k.TrimStart('v'),out var v)?v:null).ThenByDescending(k=>k).ToArray();
         string? a=query.Current ?? choices.FirstOrDefault();
         string? b=query.Previous ?? choices.FirstOrDefault(k=>k!=a && k!=Workload.Missing);
@@ -252,6 +301,8 @@ public sealed class PerformanceReport(PerformanceFilter query, PerformanceStamp?
         var evidence=comparable.Where(pair=>pair.Key.Fields()[query.GroupBy]==a)
             .OrderByDescending(pair=>pair.Value.Counts.GetValueOrDefault("requests")+pair.Value.Counts.GetValueOrDefault("runs"))
             .Take(100).Select(pair=>new {workload=pair.Key,counts=pair.Value.Counts}).ToArray();
-        return new { options, active, evidence, recordings, choices=choices.Take(200), current=a, previous=b, after=Side(a), before=Side(b) };
+        var targets = corrections.Where(p=>p.Key.Group==a).OrderByDescending(p=>p.Value).Take(100)
+            .Select(p=>new {actual=p.Key.Actual, intended=p.Key.Intended, count=p.Value}).ToArray();
+        return new { options, active, evidence, recordings, corrections=targets, choices=choices.Take(200), current=a, previous=b, after=Side(a), before=Side(b) };
     }
 }

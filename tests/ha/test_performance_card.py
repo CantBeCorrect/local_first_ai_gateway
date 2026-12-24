@@ -20,6 +20,10 @@ with sync_playwright() as pw:
         calls.push(req);
         const sample={times:{total:{n:36,p50:320,p95:910}},counts:{requests:36,completed:35,local:34},costUsd:0.03};
         return {response:{choices:['v2','v1'],options:{profile:['voice','private'],model:['<img src=x>']},
+          corrections:[{actual:'Kitchen',intended:'Study',count:3}],
+          pairs:[{left:'Kitchen',right:'Study',shared:3,leftWins:2,rightWins:1,comparable:2,reasons:{calibrated_audio:2,timing:1},
+            latest:{winner:'Kitchen',reason:'calibrated_audio',waitMs:147,kind:'snr_db',winnerScore:20,otherScore:13}}],
+          entities:{counters:{tool_invocations:2,accepted_targets:2,verified_targets:1},latency_ms:{}},
           suggestions:[{setting:'keep_alive_seconds',title:'Reduce model loads',scope:'voice',
           confidence:'Limited',evidence:'3 of 10',current:'10 s',trial:'20 s',benefit:'Fewer loads',
           tradeoff:'More VRAM',verify:'Compare after saving'}],current:'v2',previous:'v1',after:sample,before:sample}};
@@ -29,6 +33,10 @@ with sync_playwright() as pw:
     assert page.evaluate("calls.length")==0
     page.evaluate("panel.hass={...ha,user:{id:'2',is_admin:true}}")
     page.get_by_text("Completed requests · p95").wait_for()
+    page.get_by_text("Satellite decisions and Assist tools").click()
+    page.get_by_text("Kitchen vs Study").wait_for()
+    page.get_by_text("Rated wrong satellite · Kitchen → Study · 3", exact=False).wait_for()
+    page.get_by_text("2 targets accepted · 1 state changes verified", exact=False).wait_for()
     page.get_by_text("Filter comparable workloads").click()
     page.get_by_label("Profile",exact=True).select_option("voice")
     assert page.evaluate("calls.at(-1).service_data.query.filters.profile")=="voice"

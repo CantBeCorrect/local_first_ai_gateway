@@ -235,7 +235,7 @@ class GatewayApi:
                   "deliveryMode", "commitRoute", "commitReason", "firstVisibleUpstreamTextSeconds", "firstDownstreamTextSeconds", "firstUsableToolOfferSeconds", "arbitrationWaitSeconds", "bufferedDelaySeconds", "terminalStatus", "postCommitFailureReason", "cloudDispatchCount",
                   "preambleSuppressed", "unexecutedPromiseDetected", "readOnlyNudgeAttempted", "readOnlyNudgeRecovered",
                   "modelDigest", "effectiveContext", "contextSource", "residencyEpoch", "voiceRunKey", "voiceCorrelationQuality",
-                  "satelliteKey", "duplicateOf", "duplicateDelayMs")
+                  "satelliteKey", "duplicateOf", "duplicateDelayMs", "toolRounds", "continued")
         stage_keys = ("listening", "endOfUtteranceDetection", "sttFinalization", "speechRecognition", "haLocalIntent", "entityIndexRebuild", "initialContextBuild",
                       "toolSchemaPrep", "ttsStreaming", "phononFirstAudio", "satellitePlayback")
         def safe_row(row):
@@ -261,6 +261,10 @@ class GatewayApi:
                     "audioSmartTurnProbability", "audioSmartTurnEvaluations",
                 ) if isinstance(playback.get(k), (str, bool, int, float))}
                 safe_playback.update({k: playback[k] for k in _VOICE_TIMINGS if type(playback.get(k)) in (float, int)})
+                pauses = playback.get("pauses")
+                if isinstance(pauses, dict):
+                    safe_playback["pauses"] = {k: pauses[k] for k in ("holds", "resumes", "timeouts", "desktopMisses")
+                                               if type(pauses.get(k)) is int and pauses[k] >= 0}
                 avail = playback.get("stageAvailability")
                 if isinstance(avail, dict):
                     safe_avail = {k: avail[k] for k in stage_keys if avail.get(k) in ("measured", "unavailable")}

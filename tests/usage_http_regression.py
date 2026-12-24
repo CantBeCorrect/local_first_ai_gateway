@@ -70,7 +70,9 @@ def main():
                 assert 'PRIVATE TEST CONTENT' not in (path/'usage.json').read_text()
                 assert 'mock-secret' not in (path/'usage.json').read_text()
                 allow_warm.set()
-                until(lambda:not call('/gateway/queue')[1]['active'])
+                # Queue admission can end before the asynchronous warm-up has
+                # reported its model. The next assertion concerns billing only.
+                until(lambda: ready.is_set() and call('/gateway/queue')[1]['localModelReady'])
                 assert infer('gateway-private:latest')[1]['response']=='local'
                 until(lambda:stats()['today']['local']['successes']==1)
                 assert calls==['cheap','expensive']

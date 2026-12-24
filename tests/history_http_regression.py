@@ -93,6 +93,7 @@ def main():
                 assert code == 200
                 tool_second = row(headers['X-Gateway-Request-Id'])
                 assert not tool_first['hasContent'] and not tool_second['hasContent']
+                assert tool_first['toolRounds']==0 and tool_second['toolRounds']==1
                 assert tool_second['route'] == 'local' and tool_second['conversationId'] == tool_first['conversationId']
                 code, _, headers = chat([msg('user','standalone')], **{'X-Gateway-Conversation-Id': 'explicit-123'})
                 assert code == 200

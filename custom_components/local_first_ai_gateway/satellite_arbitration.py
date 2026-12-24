@@ -1993,6 +1993,39 @@ class SatelliteArbitrationCoordinator:
             self._gate_degraded_until[group_key] = now + self._config.fail_closed_gate_ttl_seconds
             self._gate_error_reasons[group_key] = reason
 
+    def performance_snapshot(self) -> list[dict[str, Any]]:
+        """Compare losing candidates with their actual winner in the bounded decision buffer."""
+        pairs = {}
+        decisions = {row["run_id"]: row for row in self._history}
+        for row in self._history:
+            winner, other = row["winner_satellite_key"], row["satellite_key"]
+            if not winner or winner == other or row["outcome"] not in ("suppressed_duplicate", "observed_dry_run"):
+                continue
+            left, right = sorted((winner, other))
+            dry = row["outcome"] == "observed_dry_run"
+            key = left, right, dry
+            pair = pairs.setdefault(key, dict(left=left, right=right, observed=dry,
+                shared=0, leftWins=0, rightWins=0, comparable=0, reasons={}))
+            pair["shared"] += 1
+            pair["leftWins" if winner == left else "rightWins"] += 1
+            pair["comparable"] += int(bool(row["audio_comparable"]))
+            reason = row["winner_reason"] or "unknown"
+            pair["reasons"][reason] = pair["reasons"].get(reason, 0) + 1
+            selected = decisions.get(row["winner_run_id"])
+            latest = dict(winner=winner, reason=reason, waitMs=row["added_latency_ms"],
+                          skip=row["audio_skip_reason"])
+            if selected and selected["satellite_key"] == winner:
+                latest["winnerArrivalDeltaMs"] = round(
+                    (selected["arrival"] - row["arrival"]) * 1000, 1)
+                # Compare only calibrated, compatible measurements. A missing
+                # score is not a silent microphone or a zero-valued reading.
+                if (row["audio_comparable"] and selected["audio_kind"] == row["audio_kind"]
+                        and selected["audio_score"] is not None and row["audio_score"] is not None):
+                    latest.update(kind=row["audio_kind"], winnerScore=selected["audio_score"],
+                                  otherScore=row["audio_score"])
+            pair["latest"] = latest
+        return sorted(pairs.values(), key=lambda p: -p["shared"])
+
     def diagnostics_snapshot(self) -> dict[str, Any]:
         """Return safe metadata-only diagnostics (never raw transcripts, audio, or secrets)."""
         sorted_lat = sorted(self._latency_samples_ms)
@@ -2851,6 +2884,10 @@ class SatelliteArbitrationCoordinator:
                 "admitted": decision.admitted,
                 "active_enforced": decision.active_enforced,
                 "winner_reason": decision.winner_reason,
+                "winner_run_id": decision.winner_run_id,
+                "winner_satellite_key": decision.winner_satellite_key,
+                "arrival": rec.candidate.monotonic_arrival,
+                "audio_kind": cand_sig.metric_kind if audio_score is not None else None,
                 "audio_comparable": decision.audio_comparable,
                 "audio_skip_reason": decision.audio_skip_reason,
                 "audio_score": decision.audio_score,

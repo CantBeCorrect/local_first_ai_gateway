@@ -110,6 +110,7 @@ try
 
         Check(res.EndpointReason == EndpointReasons.SmartTurn, $"Expected smart_turn, got {res.EndpointReason}");
         Check(smartTurn.Calls == 2, $"Smart Turn should run twice (mid-pause hold + end stop), got {smartTurn.Calls}");
+        Check(res.Pauses is { Holds: 1, Resumes: 1, Timeouts: 0 }, "A resumed pause must be distinguished from a recheck");
         Check(res.SmartTurnEvaluations == 2, $"Expected SmartTurnEvaluations=2, got {res.SmartTurnEvaluations}");
         Check(res.SmartTurnProbability is double stp && Math.Abs(stp - 0.92) < 0.001, $"Expected SmartTurnProbability≈0.92, got {res.SmartTurnProbability}");
         Check(res.Text == "schalte bitte alle lichter im wohnzimmer aus", "Transcript mismatch");
@@ -257,6 +258,7 @@ try
             CancellationToken.None);
 
         Check(res.EndpointReason == EndpointReasons.SileroSilence, $"Smart Turn timeout must fail open to silero_silence, got {res.EndpointReason}");
+        Check(res.Pauses?.Timeouts == 1, "Local timeout not tracked");
         Check(res.Text == "wie wird das wetter", "Transcript must survive stage timeouts");
     }
 
@@ -869,6 +871,7 @@ try
 
         var resFb = await coordFb.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg with { AudioSmartTurnTimeoutMs = 40 }, CancellationToken.None);
         Check(resFb.EndpointReason == EndpointReasons.SmartTurn, $"Fallback N100 Smart Turn should complete turn, got {resFb.EndpointReason}");
+        Check(resFb.Pauses?.DesktopMisses == 1, "Desktop miss not tracked");
         Check(resFb.SmartTurnBackend == "proxmox_n100" && fallbackN100.Calls == 1,
             $"Timed out Desktop Smart Turn must fall back to proxmox_n100 (backend={resFb.SmartTurnBackend}, n100Calls={fallbackN100.Calls})");
     }
@@ -1174,6 +1177,7 @@ try
 
         Check(res.EndpointReason == EndpointReasons.SmartTurn,
             $"Expected smart_turn after recheck recovered from initial dip, got {res.EndpointReason}");
+        Check(res.Pauses is { Holds: 1, Resumes: 0 }, "A recheck without speech is not a resumed pause");
         Check(res.SmartTurnEvaluations == 2,
             $"Expected 2 Smart Turn evaluations (initial + recheck), got {res.SmartTurnEvaluations}");
         Check(res.SmartTurnProbability is double p2 && Math.Abs(p2 - 0.85) < 0.001,

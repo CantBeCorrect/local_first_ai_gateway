@@ -1,6 +1,8 @@
-# Home Assistant management integration — cumulative guide through v1.1.1
+# Home Assistant management integration
 
-## Dynamic Entity API v2 preview
+For existing installations, see the [v1.16 upgrade and performance guide](v1.16-upgrade.md). The [current Assist entity API guide](../README.md#assist-entity-api) describes the available schemas. The older version-specific notes below document previous releases.
+
+## Historical Dynamic Entity API v2 preview
 
 V1 remains the default. To try the [seven core tools](dynamic-entity-api-v2/README.md), first let any v1 timers and effects finish. They cannot migrate across the change. Back up your HA configuration before installing the preview.
 

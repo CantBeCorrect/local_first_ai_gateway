@@ -371,6 +371,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         double? smartTurnTotalMs = null;
         double? lastSmartTurnProbability = null;
         int smartTurnEvaluations = 0;
+        int holds = 0, resumes = 0, timeouts = 0, desktopMisses = 0;
         bool smartTurnInvoked = false;
         string? smartTurnBackend = cfg.AudioSmartTurnEnabled ? null : "disabled";
         bool speakerGateInvoked = false;
@@ -511,6 +512,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                         stResult = new SmartTurnResult(outcome, desktopResp.Probability, elapsedMs);
                         smartTurnBackend = string.IsNullOrWhiteSpace(desktopResp.Backend) ? "desktop_cpu" : desktopResp.Backend;
                     }
+                    else desktopMisses++;
                 }
 
                 // Implicit fallback to Proxmox N100 Smart Turn if Desktop was disabled, offline, errored, or timed out.
@@ -523,6 +525,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
 
                 if (stResult is { } evaluated)
                 {
+                    if (evaluated.Outcome == SmartTurnOutcome.TimedOut) timeouts++;
                     smartTurnTotalMs = Math.Round((smartTurnTotalMs ?? 0) + evaluated.ElapsedMs, 2);
                     if (!smartTurnInvoked)
                     {
@@ -543,6 +546,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
 
             if (vadUpdate.SpeechResumed)
             {
+                if (smartTurnWaitingForContinuation) resumes++;
                 smartTurnWaitingForContinuation = false;
                 lastSmartTurnEvalSilenceMs = 0;
             }
@@ -572,6 +576,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                                 endpointReason = EndpointReasons.SileroSilence;
                                 return (true, vadUpdate.InSpeech);
                             }
+                            holds++;
                             smartTurnWaitingForContinuation = true;
                         }
                         else
@@ -929,7 +934,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 SttBackend: sttBackend,
                 SmartTurnBackend: smartTurnBackend,
                 SmartTurnProbability: lastSmartTurnProbability,
-                SmartTurnEvaluations: smartTurnEvaluations > 0 ? smartTurnEvaluations : null);
+                SmartTurnEvaluations: smartTurnEvaluations > 0 ? smartTurnEvaluations : null,
+                Pauses: smartTurnInvoked || desktopMisses > 0 ? new(holds, resumes, timeouts, desktopMisses) : null);
 
             byte[]? unprocessedClip = captureAudio && retainedUnprocessed is { Length: > 0 } ? retainedUnprocessed.ToArray() : null;
             byte[]? processedClip = captureAudio && tseUsed && retainedProcessed is { Length: > 0 } ? retainedProcessed.ToArray() : null;
@@ -1134,7 +1140,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             result.SttBackend,
             result.SmartTurnBackend,
             result.SmartTurnProbability,
-            result.SmartTurnEvaluations, request.CaptureGeneration));
+            result.SmartTurnEvaluations, request.CaptureGeneration, result.Pauses));
     }
 
     private IVadInferenceEngine CreateDefaultVadEngine()

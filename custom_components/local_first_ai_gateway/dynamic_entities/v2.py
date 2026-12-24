@@ -459,6 +459,7 @@ class EntityAPI:
                     self.suite.taint_tracker.mark_tainted(caller.conversation_id, self.cfg.policy_generation)
                     self.suite.metrics.private_tainted_responses += 1
                 self._tool_lifecycle_counters["completed"] += 1
+                self.suite.metrics.record_result(name, args, result)
                 result = self.suite._finalize(result)
                 self._tool_lifecycle_events.append({
                     "event": "complete", "tool": name, "ok": bool(result.get("ok")),

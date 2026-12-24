@@ -106,6 +106,30 @@ async def validate_dashboard_services():
     entry = hass.config_entries.async_entries.return_value[0]
     entry.entry_id = "one"
     entry.options = {"arbitration_mode": "active"}
+    coordinator.data, coordinator.last_update_success = document, True
+    api.request = AsyncMock(return_value={"options": {}, "active": {"revision": 3},
+        "evidence": [{"workload": {"profile": "voice"}, "counts": {"heavyLoad": 5, "completed": 12}}]})
+    for user in (None, "reader"):
+        hass.auth.async_get_user.return_value = Mock(is_admin=False)
+        try:
+            await invoke("performance_report", {}, user)
+        except HomeAssistantError:
+            pass
+        else:
+            raise AssertionError("Performance data disclosed without admin access")
+    api.request.assert_not_called()
+    hass.auth.async_get_user.return_value = Mock(is_admin=True)
+    performance = await invoke("performance_report", {"query": {"groupBy": "release"}})
+    assert performance["suggestions"][0]["setting"] == "keep_alive_seconds"
+    assert "evidence" not in performance
+    api.request.assert_awaited_once_with("/gateway/manage/performance", method="POST",
+                                          data={"groupBy": "release"}, timeout=30)
+    api.deferred_id.side_effect = lambda value: value
+    api.request.reset_mock()
+    await invoke("rate_request", {"request_id": "test", "rating": "wrong_satellite", "intended": "assist_satellite.one"})
+    payload = api.request.await_args.kwargs["data"]
+    assert len(payload["intendedKey"]) == 64 and "assist_satellite" not in str(payload)
+    assert coordinator.mutate.await_count == 1
     hass.config_entries.async_update_entry.side_effect = lambda entry, options: setattr(entry, "options", options)
     one, two = "assist_satellite.one", "assist_satellite.two"
     preferred = "arbitration_preferred_satellites"

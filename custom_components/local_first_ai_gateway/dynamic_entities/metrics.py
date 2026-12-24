@@ -19,6 +19,13 @@ class MetricsRecorder:
 
     max_samples: int = 256
     tool_invocations: int = 0
+    references: int = 0
+    reference_errors: int = 0
+    ambiguous_targets: int = 0
+    accepted_targets: int = 0
+    verified_targets: int = 0
+    unknown_targets: int = 0
+    failed_targets: int = 0
     exact_matches: int = 0
     ambiguous_matches: int = 0
     no_matches: int = 0
@@ -62,6 +69,23 @@ class MetricsRecorder:
         else:
             self.exact_matches += 1
 
+    def record_result(self, name, args, result) -> None:
+        """Observe only structured status. Never retain identifiers, arguments or state."""
+        if result.get("replayed"):
+            return
+        if args.get("reference"):
+            self.references += 1
+            self.reference_errors += int(not result.get("ok"))
+        if result.get("error") == "ambiguous_target":
+            self.ambiguous_targets += 1
+        counts = result.get("counts")
+        if name in ("control", "undo") and isinstance(counts, dict):
+            for key in ("accepted", "verified", "unknown", "failed"):
+                value = counts.get(key)
+                if type(value) is int and value > 0:
+                    attr = f"{key}_targets"
+                    setattr(self, attr, getattr(self, attr) + value)
+
     def record_state(self, elapsed_ms: float) -> None:
         self.state_ms.append(round(elapsed_ms, 3))
 
@@ -92,6 +116,13 @@ class MetricsRecorder:
         return {
             "counters": {
                 "tool_invocations": self.tool_invocations,
+                "references": self.references,
+                "reference_errors": self.reference_errors,
+                "ambiguous_targets": self.ambiguous_targets,
+                "accepted_targets": self.accepted_targets,
+                "verified_targets": self.verified_targets,
+                "unknown_targets": self.unknown_targets,
+                "failed_targets": self.failed_targets,
                 "exact_matches": self.exact_matches,
                 "ambiguous_matches": self.ambiguous_matches,
                 "no_matches": self.no_matches,
@@ -133,6 +164,8 @@ class MetricsRecorder:
 
     def reset(self) -> None:
         self.tool_invocations = 0
+        self.references = self.reference_errors = self.ambiguous_targets = 0
+        self.accepted_targets = self.verified_targets = self.unknown_targets = self.failed_targets = 0
         self.exact_matches = 0
         self.ambiguous_matches = 0
         self.no_matches = 0

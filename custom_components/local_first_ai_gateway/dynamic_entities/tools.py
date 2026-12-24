@@ -441,8 +441,9 @@ class DynamicToolSuite:
             result = await self.v2.call(tool_name, clean_args, caller, invocation_id, turn=turn)
             elapsed = (time.perf_counter() - start) * 1000
             if tool_name == "find_entities":
-                self.metrics.record_search(elapsed, count=len(result.get("entities", [])),
-                                           ambiguous=result.get("ambiguous", False))
+                if result.get("ok") or result.get("error") == "ambiguous_target":
+                    self.metrics.record_search(elapsed, count=len(result.get("entities") or result.get("candidates") or []),
+                                               ambiguous=result.get("ambiguous", False) or result.get("error") == "ambiguous_target")
             elif tool_name == "get_history":
                 self.metrics.record_history(elapsed)
             elif tool_name in ("control", "manage_schedules", "undo"):

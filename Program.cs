@@ -216,7 +216,7 @@ audioPipeline = new AudioPipelineCoordinator(
             telemetry.SttBackend,
             telemetry.SmartTurnBackend,
             telemetry.SmartTurnProbability,
-            telemetry.SmartTurnEvaluations);
+            telemetry.SmartTurnEvaluations, telemetry.Pauses);
         if (cfg.AudioClipRetentionEnabled && !string.IsNullOrWhiteSpace(runKey) && (hasUnprocessed || hasProcessed))
             clipWriter.TryQueue(runKey,telemetry,cfg);
     },
@@ -297,6 +297,7 @@ app.Use(async (ctx, next) => {
         }
     }
     var observed = CurrentSettings();
+    var requestStamp = Stamp();
     RequestObservation? observation = null;
     var voiceSession = isWork ? scheduler.VoiceProcessingSession() : null;
     var voiceCorrelation = isWork ? scheduler.VoiceCorrelationSession() : null;
@@ -322,7 +323,7 @@ app.Use(async (ctx, next) => {
             scheduler.EstimateVoiceSpeech(voice.Satellite,voice.Id,observation.AnswerWordCount ?? (int)Math.Min(240,observation.OutputTokens.GetValueOrDefault()*0.8));
         if (observation is not null && !ctx.Items.ContainsKey("durable-admission-released")) {
             var row = observation.Complete(ctx.Response.StatusCode,ctx.RequestAborted.IsCancellationRequested,failed);
-            if (observed.HistoryEnabled) history.Record(row with { WithTools = observation.HasToolsInput },observed.HistoryRetentionDays,observed.HistoryMaxRows);
+            if (observed.HistoryEnabled) history.Record(row with { WithTools = observation.HasToolsInput, Stamp = requestStamp },observed.HistoryRetentionDays,observed.HistoryMaxRows);
             if (observation.VoiceRunKey is not null) {
                 voiceRuns.CorrelateGatewayRequest(row, observation.VoiceRunKey, observation.VoiceCorrelationQuality ?? "inferred_unique", observation.IsContinuation, observation.HasToolsInput, observed.VoiceTelemetryRetentionDays, observed.VoiceTelemetryMaxRows);
             }
@@ -411,7 +412,7 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
     var run = voiceRuns.ObserveEvent(report, parsedReqId, prepOutcome, voiceTelemetryRetentionDays, voiceTelemetryMaxRows);
     if (parsedReqId is Guid reqId && run?.GatewayRequestId == reqId && run.CorrelationQuality == "explicit" &&
         history.BindVoiceRun(reqId, run, historyRetentionDays, historyMaxRows) is {} histRow) {
-        voiceRuns.CorrelateGatewayRequest(histRow, run.RunKey, "explicit", histRow.Handover?.Mode is "local_affinity" or "resident_local_first", false, voiceTelemetryRetentionDays, voiceTelemetryMaxRows);
+        voiceRuns.CorrelateGatewayRequest(histRow, run.RunKey, "explicit", histRow.Continued ?? (histRow.Handover?.Mode is "local_affinity" or "resident_local_first"), histRow.WithTools == true, voiceTelemetryRetentionDays, voiceTelemetryMaxRows);
     }
     return Results.Json(new {
         accepted = true,
@@ -2328,7 +2329,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
     bool prefixHintEligible=residentPool is null && endpoint=="/api/chat" && learnContext && requiredContext is not null && observed?.CanTrackAffinity==true && input["format"] is null;
     bool voiceWarmHeadStart=isVoiceProfile && adaptive.Item1>0 && residentPool is null && router.ReadyFor(targetModel, requiredContext);
     bool voiceHasTools=input["tools"] is JsonArray { Count: > 0 };
-    bool voiceToolContinuation=input["messages"] is JsonArray { Count: > 0 } voiceMsgs && voiceMsgs[^1] is JsonObject lastVoiceMsg && string.Equals(lastVoiceMsg["role"]?.ToString(),"tool",StringComparison.OrdinalIgnoreCase);
+    bool voiceToolContinuation=VoiceOfferLatencyTracker.IsToolFollowup(input);
     bool voiceProgressExtensionEligible=isVoiceProfile && cfg.VoiceActiveProgressMaxMilliseconds>0 && adaptive.Item1>0 && cfg.VoiceProgressExtensionScope switch {
         "local_affinity_tools" => affinity && (voiceHasTools || voiceToolContinuation),
         "local_affinity" => affinity,

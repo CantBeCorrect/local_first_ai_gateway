@@ -392,10 +392,15 @@ def register_services(hass):
                 document = runtime.settings.data or {}
                 active = result.get("active") or {}
                 dyn = getattr(runtime, "dynamic_entities", None)
+                arb = getattr(runtime, "arbitration", None)
+                if arb:
+                    result["pairs"] = arb.performance_snapshot()
+                if dyn and entry.options.get("dynamic_entity_api_enabled"):
+                    result["entities"] = dyn.metrics.snapshot()
                 if runtime.settings.last_update_success and active.get("revision") == document.get("revision"):
                     result["suggestions"] = recommendations(
                         evidence, document.get("settings", {}), entry.options, result["labels"],
-                        dyn.metrics.snapshot()["counters"] if dyn else None,
+                        result.get("entities", {}).get("counters"),
                     )
                 return result
             if call.service == "list_history":

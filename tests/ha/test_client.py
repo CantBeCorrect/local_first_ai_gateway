@@ -234,7 +234,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.last = dict(request.query)
         if request.method == "DELETE":
             return web.json_response({"deleted": 1})
-        return web.json_response({"requests": [{"id": "test", "satelliteKey": "sat", "preambleSuppressed": True, "unexecutedPromiseDetected": True, "readOnlyNudgeAttempted": True, "readOnlyNudgeRecovered": True, "playback": {"phase": "idle", "secret": "private", "playbackDurationMs": 420, "listeningToProcessingMs": 2345, "speechEndToSttFinalMs": 0, "vadSilenceTargetMs": 700, "haIndexRebuildMs": 0.5, "haContextBuildMs": 1.2, "haToolSchemaMs": 0.3, "stageAvailability": {"endOfUtteranceDetection": "unavailable", "entityIndexRebuild": "measured", "haLocalIntent": "unavailable", "secretStage": "measured", "phononFirstAudio": "bad"}}, "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt", "toolResults": [{"content": "secret tool result"}], "conversationAttribution": "inferred", "queueWaitSeconds": 0.25, "handover": {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "firstContentBudgetMilliseconds": 6000, "firstContentSampleCount": 3, "localCachedPromptTokens": 80, "localInputTokens": 100, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference", "localTimeline": {"start": 0.1, "end": 0.6, "cancel": -3, "prompt": "sensitive"}, "selectedAtSeconds": 0.5, "secret": "do not retain"}, "sharedWarmup": {"id": "warm", "stage": "ready", "loadSeconds": 3.2, "private": "do not retain"}}], "nextOffset": 5, "displayCurrency": "EUR", "usdToDisplay": 0.8, "exchangeRateDate": "2026-12-08"})
+        return web.json_response({"requests": [{"id": "test", "satelliteKey": "sat", "toolRounds": 2, "preambleSuppressed": True, "unexecutedPromiseDetected": True, "readOnlyNudgeAttempted": True, "readOnlyNudgeRecovered": True, "playback": {"phase": "idle", "pauses": {"holds": 1, "resumes": 1, "secret": "private", "timeouts": -1}, "secret": "private", "playbackDurationMs": 420, "listeningToProcessingMs": 2345, "speechEndToSttFinalMs": 0, "vadSilenceTargetMs": 700, "haIndexRebuildMs": 0.5, "haContextBuildMs": 1.2, "haToolSchemaMs": 0.3, "stageAvailability": {"endOfUtteranceDetection": "unavailable", "entityIndexRebuild": "measured", "haLocalIntent": "unavailable", "secretStage": "measured", "phononFirstAudio": "bad"}}, "route": "cloud", "estimatedApiCostUsd": 0.001, "prompt": "secret prompt", "toolResults": [{"content": "secret tool result"}], "conversationAttribution": "inferred", "queueWaitSeconds": 0.25, "handover": {"mode": "speculative", "localAffinityAfter": True, "cloudCostUsd": 0.001, "fallbackTrigger": "first_content_timeout", "affinityDecision": "retained_after_cloud_win", "localFirstProgressSeconds": 0.21, "firstContentBudgetMilliseconds": 6000, "firstContentSampleCount": 3, "localCachedPromptTokens": 80, "localInputTokens": 100, "localPreparedAfter": True, "localFailureDetail": "context_overflow", "localCancellationReason": "new_inference", "localTimeline": {"start": 0.1, "end": 0.6, "cancel": -3, "prompt": "sensitive"}, "selectedAtSeconds": 0.5, "secret": "do not retain"}, "sharedWarmup": {"id": "warm", "stage": "ready", "loadSeconds": 3.2, "private": "do not retain"}}], "nextOffset": 5, "displayCurrency": "EUR", "usdToDisplay": 0.8, "exchangeRateDate": "2026-12-08"})
 
     async def history_content(self, request):
         self.assertEqual(request.headers.get("Authorization"), "Bearer test-token")
@@ -448,12 +448,14 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         doc = await self.client.history(5, 0, conversation="a/b & c")
         self.assertEqual(doc["nextOffset"], 5)
         self.assertEqual(doc["requests"][0]["satelliteKey"], "sat")
+        self.assertEqual(doc["requests"][0]["toolRounds"], 2)
         self.assertTrue(doc["requests"][0]["preambleSuppressed"])
         self.assertTrue(doc["requests"][0]["readOnlyNudgeRecovered"])
         self.assertEqual(
             doc["requests"][0]["playback"],
             {
                 "phase": "idle",
+                "pauses": {"holds": 1, "resumes": 1},
                 "playbackDurationMs": 420,
                 "listeningToProcessingMs": 2345,
                 "speechEndToSttFinalMs": 0,

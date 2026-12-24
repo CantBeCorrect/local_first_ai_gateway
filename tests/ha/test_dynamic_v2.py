@@ -178,6 +178,12 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         await self.advance(1201)
         self.assertFalse((await self.call(action="turn_off", reference="last_controlled"))["ok"])
 
+        counts = self.s.metrics.snapshot()["counters"]
+        self.assertEqual((counts["references"], counts["reference_errors"]), (2, 1))
+        self.assertEqual((counts["accepted_targets"], counts["verified_targets"]), (2, 2))
+        self.s.metrics.reset()
+        self.assertEqual(self.s.metrics.snapshot()["counters"]["references"], 0)
+
     async def test_confirmation(self):
         args = dict(entity_id="light.guard", action="turn_off")
         first = await self.call(**args, turn=("t0", "turn it off", None))

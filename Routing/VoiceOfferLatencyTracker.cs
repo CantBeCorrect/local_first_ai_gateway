@@ -20,7 +20,7 @@ public sealed class VoiceOfferLatencyTracker(TimeProvider? timeProvider = null)
         bool Tools,
         bool Structured,
         bool Thinking,
-        bool Continuation);
+        bool Continuation, bool ToolResult = false);
 
     private sealed record Sample(DateTimeOffset At, double Milliseconds);
     private readonly Dictionary<Key, Queue<Sample>> buckets = new();
@@ -51,7 +51,8 @@ public sealed class VoiceOfferLatencyTracker(TimeProvider? timeProvider = null)
             input["tools"] is JsonArray { Count: > 0 },
             input["format"] is not null || input["response_format"] is not null,
             input["think"]?.ToString() != "false",
-            continuation);
+            continuation,
+            IsToolFollowup(input));
     }
 
     public static Key? For(
@@ -62,6 +63,13 @@ public sealed class VoiceOfferLatencyTracker(TimeProvider? timeProvider = null)
         target is null
             ? null
             : For(target.Profile, target.CanonicalModel, target.Digest, target.EffectiveContext, target.ResidencyEpoch, bytes, input, continuation);
+
+    // A tool response and a new spoken follow-up can have the same size, tools
+    // and affinity but very different offer times. Keep their warm samples apart.
+    public static bool IsToolFollowup(JsonObject input) =>
+        input["messages"] is JsonArray { Count: > 0 } messages &&
+        messages[^1] is JsonObject last &&
+        string.Equals(last["role"]?.ToString(), "tool", StringComparison.OrdinalIgnoreCase);
 
     public void Clear()
     {

@@ -10,7 +10,7 @@ from recommendations import recommendations
 class AdviceTests(unittest.TestCase):
     def test_support_thresholds_current_profile_and_read_only(self):
         sample = {"workload":{"profile":"voice","kind":"voice","model":"test"},
-                  "counts":{"lateLocal":4,"cloud":9,"requests":20,"rated":2,"rating_cut_off":2}}
+                  "counts":{"nearMiss":4,"cloud":9,"requests":20,"rated":2,"rating_cut_off":2}}
         cfg = {"cloudEnabled":True,"audioSileroVadEnabled":True}
         self.assertEqual(recommendations([sample], cfg, {}, {}), [])
         sample["counts"]["cloud"] = 20
@@ -22,6 +22,15 @@ class AdviceTests(unittest.TestCase):
         self.assertFalse(recommendations([sample], cfg, {}, {}))
         sample["counts"].update(rated=30,rating_cut_off=9)
         self.assertEqual(recommendations([sample], cfg, {}, {})[0]["confidence"],"Moderate")
+
+    def test_speech_resumption_prevents_early_recheck_advice(self):
+        sample = {"workload": {"kind": "voice"}, "counts": {"pauseRuns": 20, "heldRecheck": 6}}
+        cfg = {"audioSmartTurnEnabled": True}
+        self.assertEqual(recommendations([sample], cfg, {}, {})[0]["trial"], "200 ms")
+        for reason in ("resumed", "turnTimeout"):
+            sample["counts"][reason] = 1
+            self.assertFalse(recommendations([sample], cfg, {}, {}))
+            del sample["counts"][reason]
 
     def test_no_downgrade_of_extended_protections(self):
         s={"workload":{"schema":"extended","tools":"True"},"counts":{"rating_wrong_action":5,"rated":12}}
