@@ -87,7 +87,7 @@ function Ensure-AudioTseFirewallRule {
   if ($gatewayIp) {
     New-NetFirewallRule -Name 'LocalFirstAiGatewayAudioTse' -DisplayName 'Local First AI Gateway - Audio TSE' -Direction Inbound -Action Allow -Protocol TCP -LocalAddress $listen.IPAddressToString -LocalPort 11435 -RemoteAddress $gatewayIp -Program $exe -Profile Any | Out-Null
   } else {
-    Write-Warning 'Could not determine gateway IPv4 address for LocalFirstAiGatewayAudioTse firewall rule (TCP 11435). Add it manually if using Stage 4 Windows GPU TSE.'
+    Write-Warning 'Could not determine gateway IPv4 address for LocalFirstAiGatewayAudioTse firewall rule (TCP 11435). Add it manually if using Stage 4 VoxLock on the Windows CPU.'
   }
 }
 function Start-And-Verify {

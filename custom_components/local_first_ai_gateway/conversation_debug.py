@@ -802,7 +802,7 @@ def extract_integration_diagnostics(
         "audioSileroVadEnabled": settings_doc.get("audioSileroVadEnabled"),
         "audioSmartTurnEnabled": settings_doc.get("audioSmartTurnEnabled"),
         "audioSpeakerGateEnabled": settings_doc.get("audioSpeakerGateEnabled"),
-        "audioGpuTseEnabled": settings_doc.get("audioGpuTseEnabled"),
+        "audioVoxLockEnabled": settings_doc.get("audioGpuTseEnabled"),
         "audioSpeakerAnchorMode": settings_doc.get("audioSpeakerAnchorMode"),
         "audioUpstreamSttEndpoint": settings_doc.get("audioUpstreamSttEndpoint"),
         "audioClipRetentionEnabled": settings_doc.get("audioClipRetentionEnabled"),

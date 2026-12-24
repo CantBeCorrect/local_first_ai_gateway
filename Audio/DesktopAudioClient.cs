@@ -30,7 +30,7 @@ public sealed record DesktopSttResult(
     double ElapsedMs,
     string? Error = null);
 
-public interface IGpuTseClient
+public interface IDesktopAudioClient
 {
     Task<string?> StartSessionAsync(
         string endpointUrl,
@@ -110,7 +110,7 @@ public interface IGpuTseClient
 /// (Stage 4 VoxLock TSE, Stage 2 Desktop Smart Turn, and Desktop Whisper GPU/CPU STT).
 /// Always fail-open: every call is strictly bounded by timeout and never triggers PC wake.
 /// </summary>
-public sealed class HttpGpuTseClient(HttpClient http) : IGpuTseClient
+public sealed class HttpDesktopAudioClient(HttpClient http) : IDesktopAudioClient
 {
     public async Task<string?> StartSessionAsync(
         string endpointUrl,

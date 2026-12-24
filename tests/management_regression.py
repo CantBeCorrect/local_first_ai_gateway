@@ -89,7 +89,7 @@ def main():
         state=pathlib.Path(temp)/'runtime.json'
         env=dict(os.environ, ASPNETCORE_ENVIRONMENT='Production', Urls=url,
                  Gateway__Upstream=f'http://127.0.0.1:{local.server_port}/',Gateway__Mac='02:00:00:00:00:01',Gateway__Broadcast='127.0.0.1',Gateway__CacheDirectory=temp,
-                 Management__Token=TOKEN,Management__StateFile=str(state),
+                 Management__Token=TOKEN,Management__StateFile=str(state),Management__PerformanceRetentionDays="111",
                  Routing__LocalModel='fake:latest',Routing__CloudEnabled='true',Routing__CloudModel='legacy-model',Routing__CloudApiKey=KEY_A,Routing__CloudEndpoint=endpoint(cloud_a))
         with open(pathlib.Path(temp)/'gateway.log','w+') as log:
             def start():
@@ -113,15 +113,29 @@ def main():
                 assert call(perf,{'filters':{'profile':'voice'}})[0]==200
                 original_epoch = epoch()['residencyEpoch']
                 change = read()
+                assert change['settings']['performanceRetentionDays']==111
+                assert change['settings']['audioClipQueueCapacity']==8 and change['settings']['audioClipQueueMiB']==16
+                for key, invalid in [('performanceRetentionDays',-1),('performanceRetentionDays',731),
+                                     ('audioClipQueueCapacity',0),('audioClipQueueMiB',129)]:
+                    bad=copy.deepcopy(change)
+                    bad['settings'][key]=invalid
+                    put(bad,400)
+                change['settings'].update(performanceRetentionDays=0, audioClipQueueCapacity=5, audioClipQueueMiB=12)
                 change['settings']['historyRetentionDays'] = 7
                 put(change)
                 until(lambda: epoch()['ready'])
                 assert epoch()['residencyEpoch'] == original_epoch
                 change = read()
+                for field in ('performanceRetentionDays','audioClipQueueCapacity','audioClipQueueMiB'):
+                    del change['settings'][field]  # Simulate an older management client.
                 change['settings']['warmupContextTokens'] = 4096
                 put(change)
                 until(lambda: epoch()['ready'])
                 assert epoch()['residencyEpoch'] != original_epoch
+                stop(process)
+                process=start()
+                saved=read()['settings']
+                assert (saved['performanceRetentionDays'],saved['audioClipQueueCapacity'],saved['audioClipQueueMiB'])==(0,5,12)
                 stop(process)
                 ready.clear()
                 state.unlink()

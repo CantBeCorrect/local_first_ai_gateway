@@ -67,7 +67,7 @@ public sealed class Measurements
     public object Report() => new { counts=Counts, times=Times.ToDictionary(p=>p.Key,p=>Percentiles(p.Value)), costUsd=Cost };
 }
 
-public sealed class PerformanceSeries(bool voice)
+public sealed class PerformanceSeries(bool voice, Func<int>? archiveDays = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private string Archive => voice ? "voice_totals" : "request_totals";
@@ -75,7 +75,7 @@ public sealed class PerformanceSeries(bool voice)
     private string Timestamp => voice ? "updated_at" : "completed";
     private string Payload => voice ? "payload" :
         "CASE WHEN json_valid(payload) THEN json_remove(payload,'$.promptText','$.responseText','$.toolCalls','$.toolResults','$.failureDetail','$.handover.localFailureDetail') END";
-    public int RetentionDays { get; init; } = 90;
+    private int RetentionDays => archiveDays?.Invoke() ?? 90;
     public void Initialize(SqliteConnection db)
     {
         using var cmd = db.CreateCommand();
@@ -178,7 +178,8 @@ public sealed class PerformanceSeries(bool voice)
     // Fold only automatically expiring rows into daily totals. Explicit deletions bypass this path.
     public void Prune(SqliteConnection db, string id, long cutoff, int maxRows, DateTimeOffset now)
     {
-        long firstDay = now.ToUnixTimeSeconds()/86400 - RetentionDays + 1;
+        var days = RetentionDays;
+        long firstDay = now.ToUnixTimeSeconds()/86400 - days + 1;
         using var tx=db.BeginTransaction();
         using var cmd=db.CreateCommand();
         cmd.Transaction=tx;
@@ -199,10 +200,12 @@ public sealed class PerformanceSeries(bool voice)
             while (read.Read())
             {
                 long day=read.GetInt64(0)/86400000;
-                if(day<firstDay || RetentionDays==0 || read.IsDBNull(1) || read.GetString(1)=="null") continue;
+                if(day<firstDay || days==0 || read.IsDBNull(1)) continue;
                 try
                 {
-                    var (work,metrics)=Project(read.GetString(1), out _);
+                    string payload=read.GetString(1);
+                    if (payload=="null") continue;
+                    var (work,metrics)=Project(payload, out _);
                     var key=(day,JsonSerializer.Serialize(work,Json));
                     if(totals.TryGetValue(key,out var existing)) existing.Merge(metrics);
                     else totals[key]=metrics;
@@ -237,12 +240,14 @@ public sealed class PerformanceSeries(bool voice)
         while(read.Read())
         {
             ct.ThrowIfCancellationRequested();
-            if (read.IsDBNull(2) || read.GetString(2)=="null") continue;
+            if (read.IsDBNull(2)) continue;
+            var payload=read.GetString(2);
+            if (payload=="null") continue;
             try
             {
                 string? intended = null;
-                var (key,value)=read.IsDBNull(1) ? Project(read.GetString(2), out intended) :
-                    (JsonSerializer.Deserialize<Workload>(read.GetString(1),Json)!,JsonSerializer.Deserialize<Measurements>(read.GetString(2),Json)!);
+                var (key,value)=read.IsDBNull(1) ? Project(payload, out intended) :
+                    (JsonSerializer.Deserialize<Workload>(read.GetString(1),Json)!,JsonSerializer.Deserialize<Measurements>(payload,Json)!);
                 report.Add(read.GetInt64(0),key,value,intended);
             }
             catch (JsonException) { /* Skip malformed measurements without losing the entire report. */ }

@@ -458,8 +458,8 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             "smart_turn_probability": doc.get("smartTurnProbability"),
             "smart_turn_evaluations": doc.get("smartTurnEvaluations"),
             "speaker_gate_ms": doc.get("speakerGateMs"),
-            "gpu_tse_used": doc.get("gpuTseUsed"),
-            "gpu_tse_skip_reason": doc.get("gpuTseSkipReason"),
+            "voxlock_used": doc.get("gpuTseUsed"),
+            "voxlock_skip_reason": doc.get("gpuTseSkipReason"),
             "upstream_stt_ms": doc.get("upstreamSttMs"),
             "audio_snr_score": audio_score_state["score"],
         }

@@ -11,7 +11,10 @@ try {
     var path=Path.Combine(folder,"history.sqlite3");
     var store=new RequestHistory(path,NullLogger.Instance);
     HistoryRow Row(Guid id,DateTimeOffset time,string conversation) => new(id,time,time,time,"/api/chat",conversation,"synthetic", "gateway-instant:latest","instant","interactive",true,"cloud","mock","mock-model","local_busy",0.1,0.2,0.3,100,10,0.001m,1,200,"completed");
-    var perfStore = new RequestHistory(Path.Combine(folder,"perf.sqlite3"),NullLogger.Instance);
+    int archiveDays = 90;
+    var perfStore = new RequestHistory(Path.Combine(folder,"perf.sqlite3"),NullLogger.Instance) {
+        Series = new(false, () => archiveDays)
+    };
     var baselineStamp = new PerformanceStamp("v1.14.0",9,"v1.14.0",null,"standard");
     var previous = Row(Guid.NewGuid(), DateTimeOffset.UtcNow.AddDays(-31),"should-not-leak") with {
         PromptText="private marker", Stamp=baselineStamp, Profile="voice", CloudDispatchCount=1 };
@@ -32,6 +35,12 @@ try {
     if (Report(new(Days:7)).GetProperty("before").ValueKind!=JsonValueKind.Null
         || Report(new(Filters:new() {["profile"]="private"})).GetProperty("after").ValueKind!=JsonValueKind.Null)
         throw new Exception("Performance filtering failed");
+    archiveDays = 30;
+    if (Report(new(Days:90)).GetProperty("before").ValueKind != JsonValueKind.Null)
+        throw new Exception("Shorter archive retention must apply before cleanup, even with a longer report window");
+    archiveDays = 90;
+    if (Report(new()).GetProperty("before").ValueKind == JsonValueKind.Null)
+        throw new Exception("Reading a report must not delete daily summaries");
     var offer = new AttemptTimeline(0, .01, .8, null, .82, null, null, null);
     var offerTiming = new HandoverMetrics("speculative", .8, .03, 0, false, false, true, true, 0m, "valid",
         LocalOutcome:"discarded_valid", FallbackTrigger:"first_content_timeout", LocalTimeline:offer,
@@ -52,6 +61,12 @@ try {
     perfStore.Delete(correction.Id);
     if(Report(new(Current:"v1.14.0")).ToString().Contains(new string('b',64)))
         throw new Exception("Archived feedback retained an intended target");
+    archiveDays = 0;
+    perfStore.Sweep(30,100);
+    archiveDays = 90;
+    if(Report(new(Current:"v1.14.0")).GetProperty("after").GetProperty("counts").GetProperty("requests").GetInt32()!=2 ||
+       Report(new(Current:"v1.14.1")).GetProperty("after").ValueKind==JsonValueKind.Null)
+        throw new Exception("Archive cleanup must preserve current raw history");
     perfStore.Delete(null);
     if(Report(new()).GetProperty("after").ValueKind!=JsonValueKind.Null) throw new Exception("Performance clear failed");
     var first=Guid.NewGuid(); var second=Guid.NewGuid(); var expired=Guid.NewGuid();

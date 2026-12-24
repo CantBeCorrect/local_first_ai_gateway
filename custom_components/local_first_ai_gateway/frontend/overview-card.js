@@ -19,7 +19,15 @@ const el = (tag, text, cls) => {
   return n;
 };
 
-const stObj = (hass, eid) => hass?.states?.[eid] || null;
+// Existing HA installations retain their registered IDs when the friendly name changes.
+const previousAudioIds = new Map([
+  [`binary_sensor.${PFX}audio_voxlock_active`, `binary_sensor.${PFX}audio_gpu_tse_active`],
+]);
+function registeredId(hass, eid) {
+  const prior = previousAudioIds.get(eid);
+  return prior && !hass?.states?.[eid] && hass?.states?.[prior] ? prior : eid;
+}
+const stObj = (hass, eid) => hass?.states?.[registeredId(hass, eid)] || null;
 const stVal = (hass, eid) => stObj(hass, eid)?.state;
 const stAttr = (hass, eid, attr) => stObj(hass, eid)?.attributes?.[attr];
 const numVal = (hass, eid) => {
@@ -61,7 +69,7 @@ const fmtVal = (hass, eid) => {
 
 const fireMoreInfo = (node, entityId) => {
   if (!entityId) return;
-  node.dispatchEvent(new CustomEvent('hass-more-info', { bubbles: true, composed: true, detail: { entityId } }));
+  node.dispatchEvent(new CustomEvent('hass-more-info', { bubbles: true, composed: true, detail: { entityId: registeredId(node._hass, entityId) } }));
 };
 
 const navigateView = (targetPath) => {
@@ -289,7 +297,7 @@ const DEFAULT_DIAG_GROUPS = {
     ['Voice runs total', `sensor.${PFX}voice_runs_total`],
     ['Voice p50 gateway ms', `sensor.${PFX}voice_p50_gateway_ms`],
     ['Voice p95 gateway ms', `sensor.${PFX}voice_p95_gateway_ms`],
-    ['Audio GPU TSE active', `binary_sensor.${PFX}audio_gpu_tse_active`],
+    ['Audio VoxLock active', `binary_sensor.${PFX}audio_voxlock_active`],
     ['Audio last endpoint reason', `sensor.${PFX}audio_last_endpoint_reason`],
     ['Audio last endpoint latency', `sensor.${PFX}audio_last_endpoint_latency_ms`],
     ['Config revision', `sensor.${PFX}configuration_revision`],
@@ -559,7 +567,7 @@ class GatewayOverviewCard extends HTMLElement {
       `sensor.${PFX}voice_hold_remaining_seconds`,
       `sensor.${PFX}voice_preparation_state`,
       `sensor.${PFX}voice_p50_gateway_ms`,
-      `binary_sensor.${PFX}audio_gpu_tse_active`,
+      `binary_sensor.${PFX}audio_voxlock_active`,
       `sensor.${PFX}audio_last_endpoint_reason`,
       `sensor.${PFX}audio_last_endpoint_latency_ms`,
       `sensor.${PFX}power_manual_block_reason`,
@@ -582,7 +590,7 @@ class GatewayOverviewCard extends HTMLElement {
     if (!h) return '';
     const parts = [h.user?.id || '', h.user?.is_admin ? '1' : '0', this.diagOpen ? '1' : '0', this.diagTab, this.busy ? '1' : '0', this.statusMessage];
     for (const eid of this._watchedEntityIds()) {
-      const o = h.states?.[eid];
+      const o = stObj(h, eid);
       parts.push(o ? `${o.state}|${o.last_updated || ''}` : '-');
     }
     const loaded = stAttr(h, `sensor.${PFX}loaded_local_models`, 'loaded_models');
@@ -839,19 +847,19 @@ class GatewayOverviewCard extends HTMLElement {
     const deferredWaiting = numVal(hass, `sensor.${PFX}deferred_waiting`) ?? 0;
     const lastEndpoint = stVal(hass, `sensor.${PFX}audio_last_endpoint_reason`);
     const lastEndpointLatency = numVal(hass, `sensor.${PFX}audio_last_endpoint_latency_ms`);
-    const gpuTseOn = isOn(hass, `binary_sensor.${PFX}audio_gpu_tse_active`);
+    const voxLockOn = isOn(hass, `binary_sensor.${PFX}audio_voxlock_active`);
     s1Meta.append(
       el('span', `Voice sessions: ${voiceSessions}`),
       el('span', voiceP50 !== null ? `Voice gateway p50: ${Math.round(voiceP50)} ms` : 'Voice gateway p50: —'),
       el('span', `Deferred: ${deferredWaiting}`),
     );
-    if (stObj(hass, `binary_sensor.${PFX}audio_gpu_tse_active`) || (lastEndpoint && lastEndpoint !== 'unknown' && lastEndpoint !== 'unavailable')) {
+    if (stObj(hass, `binary_sensor.${PFX}audio_voxlock_active`) || (lastEndpoint && lastEndpoint !== 'unknown' && lastEndpoint !== 'unavailable')) {
       const epTxt = lastEndpoint && lastEndpoint !== 'unknown' && lastEndpoint !== 'unavailable'
         ? `${lastEndpoint}${lastEndpointLatency !== null ? ` (${Math.round(lastEndpointLatency)} ms)` : ''}`
         : '—';
       s1Meta.append(
         el('span', `Smart STT: ${epTxt}`),
-        el('span', `GPU TSE: ${gpuTseOn ? 'warm' : 'standby'}`),
+        el('span', `VoxLock CPU · ${voxLockOn ? 'warm' : 'standby'}`),
       );
     }
     s1.append(s1Meta);

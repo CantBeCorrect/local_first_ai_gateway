@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from .api import GatewayError
-from .settings_ops import apply_pipeline_changes, set_model_order
+from .settings_ops import AUDIO_SETTING_ALIASES, apply_pipeline_changes, is_pipeline_setting, set_model_order
 
 AUTO_LIMIT = 20
 NAMED_LIMIT = 10
@@ -14,7 +14,7 @@ def capture(settings, specs):
     values = {}
     orders = {}
     for spec in specs:
-        if spec.key.startswith("history_"):
+        if not is_pipeline_setting(spec.key):
             continue
         node = settings
         for part in spec.path:
@@ -34,7 +34,7 @@ def capture(settings, specs):
 def restore(settings, specs, snapshot):
     current = capture(settings, specs)
     changes = {key: value for key, value in snapshot["values"].items()
-               if current["values"].get(key) != value}
+               if current["values"].get(AUDIO_SETTING_ALIASES.get(key, key)) != value}
     if changes:
         apply_pipeline_changes(settings, specs, changes)
     for profile, order in snapshot["orders"].items():

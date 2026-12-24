@@ -19,7 +19,8 @@ with sync_playwright() as pw:
       window.ha={user:{id:'1',is_admin:false},callWS:async req=>{
         calls.push(req);
         const sample={times:{total:{n:36,p50:320,p95:910}},counts:{requests:36,completed:35,local:34},costUsd:0.03};
-        return {response:{choices:['v2','v1'],options:{profile:['voice','private'],model:['<img src=x>']},
+        return {response:{retentionDays:180,controls:{performance_report_days:48,performance_comparison_min_samples:44},
+          choices:['v2','v1'],options:{profile:['voice','private'],model:['<img src=x>']},
           corrections:[{actual:'Kitchen',intended:'Study',count:3}],
           pairs:[{left:'Kitchen',right:'Study',shared:3,leftWins:2,rightWins:1,comparable:2,reasons:{calibrated_audio:2,timing:1},
             latest:{winner:'Kitchen',reason:'calibrated_audio',waitMs:147,kind:'snr_db',winnerScore:20,otherScore:13}}],
@@ -33,6 +34,13 @@ with sync_playwright() as pw:
     assert page.evaluate("calls.length")==0
     page.evaluate("panel.hass={...ha,user:{id:'2',is_admin:true}}")
     page.get_by_text("Completed requests · p95").wait_for()
+    page.get_by_text("Performance summaries · 180 days", exact=False).wait_for()
+    page.get_by_text("Changes with fewer than 44 samples", exact=False).wait_for()
+    assert page.get_by_label("Window").locator("option:checked").inner_text() == "Default (48 days)"
+    page.get_by_label("Window").select_option("7")
+    assert page.evaluate("calls.at(-1).service_data.query.days") == 7
+    page.get_by_label("Window").select_option("")
+    assert page.evaluate("!('days' in calls.at(-1).service_data.query)")
     page.get_by_text("Satellite decisions and Assist tools").click()
     page.get_by_text("Kitchen vs Study").wait_for()
     page.get_by_text("Rated wrong satellite · Kitchen → Study · 3", exact=False).wait_for()

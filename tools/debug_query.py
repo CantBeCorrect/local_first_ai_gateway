@@ -952,8 +952,8 @@ def cmd_perf(args: argparse.Namespace, gw: GatewayClient, ha: HaClient) -> int:
                 )
             },
             "endpointReasons": dict(Counter(v["audioEndpointReason"] for v in vr_list if v.get("audioEndpointReason"))),
-            "gpuTseUsed": sum(1 for v in vr_list if v.get("audioGpuTseUsed") is True),
-            "gpuTseSkipped": dict(Counter(v["audioGpuTseSkipReason"] for v in vr_list if v.get("audioGpuTseUsed") is False and v.get("audioGpuTseSkipReason"))),
+            "voxLockUsed": sum(1 for v in vr_list if v.get("audioGpuTseUsed") is True),
+            "voxLockSkipped": dict(Counter(v["audioGpuTseSkipReason"] for v in vr_list if v.get("audioGpuTseUsed") is False and v.get("audioGpuTseSkipReason"))),
         },
         "qualitySignals": {
             "unexecutedPromiseDetected": sum(1 for r in rows if r.get("unexecutedPromiseDetected") is True),
@@ -986,7 +986,7 @@ def cmd_perf(args: argparse.Namespace, gw: GatewayClient, ha: HaClient) -> int:
             print(f"  {k}: p50={v['p50']}ms p95={v['p95']}ms (n={v['n']})")
     ap = report["audioPipeline"]
     if ap["endpointReasons"] or any(v["n"] > 0 for v in ap["stageMs"].values()):
-        print(f"Audio pipeline: reasons={ap['endpointReasons']} gpuTseUsed={ap['gpuTseUsed']} gpuTseSkipped={ap['gpuTseSkipped']}")
+        print(f"Audio pipeline: reasons={ap['endpointReasons']} voxLockUsed={ap['voxLockUsed']} voxLockSkipped={ap['voxLockSkipped']}")
         for k, v in ap["stageMs"].items():
             if v["n"] > 0:
                 print(f"  {k}: p50={v['p50']}ms p95={v['p95']}ms (n={v['n']})")
@@ -1126,7 +1126,7 @@ def cmd_trace(args: argparse.Namespace, gw: GatewayClient, ha: HaClient) -> int:
                 f"smartTurnProb={ar.get('audioSmartTurnProbability')} "
                 f"smartTurnCalls={ar.get('audioSmartTurnEvaluations')} "
                 f"speakerGate={ar.get('audioSpeakerGateMs')}ms "
-                f"gpuTse={ar.get('audioGpuTseUsed')} skip={ar.get('audioGpuTseSkipReason')} "
+                f"voxLock={ar.get('audioGpuTseUsed')} skip={ar.get('audioGpuTseSkipReason')} "
                 f"stt={ar.get('audioUpstreamSttMs')}ms"
             )
     if bundle["logs"]:

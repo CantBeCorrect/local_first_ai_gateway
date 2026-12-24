@@ -32,8 +32,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
 {
     private readonly AudioModelManager modelManager;
     private readonly IUpstreamSttClient sttClient;
-    private readonly IGpuTseClient tseClient;
-    private readonly Func<RuntimeSettings, AudioGpuTseEligibility> tseEligibilityProvider;
+    private readonly IDesktopAudioClient tseClient;
+    private readonly Func<RuntimeSettings, VoxLockEligibility> tseEligibilityProvider;
     private readonly Action<AudioTelemetryRecord>? telemetrySink;
     private readonly Func<IDisposable>? enterGpuWork;
     private readonly Func<string?>? agentBearerTokenProvider;
@@ -64,8 +64,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
     public AudioPipelineCoordinator(
         AudioModelManager modelManager,
         IUpstreamSttClient sttClient,
-        IGpuTseClient tseClient,
-        Func<RuntimeSettings, AudioGpuTseEligibility> tseEligibilityProvider,
+        IDesktopAudioClient tseClient,
+        Func<RuntimeSettings, VoxLockEligibility> tseEligibilityProvider,
         ILogger log,
         Action<AudioTelemetryRecord>? telemetrySink = null,
         Func<IVadInferenceEngine>? vadEngineFactory = null,
@@ -138,8 +138,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
     }
 
     /// <summary>
-    /// Best-effort unload of the Windows GPU TSE sidecar before Ollama loads/swaps a model
-    /// or when desktop protection triggers, ensuring 100% of VRAM is released.
+    /// Stop the shared Windows audio sidecar for desktop protection or legacy agents.
+    /// Current agents can release Whisper separately when loading an Ollama model.
     /// </summary>
     public async Task NotifyModelLoadStartingAsync(RuntimeSettings cfg, string reason, CancellationToken ct = default)
     {
@@ -150,7 +150,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         if (report is { SidecarRunning: false } && !eligibility.Eligible) return;
 
         var token = eligibility.BearerToken ?? agentBearerTokenProvider?.Invoke();
-        log.LogInformation("Requesting Windows GPU TSE unload ({Reason})", reason);
+        log.LogInformation("Requesting Windows audio sidecar unload ({Reason})", reason);
         await tseClient.UnloadAsync(endpoint, token, TimeSpan.FromMilliseconds(200), ct);
         if (report is { SidecarRunning: true } && agentEndpoint is not null)
             ReportAgentTseStatus(report with { SidecarRunning = false, WhisperGpuLoaded = false }, agentEndpoint);
@@ -305,7 +305,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         // Evaluate Stage 4 Windows TSE eligibility and Desktop Smart Turn / Whisper STT availability once at turn start (zero wake delay).
         var tseEligibility = cfg.AudioGpuTseEnabled
             ? tseEligibilityProvider(cfg)
-            : new AudioGpuTseEligibility(false, "disabled", null, null, null);
+            : new VoxLockEligibility(false, "disabled", null, null, null);
         bool tseEligibleForTurn = tseEligibility.Eligible && !string.IsNullOrWhiteSpace(tseEligibility.EndpointUrl);
         string? tseSkipReason = tseEligibleForTurn ? null : (tseEligibility.SkipReason ?? "disabled");
 
@@ -364,7 +364,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         var rawPcmForAnchor = new MemoryStream();
         var rawFloats = new List<float>(AudioConstants.SampleRate * 4);
         var vadFloats = new List<float>(AudioConstants.SampleRate * 4);
-        var gpuPendingRaw = new List<byte>(AudioConstants.TseChunkBytes);
+        var voxLockPendingRaw = new List<byte>(AudioConstants.TseChunkBytes);
 
         var readBuffer = new byte[AudioConstants.SileroFrameBytes * 2]; // 64 ms read granularity
         string endpointReason = EndpointReasons.UpstreamEof;
@@ -628,7 +628,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             // While Stage 4 (VoxLock) is actively isolating the target speaker on Desktop, skip redundant
             // Proxmox N100 Stage 3 WeSpeaker ONNX inference (~1.3 s N100 CPU contention saved per turn).
             // Only invoke Stage 3 if Stage 4 hard-fails!
-            using var tseGpuLease = enterGpuWork?.Invoke();
+            using var desktopWorkLease = enterGpuWork?.Invoke();
             var (cleanedBytes, failReason) = await tseClient.ProcessChunkAsync(
                 tseEligibility.EndpointUrl!,
                 tseEligibility.BearerToken,
@@ -722,12 +722,12 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 // If Stage 4 TSE session is already active, pipeline ~250 ms chunks!
                 if (tseEligibleForTurn && tseSessionId is not null)
                 {
-                    gpuPendingRaw.AddRange(chunkBytes);
+                    voxLockPendingRaw.AddRange(chunkBytes);
                     bool shouldStop = false;
-                    while (gpuPendingRaw.Count >= AudioConstants.TseChunkBytes)
+                    while (voxLockPendingRaw.Count >= AudioConstants.TseChunkBytes)
                     {
-                        var batch = gpuPendingRaw.GetRange(0, AudioConstants.TseChunkBytes).ToArray();
-                        gpuPendingRaw.RemoveRange(0, AudioConstants.TseChunkBytes);
+                        var batch = voxLockPendingRaw.GetRange(0, AudioConstants.TseChunkBytes).ToArray();
+                        voxLockPendingRaw.RemoveRange(0, AudioConstants.TseChunkBytes);
                         if (await ProcessTseBatchAsync(batch))
                         {
                             shouldStop = true;
@@ -846,10 +846,10 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 endpointReason = EndpointReasons.MaxListenTimeout;
 
             // Flush any partial trailing Stage 4 batch (< 250 ms) on normal end-of-turn.
-            if (!discardTailOnFinish && gpuPendingRaw.Count > 0)
+            if (!discardTailOnFinish && voxLockPendingRaw.Count > 0)
             {
-                var tailBatch = gpuPendingRaw.ToArray();
-                gpuPendingRaw.Clear();
+                var tailBatch = voxLockPendingRaw.ToArray();
+                voxLockPendingRaw.Clear();
                 if (tseEligibleForTurn && tseSessionId is not null)
                     _ = await ProcessTseBatchAsync(tailBatch);
                 else if (sttSession is not null || desktopSttEligible)
@@ -878,7 +878,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 await SendChunkToSttAsync(finalTail);
             }
 
-            if (tseUsed) stagesExecuted.Add("gpu_tse");
+            if (tseUsed) stagesExecuted.Add("voxlock_tse");
 
             double listenElapsedMs = Math.Round(Stopwatch.GetElapsedTime(turnStarted).TotalMilliseconds, 2);
             double endpointLatencyMs = lastSpeechAudioMs > 0
@@ -1106,7 +1106,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         }
 
         log.LogInformation(
-            "Audio STT turn completed: reason={Reason} listenMs={ListenMs} endpointLatencyMs={EndpointLatencyMs} smartTurnMs={SmartTurnMs} smartTurnBackend={SmartTurnBackend} smartTurnProb={SmartTurnProb} smartTurnCalls={SmartTurnCalls} speakerGateMs={SpeakerGateMs} gpuTse={GpuTse} tseSkip={TseSkip} sttMs={SttMs} sttBackend={SttBackend} bytesIn={BytesIn} bytesOut={BytesOut}",
+            "Audio STT turn completed: reason={Reason} listenMs={ListenMs} endpointLatencyMs={EndpointLatencyMs} smartTurnMs={SmartTurnMs} smartTurnBackend={SmartTurnBackend} smartTurnProb={SmartTurnProb} smartTurnCalls={SmartTurnCalls} speakerGateMs={SpeakerGateMs} voxLock={VoxLock} tseSkip={TseSkip} sttMs={SttMs} sttBackend={SttBackend} bytesIn={BytesIn} bytesOut={BytesOut}",
             result.EndpointReason,
             result.ListenMs,
             result.EndpointLatencyMs,

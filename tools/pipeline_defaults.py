@@ -28,7 +28,7 @@ def defaults():
     scalars["profiles"] = profiles
     result = {}
     for spec in setting_specs():
-        if spec.key.startswith("history_"):
+        if spec.key.startswith("history_") and spec.key not in {"history_retention_days", "history_max_rows"}:
             continue
         value = scalars
         for key in spec.path:

@@ -86,7 +86,7 @@ public sealed record AudioStatusSnapshot(
     string? DesktopSttModel = null,
     bool DesktopSttGpuLoaded = false);
 
-public sealed record AudioGpuTseEligibility(
+public sealed record VoxLockEligibility(
     bool Eligible,
     string? SkipReason,
     string? EndpointUrl,

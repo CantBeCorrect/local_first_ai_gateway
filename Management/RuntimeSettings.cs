@@ -32,6 +32,7 @@ public sealed record RuntimeSettings
     public int VoicePreparationContextTokens { get; init; } = 0;
     public int VoicePreparationTtlSeconds { get; init; } = 30;
     public int VoicePreparationCooldownSeconds { get; init; } = 15;
+    public int PerformanceRetentionDays { get; init; } = 90;
     public int VoiceTelemetryRetentionDays { get; init; } = 14;
     public int VoiceTelemetryMaxRows { get; init; } = 5000;
     public bool AudioPipelineEnabled { get; init; } = true;
@@ -39,6 +40,8 @@ public sealed record RuntimeSettings
     public bool AudioSmartTurnEnabled { get; init; } = true;
     public bool AudioSmartTurnDesktopEnabled { get; init; } = true;
     public bool AudioSpeakerGateEnabled { get; init; } = true;
+    // Retain the original serialized field names for saved settings and older integrations.
+    // The Windows VoxLock provider runs on CPU. Only legacy/custom providers use the VRAM guard.
     public bool AudioGpuTseEnabled { get; init; } = true;
     public bool AudioDesktopSttEnabled { get; init; } = true;
     public bool AudioDesktopSttGpuEnabled { get; init; } = true;
@@ -65,6 +68,8 @@ public sealed record RuntimeSettings
     public string AudioSpeakerAnchorMode { get; init; } = "onset_only";
     public string AudioUpstreamSttEndpoint { get; init; } = "";
     public bool AudioClipRetentionEnabled { get; init; } = false;
+    public int AudioClipQueueCapacity { get; init; } = 8;
+    public int AudioClipQueueMiB { get; init; } = 16;
     public int AudioClipRetentionDays { get; init; } = 14;
     public int AudioClipMaxCount { get; init; } = 100;
     public int AudioClipMaxSeconds { get; init; } = 32;
@@ -216,6 +221,7 @@ public sealed record RuntimeSettings
             LocalModel = (r["LocalModel"] ?? "").Trim(), CloudEnabled = r.GetValue("CloudEnabled",false), KeepAliveSeconds = r.GetValue("KeepAliveSeconds",60), WarmupContextTokens=r.GetValue("WarmupContextTokens",0),
             WarmupTimeoutSeconds = r.GetValue("WarmupTimeoutSeconds",180), WarmupCooldownSeconds = r.GetValue("WarmupCooldownSeconds",10), ReadinessPollSeconds = r.GetValue("ReadinessPollSeconds",2), CloudTimeoutSeconds = r.GetValue("CloudTimeoutSeconds",90), CloudConcurrency = r.GetValue("CloudConcurrency",4), SpeculativeHandoverEnabled = r.GetValue("SpeculativeHandoverEnabled",true),
             VoiceRoutingMode = (r["VoiceRoutingMode"] ?? "speculative").Trim(), VoiceFirstContentMilliseconds = r.GetValue("VoiceFirstContentMilliseconds",750), VoiceAdaptiveFirstContentEnabled = r.GetValue("VoiceAdaptiveFirstContentEnabled",true), VoiceAdaptiveFirstContentMaxMilliseconds = r.GetValue("VoiceAdaptiveFirstContentMaxMilliseconds",2000), VoiceProgressExtensionScope = (r["VoiceProgressExtensionScope"] ?? "local_affinity").Trim(), VoiceActiveProgressMaxMilliseconds = r.GetValue("VoiceActiveProgressMaxMilliseconds",4500), VoiceDeliveryMode = (r["VoiceDeliveryMode"] ?? "adaptive").Trim(), VoiceDuplicateUtteranceWindowMilliseconds = r.GetValue("VoiceDuplicateUtteranceWindowMilliseconds",4000),
+            PerformanceRetentionDays = Math.Clamp(config.GetValue("Management:PerformanceRetentionDays",90), 0, 730),
             Profiles = profiles, Providers = providers };
     }
     public static InferencePriority Priority(string s) => s switch { "background" => InferencePriority.Background, "normal" => InferencePriority.Normal, "interactive" => InferencePriority.Interactive, "instant" => InferencePriority.Instant, _ => throw new SettingsException("Invalid priority.") };
@@ -232,6 +238,9 @@ public sealed record RuntimeSettings
         Range(s.VoicePreparationContextTokens,0,2097152,nameof(s.VoicePreparationContextTokens));
         Range(s.VoicePreparationTtlSeconds,5,300,nameof(s.VoicePreparationTtlSeconds));
         Range(s.VoicePreparationCooldownSeconds,0,600,nameof(s.VoicePreparationCooldownSeconds));
+        Range(s.PerformanceRetentionDays,0,730,nameof(s.PerformanceRetentionDays));
+        Range(s.AudioClipQueueCapacity,1,64,nameof(s.AudioClipQueueCapacity));
+        Range(s.AudioClipQueueMiB,1,128,nameof(s.AudioClipQueueMiB));
         Range(s.VoiceTelemetryRetentionDays,1,365,nameof(s.VoiceTelemetryRetentionDays));
         Range(s.VoiceTelemetryMaxRows,100,100000,nameof(s.VoiceTelemetryMaxRows));
         Range(s.AudioMaxListenSeconds,3,60,nameof(s.AudioMaxListenSeconds));
@@ -394,12 +403,34 @@ public sealed class SettingsStore
     public SettingsDocument Current { get; private set; }
     public SettingsStore(string path, RuntimeSettings legacy) {
         this.path=path;
-        Current=File.Exists(path) ? JsonSerializer.Deserialize<SettingsDocument>(EncryptedSettings.Open(path,File.ReadAllBytes(path)),Json) ?? throw new SettingsException("Invalid saved settings.") : new(0,legacy);
+        if (File.Exists(path))
+        {
+            var bytes = EncryptedSettings.Open(path, File.ReadAllBytes(path));
+            Current = Deserialize(bytes, legacy) ?? throw new SettingsException("Invalid saved settings.");
+        }
+        else Current = new(0, legacy);
         if(Current.Revision < 0 || Current.Settings is null) throw new SettingsException("Invalid saved settings document.");
         Current=Current with {Settings=Current.Settings.MigrateProfiles()};
         RuntimeSettings.Validate(Current.Settings);
         Current=Current with {Settings=Current.Settings.NormalizeInstantPriority()};
     }
+    // Older files lack these fields. Honor an existing Management override until
+    // a runtime value is persisted. An explicit zero must survive a restart and
+    // settings PUTs from clients that predate the performance archive.
+    public static SettingsDocument? Deserialize(byte[] bytes, RuntimeSettings fallback)
+    {
+        var doc = JsonSerializer.Deserialize<SettingsDocument>(bytes, Json);
+        if (doc?.Settings is not { } s) return doc;
+        using var json = JsonDocument.Parse(bytes);
+        var settings = json.RootElement.EnumerateObject().Last(p => p.Name.Equals("settings", StringComparison.OrdinalIgnoreCase)).Value;
+        bool Has(string field) => settings.EnumerateObject().Any(p => p.Name.Equals(field, StringComparison.OrdinalIgnoreCase));
+        return doc with { Settings = s with {
+            PerformanceRetentionDays = Has(nameof(s.PerformanceRetentionDays)) ? s.PerformanceRetentionDays : fallback.PerformanceRetentionDays,
+            AudioClipQueueCapacity = Has(nameof(s.AudioClipQueueCapacity)) ? s.AudioClipQueueCapacity : fallback.AudioClipQueueCapacity,
+            AudioClipQueueMiB = Has(nameof(s.AudioClipQueueMiB)) ? s.AudioClipQueueMiB : fallback.AudioClipQueueMiB
+        }};
+    }
+
     public SettingsDocument Prepare(SettingsDocument submitted) {
         if(submitted.Settings is null) throw new SettingsException("Missing settings.");
         // Validate shape before key preservation; keys may intentionally be null.

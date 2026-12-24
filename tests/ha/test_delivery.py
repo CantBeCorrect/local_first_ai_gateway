@@ -62,6 +62,14 @@ other_top_level: keep
         with self.assertRaises(ValueError):
             merge(original, 'title: arbitrary\npath: other\ncards: []', True)
 
+    def test_dashboard_update_preserves_installed_audio_ids(self):
+        original = "views:\n  - title: Home\n    path: start\n    cards: []\n"
+        fresh = merge(original, VIEW)
+        previous = fresh.replace("_audio_voxlock_", "_audio_gpu_tse_").replace(
+            "_audio_legacy_sidecar_min_free_vram_mib", "_audio_gpu_tse_min_free_vram_mib")
+        self.assertNotEqual(fresh, previous)
+        self.assertEqual(merge(previous, VIEW, True), previous)
+
     def test_legacy_single_view_supported(self):
         original = 'views:\n  - title: Home\n    path: start\n    cards: []\n'
         single = 'title: AI Gateway\npath: ai-gateway\ncards: []\n'
@@ -74,15 +82,15 @@ other_top_level: keep
         self.assertFalse(views[0].get('subview', False))
         self.assertTrue(all(v.get('subview') for v in views[1:]))
         ids = set(inventory())
-        self.assertEqual(len(ids), 400)
+        self.assertEqual(len(ids), 411)
         options = option_specs()
-        self.assertEqual(len(options), 56)
+        self.assertEqual(len(options), 64)
         self.assertEqual(len({s.key for s in options}), len(options))
         self.assertEqual(len({(s.option_key, s.member) for s in options}), len(options))
         rows = re.findall(ENTITY_PATTERN, VIEW)
         for spec in options:
             self.assertEqual(rows.count(option_id(spec)), 1, spec.key)
-        self.assertEqual(len(setting_specs()), 213)
+        self.assertEqual(len(setting_specs()), 216)
         self.assertEqual(set(re.findall(ENTITY_PATTERN, VIEW)), ids)
         docs = (ROOT / 'docs/home-assistant-entities.md').read_text().split('## Complete default native entity ID index (v1.1)', 1)[1]
         self.assertEqual(set(re.findall(ENTITY_PATTERN, docs)), ids)

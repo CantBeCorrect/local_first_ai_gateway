@@ -98,11 +98,12 @@ var localLatency = new LocalLatencyTracker();
 var voiceLatency = new VoiceOfferLatencyTracker();
 var runnerContext=new RunnerContext(Path.TrimEndingDirectorySeparator(cacheDir)+".runner-context.json",log);
 var release = installedVersion ?? "v" + typeof(PerformanceStamp).Assembly.GetName().Version!.ToString(3);
-var retentionDays = Math.Clamp(builder.Configuration.GetValue("Management:PerformanceRetentionDays",90), 0, 730);
+// Do not take the admission lock while holding either SQLite store lock.
+int ArchiveDays() => Volatile.Read(ref settings).PerformanceRetentionDays;
 var activeStamp = new PerformanceStamp(release,store.Current.Revision,null,null,null);
 PerformanceStamp Stamp() => Volatile.Read(ref activeStamp);
-var history = new RequestHistory(builder.Configuration["Management:HistoryFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".history.sqlite3", log) { Stamp = Stamp, Series = new(false) { RetentionDays=retentionDays } };
-var voiceRuns = new VoiceRunTelemetryStore(builder.Configuration["Management:VoiceRunsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-runs.sqlite3", log) { Stamp = Stamp, Series = new(true) { RetentionDays=retentionDays } };
+var history = new RequestHistory(builder.Configuration["Management:HistoryFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".history.sqlite3", log) { Stamp = Stamp, Series = new(false, ArchiveDays) };
+var voiceRuns = new VoiceRunTelemetryStore(builder.Configuration["Management:VoiceRunsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-runs.sqlite3", log) { Stamp = Stamp, Series = new(true, ArchiveDays) };
 var voiceAudioClips = new VoiceAudioClipStore(builder.Configuration["Management:VoiceAudioClipsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-audio-clips.sqlite3", log);
 await using var clipWriter = new VoiceClipWriter(voiceAudioClips,log);
 var voicePrep = new VoicePreparationCoordinator();
@@ -132,7 +133,7 @@ var audioModelHttpClient = new HttpClient(new SocketsHttpHandler
 audioModelHttpClient.DefaultRequestHeaders.UserAgent.ParseAdd("LocalFirstAiGateway");
 var audioModelManager = new AudioModelManager(configuredAudioModelsDir, audioModelHttpClient, log);
 var wyomingStt = new WyomingSttClient();
-var gpuTseHttpClient = new HttpGpuTseClient(client);
+var desktopAudioClient = new HttpDesktopAudioClient(client);
 AudioPipelineCoordinator? audioPipeline = null;
 Task BeforeOllamaModelLoad(CancellationToken ct) {
     if (audioPipeline is null) return Task.CompletedTask;
@@ -147,7 +148,7 @@ var router = new HybridRouter(settings, client, upstream, localGate,
     ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,residentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad);
 var readinessPoll = router.PollAsync();
 (RuntimeSettings Settings, HybridRouter Router) CurrentSnapshot() { lock(admission) return (settings, router); }
-AudioGpuTseEligibility EvaluateGpuTseEligibility(RuntimeSettings cfg) {
+VoxLockEligibility EvaluateVoxLockEligibility(RuntimeSettings cfg) {
     if (!cfg.AudioPipelineEnabled) return new(false, "pipeline_disabled", null, null, null);
     if (!cfg.AudioGpuTseEnabled) return new(false, "disabled", null, null, null);
     bool hasExplicitOverride = !string.IsNullOrWhiteSpace(configuredAudioTseEndpoint);
@@ -190,8 +191,8 @@ AudioGpuTseEligibility EvaluateGpuTseEligibility(RuntimeSettings cfg) {
 audioPipeline = new AudioPipelineCoordinator(
     audioModelManager,
     wyomingStt,
-    gpuTseHttpClient,
-    EvaluateGpuTseEligibility,
+    desktopAudioClient,
+    EvaluateVoxLockEligibility,
     log,
     telemetry => {
         var cfg = CurrentSettings();
@@ -483,7 +484,7 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
             buffer.Write(bytes,0,n);
         }
         var raw=buffer.ToArray();
-        submitted = JsonSerializer.Deserialize<SettingsDocument>(raw,SettingsStore.Json);
+        submitted = SettingsStore.Deserialize(raw, CurrentSettings());
         // A pre-currency client must not reset an active EUR budget by omitting the new field.
         if(CurrentSettings().Currency=="EUR") {
             var incoming=(JsonNode.Parse(raw) as JsonObject)?.FirstOrDefault(p=>string.Equals(p.Key,"settings",StringComparison.OrdinalIgnoreCase)).Value as JsonObject;
@@ -524,7 +525,7 @@ IResult ApplySettings(SettingsDocument submitted) {
         if (!updated.Settings.AudioClipRetentionEnabled || settings.AudioClipRetentionDays!=updated.Settings.AudioClipRetentionDays
             || settings.AudioClipMaxSeconds!=updated.Settings.AudioClipMaxSeconds || settings.AudioClipMaxCount!=updated.Settings.AudioClipMaxCount)
             clipWriter.CancelPending();
-        settings = updated.Settings; residentModels=nextResidentModels; scheduler = nextScheduler; defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
+        Volatile.Write(ref settings, updated.Settings); residentModels=nextResidentModels; scheduler = nextScheduler; defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
         router = nextRouter; pollLifetime = nextLifetime; readinessPoll = router.PollAsync();
         oldLifetime.Cancel(); _ = oldPoll.ContinueWith(_ => oldLifetime.Dispose(), TaskScheduler.Default);
         SignalDeferred();

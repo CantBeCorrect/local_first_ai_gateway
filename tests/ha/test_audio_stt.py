@@ -32,7 +32,7 @@ async def validate_smart_stt_and_audio_entities():
     binary_mod = importlib.import_module(PREFIX + ".binary_sensor")
     button_mod = importlib.import_module(PREFIX + ".button")
 
-    # 1. Verify all 30 audio SETTINGS exist with expected kinds, ranges, and choices.
+    # 1. Verify all audio SETTINGS exist with expected kinds, ranges, and choices.
     audio_settings = {s.key: s for s in entities_mod.SETTINGS if s.key.startswith("audio_")}
     expected_keys = {
         "audio_pipeline_enabled",
@@ -40,7 +40,7 @@ async def validate_smart_stt_and_audio_entities():
         "audio_smart_turn_enabled",
         "audio_smart_turn_desktop_enabled",
         "audio_speaker_gate_enabled",
-        "audio_gpu_tse_enabled",
+        "audio_voxlock_enabled",
         "audio_desktop_stt_enabled",
         "audio_desktop_stt_gpu_enabled",
         "audio_desktop_stt_model",
@@ -60,14 +60,16 @@ async def validate_smart_stt_and_audio_entities():
         "audio_speaker_gate_anchor_ms",
         "audio_speaker_gate_mismatch_ms",
         "audio_speaker_gate_timeout_ms",
-        "audio_gpu_tse_timeout_ms",
-        "audio_gpu_tse_min_free_vram_mib",
+        "audio_voxlock_timeout_ms",
+        "audio_legacy_sidecar_min_free_vram_mib",
         "audio_upstream_stt_timeout_seconds",
         "audio_speaker_anchor_mode",
         "audio_upstream_stt_endpoint",
         "audio_clip_retention_enabled",
         "audio_clip_retention_days",
         "audio_clip_max_count",
+        "audio_clip_queue_capacity",
+        "audio_clip_queue_mib",
         "audio_clip_max_seconds",
     }
     assert set(audio_settings) == expected_keys, set(audio_settings) ^ expected_keys
@@ -76,7 +78,9 @@ async def validate_smart_stt_and_audio_entities():
     assert (audio_settings["audio_desktop_stt_timeout_ms"].minimum, audio_settings["audio_desktop_stt_timeout_ms"].maximum, audio_settings["audio_desktop_stt_timeout_ms"].step) == (500, 10000, 100)
     assert (audio_settings["audio_desktop_stt_min_free_vram_mib"].minimum, audio_settings["audio_desktop_stt_min_free_vram_mib"].maximum, audio_settings["audio_desktop_stt_min_free_vram_mib"].step) == (512, 16384, 256)
     assert (audio_settings["audio_max_listen_seconds"].minimum, audio_settings["audio_max_listen_seconds"].maximum) == (3, 60)
-    assert (audio_settings["audio_gpu_tse_min_free_vram_mib"].minimum, audio_settings["audio_gpu_tse_min_free_vram_mib"].maximum) == (512, 16384)
+    assert (audio_settings["audio_legacy_sidecar_min_free_vram_mib"].minimum, audio_settings["audio_legacy_sidecar_min_free_vram_mib"].maximum) == (512, 16384)
+    assert (audio_settings["audio_clip_queue_capacity"].minimum, audio_settings["audio_clip_queue_capacity"].maximum) == (1, 64)
+    assert (audio_settings["audio_clip_queue_mib"].minimum, audio_settings["audio_clip_queue_mib"].maximum) == (1, 128)
     assert (audio_settings["audio_clip_retention_days"].minimum, audio_settings["audio_clip_retention_days"].maximum) == (1, 365)
     assert (audio_settings["audio_clip_max_count"].minimum, audio_settings["audio_clip_max_count"].maximum) == (10, 5000)
     assert (audio_settings["audio_clip_max_seconds"].minimum, audio_settings["audio_clip_max_seconds"].maximum) == (5, 120)
@@ -291,6 +295,11 @@ async def validate_smart_stt_and_audio_entities():
         await binary_mod.async_setup_entry(None, entry, binaries.extend)
         b_uid = {e.unique_id: e for e in binaries}
         assert b_uid["entry-audio_audio_gpu_tse_active"].is_on is True
+        assert b_uid["entry-audio_audio_gpu_tse_active"].name == "Audio VoxLock active"
+        for key in ("audio_voxlock_enabled", "audio_voxlock_timeout_ms"):
+            setting = entities_mod.SettingEntity(entry, audio_settings[key])
+            assert setting.unique_id == "entry-audio_" + key.replace("voxlock", "gpu_tse")
+            assert "VoxLock" in setting.name
         assert b_uid["entry-audio_audio_desktop_stt_ready"].is_on is True
 
         buttons = []

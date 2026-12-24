@@ -267,7 +267,7 @@ class DebugQueryTests(unittest.TestCase):
         self.assertEqual(perf["routing"]["kvCacheHitPctP50"], 80.0)
         self.assertEqual(perf["voiceStageMs"]["haContextBuildMs"]["p50"], 12.5)
         self.assertEqual(perf["audioPipeline"]["endpointReasons"], {"smart_turn": 1})
-        self.assertEqual(perf["audioPipeline"]["gpuTseSkipped"], {"llm_not_resident": 1})
+        self.assertEqual(perf["audioPipeline"]["voxLockSkipped"], {"llm_not_resident": 1})
         self.assertEqual(perf["audioPipeline"]["stageMs"]["audioSmartTurnMs"]["p50"], 22.4)
 
         code, out, _ = self._run_cli("logs", "--source", "all", "--since", "24h", "--level", "info", "--json")

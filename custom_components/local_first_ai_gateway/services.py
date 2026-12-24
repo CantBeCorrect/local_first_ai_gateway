@@ -380,14 +380,19 @@ def register_services(hass):
             if call.service == "performance_report":
                 if not call.context.user_id:
                     raise HomeAssistantError("Only signed-in administrators can view performance.")
+                from .entities import OPTION_SETTINGS
+                controls = {spec.key: entry.options.get(spec.option_key, spec.default)
+                            for spec in OPTION_SETTINGS if spec.key.startswith("performance_")}
+                query = {"days": controls["performance_report_days"], **call.data["query"]}
                 result = await api.request("/gateway/manage/performance", method="POST",
-                                           data=call.data["query"], timeout=30)
+                                           data=query, timeout=30)
                 if not isinstance(result, dict) or not isinstance(result.get("options"), dict):
                     raise HomeAssistantError("Invalid performance report.")
                 satellites = entity_ids(entry.options.get("voice_satellites"))
                 from .voice_sessions import satellite_key
                 result["labels"] = {satellite_key(entry.entry_id, s): s for s in satellites}
                 from .recommendations import recommendations
+                result["controls"] = controls
                 evidence = result.pop("evidence", [])
                 document = runtime.settings.data or {}
                 active = result.get("active") or {}
@@ -398,6 +403,7 @@ def register_services(hass):
                 if dyn and entry.options.get("dynamic_entity_api_enabled"):
                     result["entities"] = dyn.metrics.snapshot()
                 if runtime.settings.last_update_success and active.get("revision") == document.get("revision"):
+                    result["retentionDays"] = document.get("settings", {}).get("performanceRetentionDays")
                     result["suggestions"] = recommendations(
                         evidence, document.get("settings", {}), entry.options, result["labels"],
                         result.get("entities", {}).get("counters"),

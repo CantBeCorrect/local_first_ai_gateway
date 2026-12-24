@@ -509,6 +509,15 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `number.local_first_ai_gateway_voice_preparation_cooldown_seconds`
 - `number.local_first_ai_gateway_voice_telemetry_retention_days`
 - `number.local_first_ai_gateway_voice_telemetry_max_rows`
+- `number.local_first_ai_gateway_performance_retention_days`
+- `number.local_first_ai_gateway_performance_report_days`
+- `number.local_first_ai_gateway_performance_comparison_min_samples`
+- `switch.local_first_ai_gateway_performance_advice_enabled`
+- `number.local_first_ai_gateway_performance_advice_min_samples`
+- `number.local_first_ai_gateway_performance_advice_min_matches`
+- `number.local_first_ai_gateway_performance_advice_min_percent`
+- `number.local_first_ai_gateway_performance_moderate_min_samples`
+- `number.local_first_ai_gateway_performance_moderate_min_matches`
 - `sensor.local_first_ai_gateway_voice_preparation_state`
 - `sensor.local_first_ai_gateway_voice_runs_total`
 - `sensor.local_first_ai_gateway_voice_p50_gateway_ms`
@@ -549,7 +558,7 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `switch.local_first_ai_gateway_audio_smart_turn_enabled`
 - `switch.local_first_ai_gateway_audio_smart_turn_desktop_enabled`
 - `switch.local_first_ai_gateway_audio_speaker_gate_enabled`
-- `switch.local_first_ai_gateway_audio_gpu_tse_enabled`
+- `switch.local_first_ai_gateway_audio_voxlock_enabled`
 - `switch.local_first_ai_gateway_audio_desktop_stt_enabled`
 - `switch.local_first_ai_gateway_audio_desktop_stt_gpu_enabled`
 - `select.local_first_ai_gateway_audio_desktop_stt_model`
@@ -569,8 +578,8 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `number.local_first_ai_gateway_audio_speaker_gate_anchor_ms`
 - `number.local_first_ai_gateway_audio_speaker_gate_mismatch_ms`
 - `number.local_first_ai_gateway_audio_speaker_gate_timeout_ms`
-- `number.local_first_ai_gateway_audio_gpu_tse_timeout_ms`
-- `number.local_first_ai_gateway_audio_gpu_tse_min_free_vram_mib`
+- `number.local_first_ai_gateway_audio_voxlock_timeout_ms`
+- `number.local_first_ai_gateway_audio_legacy_sidecar_min_free_vram_mib`
 - `number.local_first_ai_gateway_audio_upstream_stt_timeout_seconds`
 - `select.local_first_ai_gateway_audio_speaker_anchor_mode`
 - `text.local_first_ai_gateway_audio_upstream_stt_endpoint`
@@ -578,7 +587,9 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `number.local_first_ai_gateway_audio_clip_retention_days`
 - `number.local_first_ai_gateway_audio_clip_max_count`
 - `number.local_first_ai_gateway_audio_clip_max_seconds`
-- `binary_sensor.local_first_ai_gateway_audio_gpu_tse_active`
+- `number.local_first_ai_gateway_audio_clip_queue_capacity`
+- `number.local_first_ai_gateway_audio_clip_queue_mib`
+- `binary_sensor.local_first_ai_gateway_audio_voxlock_active`
 - `binary_sensor.local_first_ai_gateway_audio_desktop_stt_ready`
 - `sensor.local_first_ai_gateway_audio_last_endpoint_reason`
 - `sensor.local_first_ai_gateway_audio_last_endpoint_latency_ms`

@@ -104,7 +104,18 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
     async def test_retention_and_restore(self):
         from entity_inventory import setting_specs
         from unittest.mock import AsyncMock
+        # A previous HA build saved this key before the VoxLock labels changed.
         module = importlib.import_module("gateway_test.snapshots")
+        from types import SimpleNamespace
+        audio = {"audioGpuTseTimeoutMs": 150, "performanceRetentionDays": 90}
+        controls = [SimpleNamespace(key="audio_voxlock_timeout_ms", path=("audioGpuTseTimeoutMs",), kind="number", minimum=30, maximum=1000),
+                    SimpleNamespace(key="performance_retention_days", path=("performanceRetentionDays",), kind="number", minimum=0, maximum=730)]
+        module.restore(audio, controls, {"values": {"audio_gpu_tse_timeout_ms": 240}, "orders": {}})
+        self.assertEqual(audio["audioGpuTseTimeoutMs"], 240)
+        ops.apply_pipeline_changes(audio, controls, {"performance_retention_days": 0})
+        self.assertEqual(audio["performanceRetentionDays"], 0)
+        with self.assertRaises(ops.GatewayError):
+            ops.apply_pipeline_changes(audio, controls, {"performance_retention_days": 731})
         specs = setting_specs()
         state = {}
 
@@ -158,6 +169,9 @@ class PipelineTests(unittest.TestCase):
         ops.apply_pipeline_changes(settings, specs, {"cloud_timeout_seconds": 100, "voice_allow_cloud": False})
         self.assertEqual(settings["cloudTimeoutSeconds"], 100)
         self.assertEqual(settings["profiles"]["voice"], {"allowCloud": False, "modelOrder": []})
+        settings.update(historyRetentionDays=30, historyMaxRows=20000)
+        ops.apply_pipeline_changes(settings, specs, {"history_retention_days": 45, "history_max_rows": 30000})
+        self.assertEqual((settings["historyRetentionDays"], settings["historyMaxRows"]), (45, 30000))
         for patch in ({"providers": "bad"}, {"history_content_enabled": True}, {"cloud_timeout_seconds": True},
                       {"cloud_timeout_seconds": 0}, {"voice_allow_cloud": "false"}, {"voice_priority": "normal"}):
             with self.assertRaises(GatewayError):

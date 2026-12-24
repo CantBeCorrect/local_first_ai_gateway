@@ -95,8 +95,8 @@ try
         using var coord = new AudioPipelineCoordinator(
             modelMgr,
             stt,
-            new FakeGpuTseClient(),
-            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(false, "disabled", null, null, null),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => smartTurn,
@@ -140,8 +140,8 @@ try
         using var coord = new AudioPipelineCoordinator(
             modelMgr,
             stt,
-            new FakeGpuTseClient(),
-            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(false, "disabled", null, null, null),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => smartTurn,
@@ -171,11 +171,11 @@ try
     }
 
     // -----------------------------------------------------------------------
-    // 3. Addendum 1 (c): Parallel GPU TSE feeding Silero VAD & Smart Turn +
-    //    mid-utterance single GPU chunk timeout falling back to raw PCM on the SAME open Wyoming stream!
+    // 3. Addendum 1 (c): Parallel VoxLock TSE feeding Silero VAD & Smart Turn +
+    //    mid-utterance single VoxLock chunk timeout falling back to raw PCM on the SAME open Wyoming stream!
     // -----------------------------------------------------------------------
     {
-        // 850ms target speaker onset + 500ms overlapping loud background (where GPU TSE outputs silence for chunks 3+,
+        // 850ms target speaker onset + 500ms overlapping loud background (where VoxLock TSE outputs silence for chunks 3+,
         // proving Silero VAD sees the GPU-cleaned silence and stops cleanly even though raw audio stays loud!).
         // Chunk #2 intentionally times out -> raw PCM sent on SAME open Wyoming TCP stream without reconnecting!
         var onset = MakeTonePcm(850, 0.45f, 300);
@@ -187,7 +187,7 @@ try
         var pcm = Concat(onset, loudOverlap1, loudOverlap2, loudBg3, loudBg4, loudBgTail);
 
         var stt = new FakeUpstreamStt("mach das wohnzimmer licht an");
-        var tse = new ScriptedGpuTseClient(chunkNum => chunkNum switch
+        var tse = new ScriptedDesktopAudioClient(chunkNum => chunkNum switch
         {
             1 => (MakeTonePcm(250, 0.45f, 300).Tap(b => b[0] = 0x42), null, 0),
             2 => (null, "timeout", 250), // Mid-utterance single-chunk timeout (> 60ms timeout)
@@ -198,7 +198,7 @@ try
             modelMgr,
             stt,
             tse,
-            _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
+            _ => new VoxLockEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.93f]),
@@ -219,16 +219,16 @@ try
             CancellationToken.None);
 
         Check(stt.SessionsStarted == 1, $"Mid-utterance GPU timeout must keep SAME open Wyoming session (got {stt.SessionsStarted})");
-        Check(res.GpuTseUsed, "GPU TSE must be marked used when cleaned chunks succeeded");
+        Check(res.GpuTseUsed, "VoxLock TSE must be marked used when cleaned chunks succeeded");
         Check(res.EndpointReason == EndpointReasons.SmartTurn,
             $"Silero + Smart Turn must run on GPU-cleaned audio and stop on stripped background (got {res.EndpointReason})");
         Check(res.AudioBytesReceived < pcm.Length - 20_000, "Must stop early on GPU-cleaned silence despite loud raw background tail");
-        Check(stt.LastReceivedPcm.Contains((byte)0x42), "Cleaned GPU chunk must have been streamed to Wyoming STT");
-        Check(tse.ChunkCalls >= 4, $"Expected at least 4 GPU TSE chunk calls (including timed-out chunk 2), got {tse.ChunkCalls}");
+        Check(stt.LastReceivedPcm.Contains((byte)0x42), "Cleaned VoxLock chunk must have been streamed to Wyoming STT");
+        Check(tse.ChunkCalls >= 4, $"Expected at least 4 VoxLock TSE chunk calls (including timed-out chunk 2), got {tse.ChunkCalls}");
     }
 
     // -----------------------------------------------------------------------
-    // 4. Stage timeout simulation (Smart Turn + Speaker Gate + full GPU TSE session timeout).
+    // 4. Stage timeout simulation (Smart Turn + Speaker Gate + full VoxLock TSE session timeout).
     // -----------------------------------------------------------------------
     {
         var pcm = Concat(MakeTonePcm(1000, 0.4f, 300), MakeSilencePcm(600));
@@ -238,8 +238,8 @@ try
         using var coord = new AudioPipelineCoordinator(
             modelMgr,
             stt,
-            new FakeGpuTseClient(),
-            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(false, "disabled", null, null, null),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => slowSmartTurn,
@@ -265,13 +265,13 @@ try
     {
         var pcm = Concat(MakeTonePcm(1400, 0.4f, 300), MakeSilencePcm(500));
         var stt = new FakeUpstreamStt("mach das licht an");
-        var slowTse = new FakeGpuTseClient(delayMs: 400);
+        var slowTse = new FakeVoxLockClient(delayMs: 400);
 
         using var coord = new AudioPipelineCoordinator(
             modelMgr,
             stt,
             slowTse,
-            _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "secret-token-12345678901234567890123456", 6000),
+            _ => new VoxLockEligibility(true, null, "http://127.0.0.1:11435", "secret-token-12345678901234567890123456", 6000),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.9f]),
@@ -284,7 +284,7 @@ try
             cfg,
             CancellationToken.None);
 
-        Check(!res.GpuTseUsed, "Timed out GPU TSE session must not be marked used");
+        Check(!res.GpuTseUsed, "Timed out VoxLock TSE session must not be marked used");
         Check(res.GpuTseSkipReason is "session_init_failed" or "timeout", $"Expected TSE fail-open reason, got {res.GpuTseSkipReason}");
         Check(res.Text == "mach das licht an", "Raw PCM fallback must still deliver transcript");
     }
@@ -301,8 +301,8 @@ try
         using var coord = new AudioPipelineCoordinator(
             modelMgr,
             stt,
-            new FakeGpuTseClient(),
-            _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "tok", 8192),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(true, null, "http://127.0.0.1:11435", "tok", 8192),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => smartTurn,
@@ -332,12 +332,12 @@ try
         var pcm = Concat(MakeTonePcm(1500, 0.4f, 300), MakeSilencePcm(450));
         foreach (var skipReason in new[] { "pc_asleep", "llm_not_resident", "llm_warming", "desktop_protected", "vram_insufficient" })
         {
-            var tse = new FakeGpuTseClient();
+            var tse = new FakeVoxLockClient();
             using var coord = new AudioPipelineCoordinator(
                 modelMgr,
                 new FakeUpstreamStt("ok"),
                 tse,
-                _ => new AudioGpuTseEligibility(false, skipReason, null, null, skipReason == "vram_insufficient" ? 512 : null),
+                _ => new VoxLockEligibility(false, skipReason, null, null, skipReason == "vram_insufficient" ? 512 : null),
                 NullLogger.Instance,
                 vadEngineFactory: () => new EnergyVadEngine(),
                 smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.9f]),
@@ -345,16 +345,16 @@ try
 
             var cfg = DefaultAudioSettings() with { AudioGpuTseEnabled = true };
             var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("en", 16000, null, null, null, null), cfg, CancellationToken.None);
-            Check(!res.GpuTseUsed && res.GpuTseSkipReason == skipReason, $"Expected GPU TSE skipped with {skipReason}, got used={res.GpuTseUsed} reason={res.GpuTseSkipReason}");
-            Check(tse.SessionCalls == 0 && tse.ChunkCalls == 0, $"Ineligible GPU TSE ({skipReason}) must never receive HTTP traffic");
+            Check(!res.GpuTseUsed && res.GpuTseSkipReason == skipReason, $"Expected VoxLock TSE skipped with {skipReason}, got used={res.GpuTseUsed} reason={res.GpuTseSkipReason}");
+            Check(tse.SessionCalls == 0 && tse.ChunkCalls == 0, $"Ineligible VoxLock TSE ({skipReason}) must never receive HTTP traffic");
         }
 
-        var activeTse = new FakeGpuTseClient(markerByte: 0x42);
+        var activeTse = new FakeVoxLockClient(markerByte: 0x42);
         using (var coord = new AudioPipelineCoordinator(
             modelMgr,
             new FakeUpstreamStt("clean transcript"),
             activeTse,
-            _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
+            _ => new VoxLockEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.9f]),
@@ -473,6 +473,9 @@ try
         Check(background.TryGetAudioClip("keep","unprocessed",14,100)!=null, "Shutdown did not drain queue");
         await using(var writer=new VoiceClipWriter(background,NullLogger.Instance))
         {
+            var largeClip=snapshot with { UnprocessedPcm=new byte[1100000] };
+            Check(!writer.TryQueue("large",largeClip,clipCfg with {AudioClipQueueMiB=1}), "Runtime memory limit ignored");
+            Check(writer.TryQueue("large",largeClip,clipCfg with {AudioClipQueueMiB=2}), "Live queue change ignored");
             writer.Delete(null);
             Check(!writer.TryQueue("late",snapshot,clipCfg), "Full delete did not cancel pending capture");
         }
@@ -584,8 +587,8 @@ try
             using (var coordOff = new AudioPipelineCoordinator(
                 modelMgr,
                 new FakeUpstreamStt("hello"),
-                new FakeGpuTseClient(markerByte: 0x33),
-                _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
+                new FakeVoxLockClient(markerByte: 0x33),
+                _ => new VoxLockEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
                 NullLogger.Instance,
                 telemetrySink: r => capturedOff = r,
                 vadEngineFactory: () => new EnergyVadEngine(),
@@ -599,8 +602,8 @@ try
             using (var coordOn = new AudioPipelineCoordinator(
                 modelMgr,
                 new FakeUpstreamStt("hello"),
-                new FakeGpuTseClient(markerByte: 0x33),
-                _ => new AudioGpuTseEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
+                new FakeVoxLockClient(markerByte: 0x33),
+                _ => new VoxLockEligibility(true, null, "http://127.0.0.1:11435", "tok", 6144),
                 NullLogger.Instance,
                 telemetrySink: r => capturedOn = r,
                 vadEngineFactory: () => new EnergyVadEngine(),
@@ -650,12 +653,12 @@ try
 
     // 13. DownloadWindowsTseModelAsync updates cached AgentAudioTseReport ModelReady flag.
     {
-        var fakeTse = new FakeGpuTseClient();
+        var fakeTse = new FakeVoxLockClient();
         using var coord = new AudioPipelineCoordinator(
             modelMgr,
             new FakeUpstreamStt("ok"),
             fakeTse,
-            _ => new AudioGpuTseEligibility(false, "tse_model_missing", null, null, null),
+            _ => new VoxLockEligibility(false, "tse_model_missing", null, null, null),
             NullLogger.Instance);
         coord.ReportAgentTseStatus(new AgentAudioTseReport(true, 11435, ModelReady: false, SidecarRunning: false, FreeVramMiB: 8192), "http://10.0.0.5:11435");
         var before = coord.AgentTseState();
@@ -666,7 +669,7 @@ try
         Check(after.Report is { ModelReady: true, Provider: "DirectML" }, "Agent TSE report should flip to ModelReady=true after download");
     }
 
-    // 14. Stage 4 GPU TSE holds managed GPU work lease (preventing false Desktop Protection triggers),
+    // 14. Stage 4 VoxLock TSE holds managed GPU work lease (preventing false Desktop Protection triggers),
     //     passes agent bearer token on desktop_protected unload, and circuit-breaks after 2 consecutive timeouts.
     {
         int gpuLeasesEntered = 0;
@@ -678,12 +681,12 @@ try
             return new CallbackDisposable(() => gpuLeasesActive--);
         }
 
-        var fakeTse = new FakeGpuTseClient(markerByte: 0x5A);
+        var fakeTse = new FakeVoxLockClient(markerByte: 0x5A);
         using var coord = new AudioPipelineCoordinator(
             modelMgr,
             new FakeUpstreamStt("hello"),
             fakeTse,
-            _ => new AudioGpuTseEligibility(true, null, "http://10.0.0.5:11435", "secret-agent-tok", 4096),
+            _ => new VoxLockEligibility(true, null, "http://10.0.0.5:11435", "secret-agent-tok", 4096),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             enterGpuWork: EnterGpuLease,
@@ -710,12 +713,12 @@ try
             $"Stage 4 turn must enter and release GPU work leases (entered={gpuLeasesEntered}, active={gpuLeasesActive})");
 
         // Unload during desktop_protected (when eligibility returns BearerToken=null) must still authenticate via agentBearerTokenProvider.
-        var unloadTse = new FakeGpuTseClient();
+        var unloadTse = new FakeVoxLockClient();
         using var protCoord = new AudioPipelineCoordinator(
             modelMgr,
             new FakeUpstreamStt("ok"),
             unloadTse,
-            _ => new AudioGpuTseEligibility(false, "desktop_protected", null, null, null),
+            _ => new VoxLockEligibility(false, "desktop_protected", null, null, null),
             NullLogger.Instance,
             agentBearerTokenProvider: () => "fallback-agent-token");
         protCoord.ReportAgentTseStatus(new AgentAudioTseReport(true, 11435, ModelReady: true, SidecarRunning: true, FreeVramMiB: 4096), "http://10.0.0.5:11435");
@@ -726,12 +729,12 @@ try
             "Cached agent TSE report should clear SidecarRunning after unload");
 
         // Circuit breaker: 2 consecutive chunk timeouts disable Stage 4 for the rest of the turn instead of hammering the sidecar.
-        var slowTse = new FakeGpuTseClient(delayMs: 200, chunkOnlyDelay: true);
+        var slowTse = new FakeVoxLockClient(delayMs: 200, chunkOnlyDelay: true);
         using var cbCoord = new AudioPipelineCoordinator(
             modelMgr,
             new FakeUpstreamStt("fallback"),
             slowTse,
-            _ => new AudioGpuTseEligibility(true, null, "http://10.0.0.5:11435", "tok", 4096),
+            _ => new VoxLockEligibility(true, null, "http://10.0.0.5:11435", "tok", 4096),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine());
         var cbCfg = cfg with { AudioGpuTseTimeoutMs = 40 };
@@ -791,12 +794,12 @@ try
     // 16. Stage 4 anchor must be collected strictly from VAD-active speech frames (never pre-speech silence/noise).
     {
         byte[]? capturedAnchor = null;
-        var anchorTse = new FakeGpuTseClient(markerByte: 0x33, onStartSession: a => capturedAnchor = a.ToArray());
+        var anchorTse = new FakeVoxLockClient(markerByte: 0x33, onStartSession: a => capturedAnchor = a.ToArray());
         using var coord = new AudioPipelineCoordinator(
             modelMgr,
             new FakeUpstreamStt("ok"),
             anchorTse,
-            _ => new AudioGpuTseEligibility(true, null, "http://10.0.0.5:11435", "tok", 4096),
+            _ => new VoxLockEligibility(true, null, "http://10.0.0.5:11435", "tok", 4096),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine());
 
@@ -830,7 +833,7 @@ try
             modelMgr,
             new FakeUpstreamStt("desktop smart turn ok"),
             desktopTse,
-            _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+            _ => new VoxLockEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => n100SmartTurn,
@@ -860,7 +863,7 @@ try
             modelMgr,
             new FakeUpstreamStt("n100 smart turn fallback"),
             slowDesktop,
-            _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+            _ => new VoxLockEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => fallbackN100,
@@ -893,7 +896,7 @@ try
                 modelMgr,
                 slowN100,
                 desktop,
-                _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+                _ => new VoxLockEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
                 NullLogger.Instance,
                 vadEngineFactory: () => new EnergyVadEngine(),
                 smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]),
@@ -927,7 +930,7 @@ try
                 modelMgr,
                 slowN100,
                 desktop,
-                _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+                _ => new VoxLockEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
                 NullLogger.Instance,
                 vadEngineFactory: () => new EnergyVadEngine(),
                 smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]));
@@ -955,7 +958,7 @@ try
                 modelMgr,
                 fastN100,
                 stalledDesktop,
-                _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+                _ => new VoxLockEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
                 NullLogger.Instance,
                 vadEngineFactory: () => new EnergyVadEngine(),
                 smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]));
@@ -985,7 +988,7 @@ try
                 modelMgr,
                 n100,
                 failingDesktop,
-                _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+                _ => new VoxLockEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
                 NullLogger.Instance,
                 vadEngineFactory: () => new EnergyVadEngine(),
                 smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]));
@@ -1015,7 +1018,7 @@ try
             modelMgr,
             new FakeUpstreamStt("ok"),
             desktop,
-            _ => new AudioGpuTseEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+            _ => new VoxLockEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]),
@@ -1077,8 +1080,8 @@ try
         using var coord = new AudioPipelineCoordinator(
             modelMgr,
             stt,
-            new FakeGpuTseClient(),
-            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(false, "disabled", null, null, null),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => smartTurn,
@@ -1155,8 +1158,8 @@ try
         using var coord = new AudioPipelineCoordinator(
             modelMgr,
             stt,
-            new FakeGpuTseClient(),
-            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(false, "disabled", null, null, null),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => smartTurn,
@@ -1203,8 +1206,8 @@ try
         using var coordClick = new AudioPipelineCoordinator(
             modelMgr,
             sttClick,
-            new FakeGpuTseClient(),
-            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(false, "disabled", null, null, null),
             NullLogger.Instance,
             vadEngineFactory: () => new EnergyVadEngine(),
             smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.98f]),
@@ -1223,8 +1226,8 @@ try
         using var coordHum = new AudioPipelineCoordinator(
             modelMgr,
             sttHum,
-            new FakeGpuTseClient(),
-            _ => new AudioGpuTseEligibility(false, "disabled", null, null, null),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(false, "disabled", null, null, null),
             NullLogger.Instance,
             vadEngineFactory: () => new AlwaysSpeechVadEngine(),
             smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.98f]),
@@ -1238,7 +1241,7 @@ try
             $"-50 dBFS hum must be blocked by min_speech_rms_dbfs=-42 (got bytesOut={resHum.AudioBytesSentToStt}, text='{resHum.Text}')");
     }
 
-    Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel GPU TSE, Desktop Smart Turn, parallel Whisper race, SHA-256, telemetry, and settings tests passed.");
+    Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel VoxLock TSE, Desktop Smart Turn, parallel Whisper race, SHA-256, telemetry, and settings tests passed.");
 }
 finally
 {
@@ -1368,7 +1371,7 @@ sealed class CallbackDisposable(Action onDispose) : IDisposable
     public void Dispose() => onDispose();
 }
 
-sealed class FakeGpuTseClient(int delayMs = 0, byte? markerByte = null, bool chunkOnlyDelay = false, Action<ReadOnlyMemory<byte>>? onStartSession = null) : IGpuTseClient
+sealed class FakeVoxLockClient(int delayMs = 0, byte? markerByte = null, bool chunkOnlyDelay = false, Action<ReadOnlyMemory<byte>>? onStartSession = null) : IDesktopAudioClient
 {
     public int SessionCalls { get; private set; }
     public int ChunkCalls { get; private set; }
@@ -1419,7 +1422,7 @@ sealed class FakeGpuTseClient(int delayMs = 0, byte? markerByte = null, bool chu
     }
 }
 
-sealed class ScriptedGpuTseClient(Func<int, (byte[]? Cleaned, string? FailReason, int DelayMs)> handler) : IGpuTseClient
+sealed class ScriptedDesktopAudioClient(Func<int, (byte[]? Cleaned, string? FailReason, int DelayMs)> handler) : IDesktopAudioClient
 {
     public int ChunkCalls { get; private set; }
 
@@ -1474,7 +1477,7 @@ sealed class FakeDesktopAudioClient(
     string sttText = "desktop transcript",
     string sttBackend = "desktop_gpu",
     int sttDelayMs = 0,
-    string? sttError = null) : IGpuTseClient
+    string? sttError = null) : IDesktopAudioClient
 {
     public int ChunkCalls { get; private set; }
     public int SmartTurnCalls { get; private set; }

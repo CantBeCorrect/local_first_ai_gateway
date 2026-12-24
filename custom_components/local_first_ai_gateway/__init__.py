@@ -242,7 +242,9 @@ async def async_setup_entry(hass, entry):
             new_dyn_cfg = DynamicEntitiesConfig.from_options(
                 {**updated_entry.options, "dynamic_gateway_local_url": updated_entry.data[CONF_URL]}
             )
-            await rt.dynamic_entities.async_reconfigure(new_dyn_cfg, api=rt.settings.api, entry_id=updated_entry.entry_id)
+            # Report-only options should leave active Assist tools and sessions intact.
+            if rt.dynamic_entities.entries.get(updated_entry.entry_id) != (new_dyn_cfg, rt.settings.api):
+                await rt.dynamic_entities.async_reconfigure(new_dyn_cfg, api=rt.settings.api, entry_id=updated_entry.entry_id)
 
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     register_repairs(hass, entry)

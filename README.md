@@ -105,6 +105,8 @@ In the [synthetic scaling test](tests/ha/test_dynamic_index_ranking.py), a home 
 
 Open **History → Performance** to compare gateway versions or configuration revisions. Filter by satellite, model, load state or Assist schema to check where a delay came from. For example, a local answer can still involve a cloud request, and a long pause can mean Smart Turn correctly waited for you to finish speaking.
 
+By default, the gateway keeps individual voice runs for 14 days, requests for 30 days and daily performance summaries for 90 days from the original measurement. Adjust the limits in the Pipeline card under **Advanced → Voice & Assist**. [Routing calibration](docs/v1.16-upgrade.md#what-routing-calibration-changes) uses recent warm timings held in memory. It can change when the gateway contacts the cloud, independently of the reporting archive.
+
 Rate individual replies to flag cutoffs, incorrect actions or the wrong satellite. The dashboard suggests trials with evidence and trade-offs. **You decide which settings to change.** See the [upgrade and performance guide](docs/v1.16-upgrade.md) for examples, storage limits and deletion behavior.
 
 ## Voice pipeline
@@ -124,7 +126,7 @@ The optional [audio pipeline](Audio/AudioPipelineCoordinator.cs) detects when an
 
 | Model | When it runs | What it does |
 | --- | --- | --- |
-| [VoxLock](windows/LocalFirstAiGateway.AudioTse/TseEngine.cs) | On the Windows host when target speaker extraction is active | Isolates the target voice from overlapping speech, such as a TV in the same room, before transcription. |
+| [VoxLock](windows/LocalFirstAiGateway.AudioTse/TseEngine.cs) | On the Windows CPU when target speaker extraction is active | Isolates the target voice from overlapping speech, such as a TV in the same room, before transcription. |
 | [WeSpeaker](Audio/SpeakerGateStage.cs) | On the gateway CPU when speaker gating is enabled and VoxLock is inactive or fails | Compares incoming speech with the initial speaker or an enrolled voiceprint to detect a sustained change of speaker. |
 
 The gateway skips WeSpeaker while VoxLock is active to avoid competing for CPU time on the gateway. Speaker matching helps clean up audio and should never authorize device actions.

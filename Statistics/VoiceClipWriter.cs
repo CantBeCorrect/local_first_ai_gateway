@@ -20,7 +20,7 @@ public sealed class VoiceClipWriter : IAsyncDisposable
     private long generation, cleared, bytes, saved, dropped, failed, cancelled;
     private int count;
 
-    public VoiceClipWriter(VoiceAudioClipStore store, ILogger log, int capacity=8, long maxBytes=16*1024*1024)
+    public VoiceClipWriter(VoiceAudioClipStore store, ILogger log, int capacity=64, long maxBytes=128*1024*1024)
     {
         this.store=store;
         this.log=log;
@@ -51,7 +51,10 @@ public sealed class VoiceClipWriter : IAsyncDisposable
         lock(gate)
         {
             if(!IsValid(key,turn.CaptureGeneration)) { cancelled++; return false; }
-            if(count>=capacity || bytes+size>maxBytes ||
+            // The channel is sized for the hard ceiling. Runtime limits also
+            // include the item being encoded. Lowering a limit lets existing work drain.
+            if(count>=Math.Min(capacity,cfg.AudioClipQueueCapacity) ||
+                bytes+size>Math.Min(maxBytes,cfg.AudioClipQueueMiB*1024L*1024) ||
                 !channel.Writer.TryWrite(new(key,turn.UnprocessedPcm,turn.ProcessedPcm,cfg.AudioClipRetentionDays,
                     cfg.AudioClipMaxCount,cfg.AudioClipMaxSeconds,turn.CaptureGeneration)))
             {

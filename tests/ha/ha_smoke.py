@@ -122,8 +122,17 @@ async def validate_dashboard_services():
     performance = await invoke("performance_report", {"query": {"groupBy": "release"}})
     assert performance["suggestions"][0]["setting"] == "keep_alive_seconds"
     assert "evidence" not in performance
+    assert performance["controls"]["performance_advice_min_samples"] == 10
     api.request.assert_awaited_once_with("/gateway/manage/performance", method="POST",
-                                          data={"groupBy": "release"}, timeout=30)
+                                          data={"groupBy": "release", "days": 90}, timeout=30)
+    entry.options["performance_report_days"] = 48
+    entry.options["performance_advice_enabled"] = False
+    api.request.return_value = {"options": {}, "active": {"revision": 3},
+        "evidence": [{"workload": {"profile": "voice"}, "counts": {"heavyLoad": 5, "completed": 12}}]}
+    report = await invoke("performance_report", {})
+    assert api.request.await_args.kwargs["data"]["days"] == 48 and report["suggestions"] == []
+    await invoke("performance_report", {"query": {"days": 7}})
+    assert api.request.await_args.kwargs["data"]["days"] == 7
     api.deferred_id.side_effect = lambda value: value
     api.request.reset_mock()
     await invoke("rate_request", {"request_id": "test", "rating": "wrong_satellite", "intended": "assist_satellite.one"})
@@ -544,6 +553,16 @@ async def validate_option_entities():
     await entities["voice_satellites"].async_set_value("-assist_satellite.one")
     assert all(entities[key].native_value == "0 selected" for key in ("voice_satellites", *services.SUBSETS))
     await entities["voice_satellites"].async_set_value("+assist_satellite.one")
+    assist_before = flow.DynamicEntitiesConfig.from_options(entry.options)
+    voice_before = integration._voice_options_snapshot(entry.options)
+    assert entities["performance_report_days"].native_value == 90
+    await entities["performance_report_days"].async_set_native_value(48)
+    assert entry.options["performance_report_days"] == 48
+    assert entities["performance_advice_enabled"].is_on
+    await entities["performance_advice_enabled"].async_turn_off()
+    assert entry.options["performance_advice_enabled"] is False
+    assert flow.DynamicEntitiesConfig.from_options(entry.options) == assist_before
+    assert integration._voice_options_snapshot(entry.options) == voice_before
     assert entities["queue_polling_interval"].native_value == 14
     assert entities["arbitration_window_ms"].native_value == 400
     assert entities["arbitration_mode"].current_option == "dry_run"

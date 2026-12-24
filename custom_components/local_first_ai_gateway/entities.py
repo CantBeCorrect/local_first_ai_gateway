@@ -5,6 +5,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity, EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from .settings_ops import REGISTERED_AUDIO_KEYS
 from .const import (
     DOMAIN,
     PROFILE_NAMES,
@@ -118,6 +119,7 @@ SETTINGS = [
     number("voice_preparation_context_tokens", "Voice preparation context tokens", "voicePreparationContextTokens", 0, 2097152, None),
     number("voice_preparation_ttl_seconds", "Voice preparation TTL seconds", "voicePreparationTtlSeconds", 5, 300),
     number("voice_preparation_cooldown_seconds", "Voice preparation cooldown seconds", "voicePreparationCooldownSeconds", 0, 600),
+    number("performance_retention_days", "Performance retention days", "performanceRetentionDays", 0, 730, "d"),
     number("voice_telemetry_retention_days", "Voice telemetry retention days", "voiceTelemetryRetentionDays", 1, 365, "d"),
     number("voice_telemetry_max_rows", "Voice telemetry max rows", "voiceTelemetryMaxRows", 100, 100000, None),
     Setting("audio_pipeline_enabled", "Audio pipeline enabled", ("audioPipelineEnabled",), "switch"),
@@ -125,7 +127,7 @@ SETTINGS = [
     Setting("audio_smart_turn_enabled", "Audio Smart Turn enabled", ("audioSmartTurnEnabled",), "switch"),
     Setting("audio_smart_turn_desktop_enabled", "Audio Smart Turn desktop enabled", ("audioSmartTurnDesktopEnabled",), "switch"),
     Setting("audio_speaker_gate_enabled", "Audio speaker gate enabled", ("audioSpeakerGateEnabled",), "switch"),
-    Setting("audio_gpu_tse_enabled", "Audio GPU TSE enabled", ("audioGpuTseEnabled",), "switch"),
+    Setting("audio_voxlock_enabled", "Audio VoxLock enabled", ("audioGpuTseEnabled",), "switch"),
     Setting("audio_desktop_stt_enabled", "Audio desktop STT enabled", ("audioDesktopSttEnabled",), "switch"),
     Setting("audio_desktop_stt_gpu_enabled", "Audio desktop STT GPU enabled", ("audioDesktopSttGpuEnabled",), "switch"),
     Setting("audio_desktop_stt_model", "Audio desktop STT model", ("audioDesktopSttModel",), "select", choices=("large-v3-turbo-q5_0", "medium-q5_0", "small-q5_1")),
@@ -145,12 +147,14 @@ SETTINGS = [
     number("audio_speaker_gate_anchor_ms", "Audio speaker gate anchor ms", "audioSpeakerGateAnchorMs", 400, 2000, "ms"),
     number("audio_speaker_gate_mismatch_ms", "Audio speaker gate mismatch ms", "audioSpeakerGateMismatchMs", 200, 2000, "ms"),
     number("audio_speaker_gate_timeout_ms", "Audio speaker gate timeout ms", "audioSpeakerGateTimeoutMs", 30, 1000, "ms"),
-    number("audio_gpu_tse_timeout_ms", "Audio GPU TSE timeout ms", "audioGpuTseTimeoutMs", 30, 1000, "ms"),
-    number("audio_gpu_tse_min_free_vram_mib", "Audio GPU TSE min free VRAM MiB", "audioGpuTseMinFreeVramMiB", 512, 16384, "MiB"),
+    number("audio_voxlock_timeout_ms", "Audio VoxLock timeout ms", "audioGpuTseTimeoutMs", 30, 1000, "ms"),
+    number("audio_legacy_sidecar_min_free_vram_mib", "Audio legacy sidecar min free VRAM MiB", "audioGpuTseMinFreeVramMiB", 512, 16384, "MiB"),
     number("audio_upstream_stt_timeout_seconds", "Audio upstream STT timeout seconds", "audioUpstreamSttTimeoutSeconds", 2, 30, "s"),
     Setting("audio_speaker_anchor_mode", "Audio speaker anchor mode", ("audioSpeakerAnchorMode",), "select", choices=("onset_only", "enrolled_preferred", "enrolled_only")),
     Setting("audio_upstream_stt_endpoint", "Audio upstream STT endpoint", ("audioUpstreamSttEndpoint",), "text"),
     Setting("audio_clip_retention_enabled", "Audio clip retention enabled", ("audioClipRetentionEnabled",), "switch"),
+    number("audio_clip_queue_capacity", "Audio clip queue capacity", "audioClipQueueCapacity", 1, 64, None),
+    number("audio_clip_queue_mib", "Audio clip queue MiB", "audioClipQueueMiB", 1, 128, "MiB"),
     number("audio_clip_retention_days", "Audio clip retention days", "audioClipRetentionDays", 1, 365, "d"),
     number("audio_clip_max_count", "Audio clip max count", "audioClipMaxCount", 10, 5000, None),
     number("audio_clip_max_seconds", "Audio clip max seconds", "audioClipMaxSeconds", 5, 120, "s"),
@@ -282,7 +286,7 @@ class GatewayEntity(CoordinatorEntity):
 
     def __init__(self, coordinator, entry, key, name):
         super().__init__(coordinator)
-        self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self._attr_unique_id = f"{entry.entry_id}_{REGISTERED_AUDIO_KEYS.get(key, key)}"
         self._attr_name = name
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)}, name="Local First AI Gateway", manufacturer="Local First AI Gateway")
 
@@ -394,6 +398,14 @@ OPTION_SETTINGS = [
     OptionSetting("arbitration_audio_min_quiet_ms", "Satellite arbitration audio min quiet ms", CONF_ARBITRATION_AUDIO_MIN_QUIET_MS, "number", DEFAULT_ARBITRATION_AUDIO_MIN_QUIET_MS, 240, 4000, "ms", step=20),
     OptionSetting("arbitration_audio_monitor_max_ms", "Satellite arbitration audio monitor max ms", CONF_ARBITRATION_AUDIO_MONITOR_MAX_MS, "number", DEFAULT_ARBITRATION_AUDIO_MONITOR_MAX_MS, 400, 3000, "ms", step=100),
     OptionSetting("arbitration_audio_noise_floor_dbfs", "Satellite arbitration audio noise floor dBFS", CONF_ARBITRATION_AUDIO_NOISE_FLOOR_DBFS, "number", DEFAULT_ARBITRATION_AUDIO_NOISE_FLOOR_DBFS, -80, -30, "dBFS", step=1),
+    OptionSetting("performance_report_days", "Performance report days", "performance_report_days", "number", 90, 1, 730, "d"),
+    OptionSetting("performance_comparison_min_samples", "Performance comparison min samples", "performance_comparison_min_samples", "number", 30, 1, 10000, None),
+    OptionSetting("performance_advice_enabled", "Performance advice enabled", "performance_advice_enabled", "switch", True),
+    OptionSetting("performance_advice_min_samples", "Performance advice min samples", "performance_advice_min_samples", "number", 10, 1, 10000, None),
+    OptionSetting("performance_advice_min_matches", "Performance advice min matches", "performance_advice_min_matches", "number", 3, 1, 10000, None),
+    OptionSetting("performance_advice_min_percent", "Performance advice min percent", "performance_advice_min_percent", "number", 20, 1, 100, "%"),
+    OptionSetting("performance_moderate_min_samples", "Performance moderate min samples", "performance_moderate_min_samples", "number", 30, 1, 10000, None),
+    OptionSetting("performance_moderate_min_matches", "Performance moderate min matches", "performance_moderate_min_matches", "number", 8, 1, 10000, None),
     OptionSetting("queue_polling_interval", "Queue polling interval", CONF_QUEUE_INTERVAL, "number", DEFAULT_QUEUE_INTERVAL, 2, 300, "s"),
     OptionSetting("settings_polling_interval", "Settings polling interval", CONF_SETTINGS_INTERVAL, "number", DEFAULT_SETTINGS_INTERVAL, 5, 300, "s"),
     OptionSetting("status_polling_interval", "Status polling interval", CONF_STATUS_INTERVAL, "number", DEFAULT_STATUS_INTERVAL, 5, 300, "s"),

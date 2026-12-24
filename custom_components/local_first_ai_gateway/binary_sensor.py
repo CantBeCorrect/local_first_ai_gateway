@@ -81,7 +81,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewayBinarySensor(entry, "status", "inference_auth_required", "Inference auth required", lambda d: d.get("inferenceAuthRequired")),
         GatewayBinarySensor(entry, "status", "manual_restore_requested", "Manual restore requested", lambda d: d.get("power", {}).get("manualRestoreRequested")),
         GatewayBinarySensor(entry, "status", "power_transition_pending", "Power transition pending", lambda d: d.get("power", {}).get("transitionPending")),
-        GatewayBinarySensor(entry, "status", "audio_gpu_tse_active", "Audio GPU TSE active", lambda d: d.get("audio", {}).get("gpuTseActive")),
+        GatewayBinarySensor(entry, "status", "audio_voxlock_active", "Audio VoxLock active", lambda d: d.get("audio", {}).get("gpuTseActive")),
         GatewayBinarySensor(entry, "status", "audio_desktop_stt_ready", "Audio desktop STT ready", lambda d: d.get("audio", {}).get("desktopSttReady")),
     ]
     progress_cue = getattr(getattr(entry, "runtime_data", None), "progress_cue", None)

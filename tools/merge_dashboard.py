@@ -31,6 +31,40 @@ def _string(dumper, value):
 DashboardDumper.add_representer(str, _string)
 
 
+def preserve_audio_ids(added, previous):
+    """Reuse exact entity IDs seen in existing gateway views, as HA does on upgrades."""
+    aliases = {}
+    for domain, key, legacy in (
+        ("switch", "voxlock_enabled", "gpu_tse_enabled"),
+        ("number", "voxlock_timeout_ms", "gpu_tse_timeout_ms"),
+        ("number", "legacy_sidecar_min_free_vram_mib", "gpu_tse_min_free_vram_mib"),
+        ("binary_sensor", "voxlock_active", "gpu_tse_active"),
+    ):
+        prefix = f"{domain}.local_first_ai_gateway_audio_"
+        aliases[prefix + key] = prefix + legacy
+
+    def ids(value):
+        if isinstance(value, dict):
+            yield from ids(list(value.values()))
+        elif isinstance(value, list):
+            for item in value:
+                yield from ids(item)
+        elif isinstance(value, str):
+            yield value
+
+    existing = set(ids(previous))
+    replacements = {new: old for new, old in aliases.items() if old in existing and new not in existing}
+
+    def rewrite(value):
+        if isinstance(value, dict):
+            return {k: rewrite(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [rewrite(v) for v in value]
+        return replacements.get(value, value) if isinstance(value, str) else value
+
+    return rewrite(added) if replacements else added
+
+
 def merge(original: str, view: str, replace_gateway: bool = False) -> str:
     root = yaml.safe_load(original)
     added = added_views(view)
@@ -72,6 +106,8 @@ def merge(original: str, view: str, replace_gateway: bool = False) -> str:
     end = seq.end_mark.index
     if end != len(original):
         end = original.rfind('\n', 0, end) + 1
+    if replaced:
+        added = preserve_audio_ids(added, [root['views'][i] for i in replaced])
     block = yaml.dump(added, Dumper=DashboardDumper, sort_keys=False, allow_unicode=True, width=120)
     block = ''.join(' ' * indent + line if line.strip() else line for line in block.splitlines(keepends=True))
     # Splice only gateway view blocks. Preserve unrelated views and top-level templates as text.

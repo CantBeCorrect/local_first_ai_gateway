@@ -6,16 +6,24 @@ from __future__ import annotations
 
 
 def recommendations(samples, settings, options, labels, dynamic=None):
+    if not options.get("performance_advice_enabled", True):
+        return []
+    min_samples = options.get("performance_advice_min_samples", 10)
+    min_matches = options.get("performance_advice_min_matches", 3)
+    min_percent = options.get("performance_advice_min_percent", 20)
+    moderate_samples = options.get("performance_moderate_min_samples", 30)
+    moderate_matches = options.get("performance_moderate_min_matches", 8)
     suggestions = {}
 
     def add(key, title, observed, total, event, current, trial, benefit, cost, verify, unit=""):
-        if (total < 10 or observed < 3 or observed > total or observed / total < .2
+        if (total < min_samples or observed < min_matches or observed > total
+                or observed * 100 < min_percent * total
                 or key in suggestions or current is None or current == trial):
             return
         suggestions[key] = {
             "setting": key, "title": title,
             "evidence": f"{observed} of {total} {event}",
-            "scope": scope, "confidence": "Moderate" if total >= 30 and observed >= 8 else "Limited",
+            "scope": scope, "confidence": "Moderate" if total >= moderate_samples and observed >= moderate_matches else "Limited",
             "current": f"{current}{unit}", "trial": f"{trial}{unit}",
             "benefit": benefit, "tradeoff": cost, "verify": verify,
         }

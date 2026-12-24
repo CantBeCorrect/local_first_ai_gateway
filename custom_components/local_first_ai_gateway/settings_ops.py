@@ -2,6 +2,17 @@
 from .api import GatewayError
 
 
+# HA registry unique IDs are permanent. Preserve older automations and accept
+# previous snapshots while giving new installations CPU-accurate names.
+REGISTERED_AUDIO_KEYS = {
+    "audio_voxlock_enabled": "audio_gpu_tse_enabled",
+    "audio_voxlock_timeout_ms": "audio_gpu_tse_timeout_ms",
+    "audio_voxlock_active": "audio_gpu_tse_active",
+    "audio_legacy_sidecar_min_free_vram_mib": "audio_gpu_tse_min_free_vram_mib",
+}
+AUDIO_SETTING_ALIASES = {old: new for new, old in REGISTERED_AUDIO_KEYS.items()}
+
+
 def provider_by_id(settings, provider_id):
     for p in settings["providers"]:
         if p["id"] == provider_id:
@@ -62,12 +73,18 @@ def set_model_order(settings, profile, order):
     settings["profiles"][profile]["modelOrder"] = order
 
 
+def is_pipeline_setting(key):
+    # Keep content capture and conversation inference outside the pipeline editor.
+    return not key.startswith("history_") or key in {"history_retention_days", "history_max_rows"}
+
+
 def apply_pipeline_changes(settings, specs, changes):
     """Only allow the typed entity settings, never arbitrary paths or credentials."""
-    allowed = {spec.key: spec for spec in specs if not spec.key.startswith("history_")}
-    if not changes or not changes.keys() <= allowed.keys():
+    allowed = {spec.key: spec for spec in specs if is_pipeline_setting(spec.key)}
+    canonical = {AUDIO_SETTING_ALIASES.get(key, key): value for key, value in changes.items()}
+    if not canonical or len(canonical) != len(changes) or not canonical.keys() <= allowed.keys():
         raise GatewayError("invalid_value")
-    for key, value in changes.items():
+    for key, value in canonical.items():
         spec = allowed[key]
         valid = (
             (spec.kind == "number" and type(value) is int and spec.minimum <= value <= spec.maximum)

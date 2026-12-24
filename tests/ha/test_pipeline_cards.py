@@ -121,6 +121,19 @@ def main():
             ['number.' + P + 'audio_gpu_tse_timeout_ms']: mk('150', { min: 30, max: 1000, unit_of_measurement: 'ms' }),
             ['number.' + P + 'audio_gpu_tse_min_free_vram_mib']: mk('1536', { min: 512, max: 16384, unit_of_measurement: 'MiB' }),
             ['number.' + P + 'audio_upstream_stt_timeout_seconds']: mk('10', { min: 2, max: 30, unit_of_measurement: 's' }),
+            ['number.' + P + 'history_retention_days']: mk('30', { min: 1, max: 365 }),
+            ['number.' + P + 'history_max_rows']: mk('20000', { min: 100, max: 100000 }),
+            ['number.' + P + 'performance_retention_days']: mk('90', { min: 0, max: 730 }),
+            ['number.' + P + 'performance_report_days']: mk('90', { min: 1, max: 730 }),
+            ['number.' + P + 'performance_comparison_min_samples']: mk('30', { min: 1, max: 10000 }),
+            ['switch.' + P + 'performance_advice_enabled']: mk('on', { min: 0, max: 1 }),
+            ['number.' + P + 'performance_advice_min_samples']: mk('10', { min: 1, max: 10000 }),
+            ['number.' + P + 'performance_advice_min_matches']: mk('3', { min: 1, max: 10000 }),
+            ['number.' + P + 'performance_advice_min_percent']: mk('20', { min: 1, max: 100 }),
+            ['number.' + P + 'performance_moderate_min_samples']: mk('30', { min: 1, max: 10000 }),
+            ['number.' + P + 'performance_moderate_min_matches']: mk('8', { min: 1, max: 10000 }),
+            ['number.' + P + 'audio_clip_queue_capacity']: mk('8', { min: 1, max: 64 }),
+            ['number.' + P + 'audio_clip_queue_mib']: mk('16', { min: 1, max: 128 }),
             ['switch.' + P + 'audio_clip_retention_enabled']: mk('on'),
             ['number.' + P + 'audio_clip_retention_days']: mk('14', { min: 1, max: 365, unit_of_measurement: 'd' }),
             ['number.' + P + 'audio_clip_max_count']: mk('100', { min: 10, max: 5000 }),
@@ -408,6 +421,23 @@ def main():
         page.get_by_text("Voice Progress Cue", exact=True).wait_for()
         page.get_by_text("Smart Audio Endpointing & Speaker Isolation (4-Stage STT)", exact=True).wait_for()
         page.get_by_text("Desktop Whisper ready", exact=True).wait_for()
+        card.get_by_role("button", name="Advanced", exact=True).click()
+        card.get_by_text("Performance history & recommendations", exact=True).click()
+        archive = card.get_by_role("spinbutton", name="Performance summary retention", exact=True)
+        assert archive.input_value() == "90"
+        assert card.get_by_role("spinbutton", name="Request history retention").input_value() == "30"
+        assert card.get_by_role("spinbutton", name="Request history max rows").input_value() == "20000"
+        archive.fill("120")
+        card.get_by_role("button", name="Save Performance summary retention", exact=True).click()
+        assert page.evaluate("serviceCalls.some(c => c.data.entity_id==='number.local_first_ai_gateway_performance_retention_days' && c.data.value===120)")
+        assert card.get_by_role("spinbutton", name="Recording queue capacity").input_value() == "8"
+        assert card.get_by_role("spinbutton", name="Recording queue memory").input_value() == "16"
+        card.get_by_role("switch", name="Show suggested trials").click()
+        assert page.evaluate("serviceCalls.some(c=>c.data.entity_id==='switch.local_first_ai_gateway_performance_advice_enabled' && c.service==='turn_off')")
+        # Existing registry IDs remain writable under the updated CPU labels.
+        card.get_by_role("switch", name="Stage 4 · VoxLock TSE (Windows CPU)", exact=True).click()
+        assert page.evaluate("serviceCalls.some(c=>c.data.entity_id==='switch.local_first_ai_gateway_audio_gpu_tse_enabled' && c.service==='turn_off')")
+        card.get_by_role("button", name="Basic", exact=True).click()
         page.get_by_label("Desktop Whisper GGML model", exact=True).select_option("medium-q5_0")
         assert page.evaluate("serviceCalls.some(c => c.domain==='select' && c.data.option==='medium-q5_0')")
         page.get_by_role("switch", name="Desktop Whisper GPU acceleration", exact=True).click()

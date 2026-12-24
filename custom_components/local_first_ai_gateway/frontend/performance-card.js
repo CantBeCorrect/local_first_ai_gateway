@@ -56,7 +56,7 @@
     constructor() {super(); this.attachShadow({mode:'open'}); this.seq=0;}
     setConfig(cfg) {
       this.cfg=cfg;
-      this.query={groupBy:'release',days:90,filters:{}};
+      this.query={groupBy:'release',filters:{}};
       this.loaded=false;
       this.start();
     }
@@ -91,6 +91,14 @@
         if(seq!==this.seq) return;
         const report=result.response;
         this.controls(card, report);
+        if(Number.isInteger(report.retentionDays)) {
+          const info=el('p', report.retentionDays ? 'Performance summaries · '+report.retentionDays+' days. ' :
+            'Performance archive disabled. ');
+          const link=el('a','Configure retention and recommendations');
+          link.href='ai-gateway-configuration?setting=performance_retention_days';
+          info.append('Raw history and audio have separate limits. ',link);
+          card.append(info);
+        }
         this.renderSession(card,report);
         if (report.recordings) {
           const {saved,pending,dropped,failed,cancelled}=report.recordings;
@@ -100,7 +108,7 @@
         status.textContent='Requests and voice runs are counted separately. Missing measurements are excluded.';
         if(!report.after) {card.append(el('p','No matching measurements. Clear filters or collect more requests.'));return;}
         this.renderTable(card,report);
-        this.renderSuggestions(card,report);
+        if(report.controls?.performance_advice_enabled!==false) this.renderSuggestions(card,report);
       } catch {
         if(seq===this.seq) status.textContent='Performance unavailable. Check gateway and integration versions, then refresh.';
       }
@@ -127,17 +135,23 @@
           controls.append(link,button('Dismiss',()=>{hidden.add(tip.setting);save();render();}));
           item.append(controls);area.append(item);
         }
-        if(!shown) area.append(el('p','No active suggestion. A trial requires at least 10 comparable observations, 3 matches and a 20% match rate.'));
+        if(!shown) {
+          const c=report.controls||{};
+          area.append(el('p','No active suggestion. Minimum evidence · '+(c.performance_advice_min_samples??10)+
+            ' observations · '+(c.performance_advice_min_matches??3)+' matches · '+(c.performance_advice_min_percent??20)+'% match rate.'));
+        }
         if(hidden.size) area.append(button('Restore dismissed suggestions',()=>{hidden.clear();save();render();}));
       };
       render();card.append(area);
     }
     controls(card,r) {
       const q=this.query, controls=el('div',null,'controls');
+      const days=r.controls?.performance_report_days??90;
+      const windows=[['','Default ('+days+' days)'],...[1,7,14,30,90,180,365,730].map(d=>[d,d+' days'])];
       const reset=()=>{delete q.current; delete q.previous; this.refresh();};
       controls.append(select('Compare by',Object.entries(dimensions),q.groupBy,v=>{
         q.groupBy=v; delete q.filters[v]; reset();
-      }),select('Window',[1,7,14,30,90,180,365,730].map(d=>[d,d+' days']),q.days,v=>{q.days=Number(v);reset();}));
+      }),select('Window',windows,q.days??'',v=>{if(v) q.days=Number(v);else delete q.days;reset();}));
       const choices=r.choices.map(v=>[v,r.labels?.[v]||v]);
       if(choices.length) {
         controls.append(select('Current',choices,r.current,v=>{q.current=v;delete q.previous;this.refresh();}));
@@ -202,6 +216,7 @@
       card.append(area);
     }
     renderTable(card,r) {
+      const minimum=r.controls?.performance_comparison_min_samples??30;
       const before=r.before, after=r.after, table=el('table'), head=el('tr');
       for(const h of ['Metric',r.labels?.[r.previous]||r.previous||'Baseline',r.labels?.[r.current]||r.current,'Change']) head.append(el('th',h));
       table.append(head);
@@ -209,7 +224,7 @@
         const tr=el('tr'), a=before?get(before):null, b=get(after);
         const delta=Number.isFinite(a)&&Number.isFinite(b)?b-a:null;
         const count=side=>sample&&side?' · n='+sample(side):'';
-        const enough=before&&sample&&sample(before)>=30&&sample(after)>=30;
+        const enough=before&&sample&&sample(before)>=minimum&&sample(after)>=minimum;
         tr.append(el('td',label),el('td',format(a,unit)+count(before)),el('td',format(b,unit)+count(after)),
           el('td',(delta>0?'+':'')+format(delta,unit==='%'?' pp':unit),
             enough&&delta&&direction?(direction*delta>0?'good':'bad'):''));
@@ -245,7 +260,7 @@
         for (const p of ['p50','p95']) add(label+' · '+p,s=>s.times[key]?.[p],' ms',-1,s=>s.times[key]?.n||0);
       }
       const wrap=el('section');wrap.append(table);
-      card.append(el('p',before?'Compare similar workloads. Changes with fewer than 30 samples per side are uncolored.':'Collect a second version or choose another comparison. Older records may have unknown versions.','note'),wrap,
+      card.append(el('p',before?'Compare similar workloads. Changes with fewer than '+minimum+' samples per side are uncolored.':'Collect a second version or choose another comparison. Older records may have unknown versions.','note'),wrap,
         el('p','Durations are rounded to 10 ms. P50 is the median. P95 covers 95% of timed events. Cost is omitted if cloud pricing is incomplete.'));
     }
   }
