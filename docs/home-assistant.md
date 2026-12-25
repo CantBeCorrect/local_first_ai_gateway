@@ -6,6 +6,23 @@ On paired dual installations, unload both engines and select **Compare backends*
 
 For existing installations, see the [v1.16 upgrade and performance guide](v1.16-upgrade.md). The [current Assist entity API guide](../README.md#assist-entity-api) describes the available schemas. The older version-specific notes below document previous releases.
 
+## Whisper GPU arbitration and speculative prefill
+
+Update the gateway, Windows agent (including its native worker) and HA integration together. The eight settings below are HA entities in **Pipeline → Voice & Assist → Whisper GPU arbitration & speculative prefill**.
+
+**Voice GPU mode** defaults to **auto**. With a paired, reporting audio agent, both Ollama and native GPU model loads wait for an active Whisper GPU transcription. During a load, new desktop transcription uses CPU. Auto keeps Whisper resident when free VRAM covers the greater of **Voice LLM reserve MiB** (default 0) and a matching model digest and context calibration, plus the existing pool headroom. Unknown or insufficient capacity requires verified Whisper release. **Exclusive** always requests release for GPU loads. **Legacy** restores previous handling and is the fallback with older agents. The existing warmup timeout bounds an abandoned reservation. This controls load contention and speculative work, without preempting an answer already streaming.
+
+To opt in to prefill on native llama.cpp, track the Assist satellite in the integration options. Choose **awake_only** or **wake_and_prepare** under Proactive Voice Preparation. Match the profile and preparation context to the HA Ollama conversation agent pointing at this gateway. Enable **Voice speculative prefill** (default off). **Voice prefill cold only** defaults on to preserve the cache after a real answer.
+
+| Entity | Default | Effect |
+| --- | ---: | --- |
+| Voice prefill max tokens | 4096 | Cap on common prefix tokens |
+| Voice prefill batch tokens | 256 | Tokens per cancellation checkpoint |
+| Voice prefill yield time | 150 ms | Desktop Whisper switches to CPU if prefill has yet to stop. The N100 path continues independently. |
+| Voice prefill timeout | 3000 ms | Total budget from listening, including HA prompt construction and waiting for the model |
+
+During listening, the integration uses the current Assist run's own context to render the system prompt and tools. These may contain sensitive home information and go to the local gateway and desktop before the transcript is known, even if HA subsequently handles the command locally. No tools execute during prefill. The final request carries the full conversation and llama.cpp reuses only matching tokens. Prefill skips ambiguous runs, existing conversations, model pools, mismatched contexts and unavailable HA pipeline internals. It cannot wake or load the desktop on its own. Check the **Voice preparation state** sensor's **prefill** attribute for the last outcome and token count. Compare with cached prompt counts in real requests to verify reuse.
+
 ## Voice benchmark
 
 Update the gateway, Windows sidecar and Home Assistant integration together. The test works on a paired standalone native desktop or a dual installation with a shared chat model. Standalone still uses the **Home Assistant Ollama integration** as its conversation client. It needs no Ollama desktop installation.
@@ -19,7 +36,7 @@ Home Assistant renders the selected agent's system prompt and authorized tools f
 
 ### Reading the results
 
-Each engine runs four passes with freshly loaded weights in the order **model only → early prompt → early prompt → model only**. Model loading is excluded from both measurements. The early pass starts a one-output-token request using the prepared prefix and a placeholder while the transcription clock runs. The real synthetic transcript is sent at the deadline or when that request finishes, whichever comes later. Overruns count against early processing. Live Assist requests never use this experiment.
+Each engine runs four passes with freshly loaded weights in the order **model only → early prompt → early prompt → model only**. Model loading is excluded from both measurements. During the simulated transcription interval, native llama.cpp evaluates the shared prompt prefix without sampling. Ollama runs a one-output-token request with a placeholder. The real synthetic transcript is sent at the deadline or when that request finishes, whichever comes later. Overruns count against early processing. Live Assist prefill is a separate opt-in setting.
 
 - **First reply** measures the first complete spoken-text reply per pass. The savings line compares matched first turns in each pair. A slower early pass is shown as time lost.
 - **All replies** includes separate conversations and a follow-up when the preceding reply completed. The sample set uses short English questions at temperature zero. Incomplete replies and unexpected tool requests reduce the completion count. The benchmark does not judge answer quality.

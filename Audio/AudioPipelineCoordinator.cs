@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using LocalFirstAiGateway.Scheduling;
 using LocalFirstAiGateway.Management;
 using Microsoft.ML.OnnxRuntime;
 
@@ -15,7 +16,7 @@ public sealed record AgentAudioTseReport(
     bool SmartTurnReady = false,
     bool WhisperReady = false,
     string? WhisperModel = null,
-    bool WhisperGpuLoaded = false);
+    bool WhisperGpuLoaded = false, bool GpuArbitration = false);
 
 /// <summary>
 /// Orchestrates the 4-stage fail-open voice audio endpointing, speaker-isolation, and STT pipeline:
@@ -30,6 +31,7 @@ public sealed record AgentAudioTseReport(
 /// </summary>
 public sealed class AudioPipelineCoordinator : IDisposable
 {
+    private readonly VoicePrefill? prefill;
     private readonly AudioModelManager modelManager;
     private readonly IUpstreamSttClient sttClient;
     private readonly IDesktopAudioClient tseClient;
@@ -73,8 +75,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
         Func<ISpeakerEmbeddingEngine>? speakerEngineFactory = null,
         TimeProvider? clock = null,
         Func<IDisposable>? enterGpuWork = null,
-        Func<string?>? agentBearerTokenProvider = null)
+        Func<string?>? agentBearerTokenProvider = null, VoicePrefill? prefill = null)
     {
+        this.prefill=prefill;
         this.modelManager = modelManager;
         this.sttClient = sttClient;
         this.tseClient = tseClient;
@@ -977,6 +980,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
             IDisposable? gpuLease = cfg.AudioDesktopSttGpuEnabled ? enterGpuWork?.Invoke() : null;
             try
             {
+                if(prefill!=null && !await prefill.YieldToWhisper(cfg.VoicePrefillYieldMs,raceCts.Token))
+                    mode="cpu_only";
                 return await tseClient.FinishDesktopSttAsync(
                     desktopEndpoint,
                     desktopToken,
@@ -999,6 +1004,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             }
             finally
             {
+                prefill?.EndWhisper();
                 gpuLease?.Dispose();
             }
         }

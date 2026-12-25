@@ -67,7 +67,11 @@ On a dual installation, the sidecar automatically registers compatible native Hu
 - **Models** shows sharing status in native mode. An existing tag with different weights is left alone. Tags with a dotted owner or a component longer than 80 characters cannot be shared under the same name. The native download remains usable if Ollama rejects it, is unavailable or the filesystem does not support hard links. Avoid changing Ollama tags directly during registration.
 - **Deletion** affects the selected library. Deleting the native entry leaves the Ollama entry accessible as a read-only import. Deleting the Ollama entry leaves the verified native file and the sidecar remembers the removal. To reclaim the space, remove both entries after selecting another model. Other tags that reference the same bytes can also keep them on disk.
 
-### Comparing backends
+### Voice GPU scheduling
+
+The paired audio agent reserves the GPU for gateway model loads and can release Whisper without unloading CPU audio models. Native speculative prefill requires the matching bundled worker. Its pinned server build stops before sampling on internal zero-generation requests. When changing the llama.cpp pin, review the server patch in `native/target.cmake` and run the native cache reuse tests. See [HA controls and prerequisites](../docs/home-assistant.md#whisper-gpu-arbitration-and-speculative-prefill).
+
+## Comparing backends
 
 For Assist workloads, the [voice benchmark](../docs/home-assistant.md#voice-benchmark) compares model-only warmup with early prompt processing using a Home Assistant agent's prompt and tools. It also works on standalone llama.cpp.
 

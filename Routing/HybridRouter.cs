@@ -52,7 +52,7 @@ public sealed class HybridRouter
     private readonly RunnerContext? runnerContext;
     private readonly Func<CancellationToken,Task<bool>>? probeDesktop;
     private readonly Action<string>? onModelInvalidated;
-    private readonly Func<CancellationToken,Task>? beforeModelLoad;
+    private readonly Func<string,int?,CancellationToken,Task<IAsyncDisposable?>>? beforeModelLoad;
     private readonly Dictionary<string, ModelState> modelStates = new(StringComparer.Ordinal);
     private long probeSequence;
     private long appliedProbeSequence;
@@ -266,7 +266,7 @@ public sealed class HybridRouter
     public HybridRouter(RuntimeSettings cfg, HttpClient client, Uri upstream, SemaphoreSlim localGate,
         Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log, UsageLedger usage, PriceCatalog pricing, Func<CancellationToken,Task>? beforeWarmup = null, Func<bool>? allowWake=null, Func<CancellationToken,Task<bool>>? allowLoad=null, Func<IDisposable?>? enterGpuWork=null, Action? localStateChanged=null,
         Func<string,CancellationToken,Task<ModelLibrary.Model?>>? captureColdLoad=null, Func<ModelLibrary.Model?,CancellationToken,Task>? confirmColdLoad=null, RunnerContext? runnerContext=null, Action? noteCancelledGpuWork=null,
-        ResidentModelManager? residentModels=null, DesktopProtection? desktopProtection=null, Func<CancellationToken,Task<bool>>? probeDesktop=null, Action<string>? onModelInvalidated=null, Func<CancellationToken,Task>? beforeModelLoad=null, HttpClient? localClient=null)
+        ResidentModelManager? residentModels=null, DesktopProtection? desktopProtection=null, Func<CancellationToken,Task<bool>>? probeDesktop=null, Action<string>? onModelInvalidated=null, Func<string,int?,CancellationToken,Task<IAsyncDisposable?>>? beforeModelLoad=null, HttpClient? localClient=null)
     {
         this.usage = usage; this.pricing = pricing; this.cfg = cfg; this.client = client; this.localClient = localClient ?? client; this.upstream = upstream; this.localGate = localGate;
         this.noteCancelledGpuWork=noteCancelledGpuWork??(()=>{}); this.runnerContext=cfg.NativeLlamaEnabled ? null : runnerContext; this.captureColdLoad=captureColdLoad; this.confirmColdLoad=confirmColdLoad;
@@ -499,6 +499,7 @@ public sealed class HybridRouter
                 if (!await wake(ct)) { RecordStage("wake_failed"); return false; }
             }
             if(!await allowLoad(ct)) { RecordStage("desktop_protected_failed"); return false; }
+            await using var voiceReservation=beforeModelLoad is null ? null : await beforeModelLoad(canonicalModel,requiredContext,ct);
             ModelLibrary.Model? before = null;
             int? loadContext = requiredContext;
             if(residentModels is not null) {
@@ -513,7 +514,6 @@ public sealed class HybridRouter
                 before = captureColdLoad is null ? null : await captureColdLoad(canonicalModel,ct);
             }
             if(!await allowLoad(ct)) { RecordStage("desktop_protected_failed"); return false; }
-            if(beforeModelLoad is not null) { try { await beforeModelLoad(ct); } catch { } }
             using var gpuWork=enterGpuWork();
             lock(sync) {
                 var state = EnsureModelStateLocked(canonicalModel);

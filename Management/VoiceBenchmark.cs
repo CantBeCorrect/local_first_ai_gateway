@@ -62,6 +62,15 @@ public sealed class VoiceAudio(Guid job)
 
 public sealed partial class ModelLibrary
 {
+    public static readonly HttpRequestOptionsKey<bool> NativePrefill=new("Gateway.NativePrefill");
+
+    public async Task<int> Prefill(JsonObject body,bool benchmark,CancellationToken ct) {
+        var request=new HttpRequestMessage(HttpMethod.Post,new Uri(upstream,"native/prefill")) {Content=JsonContent.Create(body)};
+        request.Options.Set(NativePrefill,benchmark);
+        var reply=await Read(request,ct);
+        return (int)(Long(reply["tokens"])??0);
+    }
+
     public sealed record Timing(int Count,double? P50,double? P95);
     public sealed record VoiceMode(Timing ReplyMs,Timing AudioMs,Timing FirstReplyMs,Timing PrimeMs,
         double? FirstCachedPercent,double? LaterCachedPercent,int ToolPasses,int ToolTrials,int SpeechTrials);
@@ -147,7 +156,11 @@ public sealed partial class ModelLibrary
             var start=Stopwatch.GetTimestamp();
             double? primeMs=null;
             if(prime) {
-                await Chat(Body("Wait.",1));
+                if(native) {
+                    var prefix=Body("Wait.",1);
+                    prefix["messages"]![1]!["content"]="";
+                    if(await library.Prefill(prefix,true,ct)==0) throw new SettingsException("No reusable prefix. Check the context and native agent.");
+                } else await Chat(Body("Wait.",1));
                 primeMs=Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             }
             var left=input.OverlapMs-Stopwatch.GetElapsedTime(start).TotalMilliseconds;

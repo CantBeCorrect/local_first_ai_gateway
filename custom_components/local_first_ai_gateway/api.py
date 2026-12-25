@@ -570,6 +570,8 @@ class GatewayApi:
         raw_local_models = doc.get("localModels")
         local_models = [fields(m, ("id", "running", "vramBytes", "loadedContext")) for m in raw_local_models[:64] if isinstance(m, dict) and isinstance(m.get("id"), str)] if isinstance(raw_local_models, list) else []
         voice_prep = fields(doc.get("voicePreparation"), ("mode", "profile", "targetModel", "active", "lastOutcome", "lastReason", "lastAttemptUtc", "startedCount", "coalescedCount", "cancelledCount", "blockedCount"))
+        if isinstance(doc.get("voicePrefill"), dict):
+            voice_prep["prefill"] = fields(doc["voicePrefill"], ("outcome", "tokens", "active"))
         raw_vt = doc.get("voiceTelemetry")
         voice_telemetry = fields(raw_vt, ("totalRuns", "warmRuns", "coldRuns", "unknownWarmthRuns", "localRuns", "cloudRuns", "nativeFastPathRuns", "suppressedOrRejectedRuns", "failedRuns", "totalEstimatedCostUsd")) if isinstance(raw_vt, dict) else {}
         voice_telemetry.update(voice_timing_summary(raw_vt))

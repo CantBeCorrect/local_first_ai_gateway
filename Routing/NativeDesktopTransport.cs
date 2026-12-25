@@ -11,6 +11,8 @@ namespace LocalFirstAiGateway.Routing;
 internal sealed class NativeDesktopTransport(Uri upstream, string? token, Func<RuntimeSettings> settings) : DelegatingHandler
 {
 
+    public Scheduling.VoiceGpuArbiter? Gpu { get; set; }
+
     readonly string? key = string.IsNullOrEmpty(token) ? null :
         Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes("lfag-native-v1|" + token)));
 
@@ -39,6 +41,22 @@ internal sealed class NativeDesktopTransport(Uri upstream, string? token, Func<R
             }
             native=engine;
         }
+        await using var reservation = Gpu!=null && request.Method==HttpMethod.Post &&
+            uri.AbsolutePath.TrimEnd('/') is "/api/chat" or "/api/generate" or "/v1/chat/completions" or "/v1/completions"
+                or "/api/embed" or "/api/embeddings" or "/v1/embeddings"
+            ? await Gpu.ForRequest(request,native,cfg,ct) : null;
+        if (uri.AbsolutePath=="/native/prefill" && request.Method==HttpMethod.Post &&
+            request.Options.TryGetValue(ModelLibrary.NativePrefill,out bool benchmark)) {
+            if(!benchmark && (!cfg.NativeLlamaEnabled || !cfg.VoicePrefillEnabled)) throw new HttpRequestException("Native prefill disabled.");
+            Target(request,uri.AbsolutePath);
+            void Header(string key,int value)=>request.Headers.Add("X-Native-"+key,value.ToString(CultureInfo.InvariantCulture));
+            Header("Threads",cfg.NativeLlamaThreads);
+            Header("Layers",cfg.NativeLlamaGpuLayers);
+            Header("Limit",cfg.VoicePrefillMaxTokens);
+            Header("Batch",cfg.VoicePrefillBatchTokens);
+            Header("Fresh",!benchmark && cfg.VoicePrefillColdOnly ? 1 : 0);
+            return await base.SendAsync(request,ct);
+        }
         if (native) {
             var path = uri.AbsolutePath.TrimEnd('/');
             if (path is "/api/chat" or "/api/generate" or "/api/ps" or "/api/version" or "/v1/chat/completions" or "/v1/completions"
@@ -60,6 +78,13 @@ internal sealed class NativeDesktopTransport(Uri upstream, string? token, Func<R
             }
         }
         return await base.SendAsync(request, ct);
+    }
+
+    public async Task DrainAsync(CancellationToken ct) {
+        using var request=new HttpRequestMessage(HttpMethod.Post,(Uri?)null);
+        Target(request,"/native/drain");
+        using var response=await base.SendAsync(request,ct);
+        response.EnsureSuccessStatusCode();
     }
 
     public async Task ShareAsync(CancellationToken ct) {

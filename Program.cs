@@ -121,6 +121,7 @@ var voiceRuns = new VoiceRunTelemetryStore(builder.Configuration["Management:Voi
 var voiceAudioClips = new VoiceAudioClipStore(builder.Configuration["Management:VoiceAudioClipsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-audio-clips.sqlite3", log);
 await using var clipWriter = new VoiceClipWriter(voiceAudioClips,log);
 var voicePrep = new VoicePreparationCoordinator();
+var prefill = new VoicePrefill();
 var deferred = new DeferredStore(builder.Configuration["Management:DeferredFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".deferred.json", log);
 // Active durable attempts stay registered until their transport drains. Guarded by admission.
 var deferredAttempts = new Dictionary<(Guid Id,string Route),CancellationTokenSource>();
@@ -149,17 +150,20 @@ var audioModelManager = new AudioModelManager(configuredAudioModelsDir, audioMod
 var wyomingStt = new WyomingSttClient();
 var desktopAudioClient = new HttpDesktopAudioClient(client);
 AudioPipelineCoordinator? audioPipeline = null;
-Task BeforeOllamaModelLoad(CancellationToken ct) {
-    if (audioPipeline is null) return Task.CompletedTask;
-    var (_, _, report) = audioPipeline.AgentTseState();
-    // CPU-based VoxLock TSE & SmartTurn use 0 MiB VRAM, but Desktop Whisper Vulkan GPU does use VRAM:
-    // release ONLY Whisper's GPU context without killing AudioTse.exe!
-    if (string.Equals(report?.Provider, "VoxLock-CPU", StringComparison.OrdinalIgnoreCase))
-        return audioPipeline.UnloadDesktopWhisperGpuAsync(CurrentSettings(), "ollama_model_load", ct);
-    return audioPipeline.NotifyModelLoadStartingAsync(CurrentSettings(), "ollama_model_load", ct);
+var voiceGpu=new VoiceGpuArbiter(client,agentToken,models,()=>audioPipeline?.AgentTseState()??default);
+nativeTransport.Gpu=voiceGpu;
+async Task<IAsyncDisposable?> BeforeModelLoad(string model,int? context,CancellationToken ct) {
+    var cfg=CurrentSettings();
+    if(voiceGpu.Supported(cfg)) return await voiceGpu.Reserve(model,context,cfg.NativeLlamaEnabled,cfg,ct);
+    if(audioPipeline!=null) {
+        if(audioPipeline.AgentTseState().Report?.Provider=="VoxLock-CPU")
+            await audioPipeline.UnloadDesktopWhisperGpuAsync(cfg,"model_load",ct);
+        else await audioPipeline.NotifyModelLoadStartingAsync(cfg,"model_load",ct);
+    }
+    return null;
 }
 var router = new HybridRouter(settings, client, upstream, localGate,
-    ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,residentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad,localClient);
+    ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,residentModels,desktopProtection,Probe,OnModelInvalidated,BeforeModelLoad,localClient);
 var readinessPoll = router.PollAsync();
 (RuntimeSettings Settings, HybridRouter Router) CurrentSnapshot() { lock(admission) return (settings, router); }
 VoxLockEligibility EvaluateVoxLockEligibility(RuntimeSettings cfg) {
@@ -236,7 +240,7 @@ audioPipeline = new AudioPipelineCoordinator(
             clipWriter.TryQueue(runKey,telemetry,cfg);
     },
     enterGpuWork: gpuWork.Enter,
-    agentBearerTokenProvider: () => agentToken);
+    agentBearerTokenProvider: () => agentToken, prefill: prefill);
 var inference = new HashSet<string>(EndpointPolicy.InferencePaths,StringComparer.Ordinal);
 var discovery = new HashSet<string>(StringComparer.Ordinal) {
     "/api/tags", "/api/version", "/v1/models"
@@ -308,7 +312,7 @@ app.Use(async (ctx, next) => {
         blocked = switchingBackend || (isWork && operations.Blocked);
         if (!blocked) {
             admitted++;
-            if (isWork) { inferenceAdmitted++; power.ObserveWork(true); }
+            if (isWork) { prefill.Cancel(); inferenceAdmitted++; power.ObserveWork(true); }
         }
     }
     var observed = CurrentSettings();
@@ -368,6 +372,7 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
 
     bool deduplicated;
     double voiceHoldRemainingSeconds;
+    Guid? prefillTicket=null;
     string prepOutcome = "none";
     string prepMode;
     int voiceHoldSeconds;
@@ -379,6 +384,12 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
         var outcome = scheduler.ReportVoiceSession(report.Satellite, report.Session, report.Phase, report.Sequence, report.RunId, report.Profile, report.GroupKey, report.ArbitrationOutcome);
         if(!outcome.Accepted) return Results.BadRequest(new {error="Invalid voice session report or session limit reached."});
         deduplicated = outcome.Deduplicated;
+        if(!deduplicated && (report.Phase!="listening" || scheduler.ActiveListeningCount()!=1)) prefill.Cancel();
+        if(outcome.TriggerPreparation && !deduplicated && report.Phase=="listening" && scheduler.ActiveListeningCount()==1 &&
+           report.IsAnnouncement!=true && report.ContinuousListening!=true && report.IsWakeWordStartup!=true &&
+           report.ArbitrationOutcome is not ("rejected" or "expired") && !switchingBackend && !operations.Blocked &&
+           !power.Pending && inferenceAdmitted==0 && !ProtectionStatus().BlockLocal)
+            prefillTicket=prefill.Offer(report.Satellite,report.Session,settings);
         if (outcome.CancelPreparation) {
             if (voicePrep.CancelPending("session_released_or_ended")) router.CancelProactiveWarmup();
         }
@@ -434,8 +445,71 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
         deduplicated,
         voiceHoldRemainingSeconds,
         preparationOutcome = prepOutcome,
+        prefillTicket,
         capabilities = new { protocolVersion = 1, runEvents = true, endpointTiming = true, preparationMode = prepMode, holdSeconds = voiceHoldSeconds }
     });
+});
+app.MapPost("/gateway/manage/voice/prefill", async (PrefillInput input,CancellationToken ct) => {
+    RuntimeSettings cfg;
+    HybridRouter selected;
+    CancellationTokenSource? work;
+    lock(admission) {
+        cfg=settings;
+        selected=router;
+        work=prefill.Start(input,cfg,ct);
+    }
+    if(work==null) return Results.Json(new {outcome="stale"});
+    string outcome="skipped";
+    int count=0;
+    bool held=false,dispatched=false,released=true;
+    bool Allowed() {
+        var session=scheduler.VoiceSessionFor(input.Satellite);
+        return ReferenceEquals(settings,cfg) && session is {Phase:"listening"} && session.Id==input.Session &&
+            scheduler.ActiveListeningCount()==1 && !scheduler.Snapshot().Active && inferenceAdmitted==0 &&
+            !operations.Blocked && !power.Pending && !switchingBackend && !ProtectionStatus().BlockLocal;
+    }
+    try {
+        var alias=selected.Resolve(input.Alias);
+        var profile=alias?.Name;
+        var session=scheduler.VoiceSessionFor(input.Satellite);
+        var expected=RuntimeSettings.CanonicalProfile(session?.Profile??cfg.VoicePreparationProfile);
+        var model=selected.TargetModelForProfile(expected);
+        if(string.IsNullOrEmpty(model) || !cfg.Profiles.TryGetValue(expected,out var target) || target.LocalPool.Length!=0 ||
+            (profile==null ? !HybridRouter.MatchesModel(input.Alias,model) : profile!=expected))
+            { outcome="profile_mismatch"; return Results.Json(new {outcome}); }
+        var body=input.Prepare(model,profile=="instant",cfg);
+        if(body==null) return Results.BadRequest();
+        // Let normal voice preparation finish. Never load a model, change
+        // context, wake a desktop or queue behind a foreground request here.
+        while(true) {
+            work.Token.ThrowIfCancellationRequested();
+            lock(admission) {
+                if(!Allowed()) { outcome="busy"; return Results.Json(new {outcome}); }
+                if(selected.ReadyFor(model,input.Context) && localGate.Wait(0)) {
+                    held=true; admitted++; power.ObserveWork(true); break;
+                }
+            }
+            await Task.Delay(25,work.Token);
+        }
+        using var tracked=gpuWork.Enter();
+        dispatched=true;
+        count=await models.Prefill(body,false,work.Token);
+        outcome=count>0?"prepared":"no_prefix";
+    } catch(OperationCanceledException) { outcome="yielded"; }
+    catch(Exception e) when(e is SettingsException or HttpRequestException or JsonException or IOException or InvalidOperationException) {
+        outcome="unavailable";
+    } finally {
+        if(dispatched && work.IsCancellationRequested) {
+            using var timeout=new CancellationTokenSource(TimeSpan.FromMilliseconds(cfg.VoicePrefillYieldMs));
+            try { await nativeTransport.DrainAsync(timeout.Token); }
+            catch(Exception e) when(e is OperationCanceledException or HttpRequestException or IOException) { released=false; }
+        }
+        lock(admission) {
+            prefill.Finish(outcome,count,released);
+            if(held) { admitted--; localGate.Release(); power.ObserveWork(PowerBusy()); SignalDeferred(); }
+        }
+    }
+    return Results.Json(new {outcome,tokens=count});
 });
 app.MapGet("/gateway/manage/voice/runs", (int? limit, int? offset, string? route, string? outcome, string? profile, string? model) => {
     var cfg = CurrentSettings();
@@ -573,7 +647,7 @@ IResult CommitSettings(SettingsDocument updated) {
     var nextLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
     var nextContext = switchingBackend ? ContextFor(updated.Settings.NativeLlamaEnabled) : runnerContext;
     var nextResidentModels = new ResidentModelManager(models,desktopProtection);
-    var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,nextContext,gpuWork.MarkCancelled,nextResidentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad,localClient);
+    var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,nextContext,gpuWork.MarkCancelled,nextResidentModels,desktopProtection,Probe,OnModelInvalidated,BeforeModelLoad,localClient);
     var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds), preemptDeferredForInstant:updated.Settings.PreemptDeferredForInstant,preemptBufferedForInstant:updated.Settings.PreemptBufferedForInstant,instantQueueReserve:updated.Settings.InstantQueueReserve,voiceHoldSeconds:updated.Settings.VoiceConversationHoldSeconds,voiceSessionMaxSeconds:updated.Settings.VoiceSessionMaxSeconds);
     try { store.Commit(updated); }
     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
@@ -840,6 +914,7 @@ app.MapPost("/gateway/manage/models/load", async (ModelLoadRequest request, Canc
         }
         ModelLibrary.Model? before=null;
         if(!alreadyLoaded) {
+            await using var claim=await BeforeModelLoad(canonical,effectiveContext,token);
             if(!request.UnloadOthers && cfg.ExclusiveOllamaModelManagement && cfg.DesktopProtectionEnabled) {
                 bool StillAllowed()=>!ProtectionStatus().BlockLocal;
                 var plan=await residentModels.PrepareSingleModelLoad(canonical,effectiveContext,cfg,instant:true,isProactivePrep:false,StillAllowed,gpuWork.Enter,token);
@@ -852,11 +927,6 @@ app.MapPost("/gateway/manage/models/load", async (ModelLoadRequest request, Canc
                 before=await CaptureGamingColdLoad(canonical,token);
             }
             if(ProtectionStatus().BlockLocal) return Results.Conflict(new {error="Desktop GPU is currently protected.",evicted=evicted.ToArray()});
-            var (_, _, preLoadReport) = audioPipeline.AgentTseState();
-            if (string.Equals(preLoadReport?.Provider, "VoxLock-CPU", StringComparison.OrdinalIgnoreCase))
-                await audioPipeline.UnloadDesktopWhisperGpuAsync(cfg, "manual_model_load", token);
-            else
-                await audioPipeline.NotifyModelLoadStartingAsync(cfg, "manual_model_load", token);
             using(var work=gpuWork.Enter()) await models.ChangeResidency(canonical,effectiveContext,keepAlive,token);
             if(before is not null) await ConfirmGamingColdLoad(before,token);
         } else if(request.KeepAliveSeconds is not null) {
@@ -1129,7 +1199,9 @@ app.MapPost("/gateway/agent/gpu-attribution", (GpuAttribution sample) => {
     bool externalBusy = false;
     lock(admission) {
         deferredLocalSignal.Pulse();
-        if(ProtectionStatus().State=="external_busy") {
+        var protection=ProtectionStatus();
+        if(protection.BlockLocal) prefill.Cancel();
+        if(protection.State=="external_busy") {
             externalBusy = true;
             router.CancelWarmupForExternalActivity();
             if(losingLocalWarmup is {} work) { work.Cancel("external_gpu_activity"); losingLocalWarmup=null; }
@@ -1236,7 +1308,7 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
     return Results.Json(new { ollamaReachable = reachable, assistContextV1 = observedRouter.Enabled, queue = snapshot.Queue,
         active = workActive || powerPending, desktopWorkActive,
         localModelReady = observedRouter.LatestReady, warmupStage = observedRouter.WarmupStage, runnerContext=observedRouter.RunnerStatus(),
-        cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), audio=audioPipeline.Status(observed),audioPersistence=clipWriter.Status(), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
+        cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voicePrefill=prefill.Status(), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), audio=audioPipeline.Status(observed),audioPersistence=clipWriter.Status(), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {
@@ -1829,7 +1901,7 @@ async Task HistoryLoopAsync(CancellationToken stopping) {
 }
 // All calls to PowerBusy are made under the admission lock, including the final power authorization.
 // Cloud-only durable work participates in maintenance admission but never in desktop power accounting.
-bool PowerBusy() { var snap=scheduler.Snapshot(); return inferenceAdmitted != 0 || router.Warming || snap.Active || snap.VoiceHoldRemainingSeconds>0; }
+bool PowerBusy() { var snap=scheduler.Snapshot(); return inferenceAdmitted != 0 || prefill.Running || router.Warming || snap.Active || snap.VoiceHoldRemainingSeconds>0; }
 bool GatewayWorkBusy() => PowerBusy() || deferredAttempts.Count!=0 || router.CloudActive!=0;
 TimeSpan DeferredCheckDelay() { lock(admission) return deferred.NextCheckDelay(settings); }
 // One eligible durable job may wait in the scheduler, with a separate cloud worker.

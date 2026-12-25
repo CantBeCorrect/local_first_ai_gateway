@@ -143,6 +143,15 @@ public sealed partial class ModelLibrary(HttpClient client, Uri upstream, string
         while((await Running()).Length!=0) await Task.Delay(100,ct);
     }
 
+    public async Task<bool> RunningWithContext(string model,int? context,bool native,CancellationToken ct) {
+        using var request=new HttpRequestMessage(HttpMethod.Get,new Uri(upstream,"api/ps"));
+        request.Options.Set(BenchmarkBackend,native);
+        var ps=await Read(request,ct);
+        return ps["models"] is JsonArray runners && runners.OfType<JsonObject>().Any(m=>
+            Str(m["name"]??m["model"]) is string name && Canonical(name)==Canonical(model) &&
+            (context==null || Long(m["context_length"])==context));
+    }
+
     public async Task<Model[]> Local(CancellationToken ct,bool strictRunning=false) {
         long generation;
         lock(sync) generation=inventoryGeneration;

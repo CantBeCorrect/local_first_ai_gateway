@@ -432,6 +432,15 @@ async def validate_web_lookup():
                     assert authorize.await_args.args[2].agent_id == "conversation.web"
                     assert any(p["tool"] == "search_entities" for p in data["probes"])
                     assert data["tools"] == [_format_tool(t, home.custom_serializer) for t in home.tools]
+                    from homeassistant.core import Context
+                    run = SimpleNamespace(context=Context(), device_id="kitchen", satellite_id="assist_satellite.kitchen",
+                                          pipeline=SimpleNamespace(conversation_language="en"))
+                    live = await voice._prepare(hass, None, "conversation.web", None, 0, gateway.data["url"], run=run)
+                    caller = authorize.await_args.args[2]
+                    assert caller.context is run.context and caller.device_id == run.device_id
+                    assert live["alias"] == options["model"] and live["tools"] == data["tools"]
+                    assert set(live) == {"systemPrompt", "tools", "context", "think", "alias"}
+                    assert active.get() is None
                     assert not requests
                     async def audio_chunks():
                         yield b"RIFF" + bytes(4) + b"WAVE" + bytes(24) + b"data" + bytes(4)

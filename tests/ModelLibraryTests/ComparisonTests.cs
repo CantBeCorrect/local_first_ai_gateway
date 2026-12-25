@@ -22,6 +22,13 @@ internal static class ComparisonTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken ct) {
             var uri=req.RequestUri!;
             Check(uri.Host=="127.0.0.1" && req.Headers.Authorization==null,"Unexpected remote or credentials");
+            if(req.Options.TryGetValue(ModelLibrary.NativePrefill,out bool test)) {
+                var prime=await req.Content!.ReadFromJsonAsync<JsonObject>(ct);
+                Check(test && uri.AbsolutePath=="/native/prefill" && (string?)prime!["messages"]![1]!["content"]=="","Only prefill the prefix");
+                Primes++; primed=true;
+                await Task.Delay(20,ct);
+                return Reply(new {tokens=80});
+            }
             req.Options.TryGetValue(ModelLibrary.InventoryBackend,out bool target);
             if(!req.Options.TryGetValue(ModelLibrary.BenchmarkBackend,out bool native))
                 Check(uri.AbsolutePath=="/api/tags" && !target,"Missing benchmark target");
@@ -124,7 +131,39 @@ internal static class ComparisonTests
         Check(!File.ReadAllText(path).Contains("private-") && !File.ReadAllText(path).Contains("search_entities"),"No voice content persisted");
     }
 
+    sealed class Clock:TimeProvider {
+        public long Now;
+        public override long GetTimestamp()=>Now;
+    }
+
+    static async Task Listening() {
+        var clock=new Clock();
+        var gate=new VoicePrefill(clock);
+        var cfg=new RuntimeSettings {NativeLlamaEnabled=true,VoicePrefillEnabled=true,VoicePreparationMode="awake_only"};
+        Check(gate.Offer("a","b",cfg with {NativeLlamaEnabled=false})==null,"Native only");
+        var input=new PrefillInput(gate.Offer("a","b",cfg)!.Value,"a","b","gateway-voice",2048,"system",[]);
+        Check(gate.Start(input with {Satellite="other"},cfg,default)==null,"Satellite binding");
+        Check(gate.Start(input,cfg with {},default)==null,"Settings binding");
+        clock.Now+=clock.TimestampFrequency*4;
+        Check(gate.Start(input,cfg,default)==null,"Expired ticket");
+        input=input with {Ticket=gate.Offer("a","b",cfg)!.Value};
+        Check(input.Prepare(Model,false,cfg)!["messages"]![1]!["content"]!.ToString()=="","No transcript");
+        var work=gate.Start(input,cfg,default)!;
+        var ready=gate.YieldToWhisper(2000,default);
+        Check(work.IsCancellationRequested && !ready.IsCompleted,"Wait for native stop");
+        gate.Finish("yielded",0,true);
+        Check(await ready && gate.Offer("a","b",cfg)==null,"Whisper priority");
+        gate.EndWhisper();
+        Check(gate.Start(input,cfg,default)==null,"No replay");
+        input=input with {Ticket=gate.Offer("a","b",cfg)!.Value};
+        gate.Start(input,cfg,default);
+        Check(!await gate.YieldToWhisper(1,default),"CPU fallback on late drain");
+        gate.EndWhisper();
+        gate.Finish("yielded",0,false);
+    }
+
     public static async Task Run(string root) {
+        await Listening();
         await Voice(root,false);
         await Voice(root,true);
         async Task<ModelLibrary.Job> Run(Engines engines,string name,bool telemetry=false,bool cancel=false) {

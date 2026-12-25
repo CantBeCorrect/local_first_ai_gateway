@@ -54,7 +54,8 @@ def choices(hass, gateway_url=None):
     return {"agents": options("conversation", "ollama"), "speech": options("tts", "wyoming")}
 
 
-async def _prepare(hass, user_id, agent_id, speech, overlap, gateway_url):
+async def _prepare(hass, user_id, agent_id, speech, overlap, gateway_url, *, run=None):
+    """Render a detached system prompt under the initiating user or live pipeline context."""
     from homeassistant.components import conversation
     from homeassistant.components.conversation.chat_log import current_chat_log
     from homeassistant.components.ollama.const import CONF_NUM_CTX, CONF_THINK, DEFAULT_NUM_CTX
@@ -63,6 +64,8 @@ async def _prepare(hass, user_id, agent_id, speech, overlap, gateway_url):
     from homeassistant.core import Context
 
     available = choices(hass, gateway_url)
+    if run is not None and agent_id not in available["agents"]:
+        agent_id = conversation.async_get_agent(hass, agent_id).entity_id
     if agent_id not in available["agents"] or (speech and speech not in available["speech"]):
         raise ValueError
     agent = conversation.async_get_agent(hass, agent_id)
@@ -70,8 +73,11 @@ async def _prepare(hass, user_id, agent_id, speech, overlap, gateway_url):
     # A detached log avoids both conversation history and the agent's tool executor.
     log = conversation.ChatLog(hass, uuid4().hex)
     request = conversation.ConversationInput(
-        text="", context=Context(user_id=user_id), conversation_id=log.conversation_id,
-        device_id=None, satellite_id=None, language=hass.config.language, agent_id=agent_id,
+        text="", context=run.context if run is not None else Context(user_id=user_id), conversation_id=log.conversation_id,
+        device_id=run.device_id if run is not None else None,
+        satellite_id=run.satellite_id if run is not None else None,
+        language=run.pipeline.conversation_language if run is not None else hass.config.language,
+        agent_id=agent_id,
     )
     token = current_chat_log.set(log)
     try:
@@ -82,11 +88,14 @@ async def _prepare(hass, user_id, agent_id, speech, overlap, gateway_url):
     finally:
         current_chat_log.reset(token)
     tools = [_format_tool(tool, log.llm_api.custom_serializer) for tool in log.llm_api.tools] if log.llm_api else []
-    return {
-        "systemPrompt": log.content[0].content, "tools": tools, "probes": _probes(tools),
+    data = {
+        "systemPrompt": log.content[0].content, "tools": tools,
         "context": int(settings.get(CONF_NUM_CTX, DEFAULT_NUM_CTX)),
-        "think": settings.get(CONF_THINK), "synthesize": bool(speech), "overlapMs": overlap,
+        "think": settings.get(CONF_THINK),
     }
+    if run is not None:
+        return {**data, "alias": settings["model"]}
+    return {**data, "probes": _probes(tools), "synthesize": bool(speech), "overlapMs": overlap}
 
 
 async def _first_audio(hass, speech, text):

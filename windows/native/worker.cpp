@@ -9,6 +9,50 @@
 #include <io.h>
 #endif
 
+// Use the same template and tokenizer as the authoritative chat. Comparing
+// two different first user tokens excludes the generation marker and any
+// template suffix. llama.cpp rechecks actual token IDs on every continuation.
+static void prefill(server_routes & routes, json body, int context) {
+    const std::function<bool()> stop = [] { return false; };
+    auto call = [&](auto & route, const json & payload) {
+        const auto text = payload.dump();
+        server_http_req req{{}, {}, {}, {}, text, {}, stop};
+        auto res = route(req);
+        if (!res || res->status != 200 || res->is_stream()) throw std::runtime_error("prefill failed");
+        res->on_complete();
+        return json::parse(res->data);
+    };
+    int limit = body.at("limit").get<int>(), batch = body.at("batch").get<int>();
+    if (limit < 64 || limit > 65536 || batch < 32 || batch > 2048) throw std::runtime_error("bounds");
+    auto & chat = body.at("chat");
+    chat["stream"] = false;
+    auto tokens = [&](const char * sentinel) {
+        chat.at("messages").back()["content"] = sentinel;
+        auto rendered = call(routes.post_apply_template, chat).at("prompt");
+        return call(routes.post_tokenize, {{"content",rendered},{"add_special",true},{"parse_special",true}})
+            .at("tokens").get<std::vector<int>>();
+    };
+    auto ids = tokens("A");
+    auto other = tokens("7");
+    size_t count = 0;
+    while (count < ids.size() && count < other.size() && ids[count] == other[count]) ++count;
+    if (count == ids.size() || count == other.size() || count >= (size_t)context) count = 0;
+    count = std::min(count, (size_t)limit);
+    size_t done = 0;
+    while (done < count) {
+        // Cooperative yield before each bounded decode, including after rendering.
+        std::cout << "STEP" << std::endl;
+        std::string command;
+        if (!std::getline(std::cin, command) || command != "+") break;
+        size_t end = std::min(count, done + batch);
+        auto result = call(routes.post_completions, {{"prompt",std::vector<int>(ids.begin(),ids.begin()+end)},
+            {"n_predict",0},{"cache_prompt",true},{"stream",false}});
+        if (result.at("tokens_predicted") != 0 || result.at("tokens_evaluated") != end) throw std::runtime_error("prefill incomplete");
+        done = end;
+    }
+    std::cout << "PREFILLED " << done << std::endl;
+}
+
 int main(int argc, char ** argv) {
     const bool inspect = argc == 3 && std::string(argv[1]) == "--inspect";
     if (!inspect && argc != 5 && argc != 6) return 2;
@@ -84,6 +128,10 @@ int main(int argc, char ** argv) {
     while (std::getline(std::cin, input)) {
         if (input.empty()) break;
         try {
+            if (input.front() == 'P') {
+                prefill(routes, json::parse(input.substr(1)), meta.slot_n_ctx);
+                continue;
+            }
             server_http_req req{{}, {}, {}, {}, input.substr(1), {}, stop};
             auto & handler = input.front() == 'E' ? routes.post_embeddings_oai : input.front() == 'G' ? routes.post_completions_oai : routes.post_chat_completions;
             auto res = handler(req);
