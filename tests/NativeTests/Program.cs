@@ -39,6 +39,20 @@ try {
     }
     Register("toy",args[1]);
     Register("tools",args[2]);
+    // Ollama on Windows copies v2 manifests into the tag tree. Exercise
+    // both a regular one and a list pointing to a digest-verified child.
+    var v2=Directory.CreateDirectory(Path.Combine(root.FullName,"manifests-v2","ollama.com","library"));
+    var toy=File.ReadAllBytes(Path.Combine(root.FullName,"manifests","registry.ollama.ai","library","toy","latest"));
+    var variant=Convert.ToHexStringLower(SHA256.HashData(toy));
+    File.WriteAllBytes(Path.Combine(blobs.FullName,"sha256-"+variant),toy);
+    var imported=Directory.CreateDirectory(Path.Combine(v2.FullName,"current"));
+    File.WriteAllBytes(Path.Combine(imported.FullName,"latest"),toy);
+    File.WriteAllText(Path.Combine(imported.FullName,"multi"),JsonContentNode(new {
+        manifests=new[]{new {runner="mlx",digest="ignored"},new {runner="llamacpp",digest="sha256:"+variant}}
+    }).ToJsonString());
+    File.WriteAllText(Path.Combine(imported.FullName,"broken"),JsonContentNode(new {
+        manifests=new[]{new {runner="llamacpp",digest="sha256:../invalid"}}
+    }).ToJsonString());
     var verifier=Path.Combine(root.FullName,"key");
     var token=Guid.NewGuid().ToString();
     File.WriteAllBytes(verifier,SHA256.HashData(SHA256.HashData(Encoding.UTF8.GetBytes("lfag-native-v1|"+token))));
@@ -55,6 +69,9 @@ try {
         Check(res.IsSuccessStatusCode,path+" "+text);
         return JsonNode.Parse(text)!;
     }
+    var tags=(await Send("api/tags"))["models"]!.AsArray().Select(m=>m!["name"]!.ToString()).ToArray();
+    Check(tags.Contains("current:latest") && tags.Contains("current:multi") && !tags.Contains("current:broken"),"Ollama v2 inventory");
+    Check((await Send("api/show",new {model="current:multi"}))["model_info"]!=null,"Ollama v2 metadata");
     const string model="toy:latest";
     Check((await Send("api/ps"))["models"]!.AsArray().Count==0,"Eager load");
     Check((await client.PostAsJsonAsync("api/generate",new {model="../toy",prompt=""})).StatusCode==HttpStatusCode.BadRequest,"Path traversal");

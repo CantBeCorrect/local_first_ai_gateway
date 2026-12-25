@@ -40,8 +40,18 @@ $ollamaData=Join-Path $env:ProgramData 'LocalFirstAiGatewayOllama'
 foreach ($name in @($agentName,$ollamaName)) { if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "Service $name already exists. Use the documented upgrade/uninstall procedure." } }
 foreach ($dir in @($base,$agentData,$ollamaData)) { if (Test-Path -LiteralPath $dir) { throw "Existing directory $dir; review before reinstalling." } }
 if ($emptyLibrary) { $ModelsDirectory=Join-Path $ollamaData 'models' }
-$manifestRoot = Join-Path $ModelsDirectory 'manifests'
-$expectedCount = if (Test-Path -LiteralPath $manifestRoot) { @(Get-ChildItem -LiteralPath $manifestRoot -Recurse -File -Force).Count } else { 0 }
+# Ollama can keep both layouts during migration. Count each named tag once.
+$manifestTags = @{}
+foreach ($layout in @('manifests','manifests-v2')) {
+  $manifestRoot = Join-Path $ModelsDirectory $layout
+  if (Test-Path -LiteralPath $manifestRoot) {
+    foreach ($entry in Get-ChildItem -LiteralPath $manifestRoot -Recurse -File -Force) {
+      $relative=$entry.FullName.Substring($manifestRoot.Length+1) -replace '^registry[.]ollama[.]ai\\','ollama.com\'
+      $manifestTags[$relative]=$true
+    }
+  }
+}
+$expectedCount = $manifestTags.Count
 if ($CopyModelsToServiceStorage) {
   $needed = (Get-ChildItem -LiteralPath $ModelsDirectory -Recurse -File -Force | Measure-Object -Property Length -Sum).Sum
   $driveName = (Split-Path -Qualifier $ollamaData).TrimEnd(':')

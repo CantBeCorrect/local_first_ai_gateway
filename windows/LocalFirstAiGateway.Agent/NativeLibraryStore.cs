@@ -60,9 +60,9 @@ internal sealed class NativeLibraryStore(string root,string binary,HttpClient hu
         return NativeModel.Resolve(root,name);
     }
 
-    IEnumerable<string> Legacy() {
-        var manifests=Path.Combine(root,"manifests");
-        var registry=Path.Combine(manifests,"registry.ollama.ai");
+    IEnumerable<string> Imports(string directory,string host) {
+        var manifests=Path.Combine(root,directory);
+        var registry=Path.Combine(manifests,host);
         if (!Directory.Exists(registry)) yield break;
         Check(manifests);
         Check(registry);
@@ -85,7 +85,9 @@ internal sealed class NativeLibraryStore(string root,string binary,HttpClient hu
             foreach (var path in Directory.EnumerateFiles(storage,"*.json",Safe)) Add(()=>Downloaded(path));
         }
         foreach (var path in Directory.EnumerateFiles(root,"*.gguf",Safe)) Add(()=>Local(path));
-        foreach (var name in Legacy()) Add(()=>NativeModel.Resolve(root,name));
+        foreach (var (directory,host) in NativeModel.Layouts)
+            foreach (var name in Imports(directory,host))
+                if (!result.ContainsKey(name)) Add(()=>NativeModel.Resolve(root,name));
         return result.Values.OrderBy(m=>m.Tag).ToArray();
     }
 

@@ -46,7 +46,7 @@ Back up gateway settings, stop inference, disable automatic restoration and paus
 
 - To keep both engines, use the normal `upgrade-agent.ps1 -LocalModel 'your-model:latest' -ConfirmIdle` command and keep the gateway upstream on desktop port 11434. In the pipeline card, turn on **Use native llama.cpp** to switch model management and inference to the native service on port 11437. For a fresh dual installation, pass `-OllamaDirectory` and your model directory to the installer.
 - To convert a managed installation, first verify the active tag in native mode. Run `.\upgrade-agent.ps1 -LocalModel 'your-model:latest' -ConfirmIdle -Standalone` from the extracted Windows directory. The upgrade retains the existing library and disables launching Ollama. Keep the native switch on, set the gateway upstream to desktop port 11437 and restart the gateway. Confirm the model, heartbeat and a private chat before restoring automatic updates. Do not remove the old model store while using imported tags.
-- An existing Ollama tag needs a single compatible GGUF model layer. Custom system, message and adapter layers are rejected. The native worker uses the GGUF's embedded template and llama.cpp sampling defaults. Ollama-specific template and parameter layers do not transfer.
+- The service reads both legacy and current Windows Ollama tags (`manifests` and `manifests-v2`). An imported model needs a single compatible GGUF model layer. Custom system, message and adapter layers are rejected. The native worker uses the GGUF's embedded template and llama.cpp sampling defaults. Ollama-specific template and parameter layers do not transfer.
 
 ### Home Assistant settings
 
