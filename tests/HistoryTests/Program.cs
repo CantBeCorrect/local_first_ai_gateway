@@ -410,7 +410,7 @@ try {
     if(normalQaScanner.FeedLine(qaChunk)!=CandidateEventKind.VisibleText || normalQaScanner.OutboundLength==0)
         throw new Exception("holdFalseCompletion scanner unexpectedly delayed normal Round-1 Q&A text");
 
-    // PromptCacheNormalizer relocates volatile HA timestamps out of system onto the latest user message.
+    // Without a unique committed prefix, the timestamp belongs to the latest user.
     var kvReq1=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Current time is 17:58:54. Today's date is 2026-12-18.\nYou are a Home Assistant voice assistant."},{"role":"user","content":"Mach Hue Go blau."}],"tools":[{"type":"function","function":{"name":"find_entities"}}]}""")!.AsObject();
     var kvReq2=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Current time is 17:59:12. Today's date is 2026-12-18.\nYou are a Home Assistant voice assistant."},{"role":"user","content":"Schalte das Licht aus."}],"tools":[{"type":"function","function":{"name":"find_entities"}}]}""")!.AsObject();
     if(!PromptCacheNormalizer.StabilizeSystemTimestamp(kvReq1) || !PromptCacheNormalizer.StabilizeSystemTimestamp(kvReq2))
@@ -433,6 +433,74 @@ try {
     var kvNoTs=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Answer in German. Never mention the current time unless asked."},{"role":"user","content":"Hallo"}]}""")!.AsObject();
     if(PromptCacheNormalizer.StabilizeSystemTimestamp(kvNoTs))
         throw new Exception("PromptCacheNormalizer falsely modified non-timestamp system prompt");
+
+    // Exercise the same ordering as the gateway. HA keeps its original unmodified
+    // messages, including the same system clock for some multi-turn conversations.
+    var clockTracker = new ConversationTracker();
+    JsonArray NormalizeTurn(JsonObject original, string scope, JsonObject? accepted = null)
+    {
+        var request = original.DeepClone().AsObject();
+        var turn = new RequestObservation(context);
+        turn.ObserveInput(request);
+        turn.Correlate(clockTracker, request, scope, affinity:false, attribute:false);
+        if (!turn.StabilizeSystemTimestamp(request) || turn.StabilizeSystemTimestamp(request))
+            throw new Exception("Clock normalization must apply exactly once");
+        if (accepted is not null) turn.ObserveAnswer(accepted);
+        return request["messages"]!.AsArray();
+    }
+    const string systemClock = "Use HA.\nCurrent time is 23:59:59. Today's date is 2026-12-18.";
+    var clockStart = Chat(("system",systemClock),("user","kitchen"));
+    var acceptedText = new JsonObject { ["role"]="assistant", ["content"]="done" };
+    var clockFirst = NormalizeTurn(clockStart, "clock", toolAnswer);
+    var withResult = clockStart.DeepClone().AsObject();
+    withResult["messages"]!.AsArray().Add(toolAnswer.DeepClone());
+    withResult["messages"]!.AsArray().Add(new JsonObject { ["role"]="tool", ["content"]="{}" });
+    var clockTool = NormalizeTurn(withResult, "clock", acceptedText);
+    var spoken = withResult.DeepClone().AsObject();
+    spoken["messages"]!.AsArray().Add(acceptedText.DeepClone());
+    spoken["messages"]!.AsArray().Add(new JsonObject { ["role"]="user", ["content"]="and the hall" });
+    var clockSpoken = NormalizeTurn(spoken, "clock", acceptedText);
+    if (!JsonNode.DeepEquals(clockFirst[1],clockTool[1]) ||
+        !Enumerable.Range(0,clockTool.Count).All(i=>JsonNode.DeepEquals(clockTool[i],clockSpoken[i])) ||
+        clockSpoken[5]!["content"]!.ToString()!="and the hall")
+        throw new Exception("A tool round or spoken follow-up changed the cached prefix");
+
+    var nextDay = spoken.DeepClone().AsObject();
+    nextDay["messages"]![0]!["content"]="Use HA.\nCurrent time is 00:00:01. Today's date is 2026-12-19.";
+    nextDay["messages"]!.AsArray().Add(acceptedText.DeepClone());
+    nextDay["messages"]!.AsArray().Add(new JsonObject { ["role"]="user", ["content"]="now?" });
+    var refreshed = NormalizeTurn(nextDay, "clock", acceptedText);
+    if (refreshed[1]!["content"]!.ToString()!="kitchen" ||
+        refreshed[7]!["content"]!.ToString()!="[Current time is 00:00:01. Today's date is 2026-12-19.]\nnow?")
+        throw new Exception("A refreshed clock must never be attached to a historical utterance");
+    nextDay["messages"]!.AsArray().Add(acceptedText.DeepClone());
+    nextDay["messages"]!.AsArray().Add(new JsonObject { ["role"]="user", ["content"]="again" });
+    var later = NormalizeTurn(nextDay, "clock");
+    if (!JsonNode.DeepEquals(refreshed[7],later[7]) || later[9]!["content"]!.ToString()!="again")
+        throw new Exception("The newly established clock position did not survive a continuation");
+
+    var clockSecond = Chat(("system",systemClock),("user","kitchen"),("assistant","done"),("user","hall"));
+    NormalizeTurn(clockStart, "duplicate-clock", acceptedText);
+    NormalizeTurn(clockStart, "duplicate-clock", acceptedText);
+    NormalizeTurn(clockStart, "not-committed");
+    foreach (var scope in new[] { "duplicate-clock", "not-committed", "unrelated" })
+    {
+        var unmatched = NormalizeTurn(clockSecond, scope);
+        if (unmatched[1]!["content"]!.ToString()!="kitchen" ||
+            !unmatched[3]!["content"]!.ToString().EndsWith("\nhall"))
+            throw new Exception($"Clock placement leaked through {scope}");
+    }
+    NormalizeTurn(clockStart, "changed-system", acceptedText);
+    var changedSystem = clockSecond.DeepClone().AsObject();
+    changedSystem["messages"]![0]!["content"] = "New area.\n" + systemClock;
+    var changedTurn = NormalizeTurn(changedSystem,"changed-system");
+    if (changedTurn[1]!["content"]!.ToString() != "kitchen" || changedTurn[3]!["content"]!.ToString()=="hall")
+        throw new Exception("Changed system text inherited a clock position");
+    NormalizeTurn(clockStart, "trimmed", acceptedText);
+    NormalizeTurn(clockSecond, "trimmed", acceptedText);
+    var trimmed = NormalizeTurn(Chat(("system",systemClock),("user","hall"),("assistant","done"),("user","office")), "trimmed");
+    if (trimmed[1]!["content"]!.ToString() != "hall" || !trimmed[3]!["content"]!.ToString().EndsWith("\noffice"))
+        throw new Exception("Trimmed history inherited a clock position");
 
     // VoiceRunTelemetryStore records HA prep timings and marks unavailable stages explicitly.
     var telemetryDb=Path.Combine(folder,"voice-runs.db");

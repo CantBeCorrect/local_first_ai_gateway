@@ -787,6 +787,10 @@ views:
         - number.local_first_ai_gateway_desktop_recovery_seconds
         - number.local_first_ai_gateway_local_pool_headroom_mib
         - text.local_first_ai_gateway_local_pool_cold_load_plans
+        - switch.local_first_ai_gateway_use_native_llama_cpp
+        - number.local_first_ai_gateway_native_llama_gpu_layers
+        - number.local_first_ai_gateway_native_llama_cpu_threads
+        - number.local_first_ai_gateway_native_llama_context_tokens
         - switch.local_first_ai_gateway_exclusive_ollama_model_management
         - switch.local_first_ai_gateway_local_pool_idle_eviction_enabled
         - switch.local_first_ai_gateway_gaming_model_eviction_enabled

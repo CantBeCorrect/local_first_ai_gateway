@@ -6,6 +6,8 @@
 
 Local First AI Gateway runs on an always-on Linux server and provides a shared [Ollama](https://ollama.com/) endpoint for Assist, Home Assistant AI Tasks, and custom applications. It serves cached model metadata while the GPU host sleeps, wakes it over Wake-on-LAN for local inference, and schedules competing requests by priority.
 
+On Windows, the [native llama.cpp option](windows/README.md#native-llamacpp) can run local text generation directly from compatible GGUF models in the existing Ollama library. Update the desktop agent and gateway, then use **Use native llama.cpp** in the Home Assistant pipeline card under **Desktop & GPU Protection**. The switch defaults to off.
+
 The gateway supports native Ollama and OpenAI-compatible APIs for streaming chat, text generation, and embeddings. **Cloud routing is opt-in.** You can set a local wait time per routing profile and allow eligible requests to fall back to a cloud provider. Private profiles and embeddings stay local.
 
 > [!TIP]

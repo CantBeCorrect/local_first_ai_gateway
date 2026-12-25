@@ -5,17 +5,19 @@ internal sealed record GpuProcessIdentity(int Pid,int ParentPid,string? Image,lo
 internal static class GpuProcessClassifier {
     internal static GpuProcessKind Classify(int pid,int servicePid,string? supervisorImage,string? ollamaImage,string? runnerImage,
         IReadOnlyDictionary<int,GpuProcessIdentity> processes,long windowStart,
-        int agentServicePid=0,string? agentSupervisorImage=null,string? audioTseImage=null) {
+        int agentServicePid=0,string? agentSupervisorImage=null,string? audioTseImage=null,string? nativeImage=null) {
         static bool Same(string? a,string? b)=>a is not null && b is not null && string.Equals(a,b,StringComparison.OrdinalIgnoreCase);
         if(!processes.TryGetValue(pid,out var leaf) || leaf.Image is null || leaf.Created is not long born || born<=0) return GpuProcessKind.Unidentified;
-        // Stage 4 DirectML AudioTse sidecar: managed only when directly parented by the
-        // SCM-verified LocalFirstAiGatewayAgent service with matching image path and creation order.
-        if(audioTseImage is not null && Same(leaf.Image,audioTseImage)) {
-            if(agentServicePid<=0 || agentSupervisorImage is null || !processes.TryGetValue(agentServicePid,out var agentSvc) ||
-                !Same(agentSvc.Image,agentSupervisorImage) || agentSvc.Created is not long agentBorn || agentBorn<=0)
+        // Both workers run directly under their respective SCM service.
+        // Require the installed image and an independently verified parent.
+        bool native=Same(leaf.Image,nativeImage);
+        if(native || Same(leaf.Image,audioTseImage)) {
+            int parentPid=native ? servicePid : agentServicePid;
+            var expected=native ? supervisorImage : agentSupervisorImage;
+            if(parentPid<=0 || !processes.TryGetValue(parentPid,out var svc) ||
+                !Same(svc.Image,expected) || svc.Created is not long started || started<=0 || born>windowStart)
                 return GpuProcessKind.Unidentified;
-            if(born>windowStart) return GpuProcessKind.Unidentified;
-            return leaf.ParentPid==agentServicePid && agentBorn<born ? GpuProcessKind.Managed : GpuProcessKind.External;
+            return leaf.ParentPid==parentPid && started<born ? GpuProcessKind.Managed : GpuProcessKind.External;
         }
         if(ollamaImage is null) return GpuProcessKind.Unidentified;
         if(!Same(leaf.Image,ollamaImage) && !Same(leaf.Image,runnerImage)) return GpuProcessKind.External;

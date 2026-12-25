@@ -10,6 +10,10 @@ These are default entity IDs for one device named `Local First AI Gateway`. Home
 | `number.local_first_ai_gateway_priority_aging_seconds` | `priorityAgingSeconds` | 1–3600 s |
 | `select.local_first_ai_gateway_default_priority` | `defaultPriority` | background, normal, interactive |
 | `switch.local_first_ai_gateway_inference_enabled` | `inferenceEnabled` | On/off |
+| `switch.local_first_ai_gateway_use_native_llama_cpp` | `nativeLlamaEnabled` | Off selects Ollama, on selects native desktop text inference |
+| `number.local_first_ai_gateway_native_llama_gpu_layers` | `nativeLlamaGpuLayers` | −1 automatic, 0 CPU, 1–1024 offload layers |
+| `number.local_first_ai_gateway_native_llama_cpu_threads` | `nativeLlamaThreads` | 0 automatic, 1–256 threads |
+| `number.local_first_ai_gateway_native_llama_context_tokens` | `nativeLlamaContextTokens` | 128–2097152 tokens, default 8192 |
 | `number.local_first_ai_gateway_metadata_cache_seconds` | `metadataCacheSeconds` | 0–86400 s |
 | `number.local_first_ai_gateway_probe_timeout_seconds` | `probeTimeoutSeconds` | 1–60 s |
 | `number.local_first_ai_gateway_metadata_timeout_seconds` | `metadataTimeoutSeconds` | 1–60 s |
@@ -477,6 +481,10 @@ Resident pools are comma-separated exact local tags. Leave empty to retain the l
 ### v1.5 calibrated cold loads and buffered preemption
 
 - `text.local_first_ai_gateway_local_pool_cold_load_plans`
+- `switch.local_first_ai_gateway_use_native_llama_cpp`
+- `number.local_first_ai_gateway_native_llama_gpu_layers`
+- `number.local_first_ai_gateway_native_llama_cpu_threads`
+- `number.local_first_ai_gateway_native_llama_context_tokens`
 - `switch.local_first_ai_gateway_exclusive_ollama_model_management`
 - `switch.local_first_ai_gateway_local_pool_idle_eviction_enabled`
 - `switch.local_first_ai_gateway_gaming_model_eviction_enabled`

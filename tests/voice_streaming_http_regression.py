@@ -107,7 +107,7 @@ class Local(Handler):
         if b:
             b.started.set()
         try:
-            if prompt.endswith('kv1') or prompt.endswith('kv2'):
+            if prompt.endswith(('kv1', 'kv2', 'kv3')):
                 self.start_stream('application/x-ndjson')
                 self.ndjson('Alles klar.')
                 self.ndjson('', done=True, done_reason='stop', prompt_eval_count=8, eval_count=3, load_duration=1000000)
@@ -468,7 +468,7 @@ def main():
                         {'role': 'user', 'content': utt},
                     ]
                     with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice-private:latest', 'messages': msgs_kv, 'stream': True, 'tools': mixed_tools}), timeout=10) as res:
-                        _ = [json.loads(line) for line in res if line.strip()]
+                        reply_kv = ''.join(json.loads(line)['message']['content'] for line in res if line.strip())
                     until(idle)
                 with LOCK:
                     kv_calls = LOCAL_CALLS[kv_start_idx:]
@@ -477,6 +477,20 @@ def main():
                 assert kv_calls[1]['messages'][0]['content'] == 'Static HA instructions.', kv_calls[1]
                 assert kv_calls[0]['messages'][1]['content'] == "[Current time is 17:58:54. Today's date is 2026-12-18.]\nturn on kitchen light kv1", kv_calls[0]
                 assert kv_calls[1]['messages'][1]['content'] == "[Current time is 17:59:12. Today's date is 2026-12-18.]\ncheck office window kv2", kv_calls[1]
+
+                # The agent resends the original chat log. A spoken follow-up with
+                # the same HA clock must not rewrite earlier messages or tools.
+                msgs_kv.extend([{'role': 'assistant', 'content': reply_kv},
+                                {'role': 'user', 'content': 'and the kitchen window kv3'}])
+                with urllib.request.urlopen(req('/api/chat', {'model': 'gateway-voice-private:latest', 'messages': msgs_kv, 'stream': True, 'tools': mixed_tools}), timeout=10) as res:
+                    res.read()
+                until(idle)
+                with LOCK:
+                    follow = LOCAL_CALLS[kv_start_idx + 2:]
+                assert len(follow) == 1, follow
+                assert follow[0]['messages'][:2] == kv_calls[1]['messages'], follow
+                assert follow[0]['messages'][2:] == msgs_kv[2:], follow
+                assert follow[0]['tools'] == kv_calls[1]['tools'] == mixed_tools, follow
 
                 # Switch explicitly to early_text_with_tools for legacy early-streaming scenarios below.
                 update_settings(voiceDeliveryMode='early_text_with_tools')

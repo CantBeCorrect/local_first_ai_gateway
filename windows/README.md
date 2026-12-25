@@ -4,6 +4,27 @@ Existing installations: use `upgrade-agent.ps1` from the verified v1.1 Windows r
 
 The Windows release contains `agent/LocalFirstAiGateway.Agent.exe` and its self-contained .NET runtime, `install-agent.ps1`, `upgrade-agent.ps1`, `uninstall-agent.ps1` and this document. It does **not** contain Ollama binaries or models. Windows x64 only. No desktop login or auto-login is required for the services to start. GPU inference in Windows session 0 must be verified with the actual GPU driver and Ollama version; service startup alone is not proof that the GPU is usable.
 
+## Native llama.cpp
+
+Use the current Windows x64 release with the matching gateway and Home Assistant integration. Fresh installs, manual upgrades and the signed automatic updater copy the native worker and its CPU and Vulkan backends into the protected `agent/native` directory. The agent sets up the connection at startup. No separate llama.cpp installation, compiler or model conversion is needed on the desktop.
+
+Keep the gateway upstream pointed at the paired desktop's Ollama listener. In the pipeline card, open **Desktop & GPU Protection**. The following settings apply through the gateway's usual idle settings update.
+
+| Home Assistant control | Default | Effect |
+| --- | --- | --- |
+| Use native llama.cpp | Off | Off uses Ollama. On routes local text generation, warmups and residency checks to the native service. |
+| Native llama GPU layers | −1 | Automatic placement. Set 0 for CPU only, or 1–1024 for a requested layer count. GPU acceleration needs a Vulkan-capable driver available to the Windows service. |
+| Native llama CPU threads | 0 | Automatic thread selection, or 1–256 threads. |
+| Native llama context tokens | 8192 | Fallback context, 128–2097152. An explicit request size takes precedence, followed by a nonzero **Warmup context tokens** setting. Size the context to fit available memory. |
+
+The restricted Ollama service starts one native worker on the first load. It keeps the model and its KV cache for the existing keep-alive period. A model, context, GPU layer or thread change can cause a reload. Switching off requests immediate native unload. Switching on leaves existing Ollama loads alone, so their memory may still be occupied until their keep-alive expires. Avoid overlapping large loads on small GPUs. Native warmup loads weights. Repeated prompts can reuse matching token prefixes once HA sends the chat request. The gateway does not guess the next user's prompt or replay a prior conversation during transcription.
+
+**Compatibility.** Use a local registry.ollama.ai model tag with one GGUF weight blob and an appropriate embedded chat template. Ollama remains installed for model inventory, downloads, metadata and embeddings. The worker uses llama.cpp's chat rendering and sampling defaults. Ollama-specific template and parameter layers do not transfer. Models with adapter, custom system or message layers are rejected. Verify tool calling for the selected template before using it with automations. The supported text endpoints are `/api/chat`, `/api/generate`, `/v1/chat/completions` and `/v1/completions`. Images, legacy generation context arrays and `/v1/responses` are unsupported in native mode. Native errors do not silently retry through Ollama. Existing profile cloud permissions still apply.
+
+**Connectivity.** The power agent derives a separate credential from the paired token. The restricted service reads only its verifier. The agent creates the `LocalFirstAiGatewayNative` Windows firewall rule for TCP 11437, scoped to the same single gateway IPv4 address as the managed Ollama rule. Use a trusted isolated network. The desktop hop is HTTP and carries prompts and a bearer credential. Do not publish this port. If the managed rule lacks a single peer, check the agent log and repair the rule. The native worker itself communicates over private standard streams and has no HTTP listener.
+
+**Verification.** Use a private profile to send two short chats with the same system instructions. Check the gateway's running model list and request history for the expected context and cached prompt tokens. Check actual GPU utilization separately. To roll back, turn off the switch. No model files are modified by the worker.
+
 ## v1.1.1 upgrade and safety changes
 
 See [v1.1.1 acceptance](../docs/v1.1.1-upgrade.md). Existing installations use `upgrade-agent.ps1`; no model migration is needed. The v2 heartbeat adds raw safety state and activity revision. Resume uncertainty is bounded to 30 seconds; actual unlock, logon, remote connection, unlocked session or user-present resume remains a sticky veto. Explicit manual sleep/shutdown requires administrator confirmation, no gateway work and a fresh v2 heartbeat; it is deliberately independent of automatic restoration ownership and policy. Save work first; shutdown does not use `/f`. Only broker-observed inference is protected. The new `agent.log` starts at service startup and rotates at 256 KiB, retaining one previous file. Logs do not include tokens or prompt content. Earlier sections are historical.

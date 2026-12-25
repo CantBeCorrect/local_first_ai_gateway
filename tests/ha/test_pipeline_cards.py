@@ -21,6 +21,10 @@ def check_search_scroll(browser, mobile):
         const card = document.createElement('local-first-ai-gateway-pipeline');
         card.setConfig({});
         card.hass = {user:{id:'test',is_admin:true},states:{
+          'switch.local_first_ai_gateway_use_native_llama_cpp':{state:'off'},
+          'number.local_first_ai_gateway_native_llama_gpu_layers':{state:'-1', attributes:{min:-1,max:1024}},
+          'number.local_first_ai_gateway_native_llama_cpu_threads':{state:'0', attributes:{min:0,max:256}},
+          'number.local_first_ai_gateway_native_llama_context_tokens':{state:'8192', attributes:{min:128,max:2097152}},
           'switch.local_first_ai_gateway_audio_clip_retention_enabled':{state:'off'},
           'number.local_first_ai_gateway_audio_clip_queue_capacity':{state:'8', attributes:{min:1,max:64}}
         }};
@@ -52,6 +56,12 @@ def check_search_scroll(browser, mobile):
     # Simulate a state refresh halfway through the fade.
     card.evaluate("el => { el._selection.arrived -= 10000; el.render(true); }")
     assert 0.35 < field.evaluate("el => +getComputedStyle(el,'::after').opacity") <= 0.51
+    search.fill("use_native_llama_cpp")
+    card.locator('.search-option[data-setting$="use_native_llama_cpp"]').click()
+    card.get_by_role("switch", name="Use native llama.cpp").wait_for()
+    for key, expected in (("gpu_layers", "-1"), ("cpu_threads", "0"), ("context_tokens", "8192")):
+        field = card.locator(f'.field[data-setting$="native_llama_{key}"]')
+        assert field.get_by_role("spinbutton").input_value() == expected
     page.close()
 
 

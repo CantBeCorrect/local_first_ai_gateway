@@ -13,7 +13,7 @@ foreach($name in @('LocalFirstAiGatewayAgent','LocalFirstAiGatewayOllama')) {
     if($LASTEXITCODE -ne 0){throw "Service deletion failed: $name"}
   }
 }
-foreach($rule in @('LocalFirstAiGatewayOllama','LocalFirstAiGatewayAudioTse')) {
+foreach($rule in @('LocalFirstAiGatewayOllama','LocalFirstAiGatewayAudioTse','LocalFirstAiGatewayNative')) {
   if((Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue) -and $PSCmdlet.ShouldProcess($rule,'Remove firewall rule')) { Remove-NetFirewallRule -Name $rule }
 }
 Write-Host 'Files, secrets, models and model-directory ACLs retained intentionally. Review and remove service-specific model permissions and installation directories separately. Never delete the model directory as part of uninstall.'

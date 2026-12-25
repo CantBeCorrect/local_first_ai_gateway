@@ -46,8 +46,16 @@ sealed class OllamaService : ServiceBase
     private void Run() {
         using var http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseProxy=false,UseCookies=false }) { Timeout=TimeSpan.FromSeconds(2) };
         string probe=$"http://{cfg.ListenAddress}:11434/api/version";
+        NativeDesktop? native = null;
         try {
             while(!stop.IsSet) {
+                if (native is null && File.Exists(NativeProvisioning.Binary) && File.Exists(NativeProvisioning.KeyFile)) {
+                    try {
+                        native = NativeDesktop.StartAsync(IPAddress.Parse(cfg.ListenAddress), 11437, cfg.ModelsDirectory,
+                            NativeProvisioning.Binary, NativeProvisioning.KeyFile).GetAwaiter().GetResult();
+                        Log("Native desktop inference available.");
+                    } catch (Exception ex) { Log("Native startup failed: " + ex.GetType().Name); }
+                }
                 try {
                     if(child is null || child.HasExited) {
                         if(child is not null) { Log("Ollama exited with code "+child.ExitCode); child.Dispose(); child=null; }
@@ -62,6 +70,7 @@ sealed class OllamaService : ServiceBase
                 stop.Wait(TimeSpan.FromSeconds(10));
             }
         } finally {
+            native?.DisposeAsync().AsTask().GetAwaiter().GetResult();
             try { if(child is { HasExited:false }) { child.Kill(entireProcessTree:true); child.WaitForExit(3000); } } catch(Exception) { }
             child?.Dispose();
             FlushLogs();

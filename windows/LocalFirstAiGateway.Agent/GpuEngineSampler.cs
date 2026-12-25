@@ -114,7 +114,7 @@ internal sealed class GpuEngineSampler : IDisposable
                 static void AddValue(Dictionary<string,double> target,string engine,double value)=>target[engine]=Math.Min(100,target.GetValueOrDefault(engine)+value);
                 foreach(var item in items) {
                     if(!processes.TryGetValue(item.Pid,out var kind))
-                        processes[item.Pid]=kind=GpuProcessClassifier.Classify(item.Pid,servicePid,Environment.ProcessPath,executable,runner,identities,windowStart,agentServicePid,Environment.ProcessPath,audioTseExe);
+                        processes[item.Pid]=kind=GpuProcessClassifier.Classify(item.Pid,servicePid,Environment.ProcessPath,executable,runner,identities,windowStart,agentServicePid,Environment.ProcessPath,audioTseExe,Path.Combine(AppContext.BaseDirectory,"native","lfag-native.exe"));
                     AddValue(kind==GpuProcessKind.Managed?own:kind==GpuProcessKind.External?external:unidentified,item.Engine,item.Value);
                     if(kind!=GpuProcessKind.Managed) AddValue(protectedEngines,item.Engine,item.Value);
                 }

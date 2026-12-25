@@ -159,6 +159,10 @@ public sealed class RequestObservation
         match=index.Begin(input,scope+"|"+Endpoint+"|"+(ConversationId??"")); tracker=index;
         if(match is not null && ConversationId is null && attribute) { ConversationId=match.Id; ConversationAttribution="inferred"; }
     }
+    public bool StabilizeSystemTimestamp(JsonObject input) =>
+        PromptCacheNormalizer.StabilizeSystemTimestamp(input, tracker is not null && match is not null
+            ? (system, latest) => tracker.PlaceTimestamp(match, system, latest) : null);
+
     private static string? BoundedText(JsonNode? node, int max=8192) =>
         node is JsonValue value && value.TryGetValue<string>(out var text) && !string.IsNullOrEmpty(text)
             ? Bound(text,max) : null;

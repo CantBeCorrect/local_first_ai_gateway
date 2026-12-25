@@ -14,10 +14,13 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
     private readonly object gate = new();
     private readonly Dictionary<string, Candidate> candidates = new(StringComparer.Ordinal);
     private const int Capacity = 4096, MaxBytes=256*1024;
-    private sealed record Candidate(string? Id, DateTimeOffset Expires, DateTimeOffset AffinityExpires, bool LocalAffinity, int Failures, Guid? PreparedEpoch=null, string? Model=null, bool PrivacyTainted=false);
+    internal sealed record TimestampPlacement(string SystemFingerprint, int MessageIndex);
+    private sealed record Candidate(string? Id, DateTimeOffset Expires, DateTimeOffset AffinityExpires, bool LocalAffinity, int Failures, Guid? PreparedEpoch=null, string? Model=null, bool PrivacyTainted=false, TimestampPlacement? Timestamp=null);
     public sealed record Match(string Id, string Fingerprint, bool LocalAffinity = false, int Failures = 0, Guid? PreparedEpoch=null, bool Continued=false, string? Model=null, bool PrivacyTainted=false) {
         private int committed;
         internal string? AcceptedFingerprint { get; set; }
+        internal TimestampPlacement? PreviousTimestamp { get; init; }
+        internal TimestampPlacement? Timestamp { get; set; }
         internal bool TryCommit() => Interlocked.Exchange(ref committed,1)==0;
     }
     private sealed record Message(string Role,string Text,string Calls,int CallCount);
@@ -92,9 +95,24 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
             // Consume a unique continuation only. A branch, retry, duplicate answer or
             // competing candidate must not silently join another conversation.
             if(prefix is not null && candidates.Remove(prefix,out var candidate) && candidate.Id is not null)
-                return new(candidate.Id,chain,candidate.LocalAffinity && candidate.AffinityExpires>clock.GetUtcNow(),candidate.Failures,candidate.AffinityExpires>clock.GetUtcNow()?candidate.PreparedEpoch:null,true,candidate.Model,candidate.PrivacyTainted);
+                return new(candidate.Id,chain,candidate.LocalAffinity && candidate.AffinityExpires>clock.GetUtcNow(),candidate.Failures,candidate.AffinityExpires>clock.GetUtcNow()?candidate.PreparedEpoch:null,true,candidate.Model,candidate.PrivacyTainted) {
+                    PreviousTimestamp = candidate.Timestamp
+                };
             return new("inferred-"+Guid.NewGuid().ToString("N"),chain);
         }
+    }
+    // HA can reuse the same clock line throughout a chat. Keep its original position
+    // only on a unique continuation with the same leading system text (including clock).
+    // Keep this independent of the conversation fingerprint used for privacy and affinity.
+    internal int PlaceTimestamp(Match match, string systemText, int latestUser)
+    {
+        if (Encoding.UTF8.GetByteCount(systemText) > MaxBytes) return latestUser;
+        var fingerprint = Hash("system:" + systemText);
+        var previous = match.PreviousTimestamp;
+        var index = previous?.SystemFingerprint == fingerprint && previous.MessageIndex <= latestUser
+            ? previous.MessageIndex : latestUser;
+        match.Timestamp = new(fingerprint, index);
+        return index;
     }
     public void Finish(Match match,string answer,bool localAffinity=false) => Finish(match,new JsonObject { ["role"]="assistant",["content"]=answer },localAffinity);
     // Only call Finish with the accepted response, never a speculative candidate.
@@ -114,7 +132,7 @@ public sealed class ConversationTracker(TimeProvider? timeProvider = null)
             if(candidates.Count>=Capacity) candidates.Remove(candidates.MinBy(p=>p.Value.Expires).Key);
             match.AcceptedFingerprint=fingerprint;
             bool tainted=id is not null && (match.PrivacyTainted || privacyTainted);
-            candidates[fingerprint]=new(id,clock.GetUtcNow()+TimeSpan.FromMinutes(Math.Max(30,affinityMinutes)),clock.GetUtcNow()+TimeSpan.FromMinutes(affinityMinutes),id is not null && localAffinity,localAffinity?failures:0,null,model,tainted);
+            candidates[fingerprint]=new(id,clock.GetUtcNow()+TimeSpan.FromMinutes(Math.Max(30,affinityMinutes)),clock.GetUtcNow()+TimeSpan.FromMinutes(affinityMinutes),id is not null && localAffinity,localAffinity?failures:0,null,model,tainted,match.Timestamp);
         }
     }
     public void InvalidateModel(string model) {

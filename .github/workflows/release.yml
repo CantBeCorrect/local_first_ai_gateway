@@ -166,6 +166,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows agent publish failed' }
           dotnet publish windows/LocalFirstAiGateway.AudioTse/LocalFirstAiGateway.AudioTse.csproj -c Release -r win-x64 --self-contained true -o (Join-Path $root 'agent\audio-tse')
           if ($LASTEXITCODE -ne 0) { throw 'Windows AudioTse sidecar publish failed' }
+          & ./windows/native/build.ps1 -Destination (Join-Path $root "agent/native")
+          python -m pip install gguf==0.19.0
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture generator installation failed' }
+          python tools/llama-prefill/make_fixture.py
+          if ($LASTEXITCODE -ne 0) { throw 'Native fixture generation failed' }
+          python tools/llama-prefill/make_fixture.py --tools
+          if ($LASTEXITCODE -ne 0) { throw 'Tool fixture generation failed' }
+          dotnet run --project tests/NativeTests -c Release -- (Join-Path $root 'agent/native/lfag-native.exe') (Join-Path $PWD 'toy.gguf') (Join-Path $PWD 'toy-tools.gguf')
+          if ($LASTEXITCODE -ne 0) { throw 'Native worker and backend switching tests failed' }
           dotnet run --project tests/WindowsAgentTests/WindowsAgentTests.csproj -c Release
           if ($LASTEXITCODE -ne 0) { throw 'Windows agent unit tests failed' }
           foreach ($script in @('install-agent.ps1','upgrade-agent.ps1','uninstall-agent.ps1','enable-auto-update.ps1','auto-update-agent.ps1','updater-common.ps1','release-signature.ps1','update-worker.ps1','updater-task.ps1')) {

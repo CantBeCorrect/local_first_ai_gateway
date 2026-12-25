@@ -1,0 +1,212 @@
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+using System.Diagnostics;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+internal sealed class NativeDesktop : IAsyncDisposable
+{
+    readonly WebApplication app;
+    readonly string root, binary, verifierPath;
+    readonly SemaphoreSlim gate = new(1,1);
+    readonly Timer expiry;
+    readonly CancellationTokenSource stopping = new();
+    sealed record Load(NativeModel Model,int Context,int Layers,int Threads);
+    volatile Load? resident;
+    Process? worker;
+    bool supportsTools;
+    long idleUntil;
+
+    NativeDesktop(IPAddress address,int port,string root,string binary,string verifierPath) {
+        this.root=root; this.binary=binary; this.verifierPath=verifierPath;
+        var builder=WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(server => {
+            server.AddServerHeader=false;
+            server.Limits.MaxRequestBodySize=64*1024*1024;
+            server.Listen(address,port);
+        });
+        app=builder.Build();
+        app.Run(Handle);
+        expiry=new Timer(_ => {
+            if (!gate.Wait(0)) return;
+            try { if (worker != null && (worker.HasExited || Environment.TickCount64 >= idleUntil)) Stop(); }
+            finally { gate.Release(); }
+        },null,1000,1000);
+    }
+
+    public static async Task<NativeDesktop> StartAsync(IPAddress address,int port,string root,string binary,string verifierPath) {
+        var host=new NativeDesktop(address,port,root,binary,verifierPath);
+        try { await host.app.StartAsync(); return host; }
+        catch { await host.DisposeAsync(); throw; }
+    }
+
+    public async ValueTask DisposeAsync() {
+        stopping.Cancel();
+        await expiry.DisposeAsync();
+        await gate.WaitAsync();
+        try { Stop(); } finally { gate.Release(); }
+        await app.StopAsync();
+        await app.DisposeAsync();
+        stopping.Dispose();
+    }
+
+    void Stop() {
+        resident=null;
+        if (worker is null) return;
+        try {
+            if (!worker.HasExited) { worker.Kill(); worker.WaitForExit(3000); }
+        } catch (InvalidOperationException) { }
+        finally { worker.Dispose(); worker=null; }
+    }
+
+    bool Authorized(HttpRequest req) {
+        string header=req.Headers.Authorization.ToString();
+        Span<byte> token=stackalloc byte[32];
+        return header.StartsWith("Bearer ",StringComparison.Ordinal) &&
+            Convert.TryFromBase64Chars(header.AsSpan(7),token,out int length) && length==32 &&
+            CryptographicOperations.FixedTimeEquals(SHA256.HashData(token),File.ReadAllBytes(verifierPath));
+    }
+
+    static int Number(HttpRequest req,string key,int min,int max) =>
+        int.TryParse(req.Headers["X-Native-"+key],out var n) && n>=min && n<=max ? n : throw new InvalidDataException();
+
+    static int Context(HttpRequest req,JsonObject body) {
+        if (body["options"]?["num_ctx"] is not JsonValue val) return Number(req,"Context",1,2097152);
+        var n=val.GetValue<double>();
+        return n is >=1 and <=2097152 && n==Math.Truncate(n) ? (int)n : throw new InvalidDataException();
+    }
+
+    static int Keep(HttpRequest req,JsonObject body) {
+        var value=body["keep_alive"]?.ToString();
+        if (value is "0" or "0s") return 0;
+        if (value != null && value.EndsWith('s') && int.TryParse(value[..^1],out var seconds) && seconds is >=1 and <=3600)
+            return seconds;
+        return Number(req,"Keep",1,3600);
+    }
+
+    async Task Handle(HttpContext http) {
+        var req=http.Request;
+        var res=http.Response;
+        using var cancel=CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted,stopping.Token);
+        var ct=cancel.Token;
+        try {
+            if (!Authorized(req)) { res.StatusCode=401; return; }
+            var path=req.Path.Value!;
+            if (HttpMethods.IsGet(req.Method)) {
+                if (path=="/api/version") { await res.WriteAsJsonAsync(new {version="llama.cpp-b13368"},ct); return; }
+                if (path!="/api/ps") { res.StatusCode=404; return; }
+                var item=resident;
+                // Do not queue readiness polls behind generation.
+                object[] models=item is null || item.Layers!=Number(req,"Layers",-1,1024) ||
+                    item.Threads!=Number(req,"Threads",0,256) ? [] :
+                    [new {name=item.Model.Tag,model=item.Model.Tag,digest=item.Model.Digest,size=item.Model.Size,context_length=item.Context}];
+                await res.WriteAsJsonAsync(new {models},ct);
+                return;
+            }
+            if (!HttpMethods.IsPost(req.Method)) { res.StatusCode=405; return; }
+            if (path=="/native/unload") {
+                await gate.WaitAsync(ct);
+                try { Stop(); res.StatusCode=204; } finally { gate.Release(); }
+                return;
+            }
+            if (path is not ("/api/chat" or "/api/generate" or "/v1/chat/completions" or "/v1/completions")) { res.StatusCode=404; return; }
+            var body=await JsonNode.ParseAsync(req.Body,cancellationToken:ct) as JsonObject ?? throw new InvalidDataException();
+            var chat=new NativeChat(path,body);
+            int keep=Keep(req,body);
+            var target=new Load(NativeModel.Resolve(root,chat.Model),Context(req,body),Number(req,"Layers",-1,1024),Number(req,"Threads",0,256));
+            var command=chat.Residency ? null : chat.Command();
+            await gate.WaitAsync(ct);
+            try {
+                if (command is null && keep==0) {
+                    if (resident?.Model.Tag==target.Model.Tag) Stop();
+                } else {
+                    if (target!=resident || worker is not {HasExited:false}) await StartWorker(target,ct);
+                    idleUntil=Environment.TickCount64+keep*1000L;
+                }
+                if (command is null) {
+                    await res.WriteAsJsonAsync(new {model=chat.Model,created_at=DateTime.UtcNow,done=true,response="",done_reason=keep==0?"unload":"load"},ct);
+                } else {
+                    if (chat.RequiresTools && !supportsTools) {
+                        res.StatusCode=400;
+                        await res.WriteAsJsonAsync(new {error="The GGUF chat template does not support tool definitions and calls."},ct);
+                        return;
+                    }
+                    await Generate(chat,command,res,ct);
+                    if (keep==0) Stop();
+                    else idleUntil=Environment.TickCount64+keep*1000L;
+                }
+            } catch { Stop(); throw; } // A partial frame must never reach the next client.
+            finally { gate.Release(); }
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { http.Abort(); }
+        catch (Exception ex) {
+            if (res.HasStarted) { http.Abort(); return; }
+            res.StatusCode=ex is InvalidDataException or JsonException or InvalidOperationException or FileNotFoundException or DirectoryNotFoundException ? 400 : 502;
+            await res.WriteAsJsonAsync(new {error=res.StatusCode==400 ?
+                "Unsupported native request or model. Use a local text GGUF and compatible chat template." :
+                "Native llama.cpp worker failed to load or generate."});
+        }
+    }
+
+    // Redirected anonymous pipes on Windows may still block in a synchronous
+    // read when the request is cancelled. Close the exact child owning the pipe.
+    static CancellationTokenRegistration Interrupt(Process child,CancellationToken ct) =>
+        ct.Register(() => {
+            try { if (!child.HasExited) child.Kill(); }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) {}
+        });
+
+    async Task StartWorker(Load target,CancellationToken ct) {
+        Stop();
+        var psi=new ProcessStartInfo(binary) {
+            UseShellExecute=false, CreateNoWindow=true, WorkingDirectory=Path.GetDirectoryName(binary)!,
+            RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true,
+            StandardInputEncoding=new UTF8Encoding(false), StandardOutputEncoding=Encoding.UTF8,
+            ArgumentList={target.Model.FileName,target.Context.ToString(),target.Layers.ToString(),target.Threads.ToString()}
+        };
+        worker=Process.Start(psi) ?? throw new IOException();
+        // Native diagnostics can contain prompts. Drain without recording them.
+        worker.BeginErrorReadLine();
+        using var interrupt=Interrupt(worker,ct);
+        var ready=await worker.StandardOutput.ReadLineAsync(ct);
+        var fields=ready?.Split(' ');
+        if (fields is not ["READY",var size,"tools" or "text"] || !int.TryParse(size,out var actual) || actual<target.Context)
+            throw new IOException();
+        supportsTools=fields[2]=="tools";
+        resident=target;
+    }
+
+    async Task Generate(NativeChat chat,string command,HttpResponse res,CancellationToken ct) {
+        var proc=worker!;
+        using var interrupt=Interrupt(proc,ct);
+        await proc.StandardInput.WriteLineAsync(command.AsMemory(),ct);
+        res.ContentType=!chat.Stream ? "application/json" : chat.Ollama ? "application/x-ndjson" : "text/event-stream";
+        bool done=false;
+        while (true) {
+            var line=await proc.StandardOutput.ReadLineAsync(ct) ?? throw new IOException();
+            if (line.Length==0) continue;
+            if (line=="END") break;
+            if (line=="ERROR") throw new InvalidDataException();
+            if (line=="data: [DONE]") { done=true; continue; }
+            var data=line.StartsWith("data: ",StringComparison.Ordinal) ? line[6..] : line;
+            var chunk=JsonNode.Parse(data) ?? throw new InvalidDataException();
+            if (chunk["error"]!=null) throw new InvalidDataException();
+            if (chat.Ollama) {
+                if (chat.Accept(chunk) is {} frame) await res.WriteAsync(frame.ToJsonString()+"\n",ct);
+            } else {
+                await res.WriteAsync(chat.Stream ? "data: "+data+"\n\n" : data,ct);
+            }
+        }
+        if (chat.Ollama) {
+            foreach (var frame in chat.Finish()) await res.WriteAsync(frame.ToJsonString()+"\n",ct);
+        } else if (chat.Stream) {
+            if (!done) throw new IOException();
+            await res.WriteAsync("data: [DONE]\n\n",ct);
+        }
+    }
+}

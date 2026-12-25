@@ -21,6 +21,10 @@ public sealed record RuntimeSettings
     // A cold-load plan is bound to an exact installed digest, allocated context,
     // and administrator-measured conservative peak VRAM (MiB).
     public string LocalPoolColdLoadPlans { get; init; } = "";
+    public bool NativeLlamaEnabled { get; init; } = false;
+    public int NativeLlamaGpuLayers { get; init; } = -1;
+    public int NativeLlamaThreads { get; init; } = 0;
+    public int NativeLlamaContextTokens { get; init; } = 8192;
     public bool ExclusiveOllamaModelManagement { get; init; } = false;
     public bool LocalPoolIdleEvictionEnabled { get; init; } = false;
     public bool GamingModelEvictionEnabled { get; init; } = false;
@@ -219,6 +223,10 @@ public sealed record RuntimeSettings
             DefaultPriority = (g["DefaultPriority"] ?? "normal").Trim().ToLowerInvariant(), WakeTimeoutSeconds = g.GetValue("WakeTimeoutSeconds",120),
             InferenceEnabled = g.GetValue("InferenceEnabled",true), WakeEnabled = g.GetValue("WakeEnabled",true), WakeRetrySeconds = g.GetValue("WakeRetrySeconds",5), WakePollSeconds = g.GetValue("WakePollSeconds",1),
             MetadataCacheSeconds = g.GetValue("MetadataCacheSeconds",60), ProbeTimeoutSeconds = g.GetValue("ProbeTimeoutSeconds",2), MetadataTimeoutSeconds = g.GetValue("MetadataTimeoutSeconds",3),
+            NativeLlamaEnabled = r.GetValue("NativeLlamaEnabled",false),
+            NativeLlamaGpuLayers = r.GetValue("NativeLlamaGpuLayers",-1),
+            NativeLlamaThreads = r.GetValue("NativeLlamaThreads",0),
+            NativeLlamaContextTokens = r.GetValue("NativeLlamaContextTokens",8192),
             LocalModel = (r["LocalModel"] ?? "").Trim(), CloudEnabled = r.GetValue("CloudEnabled",false), KeepAliveSeconds = r.GetValue("KeepAliveSeconds",60), WarmupContextTokens=r.GetValue("WarmupContextTokens",0),
             WarmupTimeoutSeconds = r.GetValue("WarmupTimeoutSeconds",180), WarmupCooldownSeconds = r.GetValue("WarmupCooldownSeconds",10), ReadinessPollSeconds = r.GetValue("ReadinessPollSeconds",2), CloudTimeoutSeconds = r.GetValue("CloudTimeoutSeconds",90), CloudConcurrency = r.GetValue("CloudConcurrency",4), SpeculativeHandoverEnabled = r.GetValue("SpeculativeHandoverEnabled",true),
             VoiceRoutingMode = (r["VoiceRoutingMode"] ?? "speculative").Trim(), VoiceFirstContentMilliseconds = r.GetValue("VoiceFirstContentMilliseconds",750), VoiceAdaptiveFirstContentEnabled = r.GetValue("VoiceAdaptiveFirstContentEnabled",true), VoiceAdaptiveFirstContentMaxMilliseconds = r.GetValue("VoiceAdaptiveFirstContentMaxMilliseconds",2000), VoiceProgressExtensionScope = (r["VoiceProgressExtensionScope"] ?? "local_affinity").Trim(), VoiceActiveProgressMaxMilliseconds = r.GetValue("VoiceActiveProgressMaxMilliseconds",4500), VoiceDeliveryMode = (r["VoiceDeliveryMode"] ?? "adaptive").Trim(), VoiceDuplicateUtteranceWindowMilliseconds = r.GetValue("VoiceDuplicateUtteranceWindowMilliseconds",4000),
@@ -284,6 +292,9 @@ public sealed record RuntimeSettings
         Range(s.QueueLimit,0,1024,nameof(s.QueueLimit)); Range(s.PriorityAgingSeconds,1,3600,nameof(s.PriorityAgingSeconds)); _ = Priority(s.DefaultPriority);
         Range(s.MetadataCacheSeconds,0,86400,nameof(s.MetadataCacheSeconds)); Range(s.ProbeTimeoutSeconds,1,60,nameof(s.ProbeTimeoutSeconds)); Range(s.MetadataTimeoutSeconds,1,60,nameof(s.MetadataTimeoutSeconds));
         Range(s.WakeTimeoutSeconds,1,1800,nameof(s.WakeTimeoutSeconds)); Range(s.WakeRetrySeconds,1,120,nameof(s.WakeRetrySeconds)); Range(s.WakePollSeconds,1,60,nameof(s.WakePollSeconds));
+        Range(s.NativeLlamaGpuLayers,-1,1024,nameof(s.NativeLlamaGpuLayers));
+        Range(s.NativeLlamaThreads,0,256,nameof(s.NativeLlamaThreads));
+        Range(s.NativeLlamaContextTokens,128,2097152,nameof(s.NativeLlamaContextTokens));
         Range(s.WarmupContextTokens,0,2097152,nameof(s.WarmupContextTokens)); Range(s.KeepAliveSeconds,1,3600,nameof(s.KeepAliveSeconds)); Range(s.WarmupTimeoutSeconds,1,1800,nameof(s.WarmupTimeoutSeconds)); Range(s.WarmupCooldownSeconds,0,3600,nameof(s.WarmupCooldownSeconds));
         Range(s.ReadinessPollSeconds,1,60,nameof(s.ReadinessPollSeconds)); Range(s.CloudTimeoutSeconds,1,3600,nameof(s.CloudTimeoutSeconds)); Range(s.CloudConcurrency,1,64,nameof(s.CloudConcurrency));
         Range(s.CloudPenaltyPercent,0,100,nameof(s.CloudPenaltyPercent)); Range(s.MaxCloudGraceMilliseconds,0,10000,nameof(s.MaxCloudGraceMilliseconds));
@@ -427,6 +438,10 @@ public sealed class SettingsStore
         var settings = json.RootElement.EnumerateObject().Last(p => p.Name.Equals("settings", StringComparison.OrdinalIgnoreCase)).Value;
         bool Has(string field) => settings.EnumerateObject().Any(p => p.Name.Equals(field, StringComparison.OrdinalIgnoreCase));
         return doc with { Settings = s with {
+            NativeLlamaEnabled = Has(nameof(s.NativeLlamaEnabled)) ? s.NativeLlamaEnabled : fallback.NativeLlamaEnabled,
+            NativeLlamaGpuLayers = Has(nameof(s.NativeLlamaGpuLayers)) ? s.NativeLlamaGpuLayers : fallback.NativeLlamaGpuLayers,
+            NativeLlamaThreads = Has(nameof(s.NativeLlamaThreads)) ? s.NativeLlamaThreads : fallback.NativeLlamaThreads,
+            NativeLlamaContextTokens = Has(nameof(s.NativeLlamaContextTokens)) ? s.NativeLlamaContextTokens : fallback.NativeLlamaContextTokens,
             PerformanceRetentionDays = Has(nameof(s.PerformanceRetentionDays)) ? s.PerformanceRetentionDays : fallback.PerformanceRetentionDays,
             AudioClipQueueCapacity = Has(nameof(s.AudioClipQueueCapacity)) ? s.AudioClipQueueCapacity : fallback.AudioClipQueueCapacity,
             AudioClipQueueMiB = Has(nameof(s.AudioClipQueueMiB)) ? s.AudioClipQueueMiB : fallback.AudioClipQueueMiB

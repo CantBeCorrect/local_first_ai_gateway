@@ -47,10 +47,18 @@ using var client = new HttpClient(new SocketsHttpHandler {
 }) { Timeout = Timeout.InfiniteTimeSpan };
 var store = new SettingsStore(builder.Configuration["Management:StateFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".settings.json", RuntimeSettings.FromLegacy(builder.Configuration));
 var settings = store.Current.Settings;
+var agentToken = builder.Configuration["PowerAgent:Token"];
+var nativeTransport = new NativeDesktopTransport(upstream, agentToken, () => Volatile.Read(ref settings)) {
+    InnerHandler = new SocketsHttpHandler {
+        ConnectTimeout = TimeSpan.FromSeconds(2), PooledConnectionIdleTimeout = TimeSpan.FromSeconds(15),
+        AllowAutoRedirect = false, UseProxy = false, UseCookies = false
+    }
+};
+using var localClient = new HttpClient(nativeTransport) { Timeout = Timeout.InfiniteTimeSpan };
 var desktopProtection=new DesktopProtection();
 var gpuWork=new GpuWorkTracker();
 var runnerCancellation=new RunnerCancellation();
-var models = new ModelLibrary(client,upstream,Path.TrimEndingDirectorySeparator(cacheDir)+".model-jobs.json");
+var models = new ModelLibrary(localClient,upstream,Path.TrimEndingDirectorySeparator(cacheDir)+".model-jobs.json");
 var residentModels=new ResidentModelManager(models,desktopProtection);
 GamingEvictionStatus gamingEviction=new("disabled",0,null,null);
 Task? modelWork=null;
@@ -74,7 +82,6 @@ void ReconcileBackground(string path,string? conversation,int? context,Inference
     }
 }
 var detachedWarmups=new List<Task>();
-var agentToken = builder.Configuration["PowerAgent:Token"];
 if (!string.IsNullOrEmpty(agentToken) && agentToken.Length < 32) throw new InvalidOperationException("Power agent token must contain at least 32 characters.");
 var agentHash = string.IsNullOrEmpty(agentToken) ? null : SHA256.HashData(Encoding.UTF8.GetBytes(agentToken));
 
@@ -145,7 +152,7 @@ Task BeforeOllamaModelLoad(CancellationToken ct) {
     return audioPipeline.NotifyModelLoadStartingAsync(CurrentSettings(), "ollama_model_load", ct);
 }
 var router = new HybridRouter(settings, client, upstream, localGate,
-    ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,residentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad);
+    ct => EnsureAwake(ct, null), pollLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,residentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad,localClient);
 var readinessPoll = router.PollAsync();
 (RuntimeSettings Settings, HybridRouter Router) CurrentSnapshot() { lock(admission) return (settings, router); }
 VoxLockEligibility EvaluateVoxLockEligibility(RuntimeSettings cfg) {
@@ -503,6 +510,8 @@ IResult ApplySettings(SettingsDocument submitted) {
         SettingsDocument updated;
         try {
             updated = store.Prepare(submitted);
+            if (updated.Settings.NativeLlamaEnabled && string.IsNullOrEmpty(agentToken))
+                throw new SettingsException("Native llama.cpp requires a paired Windows agent (PowerAgent:Token).");
             var rate=exchangeRates.View(updated.Settings.Currency=="EUR"?updated.Settings:settings).UsdToEur;
             updated=updated with {Settings=CurrencyBudget.Migrate(settings,updated.Settings,rate)};
             RuntimeSettings.Validate(updated.Settings);
@@ -510,7 +519,7 @@ IResult ApplySettings(SettingsDocument submitted) {
         catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
         var nextLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
         var nextResidentModels = new ResidentModelManager(models,desktopProtection);
-        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,nextResidentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad);
+        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,nextResidentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad,localClient);
         var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds), preemptDeferredForInstant:updated.Settings.PreemptDeferredForInstant,preemptBufferedForInstant:updated.Settings.PreemptBufferedForInstant,instantQueueReserve:updated.Settings.InstantQueueReserve,voiceHoldSeconds:updated.Settings.VoiceConversationHoldSeconds,voiceSessionMaxSeconds:updated.Settings.VoiceSessionMaxSeconds);
         try { store.Commit(updated); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
@@ -519,7 +528,14 @@ IResult ApplySettings(SettingsDocument submitted) {
         if (!updated.Settings.PowerManagementEnabled) power.Disable();
         voicePrep.CancelPending("settings_changed"); voicePrep.ResetCooldown();
         conversations.Clear(); // Always re-evaluate privacy and affinity after a settings change.
-        nextRouter.PreserveCalibrationFrom(router, localLatency, voiceLatency);
+        var next = updated.Settings;
+        if (settings.NativeLlamaEnabled != next.NativeLlamaEnabled ||
+            (settings.NativeLlamaEnabled && (settings.NativeLlamaGpuLayers != next.NativeLlamaGpuLayers ||
+             settings.NativeLlamaThreads != next.NativeLlamaThreads || settings.NativeLlamaContextTokens != next.NativeLlamaContextTokens))) {
+            localLatency.Clear();
+            voiceLatency.Clear();
+            if (settings.NativeLlamaEnabled && !next.NativeLlamaEnabled) _ = nativeTransport.UnloadAsync(log);
+        } else nextRouter.PreserveCalibrationFrom(router, localLatency, voiceLatency);
         if(settings.LocalModel!=updated.Settings.LocalModel || !settings.Profiles.SequenceEqual(updated.Settings.Profiles)) Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks);
         power.CancelManualRestore();
         if (!updated.Settings.AudioClipRetentionEnabled || settings.AudioClipRetentionDays!=updated.Settings.AudioClipRetentionDays
@@ -1386,7 +1402,8 @@ app.MapFallback("{**path}", async ctx => {
         // Stabilize the KV-cache prefix after history capture, conversation correlation, and
         // duplicate utterance suppression so per-second HA timestamps in the system prompt
         // do not invalidate Ollama/cloud caching of the static instructions and tool schemas.
-        if (input is not null && path == "/api/chat" && PromptCacheNormalizer.StabilizeSystemTimestamp(input)) {
+        if (input is not null && path == "/api/chat" &&
+            (observation?.StabilizeSystemTimestamp(input) ?? PromptCacheNormalizer.StabilizeSystemTimestamp(input))) {
             body = JsonSerializer.SerializeToUtf8Bytes(input);
         }
         // Classify before deciding to interrupt a detached local attempt. The
@@ -1900,7 +1917,7 @@ async Task DeferredLoopAsync(CancellationToken stopping) {
                 };
                 using var trackedGpuWork=gpuWork.Enter();
                 dispatched=true;
-                using var response=await client.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,ct); responseStatus=(int)response.StatusCode;
+                using var response=await localClient.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,ct); responseStatus=(int)response.StatusCode;
                 if(response.IsSuccessStatusCode) {
                     using var buffer=new MemoryStream(); await using var stream=await response.Content.ReadAsStreamAsync(ct);
                     var bytes=new byte[8192]; int n;
@@ -2054,7 +2071,7 @@ async Task VerifyCancelledRunner() {
 async Task ProbeCancelledInventory(CancellationToken ct) {
     if(!runnerCancellation.Pending) return;
     try {
-        using var response=await client.GetAsync(new Uri(upstream,"api/ps"),ct);
+        using var response=await localClient.GetAsync(new Uri(upstream,"api/ps"),ct);
         if(response.IsSuccessStatusCode && JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))?["models"] is JsonArray {Count:0}) runnerCancellation.ObserveInventory(true);
     } catch(Exception e) when(e is HttpRequestException or IOException or JsonException or InvalidOperationException) { }
 }
@@ -2173,7 +2190,7 @@ async Task<bool> Probe(CancellationToken ct) {
     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
     timeout.CancelAfter(TimeSpan.FromSeconds(settings.ProbeTimeoutSeconds));
     try {
-        using var response = await client.GetAsync(new Uri(upstream, "api/version"), HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        using var response = await localClient.GetAsync(new Uri(upstream, "api/version"), HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         return response.IsSuccessStatusCode;
     } catch (Exception ex) when (!ct.IsCancellationRequested && (ex is HttpRequestException or OperationCanceledException or IOException)) { return false; }
 }
@@ -2279,7 +2296,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
                     Content=new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(payload))
                 };
                 req.Content.Headers.ContentType=new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
-                using var resp=await client.SendAsync(req,nudgeTimeout.Token);
+                using var resp=await localClient.SendAsync(req,nudgeTimeout.Token);
                 if(!resp.IsSuccessStatusCode) return null;
                 var raw=await resp.Content.ReadAsByteArrayAsync(nudgeTimeout.Token);
                 var parsed=NativeChatCandidate.Parse(raw,false);
@@ -2823,7 +2840,7 @@ async Task ForwardLocal(HttpContext ctx, byte[]? body, CancellationToken ct,stri
 }
 async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, ResolvedDeliveryPolicy? deliveryPolicy = null, long? dispatchStarted = null) {
     using var request = MakeRequest(ctx, body);
-    using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+    using var response = await localClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
     ctx.Response.StatusCode = (int)response.StatusCode;
     var ignored = new HashSet<string>(hop, StringComparer.OrdinalIgnoreCase);
     if (response.Headers.TryGetValues("Connection", out var connection)) {
@@ -2909,7 +2926,7 @@ async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, Resolved
                             Content=new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(nudgedReq))
                         };
                         req.Content.Headers.ContentType=new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
-                        using var resp=await client.SendAsync(req,nudgeTimeout.Token);
+                        using var resp=await localClient.SendAsync(req,nudgeTimeout.Token);
                         if(resp.IsSuccessStatusCode) {
                             var rawNudge=await resp.Content.ReadAsByteArrayAsync(nudgeTimeout.Token);
                             var recovered=NativeChatCandidate.Parse(rawNudge,false);

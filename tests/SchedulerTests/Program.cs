@@ -508,6 +508,11 @@ static void ManagedGpuProcessIdentity() {
     Check(Classify(30,windowStart:600)==GpuProcessKind.Unidentified,"reused parent PID rejected");
     tree.Remove(30); tree[31]=new(31,20,runner,550);
     Check(Classify(31,windowStart:600)==GpuProcessKind.Managed,"replacement runner verified afresh");
+    const string native=@"C:\Program Files\LocalFirstAiGateway\agent\native\lfag-native.exe";
+    tree[80]=new(80,10,native,300);
+    tree[81]=new(81,40,native,300);
+    Check(GpuProcessClassifier.Classify(80,10,supervisor,server,runner,tree,400,nativeImage:native)==GpuProcessKind.Managed,"native worker under managed service");
+    Check(GpuProcessClassifier.Classify(81,10,supervisor,server,runner,tree,400,nativeImage:native)==GpuProcessKind.External,"unmanaged worker remains external");
     // Stage 4 AudioTse sidecar must be recognized as Managed ONLY when directly parented
     // by the SCM-verified LocalFirstAiGatewayAgent service with matching image path and creation order.
     const string audioTse=@"C:\Program Files\LocalFirstAiGateway\agent\audio-tse\LocalFirstAiGateway.AudioTse.exe";

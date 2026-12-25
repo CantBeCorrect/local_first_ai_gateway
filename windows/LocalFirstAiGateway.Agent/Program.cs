@@ -96,6 +96,7 @@ sealed class DesktopService : ServiceBase
             audioTse = null;
         }
         hardwareWorker=Task.WhenAll(
+            Task.Run(()=>NativeProvisioning.Ensure(cfg,Log)),
             Task.Run(()=>HardwareReporter.Run(cfg,cancellation.Token,Log)),
             Task.Run(()=>HardwareReporter.RunAttribution(cfg,cancellation.Token,Log)),
             Task.Run(()=>LogShipper.Run(cfg,cancellation.Token,Log)),

@@ -17,7 +17,8 @@ public sealed class HybridRouter
     private readonly RuntimeSettings cfg;
     private readonly UsageLedger usage;
     private readonly PriceCatalog pricing;
-    private readonly HttpClient client;
+    private readonly HttpClient client, localClient;
+    private int ConfiguredContext => cfg.WarmupContextTokens > 0 || !cfg.NativeLlamaEnabled ? cfg.WarmupContextTokens : cfg.NativeLlamaContextTokens;
     private readonly Uri upstream;
     private readonly CancellationToken stopping;
     private readonly Func<CancellationToken, Task<bool>> wake;
@@ -127,7 +128,7 @@ public sealed class HybridRouter
             }
             var state = EnsureModelStateLocked(canonicalModel);
             var ready = IsStateReadyLocked(state);
-            var selection = ContextSelection.Resolve(payload, cfg.WarmupContextTokens, runnerContext?.Learned(canonicalModel, state.LoadedDigest), ready ? state.LoadedContext : null);
+            var selection = ContextSelection.Resolve(payload, ConfiguredContext, runnerContext?.Learned(canonicalModel, state.LoadedDigest), ready ? state.LoadedContext : null);
             return new ResolvedLocalTarget(profile?.Name ?? "local", canonicalModel, ready ? state.LoadedDigest : null, selection.Effective, selection.Source, configRevision, state.ResidencyEpoch);
         }
     }
@@ -142,12 +143,12 @@ public sealed class HybridRouter
     private int? DefaultContext(string? model = null) => SelectContext(new JsonObject(), model).Effective;
     public ContextSelection SelectContext(JsonObject input) => SelectContext(input, LocalModelCanonical);
     public ContextSelection SelectContext(JsonObject input, string? model) {
-        if(string.IsNullOrWhiteSpace(model)) return ContextSelection.Resolve(input, cfg.WarmupContextTokens, null, null);
+        if(string.IsNullOrWhiteSpace(model)) return ContextSelection.Resolve(input, ConfiguredContext, null, null);
         var key = ModelLibrary.Canonical(model);
         lock(sync) {
             var state = modelStates.GetValueOrDefault(key);
             var ready = IsStateReadyLocked(state);
-            return ContextSelection.Resolve(input, cfg.WarmupContextTokens, runnerContext?.Learned(key, state?.LoadedDigest), ready ? state!.LoadedContext : null);
+            return ContextSelection.Resolve(input, ConfiguredContext, runnerContext?.Learned(key, state?.LoadedDigest), ready ? state!.LoadedContext : null);
         }
     }
     public bool RecoveryMatchesLatest(int? context, string? model = null) {
@@ -265,10 +266,10 @@ public sealed class HybridRouter
     public HybridRouter(RuntimeSettings cfg, HttpClient client, Uri upstream, SemaphoreSlim localGate,
         Func<CancellationToken, Task<bool>> wake, CancellationToken stopping, ILogger log, UsageLedger usage, PriceCatalog pricing, Func<CancellationToken,Task>? beforeWarmup = null, Func<bool>? allowWake=null, Func<CancellationToken,Task<bool>>? allowLoad=null, Func<IDisposable?>? enterGpuWork=null, Action? localStateChanged=null,
         Func<string,CancellationToken,Task<ModelLibrary.Model?>>? captureColdLoad=null, Func<ModelLibrary.Model?,CancellationToken,Task>? confirmColdLoad=null, RunnerContext? runnerContext=null, Action? noteCancelledGpuWork=null,
-        ResidentModelManager? residentModels=null, DesktopProtection? desktopProtection=null, Func<CancellationToken,Task<bool>>? probeDesktop=null, Action<string>? onModelInvalidated=null, Func<CancellationToken,Task>? beforeModelLoad=null)
+        ResidentModelManager? residentModels=null, DesktopProtection? desktopProtection=null, Func<CancellationToken,Task<bool>>? probeDesktop=null, Action<string>? onModelInvalidated=null, Func<CancellationToken,Task>? beforeModelLoad=null, HttpClient? localClient=null)
     {
-        this.usage = usage; this.pricing = pricing; this.cfg = cfg; this.client = client; this.upstream = upstream; this.localGate = localGate;
-        this.noteCancelledGpuWork=noteCancelledGpuWork??(()=>{}); this.runnerContext=runnerContext; this.captureColdLoad=captureColdLoad; this.confirmColdLoad=confirmColdLoad;
+        this.usage = usage; this.pricing = pricing; this.cfg = cfg; this.client = client; this.localClient = localClient ?? client; this.upstream = upstream; this.localGate = localGate;
+        this.noteCancelledGpuWork=noteCancelledGpuWork??(()=>{}); this.runnerContext=cfg.NativeLlamaEnabled ? null : runnerContext; this.captureColdLoad=captureColdLoad; this.confirmColdLoad=confirmColdLoad;
         this.residentModels=residentModels; this.desktopProtection=desktopProtection; this.probeDesktop=probeDesktop; this.onModelInvalidated=onModelInvalidated;
         this.beforeModelLoad=beforeModelLoad;
         this.wake = wake; this.stopping = stopping; this.log = log; this.localStateChanged=localStateChanged;
@@ -341,7 +342,7 @@ public sealed class HybridRouter
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(cfg.ProbeTimeoutSeconds));
         try {
-            using var response = await client.GetAsync(new Uri(upstream, "api/ps"), timeout.Token);
+            using var response = await localClient.GetAsync(new Uri(upstream, "api/ps"), timeout.Token);
             if (response.IsSuccessStatusCode) {
                 var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
                 if(json?["models"] is JsonArray models) {
@@ -528,7 +529,7 @@ public sealed class HybridRouter
                 Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json")
             };
             try {
-                using var response = await client.SendAsync(request, ct);
+                using var response = await localClient.SendAsync(request, ct);
                 _ = await CheckReady(ct);
                 if (!response.IsSuccessStatusCode || !ReadyFor(canonicalModel, loadContext)) { RecordStage("load_failed"); return false; }
                 string? digest; int? loadedCtx;
