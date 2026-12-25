@@ -43,7 +43,8 @@ static void prefill(server_routes & routes, json body, int context) {
         // Cooperative yield before each bounded decode, including after rendering.
         std::cout << "STEP" << std::endl;
         std::string command;
-        if (!std::getline(std::cin, command) || command != "+") break;
+        // stdin is binary on Windows. The agent's WriteLineAsync sends CRLF.
+        if (!std::getline(std::cin, command) || (command != "+" && command != "+\r")) break;
         size_t end = std::min(count, done + batch);
         auto result = call(routes.post_completions, {{"prompt",std::vector<int>(ids.begin(),ids.begin()+end)},
             {"n_predict",0},{"cache_prompt",true},{"stream",false}});
