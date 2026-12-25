@@ -1,6 +1,7 @@
 using LocalFirstAiGateway.Management;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -80,6 +81,17 @@ internal static class SharingTest
         await Pull();
         var file=Directory.GetFiles(Path.Combine(dir,"native-gguf"),"*.gguf").Single();
         Check(ollama.Creates==1 && await State()=="shared","Native pull did not register the downloaded model");
+        async Task<string?> BenchmarkDigest() {
+            using var response=await client.PostAsJsonAsync("native/benchmark",new {model=Tag});
+            response.EnsureSuccessStatusCode();
+            var state=await response.Content.ReadFromJsonAsync<JsonObject>();
+            Check(state!=null && state["loaded"]==null,"Benchmark inspection loaded a model");
+            return (string?)state!["digest"];
+        }
+        Check(await BenchmarkDigest()==Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(ollama.Manifest))),"Wrong benchmark manifest");
+        managed=false;
+        Check(await BenchmarkDigest()==null,"Allowed comparison with unmanaged Ollama");
+        managed=true;
         // On this disposable fixture prove both names point at the same bytes.
         using (var stream=File.OpenWrite(file)) { stream.Position=weights.Length-1; stream.WriteByte((byte)~weights[^1]); }
         Check(File.ReadAllBytes(ollama.Blob)[^1]!=(byte)weights[^1],"Copied the model instead of linking");

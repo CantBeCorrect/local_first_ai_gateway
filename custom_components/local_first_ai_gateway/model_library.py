@@ -30,7 +30,7 @@ def comparison_settings(doc):
     vol.Optional("provider"): str,
     vol.Optional("model"): str,
     vol.Optional("api_key"): str,
-    vol.Optional("kind"): vol.In(("select", "pull", "benchmark", "delete", "calibrate")),
+    vol.Optional("kind"): vol.In(("select", "pull", "benchmark", "compare", "delete", "calibrate")),
     vol.Optional("confirm", default=False): bool,
     vol.Optional("wake", default=False): bool,
     vol.Optional("job_id"): str,

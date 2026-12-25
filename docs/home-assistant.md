@@ -2,6 +2,8 @@
 
 Version 1.17 supports [standalone llama.cpp on Windows](../windows/README.md#native-llamacpp). The Home Assistant Ollama client can connect to the Linux gateway even when the desktop has no Ollama application. In native mode the Models card searches Hugging Face for public GGUF files. Download or select one before configuring an Assist alias. Dual installations [automatically share compatible native downloads with Ollama](../windows/README.md#sharing-downloads-with-ollama). In native mode the Models card shows the sharing status. Deleting one entry leaves the other backend’s entry intact.
 
+On paired dual installations, unload both engines and select **Compare backends** on the Models card for a shared GGUF. The [comparison job](../windows/README.md#comparing-backends) shows first-token latency, prompt reuse, generation speed, VRAM and simulated tool-call results side by side. It keeps your selected backend and profiles unchanged.
+
 For existing installations, see the [v1.16 upgrade and performance guide](v1.16-upgrade.md). The [current Assist entity API guide](../README.md#assist-entity-api) describes the available schemas. The older version-specific notes below document previous releases.
 
 ## Historical Dynamic Entity API v2 preview

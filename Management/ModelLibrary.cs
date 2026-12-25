@@ -11,7 +11,7 @@ namespace LocalFirstAiGateway.Management;
 
 // Only the configured desktop, Hugging Face Hub and fixed provider endpoints
 // are accessed here. No user-supplied catalog URL or upstream response is proxied.
-public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePath, Func<bool>? nativeEnabled=null)
+public sealed partial class ModelLibrary(HttpClient client, Uri upstream, string statePath, Func<bool>? nativeEnabled=null)
 {
     public sealed record Provider(string Id, string Name, string Endpoint);
     public static readonly Provider[] Providers = [
@@ -24,7 +24,7 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
     public sealed record Model(string Id, long? Bytes = null, long? VramBytes = null, string? Parameters = null, string? Quantization = null,
         long? Context = null, decimal? InputPrice = null, decimal? OutputPrice = null, string[]? Capabilities = null, string Source = "unknown", string? Digest = null, long? LoadedBytes = null, string? PriceSource = null, long? LoadedContext=null,string? LoadedDigest=null,bool Running=false,string? OllamaShare=null);
     public sealed record Job(Guid Id, string Model, string Kind, string State, long? Completed = null, long? Total = null, string? Error = null,
-        double? Seconds = null, double? TokensPerSecond = null, double? LoadSeconds = null, double? PromptSeconds = null, string Scenario = "simple", bool? CheckPassed = null, int? CalibrationContext = null, int? CalibrationBudgetMiB = null, long? CalibrationSampledPeakBytes = null, long? CalibrationResidentBytes = null, int? CalibrationSamples = null, string? CalibrationPlan = null, bool? CalibrationApplied = null, int? CalibrationRecommendedMiB = null);
+        double? Seconds = null, double? TokensPerSecond = null, double? LoadSeconds = null, double? PromptSeconds = null, string Scenario = "simple", bool? CheckPassed = null, int? CalibrationContext = null, int? CalibrationBudgetMiB = null, long? CalibrationSampledPeakBytes = null, long? CalibrationResidentBytes = null, int? CalibrationSamples = null, string? CalibrationPlan = null, bool? CalibrationApplied = null, int? CalibrationRecommendedMiB = null, BackendComparison? Comparison = null);
     private readonly object sync = new();
     private Job[] jobs = Load(statePath);
     private Model[] inventory=[];
@@ -261,7 +261,7 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
     }
     public bool Cancel(Guid id) { lock(sync) { if(active is null || jobs.FirstOrDefault()?.Id!=id || jobs[0].State is not ("running" or "waiting_for_desktop")) return false; active.Cancel(); return true; } }
     public Job Begin(string model,string kind,string scenario,CancellationToken stopping,out CancellationToken token,int? calibrationContext=null,int? calibrationBudgetMiB=null) {
-        if(!ValidModel(model)||kind is not ("pull" or "select" or "benchmark" or "delete" or "calibrate") || scenario is not ("simple" or "json" or "tool" or "context")) throw new SettingsException("Invalid local model operation.");
+        if(!ValidModel(model)||kind is not ("pull" or "select" or "benchmark" or "compare" or "delete" or "calibrate") || scenario is not ("simple" or "json" or "tool" or "context")) throw new SettingsException("Invalid local model operation.");
         lock(sync) {
             if(active is not null) throw new SettingsException("Model job already running.");
             if(jobs.FirstOrDefault()?.Kind=="storage") throw new SettingsException("Model job journal needs recovery.");

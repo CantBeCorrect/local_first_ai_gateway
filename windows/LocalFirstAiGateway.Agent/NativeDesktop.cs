@@ -176,6 +176,21 @@ internal sealed class NativeDesktop : IAsyncDisposable
                 return;
             }
             if (!HttpMethods.IsPost(req.Method)) { res.StatusCode=405; return; }
+            if (path=="/native/benchmark") {
+                // Inspect without loading or sharing anything. Include a worker
+                // with different GPU/thread settings that /api/ps would hide.
+                var query=await JsonNode.ParseAsync(req.Body,cancellationToken:ct);
+                var name=query?["model"]?.GetValue<string>() ?? throw new InvalidDataException();
+                var digest=sharing?.BenchmarkManifest(library.Find(name));
+                Load? current;
+                await gate.WaitAsync(ct);
+                try {
+                    current=resident;
+                    if (current==null && worker!=null) { res.StatusCode=503; return; }
+                } finally { gate.Release(); }
+                await res.WriteAsJsonAsync(new {digest,loaded=current?.Model.Tag,context=current?.Context},ct);
+                return;
+            }
             if (path=="/native/share") {
                 await ShareExisting();
                 res.StatusCode=204;
@@ -198,7 +213,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
             await gate.WaitAsync(ct);
             try {
                 if (command is null && keep==0) {
-                    if (resident?.Model.Tag==target.Model.Tag) Stop();
+                    if (resident?.Model.Tag==target.Model.Tag && !Stop()) { res.StatusCode=503; return; }
                 } else {
                     if (target!=resident || worker is not {HasExited:false}) await StartWorker(target,ct);
                     idleUntil=Environment.TickCount64+keep*1000L;

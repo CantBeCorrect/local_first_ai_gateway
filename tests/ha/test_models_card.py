@@ -101,6 +101,28 @@ def main():
         page.get_by_role('button',name='Download GGUF').click()
         page.get_by_text('pull · example/demo:demo-Q4_K_M.gguf · waiting_for_desktop',exact=True).wait_for()
         assert page.evaluate('calls.filter(x=>x.operation==="job").at(-1).model')=='example/demo:demo-Q4_K_M.gguf'
+        assert page.get_by_role('button',name='Compare backends').count()==0
+        page.evaluate("""() => {
+          doc.canCompareBackends=true; doc.online=true; doc.jobs=[];
+          doc.local=[{id:'bench:latest',source:'huggingface',ollamaShare:'shared'}];
+          return card.refresh();
+        }""")
+        page.once('dialog',lambda dialog:dialog.accept())
+        page.get_by_role('button',name='Compare backends').click()
+        page.get_by_text('compare · bench:latest · waiting_for_desktop',exact=True).wait_for()
+        assert page.evaluate('calls.filter(x=>x.operation==="job").at(-1).kind')=='compare'
+        assert page.get_by_role('button',name='Compare backends').is_disabled()
+        page.evaluate("""() => {
+          const metrics={warmFirstMs:132,repeatFirstMs:25,coldFirstMs:587,tokensPerSecond:44.2,toolPasses:2,toolTrials:3};
+          Object.assign(doc.jobs[0],{state:'completed',comparison:{context:4096,phase:'Complete',
+            ollama:metrics,native:{...metrics,toolPasses:3,residentVramDeltaBytes:4294967296,cachedPercent:95.6}}});
+          return card.refresh();
+        }""")
+        results=page.get_by_role('table',name='Backend benchmark results')
+        results.get_by_text('3 / 3',exact=True).wait_for()
+        results.get_by_text('95.6%',exact=True).wait_for()
+        results.get_by_text('4.00 GiB',exact=True).wait_for()
+        assert results.get_by_text('—',exact=True).count()>0
         count=page.evaluate('calls.length'); page.evaluate('card.hass={...hassMock,user:{id:"admin",is_admin:false}}');page.get_by_text('Model management requires an administrator.').wait_for()
         assert page.get_by_label('Provider API key').count()==0
         assert page.evaluate('calls.length')==count

@@ -26,9 +26,19 @@ internal sealed class NativeDesktopTransport(Uri upstream, string? token, Func<R
         if (uri.Scheme != upstream.Scheme || uri.Host != upstream.Host || uri.Port != upstream.Port)
             return await base.SendAsync(request, ct);
         var cfg = settings();
-        // Only a gateway-generated inventory GET can preview the destination.
+        // Backend overrides are in-process options, never client-supplied headers.
         bool native = request.Method == HttpMethod.Get && uri.AbsolutePath == "/api/tags" &&
             request.Options.TryGetValue(ModelLibrary.InventoryBackend, out bool target) ? target : cfg.NativeLlamaEnabled;
+        if (request.Options.TryGetValue(ModelLibrary.BenchmarkBackend,out bool engine)) {
+            if (uri.AbsolutePath is not ("/api/chat" or "/api/generate" or "/api/ps" or "/api/tags" or "/native/benchmark") ||
+                (!engine && uri.AbsolutePath=="/native/benchmark"))
+                throw new HttpRequestException("Invalid benchmark endpoint.");
+            if (uri.AbsolutePath=="/native/benchmark") {
+                Target(request,uri.AbsolutePath);
+                return await base.SendAsync(request,ct);
+            }
+            native=engine;
+        }
         if (native) {
             var path = uri.AbsolutePath.TrimEnd('/');
             if (path is "/api/chat" or "/api/generate" or "/api/ps" or "/api/version" or "/v1/chat/completions" or "/v1/completions"

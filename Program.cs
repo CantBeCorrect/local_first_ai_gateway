@@ -604,7 +604,7 @@ IResult CommitSettings(SettingsDocument updated) {
 app.MapGet("/gateway/manage/models", async (CancellationToken ct) => {
     var cfg=CurrentSettings(); ModelLibrary.Model[] local=[]; bool online=false;
     try { local=await models.Local(ct); online=true; } catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { }
-    return Results.Json(new {online,nativeLlamaEnabled=cfg.NativeLlamaEnabled,local=online?local:models.CachedInventory,activeModel=cfg.LocalModel,
+    return Results.Json(new {online,canCompareBackends=upstream.Port!=11437 && !string.IsNullOrEmpty(agentToken),nativeLlamaEnabled=cfg.NativeLlamaEnabled,local=online?local:models.CachedInventory,activeModel=cfg.LocalModel,
         overrides=cfg.Profiles.Where(p=>!string.IsNullOrWhiteSpace(p.Value.LocalModelOverride)).ToDictionary(p=>p.Key,p=>ModelLibrary.Canonical(p.Value.LocalModelOverride)),
         jobs=models.Jobs,
         providers=ModelLibrary.Providers.Select(p=>new {p.Id,p.Name,keyConfigured=cfg.Providers.Any(x=>x.Endpoint==p.Endpoint && ModelLibrary.ValidKey(x.ApiKey))}),
@@ -661,9 +661,11 @@ app.MapPost("/gateway/manage/models/detail", async (ModelDetailRequest request,C
     catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { return Results.BadRequest(new {error="Model details unavailable."}); }
 });
 app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
-    if(!request.Confirm || !ModelLibrary.ValidModel(request.Model) || request.Kind is not ("select" or "pull" or "benchmark" or "delete" or "calibrate")) return Results.BadRequest(new {error="Confirm valid model operation."});
+    if(!request.Confirm || !ModelLibrary.ValidModel(request.Model) || request.Kind is not ("select" or "pull" or "benchmark" or "compare" or "delete" or "calibrate")) return Results.BadRequest(new {error="Confirm valid model operation."});
     lock(admission) {
         if(switchingBackend || modelWork is {IsCompleted:false}) return Results.Conflict(new {error="Another model job is pending."});
+        if(request.Kind=="compare" && (upstream.Port==11437 || string.IsNullOrEmpty(agentToken)))
+            return Results.BadRequest(new {error="Backend comparison requires a paired dual installation."});
         if(request.Kind=="calibrate" && (!settings.DesktopProtectionEnabled || !settings.ExclusiveOllamaModelManagement || request.CalibrationContext is not (>=128 and <=65536) || request.CalibrationBudgetMiB is not (>=1 and <=131072)))
             return Results.BadRequest(new {error="Calibration requires exclusive Ollama management, desktop protection, an explicit context and VRAM budget."});
         bool IsActiveModel()=>(!string.IsNullOrEmpty(settings.LocalModel) && ModelLibrary.Canonical(settings.LocalModel).Equals(ModelLibrary.Canonical(request.Model),StringComparison.OrdinalIgnoreCase)) || settings.Profiles.Values.Any(p=>(!string.IsNullOrEmpty(p.LocalModelOverride) && ModelLibrary.Canonical(p.LocalModelOverride).Equals(ModelLibrary.Canonical(request.Model),StringComparison.OrdinalIgnoreCase)) || ResidentModelManager.ParsePool(p.LocalPool).Contains(ModelLibrary.Canonical(request.Model),StringComparer.OrdinalIgnoreCase)) || router.IsModelPreparing(request.Model);
@@ -692,7 +694,14 @@ app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
                 if(!(request.Wake?await EnsureAwake(token,null):await Probe(token))) throw new SettingsException("Desktop unavailable.");
                 if(!await WaitForGpuCapacity(token)) throw new SettingsException("Desktop GPU capacity protected.");
                 if(job.Kind is "select" or "pull") await models.CheckDiskSpace(job.Model,token);
-                if(job.Kind=="calibrate") {
+                if(job.Kind=="compare") {
+                    bool Allowed() {
+                        lock(admission) return !operations.Blocked && !power.Pending && inferenceAdmitted==1 &&
+                            !scheduler.Snapshot().Active && !ProtectionStatus().BlockLocal;
+                    }
+                    using var trackedGpuWork=gpuWork.Enter();
+                    result=await models.CompareBackends(job,settings,desktopProtection,Allowed,token);
+                } else if(job.Kind=="calibrate") {
                     RuntimeSettings cfg; lock(admission) { cfg=settings; calibrationRevision=store.Current.Revision; }
                     bool CalibrationAllowed() { lock(admission) { var st=ProtectionStatus(); return !operations.Blocked && !power.Pending && inferenceAdmitted==1 && !scheduler.Snapshot().Active && (!st.BlockLocal || st.State=="unidentified_busy"); } }
                     using var trackedGpuWork=gpuWork.Enter();
@@ -712,7 +721,7 @@ app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
             } catch(OperationCanceledException) { result=job with {State="cancelled",Error="cancelled_or_timed_out"}; }
             catch(SettingsException e) { result=job with {State="failed",Error=e.Message}; }
             catch(Exception e) { log.LogWarning("Model operation failed ({Type})",e.GetType().Name); result=job with {State="failed",Error="model_operation_failed"}; }
-            finally { if(held) lock(admission) { if(job.Kind=="calibrate") router.InvalidateReadiness(); localGate.Release(); admitted--; inferenceAdmitted--; power.ObserveWork(PowerBusy()); Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks); SignalDeferred(); } }
+            finally { if(held) lock(admission) { if(job.Kind is "calibrate" or "compare") router.InvalidateReadiness(); localGate.Release(); admitted--; inferenceAdmitted--; power.ObserveWork(PowerBusy()); Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks); SignalDeferred(); } }
             try {
                 if(job.Kind=="calibrate" && request.ApplyCalibration && result.State=="completed" && result.CalibrationPlan is string candidate) {
                     // Apply only against the exact settings revision used for the test.

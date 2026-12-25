@@ -42,6 +42,7 @@ try {
     var bytes=File.ReadAllBytes(state); bytes[^1]^=1; File.WriteAllBytes(state,bytes);
     bool rejected=false; try { _=new SettingsStore(state,new()); } catch(System.Security.Cryptography.CryptographicException) { rejected=true; }
     Check(rejected,"Tampered ciphertext rejected");
+    await ComparisonTests.Run(root);
     Console.WriteLine("Model library, catalog metadata, job persistence, benchmark and credential encryption tests passed.");
 } finally { Directory.Delete(root,true); }
 

@@ -40,6 +40,16 @@ internal sealed class OllamaSharing : IDisposable
     static string Receipt(NativeModel model) => Path.ChangeExtension(model.FileName,"ollama");
     public static void Forget(NativeModel model) => File.Delete(Receipt(model));
 
+    // Compare the actual manifest with Ollama's public tag digest. A matching
+    // display name by itself does not establish that the models are the same.
+    public string? BenchmarkManifest(NativeModel model) {
+        if (!managed()) return null;
+        var imported=NativeModel.Resolve(root,model.Tag);
+        return (model.Source=="ollama_import" && imported.Digest==model.Digest) ||
+               (model.Source=="huggingface" && Path.GetFileName(imported.FileName)=="sha256-"+model.Digest)
+            ? imported.Digest : null;
+    }
+
     string Match(NativeModel model) {
         try {
             var imported=NativeModel.Resolve(root,model.Tag);
