@@ -12,18 +12,23 @@ using System.Text.Json.Nodes;
 internal sealed class NativeDesktop : IAsyncDisposable
 {
     readonly WebApplication app;
-    readonly string root, binary, verifierPath;
+    readonly string binary, verifierPath;
+    readonly HttpClient hub;
+    readonly NativeLibraryStore library;
     readonly SemaphoreSlim gate = new(1,1);
     readonly Timer expiry;
     readonly CancellationTokenSource stopping = new();
-    sealed record Load(NativeModel Model,int Context,int Layers,int Threads);
+    sealed record Load(NativeModel Model,int Context,int Layers,int Threads,string Mode="chat");
     volatile Load? resident;
     Process? worker;
     bool supportsTools;
     long idleUntil;
 
-    NativeDesktop(IPAddress address,int port,string root,string binary,string verifierPath) {
-        this.root=root; this.binary=binary; this.verifierPath=verifierPath;
+    NativeDesktop(IPAddress address,int port,string root,string binary,string verifierPath,HttpMessageHandler? downloadHandler=null) {
+        hub=new HttpClient(downloadHandler ?? new SocketsHttpHandler {AllowAutoRedirect=false,UseProxy=false,UseCookies=false,
+            ConnectTimeout=TimeSpan.FromSeconds(15)}) {Timeout=Timeout.InfiniteTimeSpan};
+        library=new NativeLibraryStore(root,binary,hub);
+        this.binary=binary; this.verifierPath=verifierPath;
         var builder=WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(server => {
@@ -40,8 +45,8 @@ internal sealed class NativeDesktop : IAsyncDisposable
         },null,1000,1000);
     }
 
-    public static async Task<NativeDesktop> StartAsync(IPAddress address,int port,string root,string binary,string verifierPath) {
-        var host=new NativeDesktop(address,port,root,binary,verifierPath);
+    public static async Task<NativeDesktop> StartAsync(IPAddress address,int port,string root,string binary,string verifierPath,HttpMessageHandler? downloadHandler=null) {
+        var host=new NativeDesktop(address,port,root,binary,verifierPath,downloadHandler);
         try { await host.app.StartAsync(); return host; }
         catch { await host.DisposeAsync(); throw; }
     }
@@ -54,6 +59,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
         await app.StopAsync();
         await app.DisposeAsync();
         stopping.Dispose();
+        hub.Dispose();
     }
 
     void Stop() {
@@ -100,6 +106,18 @@ internal sealed class NativeDesktop : IAsyncDisposable
             var path=req.Path.Value!;
             if (HttpMethods.IsGet(req.Method)) {
                 if (path=="/api/version") { await res.WriteAsJsonAsync(new {version="llama.cpp-b13368"},ct); return; }
+                if (path=="/api/tags") {
+                    await res.WriteAsJsonAsync(new {models=library.List().Select(m=>new {
+                        name=m.Tag,model=m.Tag,size=m.Size,digest=m.Digest,source=m.Source,
+                        modified_at=File.GetLastWriteTimeUtc(m.FileName),details=NativeLibraryStore.Details(m)})},ct);
+                    return;
+                }
+                if (path=="/v1/models" || path.StartsWith("/v1/models/",StringComparison.Ordinal)) {
+                    static object Entry(NativeModel m) => new {id=m.Tag,@object="model",owned_by="local",created=0};
+                    if (path=="/v1/models") await res.WriteAsJsonAsync(new {@object="list",data=library.List().Select(Entry)},ct);
+                    else await res.WriteAsJsonAsync(Entry(library.Find(Uri.UnescapeDataString(path[11..]))),ct);
+                    return;
+                }
                 if (path!="/api/ps") { res.StatusCode=404; return; }
                 var item=resident;
                 // Do not queue readiness polls behind generation.
@@ -109,18 +127,41 @@ internal sealed class NativeDesktop : IAsyncDisposable
                 await res.WriteAsJsonAsync(new {models},ct);
                 return;
             }
+            if ((HttpMethods.IsPost(req.Method) && path is "/api/show" or "/api/pull") ||
+                (HttpMethods.IsDelete(req.Method) && path=="/api/delete")) {
+                var query=await JsonNode.ParseAsync(req.Body,cancellationToken:ct);
+                string name=(query?["model"] ?? query?["name"])?.GetValue<string>() ?? throw new InvalidDataException();
+                if (path=="/api/show") { await res.WriteAsJsonAsync(await library.Show(name,ct),ct); return; }
+                await gate.WaitAsync(ct);
+                try {
+                    if (path=="/api/delete") {
+                        if (resident?.Model.Tag==name) { res.StatusCode=409; return; }
+                        library.Delete(name);
+                        await res.WriteAsJsonAsync(new {status="success"},ct);
+                    } else {
+                        res.ContentType="application/x-ndjson";
+                        await library.Pull(name,(completed,total)=>res.WriteAsync(
+                            JsonSerializer.Serialize(new {status="downloading",completed,total})+"\n",ct),ct);
+                        await res.WriteAsync("{\"status\":\"success\"}\n",ct);
+                    }
+                } finally { gate.Release(); }
+                return;
+            }
             if (!HttpMethods.IsPost(req.Method)) { res.StatusCode=405; return; }
             if (path=="/native/unload") {
                 await gate.WaitAsync(ct);
                 try { Stop(); res.StatusCode=204; } finally { gate.Release(); }
                 return;
             }
-            if (path is not ("/api/chat" or "/api/generate" or "/v1/chat/completions" or "/v1/completions")) { res.StatusCode=404; return; }
+            bool embed=path is "/api/embed" or "/api/embeddings" or "/v1/embeddings";
+            if (!embed && path is not ("/api/chat" or "/api/generate" or "/v1/chat/completions" or "/v1/completions")) { res.StatusCode=404; return; }
             var body=await JsonNode.ParseAsync(req.Body,cancellationToken:ct) as JsonObject ?? throw new InvalidDataException();
             var chat=new NativeChat(path,body);
             int keep=Keep(req,body);
-            var target=new Load(NativeModel.Resolve(root,chat.Model),Context(req,body),Number(req,"Layers",-1,1024),Number(req,"Threads",0,256));
-            var command=chat.Residency ? null : chat.Command();
+            var model=library.Find(chat.Model);
+            string mode=embed ? ((await library.Inspect(model,ct))["pooled"]!.GetValue<bool>() ? "pooled" : "embed") : "chat";
+            var target=new Load(model,Context(req,body),Number(req,"Layers",-1,1024),Number(req,"Threads",0,256),mode);
+            var command=embed ? EmbeddingRequest(body,path) : chat.Residency ? null : chat.Command();
             await gate.WaitAsync(ct);
             try {
                 if (command is null && keep==0) {
@@ -137,7 +178,8 @@ internal sealed class NativeDesktop : IAsyncDisposable
                         await res.WriteAsJsonAsync(new {error="The GGUF chat template does not support tool definitions and calls."},ct);
                         return;
                     }
-                    await Generate(chat,command,res,ct);
+                    if (embed) await Embed(path,chat.Model,command,res,ct);
+                    else await Generate(chat,command,res,ct);
                     if (keep==0) Stop();
                     else idleUntil=Environment.TickCount64+keep*1000L;
                 }
@@ -169,6 +211,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
             StandardInputEncoding=new UTF8Encoding(false), StandardOutputEncoding=Encoding.UTF8,
             ArgumentList={target.Model.FileName,target.Context.ToString(),target.Layers.ToString(),target.Threads.ToString()}
         };
+        if (target.Mode!="chat") psi.ArgumentList.Add(target.Mode);
         worker=Process.Start(psi) ?? throw new IOException();
         // Native diagnostics can contain prompts. Drain without recording them.
         worker.BeginErrorReadLine();
@@ -179,6 +222,33 @@ internal sealed class NativeDesktop : IAsyncDisposable
             throw new IOException();
         supportsTools=fields[2]=="tools";
         resident=target;
+    }
+
+    static string EmbeddingRequest(JsonObject body,string path) {
+        var input=body[path=="/api/embeddings" ? "prompt" : "input"];
+        if (input is JsonArray texts) {
+            if (texts.Count==0 || texts.Any(t=>t?.GetValueKind()!=JsonValueKind.String)) throw new InvalidDataException();
+        } else if (input?.GetValueKind()!=JsonValueKind.String) throw new InvalidDataException();
+        if (body["dimensions"]!=null || body["encoding_format"]?.ToString() is not (null or "float"))
+            throw new InvalidDataException();
+        return "E"+JsonSerializer.Serialize(new {model=body["model"],input});
+    }
+
+    async Task Embed(string path,string model,string command,HttpResponse res,CancellationToken ct) {
+        var proc=worker!;
+        using var interrupt=Interrupt(proc,ct);
+        await proc.StandardInput.WriteLineAsync(command.AsMemory(),ct);
+        var line=await proc.StandardOutput.ReadLineAsync(ct);
+        if (line is null or "ERROR") throw new InvalidDataException();
+        var result=JsonNode.Parse(line);
+        if (result?["data"] is not JsonArray {Count:>0} data) throw new InvalidDataException();
+        string? end;
+        do { end=await proc.StandardOutput.ReadLineAsync(ct); } while (end=="");
+        if (end!="END") throw new InvalidDataException();
+        if (path=="/v1/embeddings") await res.WriteAsJsonAsync(result,ct);
+        else if (path=="/api/embeddings") await res.WriteAsJsonAsync(new {embedding=data[0]!["embedding"]},ct);
+        else await res.WriteAsJsonAsync(new {model,embeddings=data.Select(d=>d!["embedding"]),
+            prompt_eval_count=result["usage"]?["prompt_tokens"]},ct);
     }
 
     async Task Generate(NativeChat chat,string command,HttpResponse res,CancellationToken ct) {

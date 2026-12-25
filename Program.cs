@@ -45,9 +45,13 @@ using var client = new HttpClient(new SocketsHttpHandler {
     ConnectTimeout = TimeSpan.FromSeconds(2), PooledConnectionIdleTimeout = TimeSpan.FromSeconds(15),
     AllowAutoRedirect = false, UseProxy = false, UseCookies = false
 }) { Timeout = Timeout.InfiniteTimeSpan };
-var store = new SettingsStore(builder.Configuration["Management:StateFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".settings.json", RuntimeSettings.FromLegacy(builder.Configuration));
+var defaults=RuntimeSettings.FromLegacy(builder.Configuration);
+if (upstream.Port==11437) defaults=defaults with {NativeLlamaEnabled=true};
+var store = new SettingsStore(builder.Configuration["Management:StateFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".settings.json", defaults);
 var settings = store.Current.Settings;
 var agentToken = builder.Configuration["PowerAgent:Token"];
+if (settings.NativeLlamaEnabled && string.IsNullOrEmpty(agentToken))
+    throw new InvalidOperationException("Set PowerAgent:Token to the desktop pairing token for native inference.");
 var nativeTransport = new NativeDesktopTransport(upstream, agentToken, () => Volatile.Read(ref settings)) {
     InnerHandler = new SocketsHttpHandler {
         ConnectTimeout = TimeSpan.FromSeconds(2), PooledConnectionIdleTimeout = TimeSpan.FromSeconds(15),
@@ -58,7 +62,7 @@ using var localClient = new HttpClient(nativeTransport) { Timeout = Timeout.Infi
 var desktopProtection=new DesktopProtection();
 var gpuWork=new GpuWorkTracker();
 var runnerCancellation=new RunnerCancellation();
-var models = new ModelLibrary(localClient,upstream,Path.TrimEndingDirectorySeparator(cacheDir)+".model-jobs.json");
+var models = new ModelLibrary(localClient,upstream,Path.TrimEndingDirectorySeparator(cacheDir)+".model-jobs.json",()=>Volatile.Read(ref settings).NativeLlamaEnabled);
 var residentModels=new ResidentModelManager(models,desktopProtection);
 GamingEvictionStatus gamingEviction=new("disabled",0,null,null);
 Task? modelWork=null;
@@ -510,6 +514,8 @@ IResult ApplySettings(SettingsDocument submitted) {
         SettingsDocument updated;
         try {
             updated = store.Prepare(submitted);
+            if (upstream.Port==11437 && !updated.Settings.NativeLlamaEnabled)
+                throw new SettingsException("The standalone desktop has no Ollama endpoint. Configure an Ollama upstream to use both backends.");
             if (updated.Settings.NativeLlamaEnabled && string.IsNullOrEmpty(agentToken))
                 throw new SettingsException("Native llama.cpp requires a paired Windows agent (PowerAgent:Token).");
             var rate=exchangeRates.View(updated.Settings.Currency=="EUR"?updated.Settings:settings).UsdToEur;
@@ -552,7 +558,7 @@ IResult ApplySettings(SettingsDocument submitted) {
 app.MapGet("/gateway/manage/models", async (CancellationToken ct) => {
     var cfg=CurrentSettings(); ModelLibrary.Model[] local=[]; bool online=false;
     try { local=await models.Local(ct); online=true; } catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { }
-    return Results.Json(new {online,local=online?local:models.CachedInventory,activeModel=cfg.LocalModel,
+    return Results.Json(new {online,nativeLlamaEnabled=cfg.NativeLlamaEnabled,local=online?local:models.CachedInventory,activeModel=cfg.LocalModel,
         overrides=cfg.Profiles.Where(p=>!string.IsNullOrWhiteSpace(p.Value.LocalModelOverride)).ToDictionary(p=>p.Key,p=>ModelLibrary.Canonical(p.Value.LocalModelOverride)),
         jobs=models.Jobs,
         providers=ModelLibrary.Providers.Select(p=>new {p.Id,p.Name,keyConfigured=cfg.Providers.Any(x=>x.Endpoint==p.Endpoint && ModelLibrary.ValidKey(x.ApiKey))}),
@@ -598,7 +604,7 @@ app.MapPost("/gateway/manage/models/cloud", async (ModelAddRequest request,Cance
 });
 app.MapPost("/gateway/manage/models/browse", async (ModelBrowseRequest request,CancellationToken ct) => {
     try { return Results.Json(new {models=await models.Browse(request.Query,request.Family,ct)}); }
-    catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException or System.Text.RegularExpressions.RegexMatchTimeoutException) { return Results.Json(new {error="Public Ollama catalog unavailable; enter exact tag."},statusCode:502); }
+    catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException or System.Text.RegularExpressions.RegexMatchTimeoutException) { return Results.Json(new {error="Public catalog unavailable. Enter an exact model tag."},statusCode:502); }
 });
 app.MapPost("/gateway/manage/models/remote-size", async (ModelDetailRequest request,CancellationToken ct) => {
     try { return Results.Json(await models.RemoteSize(request.Model,ct)); }
@@ -1231,7 +1237,7 @@ app.MapFallback("{**path}", async ctx => {
             }
         }
         if (isDiscovery) {
-            var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(method + " " + path + ctx.Request.QueryString + " " + Convert.ToHexString(SHA256.HashData(body ?? Array.Empty<byte>())))));
+            var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes((fallbackSettings.NativeLlamaEnabled ? "native " : "") + method + " " + path + ctx.Request.QueryString + " " + Convert.ToHexString(SHA256.HashData(body ?? Array.Empty<byte>())))));
             var file = Path.Combine(cacheDir, key + ".json");
             if (File.Exists(file) && File.GetLastWriteTimeUtc(file).Ticks >= Interlocked.Read(ref metadataRevalidateTicks) && DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < TimeSpan.FromSeconds(settings.MetadataCacheSeconds)) {
                 await Cached(ctx, file, "HIT", ct, path, metadataAlias); return;
@@ -1242,7 +1248,7 @@ app.MapFallback("{**path}", async ctx => {
             byte[]? payload = null;
             try {
                 using var req = MakeRequest(ctx, body);
-                response = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, fast.Token);
+                response = await localClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, fast.Token);
                 payload = await response.Content.ReadAsByteArrayAsync(fast.Token);
             } catch (Exception ex) when (!ct.IsCancellationRequested && (ex is HttpRequestException or OperationCanceledException or IOException)) {
                 response?.Dispose(); response = null;

@@ -9,9 +9,9 @@ using System.Diagnostics;
 
 namespace LocalFirstAiGateway.Management;
 
-// Only the explicitly configured Ollama upstream and fixed provider endpoints
+// Only the configured desktop, Hugging Face Hub and fixed provider endpoints
 // are accessed here. No user-supplied catalog URL or upstream response is proxied.
-public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePath)
+public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePath, Func<bool>? nativeEnabled=null)
 {
     public sealed record Provider(string Id, string Name, string Endpoint);
     public static readonly Provider[] Providers = [
@@ -104,7 +104,7 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         var result=list.OfType<JsonObject>().Where(m=>ValidModel(Str(m["name"]??m["model"])) && Long(m["size"])>0 && string.IsNullOrWhiteSpace(Str(m["remote_model"])) && string.IsNullOrWhiteSpace(Str(m["remote_host"]))).Take(1000).Select(m=> {
             var name=Str(m["name"]??m["model"])!; var running=loaded.OfType<JsonObject>().FirstOrDefault(p=>Str(p["name"]??p["model"]) is string runningName && Canonical(runningName)==Canonical(name));
             var details=m["details"] as JsonObject;
-            return new Model(name,Long(m["size"]),Long(running?["size_vram"]),Str(details?["parameter_size"]),Str(details?["quantization_level"]),Source:"ollama_reported",Digest:Str(m["digest"]),LoadedBytes:Long(running?["size"]),LoadedContext:Long(running?["context_length"]),LoadedDigest:Str(running?["digest"]),Running:running is not null);
+            return new Model(name,Long(m["size"]),Long(running?["size_vram"]),Str(details?["parameter_size"]),Str(details?["quantization_level"]),Source:nativeEnabled?.Invoke()==true ? Str(m["source"]) ?? "native" : "ollama_reported",Digest:Str(m["digest"]),LoadedBytes:Long(running?["size"]),LoadedContext:Long(running?["context_length"]),LoadedDigest:Str(running?["digest"]),Running:running is not null);
         }).ToArray();
         lock(sync) { inventory=result; inventoryAt=DateTimeOffset.UtcNow; inventoryOnline=true; }
         return result;
@@ -129,7 +129,7 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         if(!string.IsNullOrWhiteSpace(Str(doc["remote_model"])) || !string.IsNullOrWhiteSpace(Str(doc["remote_host"])) || Strings(doc["capabilities"]).Contains("cloud")) throw new SettingsException("Cloud-backed Ollama models are not local models.");
         var details=doc["details"] as JsonObject; var info=doc["model_info"] as JsonObject;
         var context=info?.Where(x=>x.Key.EndsWith(".context_length",StringComparison.Ordinal)).Select(x=>Long(x.Value)).FirstOrDefault(x=>x.HasValue);
-        return new Model(model,Parameters:Str(details?["parameter_size"]),Quantization:Str(details?["quantization_level"]),Context:context,Capabilities:Strings(doc["capabilities"]),Source:"ollama_reported");
+        return new Model(model,Parameters:Str(details?["parameter_size"]),Quantization:Str(details?["quantization_level"]),Context:context,Capabilities:Strings(doc["capabilities"]),Source:nativeEnabled?.Invoke()==true ? "native" : "ollama_reported");
     }
     // Best-effort public web catalog, not a stable Ollama API. Only valid library
     // names and exact tags are extracted; no remote markup reaches the client.
@@ -140,6 +140,12 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
             .Where(ValidModel).Distinct(StringComparer.OrdinalIgnoreCase).Take(500).Select(n=>new Model(n,Source:"ollama_public_library")).ToArray();
     }
     public async Task<Model[]> Browse(string? query,string? family,CancellationToken ct) {
+        if(nativeEnabled?.Invoke()==true) {
+            if(family is null) return (await HuggingFace.Search(client,query ?? "",ct)).Where(ValidModel)
+                .Select(id=>new Model(id,Source:"huggingface_repository")).ToArray();
+            return (await HuggingFace.Files(client,family,ct)).Where(file=>ValidModel(file.Tag))
+                .Select(file=>new Model(file.Tag,Bytes:file.Size,Digest:file.Digest,Source:"huggingface")).ToArray();
+        }
         if(query is {Length:>100} || family is not null && (!ValidModel(family) || family.Contains(':') || family.Contains('/'))) throw new SettingsException("Invalid library query.");
         var uri=family is null?new Uri("https://ollama.com/search?q="+Uri.EscapeDataString(query??"")):new Uri("https://ollama.com/library/"+Uri.EscapeDataString(family)+"/tags");
         var key=uri.AbsoluteUri; lock(sync) { if(remoteCache.TryGetValue(key,out var hit) && DateTimeOffset.UtcNow-hit.At<TimeSpan.FromMinutes(15)) return hit.Models; }
@@ -155,6 +161,10 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
     }
     public async Task<Model> RemoteSize(string model,CancellationToken ct) {
         if(!ValidModel(model)) throw new SettingsException("Invalid model tag.");
+        if(nativeEnabled?.Invoke()==true) {
+            var file=await HuggingFace.Resolve(client,model,ct);
+            return new Model(model,Bytes:file.Size,Digest:file.Digest,Source:"huggingface");
+        }
         var canonical=Canonical(model); var parts=canonical.Split(':',2); var name=parts[0].Split('/');
         string repo=name.Length==1?"library/"+Uri.EscapeDataString(name[0]):Uri.EscapeDataString(name[0])+"/"+Uri.EscapeDataString(name[1]);
         using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct); limit.CancelAfter(TimeSpan.FromSeconds(10));

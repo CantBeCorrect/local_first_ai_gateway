@@ -986,7 +986,7 @@ const HELP = {
   desktop_protection_enabled: 'Restrict local inference when other applications need the GPU.',
   external_gpu_threshold_percent: 'GPU usage by other applications that triggers desktop protection.',
   desktop_recovery_seconds: 'Wait this long after GPU load subsides before resuming local work.',
-  use_native_llama_cpp: 'Use the Windows native worker for text generation. Off uses Ollama. Requires an updated desktop agent and a compatible GGUF.',
+  use_native_llama_cpp: 'Use llama.cpp for local inference and embeddings, and Hugging Face for model downloads. Standalone desktops require this switch on. Dual installations can switch back to Ollama.',
   native_llama_gpu_layers: 'Layers to offload to Vulkan. Use -1 for automatic placement or 0 for CPU only.',
   native_llama_cpu_threads: 'CPU threads for llama.cpp. Zero selects automatically.',
   native_llama_context_tokens: 'Default native context when the request and warmup settings specify no size. Larger windows require more memory.',

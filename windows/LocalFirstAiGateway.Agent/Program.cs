@@ -192,7 +192,19 @@ sealed class DesktopService : ServiceBase
         using var probeHttp = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false, UseCookies=false, UseProxy=false }) { Timeout=TimeSpan.FromMilliseconds(1500) };
         var errors = new RateLimitedErrorLogger(Log);
         var gateway = cfg.GatewayUrl.TrimEnd('/');
-        var probe = $"http://{cfg.ListenAddress}:11434/api/version";
+        // Preserve the heartbeat field for older gateways. Standalone installs
+        // report authenticated readiness of the native service on the same host.
+        var configPath=Path.Combine(Path.GetDirectoryName(NativeProvisioning.KeyFile)!,"ollama.json");
+        bool standalone=false;
+        try {
+            var desktop=JsonSerializer.Deserialize<OllamaConfig>(File.ReadAllText(configPath),Json);
+            standalone=desktop is not null && string.IsNullOrEmpty(desktop.OllamaExecutable);
+        } catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { Log("Desktop configuration unavailable."); }
+        if (standalone) {
+            var key=System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("lfag-native-v1|"+cfg.Token));
+            probeHttp.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",Convert.ToBase64String(key));
+        }
+        var probe = $"http://{cfg.ListenAddress}:{(standalone ? 11437 : 11434)}/api/version";
         long leaseStart = 0; int leaseSeconds = 0, pollSeconds = 2;
         try {
             while (!stop.IsSet) {

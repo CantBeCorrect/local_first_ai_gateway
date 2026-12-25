@@ -25,7 +25,7 @@ def main():
             case 'list':return doc;
             case 'discover':return {models:[{id:'org/model',context:8192,inputPrice:1,outputPrice:2,capabilities:['tools'],priceSource:'provider_reported'},{id:'<img src=x onerror=alert(1)>',capabilities:[]}]};
             case 'add':doc.providers[0].keyConfigured=true;doc.configured=[{providerPreset:'openrouter',model:req.model}];return {added:true};
-            case 'browse':return {models:[{id:req.family?'qwen3:8b':'qwen3'}]};
+            case 'browse':if(doc.nativeLlamaEnabled)return {models:[{id:req.family?'example/demo:demo-Q4_K_M.gguf':'example/demo',bytes:5368709120}]};return {models:[{id:req.family?'qwen3:8b':'qwen3'}]};
             case 'remote_size':return {bytes:5368709120};
             case 'job':doc.jobs=[{id:'1',model:req.model,kind:req.kind,state:'waiting_for_desktop'}];return doc.jobs[0];
             default:throw Error('Unexpected request');}}};
@@ -90,6 +90,14 @@ def main():
         page.evaluate('''() => {doc.hardware.stale=true;doc.online=false;return card.refresh();}''')
         page.get_by_text('Available VRAM unknown',exact=False).wait_for()
         assert page.get_by_role('button',name='Review assignment · fake:latest').is_disabled()
+        page.evaluate('() => { doc.nativeLlamaEnabled=true; return card.refresh(); }')
+        page.get_by_role('button',name='Search Hugging Face').click()
+        page.get_by_role('button',name='GGUF variants').click()
+        page.get_by_text('example/demo:demo-Q4_K_M.gguf',exact=True).wait_for()
+        page.once('dialog',lambda dialog:dialog.accept())
+        page.get_by_role('button',name='Download GGUF').click()
+        page.get_by_text('pull · example/demo:demo-Q4_K_M.gguf · waiting_for_desktop',exact=True).wait_for()
+        assert page.evaluate('calls.filter(x=>x.operation==="job").at(-1).model')=='example/demo:demo-Q4_K_M.gguf'
         count=page.evaluate('calls.length'); page.evaluate('card.hass={...hassMock,user:{id:"admin",is_admin:false}}');page.get_by_text('Model management requires an administrator.').wait_for()
         assert page.get_by_label('Provider API key').count()==0
         assert page.evaluate('calls.length')==count

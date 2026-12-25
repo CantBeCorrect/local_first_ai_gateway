@@ -10,5 +10,6 @@
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/NativeChat.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/NativeDesktop.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/NativeModel.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/NativeLibraryStore.cs" />
   </ItemGroup>
 </Project>

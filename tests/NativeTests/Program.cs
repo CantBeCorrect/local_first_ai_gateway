@@ -43,6 +43,7 @@ try {
     var verifier=Path.Combine(root.FullName,"key");
     var token=Guid.NewGuid().ToString();
     File.WriteAllBytes(verifier,SHA256.HashData(SHA256.HashData(Encoding.UTF8.GetBytes("lfag-native-v1|"+token))));
+    {
     await using var desktop=await NativeDesktop.StartAsync(IPAddress.Loopback,11437,root.FullName,Path.GetFullPath(args[0]),verifier);
     var cfg=new RuntimeSettings {NativeLlamaEnabled=true, NativeLlamaGpuLayers=0, NativeLlamaThreads=1, NativeLlamaContextTokens=1024};
     var upstream=new Uri("http://127.0.0.1:11434/");
@@ -83,4 +84,6 @@ try {
     await SwitchTest.Run(root.FullName,token);
     Check((await Send("api/ps"))["models"]!.AsArray().Count==0,"Switch left the native worker loaded");
     Console.WriteLine($"Native smoke passed. Reused {last["prompt_eval_cached_count"]} prompt tokens.");
+    }
+    await StandaloneTest.Run(root.FullName,args[0],args[2]);
 } finally { root.Delete(true); }

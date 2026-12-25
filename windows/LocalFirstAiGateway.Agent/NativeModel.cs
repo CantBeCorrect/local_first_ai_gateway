@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
-internal sealed record NativeModel(string Tag, string FileName, string Digest, long Size)
+internal sealed record NativeModel(string Tag, string FileName, string Digest, long Size, string Source="ollama_import")
 {
     public static NativeModel Resolve(string root, string model)
     {

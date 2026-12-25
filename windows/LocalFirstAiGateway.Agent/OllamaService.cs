@@ -18,7 +18,8 @@ sealed class OllamaService : ServiceBase
     public OllamaService() { ServiceName="LocalFirstAiGatewayOllama"; CanStop=true; CanShutdown=true; AutoLog=false; }
     protected override void OnStart(string[] args) {
         cfg=JsonSerializer.Deserialize<OllamaConfig>(File.ReadAllText(Path.Combine(data,"ollama.json")),new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new InvalidOperationException("Missing Ollama service configuration.");
-        if(!Path.IsPathFullyQualified(cfg.OllamaExecutable) || !File.Exists(cfg.OllamaExecutable) ||
+        if((string.IsNullOrEmpty(cfg.OllamaExecutable) ? !File.Exists(NativeProvisioning.Binary) :
+            !Path.IsPathFullyQualified(cfg.OllamaExecutable) || !File.Exists(cfg.OllamaExecutable)) ||
             !Path.IsPathFullyQualified(cfg.ModelsDirectory) || !Directory.Exists(cfg.ModelsDirectory) ||
             !IPAddress.TryParse(cfg.ListenAddress,out var ip) || ip.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork || IPAddress.Any.Equals(ip))
             throw new InvalidOperationException("Invalid Ollama service configuration.");
@@ -55,6 +56,10 @@ sealed class OllamaService : ServiceBase
                             NativeProvisioning.Binary, NativeProvisioning.KeyFile).GetAwaiter().GetResult();
                         Log("Native desktop inference available.");
                     } catch (Exception ex) { Log("Native startup failed: " + ex.GetType().Name); }
+                }
+                if (string.IsNullOrEmpty(cfg.OllamaExecutable)) {
+                    stop.Wait(TimeSpan.FromSeconds(native is null ? 1 : 10));
+                    continue;
                 }
                 try {
                     if(child is null || child.HasExited) {

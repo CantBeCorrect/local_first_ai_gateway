@@ -30,8 +30,10 @@ internal sealed class NativeDesktopTransport(Uri upstream, string? token, Func<R
         await release.WaitAsync(ct);
         var cfg = settings();
         if (cfg.NativeLlamaEnabled) {
-            var path = uri.AbsolutePath.TrimEnd('/').ToLowerInvariant();
-            if (path is "/api/chat" or "/api/generate" or "/api/ps" or "/api/version" or "/v1/chat/completions" or "/v1/completions") {
+            var path = uri.AbsolutePath.TrimEnd('/');
+            if (path is "/api/chat" or "/api/generate" or "/api/ps" or "/api/version" or "/v1/chat/completions" or "/v1/completions"
+                or "/api/tags" or "/api/show" or "/api/pull" or "/api/delete" or "/v1/models"
+                or "/api/embed" or "/api/embeddings" or "/v1/embeddings" || path.StartsWith("/v1/models/",StringComparison.Ordinal)) {
                 Target(request, path);
                 void Set(string name, int value) {
                     request.Headers.Remove(name);
