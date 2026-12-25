@@ -45,9 +45,8 @@ using var client = new HttpClient(new SocketsHttpHandler {
     ConnectTimeout = TimeSpan.FromSeconds(2), PooledConnectionIdleTimeout = TimeSpan.FromSeconds(15),
     AllowAutoRedirect = false, UseProxy = false, UseCookies = false
 }) { Timeout = Timeout.InfiniteTimeSpan };
-var defaults=RuntimeSettings.FromLegacy(builder.Configuration);
-if (upstream.Port==11437) defaults=defaults with {NativeLlamaEnabled=true};
-var store = new SettingsStore(builder.Configuration["Management:StateFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".settings.json", defaults);
+var store = new SettingsStore(builder.Configuration["Management:StateFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".settings.json",
+    RuntimeSettings.FromLegacy(builder.Configuration), nativeOnly: upstream.Port==11437);
 var settings = store.Current.Settings;
 var agentToken = builder.Configuration["PowerAgent:Token"];
 if (settings.NativeLlamaEnabled && string.IsNullOrEmpty(agentToken))
@@ -514,8 +513,6 @@ IResult ApplySettings(SettingsDocument submitted) {
         SettingsDocument updated;
         try {
             updated = store.Prepare(submitted);
-            if (upstream.Port==11437 && !updated.Settings.NativeLlamaEnabled)
-                throw new SettingsException("The standalone desktop has no Ollama endpoint. Configure an Ollama upstream to use both backends.");
             if (updated.Settings.NativeLlamaEnabled && string.IsNullOrEmpty(agentToken))
                 throw new SettingsException("Native llama.cpp requires a paired Windows agent (PowerAgent:Token).");
             var rate=exchangeRates.View(updated.Settings.Currency=="EUR"?updated.Settings:settings).UsdToEur;

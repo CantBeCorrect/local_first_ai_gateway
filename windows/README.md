@@ -1,29 +1,71 @@
-# Windows desktop agent (v1.1.1)
-
-Existing installations: use `upgrade-agent.ps1` from the verified v1.1 Windows release after draining work and disabling automatic restoration. See [the upgrade guide](../docs/v1.1-upgrade.md). The older v0.6 instructions below are historical; do not rerun the fresh installer.
-
-The Windows release contains `agent/LocalFirstAiGateway.Agent.exe` and its self-contained .NET runtime, `install-agent.ps1`, `upgrade-agent.ps1`, `uninstall-agent.ps1` and this document. It does **not** contain Ollama binaries or models. Windows x64 only. No desktop login or auto-login is required for the services to start. GPU inference in Windows session 0 must be verified with the actual GPU driver and Ollama version; service startup alone is not proof that the GPU is usable.
+# Windows desktop agent
 
 ## Native llama.cpp
 
-Use the current Windows x64 release with the matching gateway and Home Assistant integration. Fresh installs, manual upgrades and the signed automatic updater copy the native worker and its CPU and Vulkan backends into the protected `agent/native` directory. The agent sets up the connection at startup. No separate llama.cpp installation, compiler or model conversion is needed on the desktop.
+Version 1.17 adds a standalone Windows desktop service. **Ollama is optional.** The Windows x64 package includes the runtime, native worker, and CPU and Vulkan backends. You supply compatible model weights and a working graphics driver for GPU use. The gateway still exposes Ollama-compatible APIs for Home Assistant.
 
-Keep the gateway upstream pointed at the paired desktop's Ollama listener. In the pipeline card, open **Desktop & GPU Protection**. The following settings apply through the gateway's usual idle settings update.
+### Fresh installation
 
-| Home Assistant control | Default | Effect |
+1. Use matching Windows, gateway and Home Assistant builds. Extract the verified Windows package on the desktop. Use the existing Linux installation process with the following gateway configuration. Replace the example addresses, MAC address and both tokens. Generate two different random secrets of at least 32 characters each.
+
+   ```json
+   {
+     "Urls": "http://0.0.0.0:11434",
+     "Gateway": {
+       "Upstream": "http://192.168.1.100:11437/",
+       "Mac": "02:00:00:00:00:01",
+       "Broadcast": "192.168.1.255",
+       "AllowedNetworks": ["192.168.1.0/24"]
+     },
+     "Management": {"Token": "REPLACE_WITH_RANDOM_MANAGEMENT_SECRET"},
+     "PowerAgent": {"Token": "REPLACE_WITH_DIFFERENT_RANDOM_AGENT_SECRET"}
+   }
+   ```
+
+2. From the extracted Windows directory, run the following command in an elevated PowerShell. This example uses `192.168.1.10` for the Linux gateway and `192.168.1.100` for the desktop. Enter the pairing secret from `PowerAgent.Token` at the secure prompt.
+
+   ```powershell
+   .\install-agent.ps1 -GatewayUrl http://192.168.1.10:11434/ -GatewayIp 192.168.1.10 -ListenAddress 192.168.1.100
+   ```
+
+   The installer creates a protected model directory and validates an empty inventory. The restricted service retains the historical Windows service ID `LocalFirstAiGatewayOllama` for compatibility with the updater. In standalone mode it never starts or probes an Ollama executable. The inbound firewall rule allows TCP 11437 from the gateway IP. This hop uses authenticated HTTP. Use a trusted isolated network and keep this port private.
+
+3. Connect the Home Assistant management integration to the **gateway** on port 11434 using the management secret. The **Use native llama.cpp** switch is on by default for a fresh gateway configured with desktop port 11437. Leave it on for standalone operation.
+4. Open **Models → Search Hugging Face → GGUF variants**. Choose a public, single-file, text GGUF from a publisher you trust. Check the estimated memory use and license. Use **Download GGUF** to install weights or **Select / install** to make a model active. The exact tag format is `owner/repository:filename.gguf`. The gateway needs access to the Hub to search. The desktop needs HTTPS access to Hugging Face and its download CDN for downloads.
+5. Check **Details** for context and tool support, then run a tool benchmark before enabling home control. Point the Home Assistant Ollama integration at the gateway URL for Assist and select a gateway routing alias. This client integration works without the Ollama desktop application.
+
+### Offline models and downloads
+
+Place a trusted file such as `my-model.gguf` directly in the model directory and select `my-model:latest`. The default directory is `%ProgramData%\LocalFirstAiGatewayOllama\models`. Use a simple filename with letters, digits, underscores, dots or hyphens. To import a model directory at installation, add `-ModelsDirectory 'D:\Models'`. Add `-CopyModelsToServiceStorage` to leave the original directory and permissions unchanged. Only use a dedicated directory for in-place storage because the service needs write access.
+
+Managed Hub downloads are stored separately under `native-gguf`. Downloads pin the repository revision, check free disk space, verify the published file size and SHA-256, and inspect GGUF metadata before publishing the entry. Cancel an active download from the Models card. Retry the same download to resume a matching partial file if the server supports ranges. Gated, private, split and nested GGUFs are outside the current downloader's scope. Only managed downloads can be deleted from the card. Local files and compatible imported Ollama manifests remain read-only through this API.
+
+### Existing installations
+
+Back up gateway settings, stop inference, disable automatic restoration and pause the scheduled updater before a manual upgrade. Use the existing model tag for validation. A saved Ollama switch is overridden in memory when the configured upstream uses port 11437.
+
+- To keep both engines, use the normal `upgrade-agent.ps1 -LocalModel 'your-model:latest' -ConfirmIdle` command and keep the gateway upstream on desktop port 11434. In the pipeline card, turn on **Use native llama.cpp** to switch model management and inference to the native service on port 11437. For a fresh dual installation, pass `-OllamaDirectory` and your model directory to the installer.
+- To convert a managed installation, first verify the active tag in native mode. Run `.\upgrade-agent.ps1 -LocalModel 'your-model:latest' -ConfirmIdle -Standalone` from the extracted Windows directory. The upgrade retains the existing library and disables launching Ollama. Keep the native switch on, set the gateway upstream to desktop port 11437 and restart the gateway. Confirm the model, heartbeat and a private chat before restoring automatic updates. Do not remove the old model store while using imported tags.
+- An existing Ollama tag needs a single compatible GGUF model layer. Custom system, message and adapter layers are rejected. The native worker uses the GGUF's embedded template and llama.cpp sampling defaults. Ollama-specific template and parameter layers do not transfer. Before switching back on dual installations, select an active tag available to both engines.
+
+### Home Assistant settings
+
+Find these controls under **Desktop & GPU Protection** in the pipeline card. Apply settings while the gateway is idle.
+
+| Control | Default | Effect |
 | --- | --- | --- |
-| Use native llama.cpp | Off | Off uses Ollama. On routes local text generation, warmups and residency checks to the native service. |
-| Native llama GPU layers | −1 | Automatic placement. Set 0 for CPU only, or 1–1024 for a requested layer count. GPU acceleration needs a Vulkan-capable driver available to the Windows service. |
-| Native llama CPU threads | 0 | Automatic thread selection, or 1–256 threads. |
-| Native llama context tokens | 8192 | Fallback context, 128–2097152. An explicit request size takes precedence, followed by a nonzero **Warmup context tokens** setting. Size the context to fit available memory. |
+| Use native llama.cpp | On for fresh standalone, off for dual | Selects the desktop backend. Standalone installations require native mode. |
+| Native llama GPU layers | −1 | Automatic placement. Set 0 for CPU only, or 1–1024 for a requested layer count. Verify actual GPU use under the Windows service account. |
+| Native llama CPU threads | 0 | Automatic selection, or 1–256 threads. |
+| Native llama context tokens | 8192 | Fallback context, 128–2097152. An explicit request takes precedence, followed by a nonzero warmup context. |
 
-The restricted Ollama service starts one native worker on the first load. It keeps the model and its KV cache for the existing keep-alive period. A model, context, GPU layer or thread change can cause a reload. Switching off requests immediate native unload. Switching on leaves existing Ollama loads alone, so their memory may still be occupied until their keep-alive expires. Avoid overlapping large loads on small GPUs. Native warmup loads weights. Repeated prompts can reuse matching token prefixes once HA sends the chat request. The gateway does not guess the next user's prompt or replay a prior conversation during transcription.
+One worker stays resident for the configured keep-alive period. Changing models, switching between embeddings and generation, or changing context or hardware settings can reload it. On dual setups, Ollama may retain a previous load until its own keep-alive expires. Warmup loads weights. Repeated chat requests can reuse matching token prefixes. Prompt prefill during transcription is a separate feature.
 
-**Compatibility.** Use a local registry.ollama.ai model tag with one GGUF weight blob and an appropriate embedded chat template. Ollama remains installed for model inventory, downloads, metadata and embeddings. The worker uses llama.cpp's chat rendering and sampling defaults. Ollama-specific template and parameter layers do not transfer. Models with adapter, custom system or message layers are rejected. Verify tool calling for the selected template before using it with automations. The supported text endpoints are `/api/chat`, `/api/generate`, `/v1/chat/completions` and `/v1/completions`. Images, legacy generation context arrays and `/v1/responses` are unsupported in native mode. Native errors do not silently retry through Ollama. Existing profile cloud permissions still apply.
+The service supports text chat and generation, model discovery, and text embeddings via `/api/embed`, `/api/embeddings` and `/v1/embeddings`. Use a dedicated embedding model for retrieval. Images, legacy generation context arrays and `/v1/responses` are unsupported. Existing cloud permissions still apply. Use a private profile to verify purely local execution.
 
-**Connectivity.** The power agent derives a separate credential from the paired token. The restricted service reads only its verifier. The agent creates the `LocalFirstAiGatewayNative` Windows firewall rule for TCP 11437, scoped to the same single gateway IPv4 address as the managed Ollama rule. Use a trusted isolated network. The desktop hop is HTTP and carries prompts and a bearer credential. Do not publish this port. If the managed rule lacks a single peer, check the agent log and repair the rule. The native worker itself communicates over private standard streams and has no HTTP listener.
+## Historical setup notes
 
-**Verification.** Use a private profile to send two short chats with the same system instructions. Check the gateway's running model list and request history for the expected context and cached prompt tokens. Check actual GPU utilization separately. To roll back, turn off the switch. No model files are modified by the worker.
+The sections below describe older dual-service releases. Follow the standalone instructions above for new installs.
 
 ## v1.1.1 upgrade and safety changes
 

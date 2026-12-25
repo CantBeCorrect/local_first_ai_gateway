@@ -50,6 +50,13 @@ internal static class StandaloneTest
         string digest=Convert.ToHexStringLower(SHA256.HashData(weights));
         var hub=new Hub(weights,digest);
         var dir=Directory.CreateDirectory(Path.Combine(root,"empty")).FullName;
+        string saved=Path.Combine(root,"migration.json");
+        var dual=new SettingsStore(saved,new RuntimeSettings());
+        dual.Commit(dual.Prepare(dual.Current));
+        var standalone=new SettingsStore(saved,new RuntimeSettings(),nativeOnly:true);
+        Check(standalone.Current.Settings.NativeLlamaEnabled,"Saved dual-mode switch disabled standalone backend");
+        try { standalone.Prepare(dual.Current); throw new Exception("Standalone mode allowed unauthenticated Ollama dispatch"); }
+        catch(SettingsException) {}
         var storage=Directory.CreateDirectory(Path.Combine(dir,"native-gguf")).FullName;
         string partial=Path.Combine(storage,digest+".part");
         using (var http=new HttpClient(hub,false)) {

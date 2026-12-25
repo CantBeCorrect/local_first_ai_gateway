@@ -414,7 +414,9 @@ public sealed class SettingsStore
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
     private readonly string path;
     public SettingsDocument Current { get; private set; }
-    public SettingsStore(string path, RuntimeSettings legacy) {
+    private readonly bool nativeOnly;
+    public SettingsStore(string path, RuntimeSettings legacy, bool nativeOnly=false) {
+        this.nativeOnly=nativeOnly;
         this.path=path;
         if (File.Exists(path))
         {
@@ -423,6 +425,9 @@ public sealed class SettingsStore
         }
         else Current = new(0, legacy);
         if(Current.Revision < 0 || Current.Settings is null) throw new SettingsException("Invalid saved settings document.");
+        // An explicitly configured standalone endpoint also takes precedence
+        // over a saved dual-install switch. No startup rewrite of the store.
+        if (nativeOnly) Current=Current with {Settings=Current.Settings with {NativeLlamaEnabled=true}};
         Current=Current with {Settings=Current.Settings.MigrateProfiles()};
         RuntimeSettings.Validate(Current.Settings);
         Current=Current with {Settings=Current.Settings.NormalizeInstantPriority()};
@@ -450,6 +455,8 @@ public sealed class SettingsStore
 
     public SettingsDocument Prepare(SettingsDocument submitted) {
         if(submitted.Settings is null) throw new SettingsException("Missing settings.");
+        if(nativeOnly && !submitted.Settings.NativeLlamaEnabled)
+            throw new SettingsException("The standalone desktop has no Ollama endpoint. Configure an Ollama upstream to use both backends.");
         // Validate shape before key preservation; keys may intentionally be null.
         if(submitted.Settings.Providers is null || submitted.Settings.Providers.Any(p=>p is null)) throw new SettingsException("Invalid providers.");
         var settings=submitted.Settings.PreserveKeys(Current.Settings); RuntimeSettings.Validate(settings);

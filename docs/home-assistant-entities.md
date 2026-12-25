@@ -10,7 +10,7 @@ These are default entity IDs for one device named `Local First AI Gateway`. Home
 | `number.local_first_ai_gateway_priority_aging_seconds` | `priorityAgingSeconds` | 1–3600 s |
 | `select.local_first_ai_gateway_default_priority` | `defaultPriority` | background, normal, interactive |
 | `switch.local_first_ai_gateway_inference_enabled` | `inferenceEnabled` | On/off |
-| `switch.local_first_ai_gateway_use_native_llama_cpp` | `nativeLlamaEnabled` | Off selects Ollama, on selects native desktop text inference |
+| `switch.local_first_ai_gateway_use_native_llama_cpp` | `nativeLlamaEnabled` | On selects native text, embeddings and GGUF management. Standalone desktops require on. Dual installations can select Ollama by switching off. |
 | `number.local_first_ai_gateway_native_llama_gpu_layers` | `nativeLlamaGpuLayers` | −1 automatic, 0 CPU, 1–1024 offload layers |
 | `number.local_first_ai_gateway_native_llama_cpu_threads` | `nativeLlamaThreads` | 0 automatic, 1–256 threads |
 | `number.local_first_ai_gateway_native_llama_context_tokens` | `nativeLlamaContextTokens` | 128–2097152 tokens, default 8192 |

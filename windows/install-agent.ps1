@@ -124,18 +124,18 @@ try {
   if ($standalone) {
     Write-Host "Set Gateway:Upstream to $nativeUrl/ and pair PowerAgent:Token. Use Models in Home Assistant to select a GGUF."
   } else {
-  $inventory = $null
-  for ($i=0; $i -lt 30; $i++) {
-    try { $inventory = Invoke-RestMethod -Uri ('http://'+$ListenAddress+':11434/api/tags') -TimeoutSec 2 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 1 }
-  }
-  if ($null -eq $inventory -or $null -eq $inventory.models) { throw 'Ollama model inventory unavailable. Inspect the restricted service logs.' }
-  if (@($inventory.models).Count -lt $expectedCount) { throw "Ollama returned fewer models than the selected directory contains ($expectedCount manifests). Inspect permissions and service logs before continuing." }
-  foreach ($model in $inventory.models) {
-    $name = if ($model.model) { $model.model } else { $model.name }
-    if (!$name) { throw 'Ollama model inventory returned an unnamed model.' }
-    Invoke-RestMethod -Uri ('http://'+$ListenAddress+':11434/api/show') -Method Post -ContentType 'application/json' -Body (@{model=$name} | ConvertTo-Json -Compress) -TimeoutSec 30 -ErrorAction Stop | Out-Null
-  }
-  if ($expectedCount -eq 0) { Write-Warning 'Selected model directory contains no manifests. Local inference needs an installed model.' }
+    $inventory = $null
+    for ($i=0; $i -lt 30; $i++) {
+      try { $inventory = Invoke-RestMethod -Uri ('http://'+$ListenAddress+':11434/api/tags') -TimeoutSec 2 -ErrorAction Stop; break } catch { Start-Sleep -Seconds 1 }
+    }
+    if ($null -eq $inventory -or $null -eq $inventory.models) { throw 'Ollama model inventory unavailable. Inspect the restricted service logs.' }
+    if (@($inventory.models).Count -lt $expectedCount) { throw "Ollama returned fewer models than the selected directory contains ($expectedCount manifests). Inspect permissions and service logs before continuing." }
+    foreach ($model in $inventory.models) {
+      $name = if ($model.model) { $model.model } else { $model.name }
+      if (!$name) { throw 'Ollama model inventory returned an unnamed model.' }
+      Invoke-RestMethod -Uri ('http://'+$ListenAddress+':11434/api/show') -Method Post -ContentType 'application/json' -Body (@{model=$name} | ConvertTo-Json -Compress) -TimeoutSec 30 -ErrorAction Stop | Out-Null
+    }
+    if ($expectedCount -eq 0) { Write-Warning 'Selected model directory contains no manifests. Local inference needs an installed model.' }
   }
   Start-Service -Name $agentName
   foreach ($name in @($ollamaName,$agentName)) { Set-Service -Name $name -StartupType Automatic }

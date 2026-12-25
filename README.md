@@ -6,7 +6,7 @@
 
 Local First AI Gateway runs on an always-on Linux server and provides a shared [Ollama](https://ollama.com/) endpoint for Assist, Home Assistant AI Tasks, and custom applications. It serves cached model metadata while the GPU host sleeps, wakes it over Wake-on-LAN for local inference, and schedules competing requests by priority.
 
-On Windows, the [native llama.cpp option](windows/README.md#native-llamacpp) can run local text generation directly from compatible GGUF models in the existing Ollama library. Update the desktop agent and gateway, then use **Use native llama.cpp** in the Home Assistant pipeline card under **Desktop & GPU Protection**. The switch defaults to off.
+Windows desktops can run [standalone llama.cpp](windows/README.md#native-llamacpp) with no Ollama installation. The sidecar includes the native worker and supports direct public Hugging Face GGUF downloads, offline models, embeddings and compatible existing Ollama libraries. Dual installations can switch backends from Home Assistant.
 
 The gateway supports native Ollama and OpenAI-compatible APIs for streaming chat, text generation, and embeddings. **Cloud routing is opt-in.** You can set a local wait time per routing profile and allow eligible requests to fall back to a cloud provider. Private profiles and embeddings stay local.
 
@@ -21,12 +21,12 @@ The gateway supports native Ollama and OpenAI-compatible APIs for streaming chat
 | ⏱️ **Adaptive voice routing** | The gateway learns how long a loaded local model takes to return usable text or a tool call. When cloud fallback is enabled, it adjusts the wait within your configured limits. This can avoid unnecessary cloud calls, at the cost of a longer wait if the local model stalls. |
 | ⚡ **Shared GPU** | Give Assist priority over queued summarization jobs. Defer background text requests and keep them across gateway restarts. |
 | 🔒 **Private automations** | Route sensor event summaries or personal notifications through a private profile while allowing cloud fallback for general chat. |
-| 💤 **On-demand inference** | Use the optional Windows agent to start Ollama before login, prevent sleep during inference, and restore sleep when work finishes and user activity checks pass. |
+| 💤 **On-demand inference** | Use the optional Windows agent to start desktop inference before login, prevent sleep during inference, and restore sleep when work finishes and user activity checks pass. |
 | 📊 **Model management** | Download, load, or unload models from Home Assistant. Inspect request history and latency, then compare estimated cloud spend against daily and monthly budgets. |
 
 ## Install on Debian x64
 
-Use an always-on Debian host with systemd. On the Ollama host, enable Wake-on-LAN, install at least one model, and make sure Ollama starts after wake or boot and accepts connections from the gateway.
+Use an always-on Debian host with systemd. Enable Wake-on-LAN on the desktop if needed. For standalone Windows installations, follow the [desktop setup](windows/README.md#native-llamacpp). You can download the first model from Home Assistant after pairing.
 
 1. Download `local-first-ai-gateway-linux-x64.tar.gz` and its `.sha256` file from the [same release](https://github.com/CantBeCorrect/local_first_ai_gateway/releases). Put them alongside [install.sh](install.sh) and [appsettings.Production.example.json](appsettings.Production.example.json) from that release's source tree. The archive includes the .NET runtime.
 
@@ -37,11 +37,11 @@ Use an always-on Debian host with systemd. On the Ollama host, enable Wake-on-LA
    install -m 600 appsettings.Production.example.json appsettings.Production.json
    ```
 
-3. Edit `appsettings.Production.json`. Set `Gateway.Upstream` to the Ollama URL (for example, `http://192.168.1.100:11434/`), `Gateway.Mac` to the Ollama host's MAC address, and `Gateway.Broadcast` to its subnet's IPv4 broadcast address. Set `Gateway.AllowedNetworks` to the trusted client networks in CIDR notation.
+3. Edit `appsettings.Production.json`. Set `Gateway.Upstream` to the desktop URL (`http://192.168.1.100:11437/` for standalone llama.cpp with a paired `PowerAgent.Token`, or port 11434 for Ollama), `Gateway.Mac` to the desktop's MAC address, and `Gateway.Broadcast` to its subnet's IPv4 broadcast address. Set `Gateway.AllowedNetworks` to the trusted client networks in CIDR notation.
 
    **Keep the gateway on a trusted network.** The example listens on all interfaces over HTTP. With `Inference.Token` empty, any allowed client can submit requests and wake the computer. To require authentication, set a random token of at least 32 characters without whitespace. Management stays disabled until you set a separate `Management.Token` of at least 32 characters.
 
-4. Install and start the service. Run these checks on the gateway with Ollama awake so the first model list can be cached.
+4. Install and start the service. Run these checks on the gateway with the desktop awake so the first model list can be cached.
 
    ```bash
    sudo bash install.sh local-first-ai-gateway-linux-x64.tar.gz appsettings.Production.json

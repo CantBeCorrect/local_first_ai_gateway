@@ -40,10 +40,12 @@ function Initialize-NativeAuth {
   try {
     $key=$sha.ComputeHash([Text.Encoding]::UTF8.GetBytes('lfag-native-v1|'+$cfg.token))
     $nativeHeaders.Authorization='Bearer '+[Convert]::ToBase64String($key)
-    if (!$ValidateOnly) { [IO.File]::WriteAllBytes((Join-Path $env:ProgramData 'LocalFirstAiGatewayOllama\native.key'),$sha.ComputeHash($key)) }
+    if ($convertToNative) {
+      $verifierPath=Join-Path $env:ProgramData 'LocalFirstAiGatewayOllama\native.key'
+      if (!(Test-Path -LiteralPath $verifierPath)) { [IO.File]::WriteAllBytes($verifierPath,$sha.ComputeHash($key)) }
+    }
   } finally { $sha.Dispose() }
 }
-if (!$config.ollamaExecutable -or $Standalone -or $LocalModel.EndsWith('.gguf')) { Initialize-NativeAuth }
 if ((!$ValidateOnly -and !(Test-Path -LiteralPath (Join-Path $source 'LocalFirstAiGateway.Agent.exe') -PathType Leaf)) -or !(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Expected existing installation and extracted release agent directory.' }
 $checkPaths=@($base,$bin)
 if (!$ValidateOnly) { $checkPaths+=@($source) }
@@ -59,9 +61,8 @@ $listen=[Net.IPAddress]::Parse($config.listenAddress)
 if ($listen.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or $listen.Equals([Net.IPAddress]::Any)) { throw 'Unexpected Ollama listen address.' }
 $url='http://'+$listen.IPAddressToString+':11434'
 if (!$LocalModel.Contains(':')) { $LocalModel += ':latest' }
-function Test-Desktop {
-  $onlyNative = !$config.ollamaExecutable
-  if ($onlyNative -or ($LocalModel.EndsWith('.gguf') -and !$convertToNative)) {
+function Test-NativeModel {
+    if (!$nativeHeaders.Authorization) { Initialize-NativeAuth }
     $listeners=@(Get-NetTCPConnection -LocalPort 11437 -State Listen -ErrorAction Stop | Where-Object { $_.LocalAddress -eq $listen.IPAddressToString })
     $svc=Get-CimInstance Win32_Service -Filter "Name='$ollamaName'"
     if ($listeners.Count -ne 1 -or $listeners[0].OwningProcess -ne $svc.ProcessId -or $svc.StartName -ne $virtual) { throw 'Unexpected native listener owner.' }
@@ -69,15 +70,16 @@ function Test-Desktop {
     $tags=Invoke-RestMethod -Uri ($nativeUrl+'/api/tags') -Headers $nativeHeaders -MaximumRedirection 0 -TimeoutSec 5
     if (@($tags.models | Where-Object { $_.name -eq $LocalModel }).Count -lt 1) { throw "Native model $LocalModel is not visible." }
     Invoke-RestMethod -Uri ($nativeUrl+'/api/show') -Headers $nativeHeaders -MaximumRedirection 0 -Method Post -ContentType 'application/json' -Body (@{model=$LocalModel} | ConvertTo-Json -Compress) -TimeoutSec 30 | Out-Null
-    return
-  }
+}
+function Test-Desktop {
+  if (!$config.ollamaExecutable) { Test-NativeModel; return }
   $listeners=@(Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction Stop | Where-Object { $_.LocalAddress -eq $listen.IPAddressToString })
   if ($listeners.Count -ne 1) { throw 'Expected exactly one managed Ollama listener.' }
   $proc=Get-CimInstance Win32_Process -Filter "ProcessId=$($listeners[0].OwningProcess)"
   $owner=Invoke-CimMethod -InputObject $proc -MethodName GetOwner
   if ($proc.ExecutablePath -ne $config.ollamaExecutable -or $owner.ReturnValue -ne 0 -or ($owner.Domain+'\'+$owner.User) -ne $virtual) { throw 'Unexpected Ollama listener; do not stop or replace unrelated processes.' }
   $tags=Invoke-RestMethod -Uri ($url+'/api/tags') -TimeoutSec 5
-  if (@($tags.models | Where-Object { $_.name -eq $LocalModel -or $_.model -eq $LocalModel }).Count -lt 1) { throw "Configured model $LocalModel is not visible." }
+  if (@($tags.models | Where-Object { $_.name -eq $LocalModel -or $_.model -eq $LocalModel }).Count -lt 1) { Test-NativeModel; return }
   Invoke-RestMethod -Uri ($url+'/api/show') -Method Post -ContentType 'application/json' -Body (@{model=$LocalModel} | ConvertTo-Json -Compress) -TimeoutSec 30 | Out-Null
 }
 function Stop-Both {
@@ -147,6 +149,7 @@ try {
   Move-Item -LiteralPath $bin -Destination $backup; $oldMoved=$true
   Move-Item -LiteralPath $stage -Destination $bin; $newMoved=$true
   if ($convertToNative) {
+    Initialize-NativeAuth
     $originalConfig=[IO.File]::ReadAllBytes($configPath)
     $config.ollamaExecutable=''
     [IO.File]::WriteAllText($configPath,($config | ConvertTo-Json -Depth 10),[Text.UTF8Encoding]::new($false))
