@@ -27,7 +27,7 @@ public sealed record PlaybackDiagnostics(string Phase, string Quality, string? A
     string? AudioGpuTseSkipReason = null, double? AudioUpstreamSttMs = null,
     bool? AudioHasUnprocessedClip = null, bool? AudioHasProcessedClip = null,
     string? AudioSttBackend = null, string? AudioSmartTurnBackend = null,
-    double? AudioSmartTurnProbability = null, int? AudioSmartTurnEvaluations = null, PauseDiagnostics? Pauses = null);
+    double? AudioSmartTurnProbability = null, int? AudioSmartTurnEvaluations = null, PauseDiagnostics? Pauses = null, SttSelection? AudioSttSelection = null);
 
 public sealed record VoiceRunEventInput(
     string Satellite,
@@ -172,6 +172,7 @@ public sealed record VoiceRunRecord
     public double? AudioUpstreamSttMs { get; init; }
     public bool? AudioHasUnprocessedClip { get; init; }
     public bool? AudioHasProcessedClip { get; init; }
+    public SttSelection? AudioSttSelection { get; init; }
     public string? AudioSttBackend { get; init; }
     public string? AudioSmartTurnBackend { get; init; }
     public double? AudioSmartTurnProbability { get; init; }
@@ -452,7 +453,7 @@ public sealed class VoiceRunTelemetryStore
         string? sttBackend = null,
         string? smartTurnBackend = null,
         double? smartTurnProbability = null,
-        int? smartTurnEvaluations = null, PauseDiagnostics? pauses = null)
+        int? smartTurnEvaluations = null, PauseDiagnostics? pauses = null, SttSelection? selection = null)
     {
         var now = clock.GetUtcNow();
         lock (gate) try
@@ -507,6 +508,7 @@ public sealed class VoiceRunTelemetryStore
                 AudioUpstreamSttMs = Math.Round(upstreamSttMs, 2),
                 AudioHasUnprocessedClip = hasUnprocessedClip ?? existing?.AudioHasUnprocessedClip,
                 AudioHasProcessedClip = hasProcessedClip ?? existing?.AudioHasProcessedClip,
+                AudioSttSelection = selection ?? existing?.AudioSttSelection,
                 AudioSttBackend = sttBackend ?? existing?.AudioSttBackend,
                 AudioSmartTurnBackend = smartTurnBackend ?? existing?.AudioSmartTurnBackend,
                 AudioSmartTurnProbability = smartTurnProbability.HasValue && double.IsFinite(smartTurnProbability.Value)
@@ -645,7 +647,7 @@ public sealed class VoiceRunTelemetryStore
                     run.AudioGpuTseSkipReason, run.AudioUpstreamSttMs,
                     hasUnprocessedClip, hasProcessedClip,
                     run.AudioSttBackend, run.AudioSmartTurnBackend,
-                    run.AudioSmartTurnProbability, run.AudioSmartTurnEvaluations, run.Pauses);
+                    run.AudioSmartTurnProbability, run.AudioSmartTurnEvaluations, run.Pauses, run.AudioSttSelection);
                 foreach (var (row, i) in group)
                 {
                     if (row.SatelliteKey != null && row.SatelliteKey != run.SatelliteKey) continue;

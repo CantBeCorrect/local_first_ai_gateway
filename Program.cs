@@ -217,7 +217,7 @@ audioPipeline = new AudioPipelineCoordinator(
             telemetry.SttBackend,
             telemetry.SmartTurnBackend,
             telemetry.SmartTurnProbability,
-            telemetry.SmartTurnEvaluations, telemetry.Pauses);
+            telemetry.SmartTurnEvaluations, telemetry.Pauses, telemetry.Selection);
         if (cfg.AudioClipRetentionEnabled && !string.IsNullOrWhiteSpace(runKey) && (hasUnprocessed || hasProcessed))
             clipWriter.TryQueue(runKey,telemetry,cfg);
     },

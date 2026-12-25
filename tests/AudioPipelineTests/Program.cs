@@ -879,10 +879,10 @@ try
             $"Timed out Desktop Smart Turn must fall back to proxmox_n100 (backend={resFb.SmartTurnBackend}, n100Calls={fallbackN100.Calls})");
     }
 
-    // 18. Parallel first-wins Whisper STT race:
+    // 18. Parallel desktop-preferred Whisper STT race:
     //     18a. Desktop GPU wins fast (cancels slower N100 without waiting!).
     //     18b. AudioDesktopSttGpuEnabled=false sends mode=cpu_only -> Desktop CPU wins.
-    //     18c. N100 finishes first while Desktop is stalled -> N100 wins immediately without waiting for Desktop timeout!
+    //     18c. N100 finishes first while Desktop is stalled -> N100 wins after the grace period.
     //     18d. Desktop errors immediately -> already-running N100 returns seamlessly with desktop_gpu_fallback_n100.
     {
         var pcm = Concat(MakeTonePcm(1200, 0.45f, 350.0), MakeSilencePcm(600));
@@ -924,11 +924,11 @@ try
 
         // 18b. GPU switch OFF -> mode=cpu_only -> Desktop CPU wins.
         {
-            var desktop = new FakeDesktopAudioClient(sttText: "wie spät ist es", sttBackend: "desktop_cpu", sttDelayMs: 25);
-            var slowN100 = new DelayableUpstreamStt("n100 text", finishDelayMs: 1500);
+            var desktop = new FakeDesktopAudioClient(sttText: "wie spät ist es", sttBackend: "desktop_cpu", sttDelayMs: 80);
+            var fastN100 = new DelayableUpstreamStt("World Sunday", finishDelayMs: 0);
             using var coord = new AudioPipelineCoordinator(
                 modelMgr,
-                slowN100,
+                fastN100,
                 desktop,
                 _ => new VoxLockEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
                 NullLogger.Instance,
@@ -947,10 +947,15 @@ try
             };
             var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg, CancellationToken.None);
             Check(res.Text == "wie spät ist es" && res.SttBackend == "desktop_cpu", $"Expected Desktop CPU win, got '{res.Text}' / '{res.SttBackend}'");
+            Check(res.Selection is { DesktopReady: true, DesktopAttempted: true, DesktopElapsedMs: > 0,
+                Reason: "desktop_within_grace", GraceMs: 500 }, "Desktop CPU should supersede a faster N100 within grace");
+            var first = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null),
+                cfg with { AudioDesktopSttGraceMs = 0 }, CancellationToken.None);
+            Check(first.Text == "World Sunday" && first.Selection?.Reason == "n100_first", "Zero grace should restore first valid result");
             Check(desktop.LastSttMode == "cpu_only", $"Expected mode=cpu_only when GPU switch is off, got {desktop.LastSttMode}");
         }
 
-        // 18c. N100 finishes first (~20ms) while Desktop stalls (3000ms) -> N100 wins immediately without waiting for Desktop timeout!
+        // 18c. N100 finishes first (~20ms) while Desktop stalls (3000ms) -> N100 wins after the grace period.
         {
             var stalledDesktop = new FakeDesktopAudioClient(sttText: "too late", sttBackend: "desktop_gpu", sttDelayMs: 3000);
             var fastN100 = new DelayableUpstreamStt("n100 fast win", finishDelayMs: 20);
@@ -976,7 +981,9 @@ try
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg, CancellationToken.None);
             sw.Stop();
-            Check(res.Text == "n100 fast win" && res.SttBackend == "proxmox_n100", $"Expected N100 immediate win, got '{res.Text}' / '{res.SttBackend}'");
+            Check(res.Text == "n100 fast win" && res.SttBackend == "proxmox_n100", $"Expected N100 win after grace, got '{res.Text}' / '{res.SttBackend}'");
+            Check(res.Selection is { Reason: "desktop_grace_expired", DesktopElapsedMs: >= 490 },
+                "Grace expiry should report how long the desktop request ran");
             Check(sw.ElapsedMilliseconds < 1000, $"N100 win must NOT wait for 4000ms Desktop timeout (elapsed={sw.ElapsedMilliseconds}ms)");
         }
 
@@ -1004,9 +1011,31 @@ try
                 AudioDesktopSttTimeoutMs = 2000
             };
             var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg, CancellationToken.None);
+            Check(res.Selection?.Reason == "desktop_error", "Desktop errors should be distinguishable from grace expiry");
             Check(res.Text == "n100 seamless fallback" && res.SttBackend == "desktop_gpu_fallback_n100",
                 $"Desktop failure must fall back seamlessly to parallel N100 (got text='{res.Text}', backend='{res.SttBackend}')");
         }
+    }
+
+    // An empty backup cannot win even after grace. Smart Turn readiness alone cannot enable Whisper.
+    foreach (bool ready in new[] { true, false })
+    {
+        var pcm = Concat(MakeTonePcm(1200, 0.45f, 350.0), MakeSilencePcm(600));
+        var desktop = new FakeDesktopAudioClient(sttText: "Wohnzimmer", sttBackend: "desktop_gpu", sttDelayMs: 60);
+        using var coord = new AudioPipelineCoordinator(modelMgr,
+            new DelayableUpstreamStt(ready ? " " : "backup", 0), desktop,
+            _ => new VoxLockEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+            NullLogger.Instance, vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]));
+        coord.ReportAgentTseStatus(new AgentAudioTseReport(true, 11435, true, true, 6144, "VoxLock-CPU",
+            "10.0.20.12", SmartTurnReady: true, WhisperReady: ready), "http://10.0.20.12:11435");
+        var cfg = DefaultAudioSettings() with { AudioDesktopSttEnabled = true, AudioDesktopSttGraceMs = 10 };
+        var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg, CancellationToken.None);
+        if (ready)
+            Check(res.Text == "Wohnzimmer" && res.Selection?.Reason == "n100_unavailable", "Ignore blank backup");
+        else
+            Check(res.Text == "backup" && res.Selection is { DesktopReady: false, DesktopAttempted: false, Reason: "whisper_not_ready" },
+                "Report unavailable desktop Whisper separately from Smart Turn");
     }
 
     // 19. Skipping redundant N100 Stage 3 WeSpeaker while Stage 4 (VoxLock) is active + UnloadDesktopWhisperGpu preserves sidecar.
@@ -1059,9 +1088,10 @@ try
 
         var dbPath2 = Path.Combine(tempDir, "voice-runs-backends.sqlite3");
         var store2 = new VoiceRunTelemetryStore(dbPath2, NullLogger.Instance);
-        var rk = store2.RecordAudioTurn("sat123456789012345678901234567890", "run-be-1", EndpointReasons.SmartTurn, 1200, 310, 28.5, null, true, null, 145.2, 14, 5000, "sess-be", false, false, "desktop_gpu", "desktop_cpu", 0.9446, 2);
+        var rk = store2.RecordAudioTurn("sat123456789012345678901234567890", "run-be-1", EndpointReasons.SmartTurn, 1200, 310, 28.5, null, true, null, 145.2, 14, 5000, "sess-be", false, false, "desktop_gpu", "desktop_cpu", 0.9446, 2, selection: new(true, true, 145, "desktop_first", 500));
         var page2 = new[] { new HistoryRow(Guid.NewGuid(), DateTimeOffset.UtcNow, null, DateTimeOffset.UtcNow, "/api/chat", null, null, "voice", "voice", "interactive", true, "local", null, "gemma4:12b", "local", 0, 1, 1, 10, 10, 0, 1, 200, "completed", VoiceRunKey: rk, SatelliteKey: "sat123456789012345678901234567890") };
         store2.AttachPlayback(page2, 14, 5000);
+        Check(page2[0].Playback?.AudioSttSelection?.Reason == "desktop_first", "History must retain STT selection");
         Check(page2[0].Playback?.AudioSttBackend == "desktop_gpu" && page2[0].Playback?.AudioSmartTurnBackend == "desktop_cpu",
             "VoiceRunTelemetryStore must persist and attach AudioSttBackend and AudioSmartTurnBackend");
         Check(page2[0].Playback?.AudioSmartTurnProbability is double sp && Math.Abs(sp - 0.9446) < 0.0001 && page2[0].Playback?.AudioSmartTurnEvaluations == 2,

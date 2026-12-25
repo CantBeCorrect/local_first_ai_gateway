@@ -25,7 +25,7 @@ public sealed record AgentAudioTseReport(
 ///     (skipped while Stage 4 VoxLock is actively isolating the target speaker to avoid ~1.3 s N100 CPU contention).
 ///   - Stage 4 (VoxLock 16 kHz TSE): Desktop CPU INT8 (~35 ms / 250 ms chunk, 0 MiB VRAM), buffering cleaned PCM.
 ///   - Whisper STT: When Desktop Whisper is enabled and ready, streams live to both Desktop and Proxmox N100,
-///     then runs a first-valid-transcript-wins parallel race at end-of-speech (Desktop Vulkan GPU -&gt; Desktop CPU
+///     then runs a desktop-preferred parallel race at end-of-speech (Desktop Vulkan GPU -&gt; Desktop CPU
 ///     vs. Proxmox N100 Wyoming Whisper).
 /// </summary>
 public sealed class AudioPipelineCoordinator : IDisposable
@@ -231,6 +231,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         // Master switch off: live passthrough streaming up to max_listen_seconds.
         if (!cfg.AudioPipelineEnabled)
         {
+            var snapshot = AgentTseState();
             long bytesReceived = 0;
             using var passthroughRetained = cfg.AudioClipRetentionEnabled ? new MemoryStream() : null;
             await using var passSession = await sttClient.StartSessionAsync(request.Language, upstreamEndpoint, sttTimeout, ct);
@@ -266,7 +267,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 bytesReceived,
                 [],
                 SttBackend: "proxmox_n100",
-                SmartTurnBackend: "disabled");
+                SmartTurnBackend: "disabled",
+                Selection: new(snapshot.Online && snapshot.Report is { WhisperReady: true },
+                    false, null, "pipeline_disabled", cfg.AudioDesktopSttGraceMs));
             RecordTurnOutcome(request, res, passthroughRetained is { Length: > 0 } ? passthroughRetained.ToArray() : null, null);
             return res;
         }
@@ -324,11 +327,13 @@ public sealed class AudioPipelineCoordinator : IDisposable
             && !string.IsNullOrWhiteSpace(desktopEndpoint)
             && agentOnline
             && agentReport is { SmartTurnReady: true };
-        bool desktopSttEligible = cfg.AudioDesktopSttEnabled
-            && desktopAuxAllowed
-            && !string.IsNullOrWhiteSpace(desktopEndpoint)
-            && agentOnline
-            && agentReport is { WhisperReady: true };
+        bool desktopReady = agentOnline && agentReport is { WhisperReady: true };
+        string? desktopSkip = !cfg.AudioDesktopSttEnabled ? "desktop_disabled"
+            : !desktopAuxAllowed ? desktopAuxEligibility.SkipReason
+            : !agentOnline ? "agent_offline"
+            : string.IsNullOrWhiteSpace(desktopEndpoint) ? "missing_endpoint"
+            : !desktopReady ? "whisper_not_ready" : null;
+        bool desktopSttEligible = desktopSkip is null;
 
         string? tseSessionId = null;
         bool tseUsed = false;
@@ -888,10 +893,11 @@ public sealed class AudioPipelineCoordinator : IDisposable
             var sttFinishStarted = Stopwatch.GetTimestamp();
             string transcript;
             string sttBackend;
+            SttSelection selection;
 
             if (desktopSttEligible && (bytesSentToStt > 0 || (tseSessionId is not null && tseCleanBufferIntact)))
             {
-                (transcript, sttBackend) = await RaceDesktopAndN100SttAsync(
+                (transcript, sttBackend, selection) = await RaceDesktopAndN100SttAsync(
                     desktopEndpoint!,
                     desktopToken,
                     useSessionBuffer: tseSessionId is not null && tseCleanBufferIntact && !discardTailOnFinish,
@@ -910,6 +916,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     ? await sttSession.FinishAsync(ct)
                     : "";
                 sttBackend = "proxmox_n100";
+                selection = new(desktopReady, false, null, desktopSkip ?? "no_audio", cfg.AudioDesktopSttGraceMs);
             }
 
             double upstreamSttMs = Math.Round(Stopwatch.GetElapsedTime(sttFinishStarted).TotalMilliseconds, 2);
@@ -932,6 +939,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 AudioBytesSentToStt: bytesSentToStt,
                 StagesExecuted: stagesExecuted.ToArray(),
                 SttBackend: sttBackend,
+                Selection: selection,
                 SmartTurnBackend: smartTurnBackend,
                 SmartTurnProbability: lastSmartTurnProbability,
                 SmartTurnEvaluations: smartTurnEvaluations > 0 ? smartTurnEvaluations : null,
@@ -949,7 +957,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         }
     }
 
-    private async Task<(string Text, string Backend)> RaceDesktopAndN100SttAsync(
+    private async Task<(string Text, string Backend, SttSelection Selection)> RaceDesktopAndN100SttAsync(
         string desktopEndpoint,
         string? desktopToken,
         bool useSessionBuffer,
@@ -1013,56 +1021,53 @@ public sealed class AudioPipelineCoordinator : IDisposable
             }
         }
 
+        int graceMs = cfg.AudioDesktopSttGraceMs;
+        var started = Stopwatch.GetTimestamp();
         var desktopTask = RunDesktopAsync();
         var n100Task = RunN100Async();
-
         var first = await Task.WhenAny(desktopTask, n100Task);
-        if (ReferenceEquals(first, desktopTask))
+        string? n100Text = null;
+        bool waitingForDesktop = false;
+        if (first == n100Task)
         {
-            var desktopRes = await desktopTask;
-            if (desktopRes is not null && !string.IsNullOrWhiteSpace(desktopRes.Text))
-            {
-                raceCts.Cancel();
-                ObserveBackgroundTask(n100Task);
-                string winnerBackend = string.IsNullOrWhiteSpace(desktopRes.Backend)
-                    ? (cfg.AudioDesktopSttGpuEnabled ? "desktop_gpu" : "desktop_cpu")
-                    : desktopRes.Backend;
-                return (desktopRes.Text.Trim(), winnerBackend);
-            }
-
-            // Desktop failed, timed out, or returned empty -> seamlessly await already-running N100 leg!
-            var n100Text = await n100Task;
+            n100Text = await n100Task;
             if (!string.IsNullOrWhiteSpace(n100Text))
             {
-                string fallbackBackend = cfg.AudioDesktopSttGpuEnabled
-                    ? "desktop_gpu_fallback_n100"
-                    : "desktop_cpu_fallback_n100";
-                return (n100Text.Trim(), fallbackBackend);
+                // Hold a usable backup only. An empty N100 result must never cut desktop short.
+                waitingForDesktop = true;
+                if (graceMs == 0 || await Task.WhenAny(desktopTask, Task.Delay(graceMs, ct)) != desktopTask)
+                {
+                    raceCts.Cancel();
+                    ObserveBackgroundTask(desktopTask);
+                    ct.ThrowIfCancellationRequested();
+                    var elapsed = Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds, 2);
+                    return (n100Text.Trim(), "proxmox_n100", new(true, true, elapsed,
+                        graceMs == 0 ? "n100_first" : "desktop_grace_expired", graceMs));
+                }
             }
-            return ("", "proxmox_n100");
         }
-        else
-        {
-            var n100Text = await n100Task;
-            if (!string.IsNullOrWhiteSpace(n100Text))
-            {
-                // N100 finished with a valid transcript first -> win immediately, never wait for Desktop timeout!
-                raceCts.Cancel();
-                ObserveBackgroundTask(desktopTask);
-                return (n100Text.Trim(), "proxmox_n100");
-            }
 
-            // N100 failed or returned empty -> seamlessly await Desktop leg!
-            var desktopRes = await desktopTask;
-            if (desktopRes is not null && !string.IsNullOrWhiteSpace(desktopRes.Text))
-            {
-                string winnerBackend = string.IsNullOrWhiteSpace(desktopRes.Backend)
-                    ? (cfg.AudioDesktopSttGpuEnabled ? "desktop_gpu" : "desktop_cpu")
-                    : desktopRes.Backend;
-                return (desktopRes.Text.Trim(), winnerBackend);
-            }
-            return ("", "proxmox_n100");
+        var desktop = await desktopTask;
+        var desktopMs = Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds, 2);
+        ct.ThrowIfCancellationRequested();
+        if (desktop is not null && !string.IsNullOrWhiteSpace(desktop.Text))
+        {
+            raceCts.Cancel();
+            ObserveBackgroundTask(n100Task);
+            string backend = string.IsNullOrWhiteSpace(desktop.Backend)
+                ? (cfg.AudioDesktopSttGpuEnabled ? "desktop_gpu" : "desktop_cpu")
+                : desktop.Backend;
+            string reason = waitingForDesktop ? "desktop_within_grace"
+                : first == desktopTask ? "desktop_first" : "n100_unavailable";
+            return (desktop.Text.Trim(), backend, new(true, true, desktopMs, reason, graceMs));
         }
+
+        n100Text ??= await n100Task;
+        string failure = desktop?.Error == "timeout" ? "desktop_timeout"
+            : desktop is null || desktop.Error is not null ? "desktop_error" : "desktop_empty";
+        string fallback = cfg.AudioDesktopSttGpuEnabled ? "desktop_gpu_fallback_n100" : "desktop_cpu_fallback_n100";
+        return (n100Text?.Trim() ?? "", string.IsNullOrWhiteSpace(n100Text) ? "proxmox_n100" : fallback,
+            new(true, true, desktopMs, failure, graceMs));
     }
 
     private static void ObserveBackgroundTask(Task task)
@@ -1140,7 +1145,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             result.SttBackend,
             result.SmartTurnBackend,
             result.SmartTurnProbability,
-            result.SmartTurnEvaluations, request.CaptureGeneration, result.Pauses));
+            result.SmartTurnEvaluations, request.CaptureGeneration, result.Pauses, result.Selection));
     }
 
     private IVadInferenceEngine CreateDefaultVadEngine()

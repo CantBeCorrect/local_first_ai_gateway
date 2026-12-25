@@ -46,6 +46,7 @@ public sealed record RuntimeSettings
     public bool AudioDesktopSttEnabled { get; init; } = true;
     public bool AudioDesktopSttGpuEnabled { get; init; } = true;
     public string AudioDesktopSttModel { get; init; } = "large-v3-turbo-q5_0";
+    public int AudioDesktopSttGraceMs { get; init; } = 500;
     public int AudioDesktopSttTimeoutMs { get; init; } = 2000;
     public int AudioDesktopSttMinFreeVramMiB { get; init; } = 1536;
     public int AudioMaxListenSeconds { get; init; } = 15;
@@ -259,6 +260,7 @@ public sealed record RuntimeSettings
         Range(s.AudioSpeakerGateTimeoutMs,30,1000,nameof(s.AudioSpeakerGateTimeoutMs));
         Range(s.AudioGpuTseTimeoutMs,30,1000,nameof(s.AudioGpuTseTimeoutMs));
         Range(s.AudioGpuTseMinFreeVramMiB,512,16384,nameof(s.AudioGpuTseMinFreeVramMiB));
+        Range(s.AudioDesktopSttGraceMs,0,5000,nameof(s.AudioDesktopSttGraceMs));
         Range(s.AudioDesktopSttTimeoutMs,500,10000,nameof(s.AudioDesktopSttTimeoutMs));
         Range(s.AudioDesktopSttMinFreeVramMiB,512,16384,nameof(s.AudioDesktopSttMinFreeVramMiB));
         if(s.AudioDesktopSttModel is not ("large-v3-turbo-q5_0" or "medium-q5_0" or "small-q5_1")) throw new SettingsException("Audio desktop STT model must be large-v3-turbo-q5_0, medium-q5_0 or small-q5_1.");

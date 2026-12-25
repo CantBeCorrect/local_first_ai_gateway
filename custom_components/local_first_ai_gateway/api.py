@@ -17,6 +17,15 @@ _VOICE_TIMINGS = (
 DESKTOP_POWER_OPERATIONS = ("wake", "sleep", "shutdown", "manual_sleep", "manual_shutdown")
 
 
+def _stt_selection(row):
+    selection = row.get("audioSttSelection")
+    if not isinstance(selection, dict):
+        return {}
+    fields = ("desktopReady", "desktopAttempted", "desktopElapsedMs", "reason", "graceMs")
+    return {"audioSttSelection": {k: selection[k] for k in fields
+                                  if isinstance(selection.get(k), (str, bool, int, float))}}
+
+
 def voice_timing_summary(data):
     """Allow only numeric aggregate timings and missing-event counts in diagnostics."""
     if not isinstance(data, dict):
@@ -261,6 +270,7 @@ class GatewayApi:
                     "audioSmartTurnProbability", "audioSmartTurnEvaluations",
                 ) if isinstance(playback.get(k), (str, bool, int, float))}
                 safe_playback.update({k: playback[k] for k in _VOICE_TIMINGS if type(playback.get(k)) in (float, int)})
+                safe_playback.update(_stt_selection(playback))
                 pauses = playback.get("pauses")
                 if isinstance(pauses, dict):
                     safe_playback["pauses"] = {k: pauses[k] for k in ("holds", "resumes", "timeouts", "desktopMisses")
@@ -419,7 +429,7 @@ class GatewayApi:
                       "audioSttBackend", "audioSmartTurnBackend",
                       "audioSmartTurnProbability", "audioSmartTurnEvaluations")
         safe_runs = [{k: row[k] for k in run_fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
-                     for row in result["runs"] if isinstance(row, dict)]
+                     | _stt_selection(row) for row in result["runs"] if isinstance(row, dict)]
         summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
         return {"runs": safe_runs,
                 "nextOffset": result.get("nextOffset") if type(result.get("nextOffset")) is int else None,

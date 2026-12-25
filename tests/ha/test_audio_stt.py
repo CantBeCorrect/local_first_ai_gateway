@@ -32,6 +32,15 @@ async def validate_smart_stt_and_audio_entities():
     binary_mod = importlib.import_module(PREFIX + ".binary_sensor")
     button_mod = importlib.import_module(PREFIX + ".button")
 
+    selection = {"desktopReady": True, "desktopAttempted": True, "desktopElapsedMs": 410.5,
+                 "reason": "desktop_within_grace", "graceMs": 500}
+    row = {"audioSttSelection": {**selection, "transcript": "private"}}
+    client = SimpleNamespace(request=AsyncMock(return_value={"requests": [{"playback": row}], "runs": [row]}))
+    history = await api_mod.GatewayApi.history(client)
+    runs = await api_mod.GatewayApi.voice_runs(client)
+    assert history["requests"][0]["playback"]["audioSttSelection"] == selection
+    assert runs["runs"][0]["audioSttSelection"] == selection
+
     # 1. Verify all audio SETTINGS exist with expected kinds, ranges, and choices.
     audio_settings = {s.key: s for s in entities_mod.SETTINGS if s.key.startswith("audio_")}
     expected_keys = {
@@ -44,6 +53,7 @@ async def validate_smart_stt_and_audio_entities():
         "audio_desktop_stt_enabled",
         "audio_desktop_stt_gpu_enabled",
         "audio_desktop_stt_model",
+        "audio_desktop_stt_grace_ms",
         "audio_desktop_stt_timeout_ms",
         "audio_desktop_stt_min_free_vram_mib",
         "audio_max_listen_seconds",
@@ -75,6 +85,7 @@ async def validate_smart_stt_and_audio_entities():
     assert set(audio_settings) == expected_keys, set(audio_settings) ^ expected_keys
     assert audio_settings["audio_speaker_anchor_mode"].choices == ("onset_only", "enrolled_preferred", "enrolled_only")
     assert audio_settings["audio_desktop_stt_model"].choices == ("large-v3-turbo-q5_0", "medium-q5_0", "small-q5_1")
+    assert (audio_settings["audio_desktop_stt_grace_ms"].minimum, audio_settings["audio_desktop_stt_grace_ms"].maximum, audio_settings["audio_desktop_stt_grace_ms"].step) == (0, 5000, 100)
     assert (audio_settings["audio_desktop_stt_timeout_ms"].minimum, audio_settings["audio_desktop_stt_timeout_ms"].maximum, audio_settings["audio_desktop_stt_timeout_ms"].step) == (500, 10000, 100)
     assert (audio_settings["audio_desktop_stt_min_free_vram_mib"].minimum, audio_settings["audio_desktop_stt_min_free_vram_mib"].maximum, audio_settings["audio_desktop_stt_min_free_vram_mib"].step) == (512, 16384, 256)
     assert (audio_settings["audio_max_listen_seconds"].minimum, audio_settings["audio_max_listen_seconds"].maximum) == (3, 60)

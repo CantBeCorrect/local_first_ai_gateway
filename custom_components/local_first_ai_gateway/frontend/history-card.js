@@ -1287,6 +1287,14 @@ class GatewayHistoryCard extends HTMLElement {
             add('Stage 4 VoxLock TSE skip reason',p.audioGpuTseSkipReason);
             add('STT backend',p.audioSttBackend);
             timing('Whisper STT',p.audioUpstreamSttMs);
+            const selection = p.audioSttSelection;
+            if (selection) {
+              add('STT selection',selection.reason?.replaceAll('_',' '));
+              add('Desktop Whisper ready at start',selection.desktopReady ? 'Yes' : 'No');
+              add('Desktop Whisper attempted',selection.desktopAttempted ? 'Yes' : 'No');
+              timing('Desktop Whisper elapsed',selection.desktopElapsedMs);
+              timing('Desktop Whisper grace period',selection.graceMs);
+            }
           }
         }
         const warm=row.sharedWarmup;if(warm && typeof warm==='object'){add('Shared warm-up ID',warm.id);add('Stage at completion',warm.stage);add('Shared gate wait',fmtSec(warm.gateWaitSeconds));add('Shared upstream wait',fmtSec(warm.upstreamWaitSeconds));add('Shared model load',fmtSec(warm.loadSeconds));add('Shared elapsed',fmtSec(warm.elapsedSeconds));add('Shared warm-up finished',warm.finished);}

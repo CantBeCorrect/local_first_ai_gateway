@@ -148,6 +148,7 @@ def main():
             ['switch.' + P + 'audio_desktop_stt_enabled']: mk('on'),
             ['switch.' + P + 'audio_desktop_stt_gpu_enabled']: mk('on'),
             ['select.' + P + 'audio_desktop_stt_model']: mk('large-v3-turbo-q5_0', { options: ['large-v3-turbo-q5_0', 'medium-q5_0', 'small-q5_1'] }),
+            ['number.' + P + 'audio_desktop_stt_grace_ms']: mk('500', { min: 0, max: 5000, step: 100, unit_of_measurement: 'ms' }),
             ['number.' + P + 'audio_desktop_stt_timeout_ms']: mk('2000', { min: 500, max: 10000, step: 100, unit_of_measurement: 'ms' }),
             ['number.' + P + 'audio_desktop_stt_min_free_vram_mib']: mk('1536', { min: 512, max: 16384, step: 256, unit_of_measurement: 'MiB' }),
             ['select.' + P + 'audio_speaker_anchor_mode']: mk('onset_only', { options: ['onset_only', 'enrolled_preferred', 'enrolled_only'] }),
