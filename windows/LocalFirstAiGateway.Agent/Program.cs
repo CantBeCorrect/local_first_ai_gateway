@@ -14,8 +14,8 @@ else ServiceBase.Run(new DesktopService());
 sealed record AgentConfig(string GatewayUrl, string Token, string ListenAddress);
 sealed record OllamaConfig(string OllamaExecutable, string ModelsDirectory, string ListenAddress);
 sealed record AgentReport(Guid TransitionId, string PreviousState, double TransitionAgeSeconds,
-    bool SafeToRestore, bool InhibitionActive, bool OllamaReachable, string SafetyState, string SafetyReason, int ProtocolVersion, long ActivityRevision, string? AgentVersion = null);
-sealed record AgentDirective(bool KeepAwake, int PollSeconds, int LeaseSeconds, string RestoreAction, bool CheckForUpdate = false, int MinimumProtocol = 1, int MaximumProtocol = 2);
+    bool SafeToRestore, bool InhibitionActive, bool OllamaReachable, string SafetyState, string SafetyReason, int ProtocolVersion, long ActivityRevision, string? AgentVersion = null, bool ProbedNative = false);
+sealed record AgentDirective(bool KeepAwake, int PollSeconds, int LeaseSeconds, string RestoreAction, bool CheckForUpdate = false, int MinimumProtocol = 1, int MaximumProtocol = 2, bool NativeLlamaEnabled = false);
 sealed record RestoreReply(string Action);
 sealed record ShutdownMarker(DateTimeOffset BootAt);
 
@@ -31,7 +31,7 @@ sealed class DesktopService : ServiceBase
     private string previous = "unknown";
     private long transitionAt = Stopwatch.GetTimestamp();
     private double initialAge;
-    private bool disarmed = true, suspended, inhibition, ollamaReachable;
+    private bool disarmed = true, suspended, inhibition, ollamaReachable, probedNative;
     private long activityRevision;
     private bool automaticResumeObserved;
     private double? resumeAdvisoryAtSeconds;
@@ -184,7 +184,7 @@ sealed class DesktopService : ServiceBase
         lock(sync) {
             var safety=SafetyLocked(); var diagnostic=safety.State+":"+safety.Reason;
             if(diagnostic!=lastSafety) { Log($"Agent safety: {diagnostic}; transition={transition}"); lastSafety=diagnostic; }
-            return new(transition,previous,Math.Min(604800,initialAge+Stopwatch.GetElapsedTime(transitionAt).TotalSeconds),safety.State=="safe",inhibition,ollamaReachable,safety.State,safety.Reason,2,activityRevision,releaseVersion);
+            return new(transition,previous,Math.Min(604800,initialAge+Stopwatch.GetElapsedTime(transitionAt).TotalSeconds),safety.State=="safe",inhibition,ollamaReachable,safety.State,safety.Reason,2,activityRevision,releaseVersion,probedNative);
         }
     }
     private void Loop() {
@@ -200,21 +200,20 @@ sealed class DesktopService : ServiceBase
             var desktop=JsonSerializer.Deserialize<OllamaConfig>(File.ReadAllText(configPath),Json);
             standalone=desktop is not null && string.IsNullOrEmpty(desktop.OllamaExecutable);
         } catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { Log("Desktop configuration unavailable."); }
-        if (standalone) {
-            var key=System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("lfag-native-v1|"+cfg.Token));
-            probeHttp.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",Convert.ToBase64String(key));
-        }
-        var probe = $"http://{cfg.ListenAddress}:{(standalone ? 11437 : 11434)}/api/version";
+        var probe = new BackendProbe(cfg.ListenAddress,cfg.Token,standalone);
         long leaseStart = 0; int leaseSeconds = 0, pollSeconds = 2;
         try {
             while (!stop.IsSet) {
                 try {
-                    ollamaReachable = Probe(probeHttp,probe);
+                    probedNative = probe.Native;
+                    using var request = probe.Request();
+                    ollamaReachable = Probe(probeHttp,request);
                     var reply = Post<AgentDirective>(http,gateway+"/gateway/agent/heartbeat",Report());
                     if (reply.PollSeconds is <1 or >10 || reply.LeaseSeconds is <15 or >300 || reply.LeaseSeconds < 3*reply.PollSeconds+5 || reply.RestoreAction is not ("none" or "sleep" or "shutdown" or "manual_sleep" or "manual_shutdown")) throw new InvalidDataException();
                     errors.RecordSuccess("heartbeat","Gateway heartbeat restored.");
                     if(reply.CheckForUpdate || reply.MinimumProtocol>2 || reply.MaximumProtocol<2) TriggerUpdater();
                     if(reply.MinimumProtocol>2 || reply.MaximumProtocol<2) throw new InvalidDataException("Incompatible gateway protocol.");
+                    probe.Select(reply.NativeLlamaEnabled);
                     pollSeconds = reply.PollSeconds;
                     if (reply.KeepAwake) { leaseStart=Stopwatch.GetTimestamp(); leaseSeconds=reply.LeaseSeconds; }
                     else leaseStart=0;
@@ -253,8 +252,8 @@ sealed class DesktopService : ServiceBase
             }
         } finally { SetInhibition(false); }
     }
-    private bool Probe(HttpClient http,string url) {
-        try { using var r=http.GetAsync(url,HttpCompletionOption.ResponseHeadersRead,cancellation.Token).GetAwaiter().GetResult(); return r.IsSuccessStatusCode; }
+    private bool Probe(HttpClient http,HttpRequestMessage request) {
+        try { using var r=http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,cancellation.Token).GetAwaiter().GetResult(); return r.IsSuccessStatusCode; }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException) { return false; }
     }
     private T Post<T>(HttpClient http,string url,AgentReport report) where T : class {

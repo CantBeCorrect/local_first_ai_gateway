@@ -6,8 +6,8 @@ namespace LocalFirstAiGateway.Power;
 public sealed record AgentReport(Guid TransitionId, string PreviousState, double TransitionAgeSeconds,
     bool SafeToRestore, bool InhibitionActive, bool OllamaReachable,
     string SafetyState = "legacy", string SafetyReason = "legacy_agent", int ProtocolVersion = 1,
-    long ActivityRevision = 0, string? AgentVersion = null);
-public sealed record AgentDirective(bool KeepAwake, int PollSeconds, int LeaseSeconds, string RestoreAction, bool CheckForUpdate = false, int MinimumProtocol = 1, int MaximumProtocol = 2);
+    long ActivityRevision = 0, string? AgentVersion = null, bool ProbedNative = false);
+public sealed record AgentDirective(bool KeepAwake, int PollSeconds, int LeaseSeconds, string RestoreAction, bool CheckForUpdate = false, int MinimumProtocol = 1, int MaximumProtocol = 2, bool NativeLlamaEnabled = false);
 
 /// <summary>All operations serialized by the gateway admission lock. WOL is correlation, not proof of cause.</summary>
 public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null, Action<string>? log = null)
@@ -88,7 +88,7 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
         if(requestedRestore?.StartsWith("manual_",StringComparison.Ordinal)==true &&
             (manualTransition!=r.TransitionId || manualRevision!=r.ActivityRevision)) CancelManualRestore();
         return new(configured && (s.PowerManagementEnabled || requestedRestore is not null) && busy && !Pending,
-            s.PowerAgentPollSeconds,s.PowerLeaseSeconds,Candidate(s,busy,delayAutomatic));
+            s.PowerAgentPollSeconds,s.PowerLeaseSeconds,Candidate(s,busy,delayAutomatic), NativeLlamaEnabled:s.NativeLlamaEnabled);
     }
     private string Candidate(RuntimeSettings s,bool busy,bool delayAutomatic=false) {
         if(requestedRestore is string manual && manual.StartsWith("manual_",StringComparison.Ordinal) &&
@@ -159,7 +159,7 @@ public sealed class PowerCoordinator(bool configured, TimeProvider? clock = null
         agentConfigured=configured, agentOnline=configured&&Fresh(s), agentLastSeenSeconds=lastHeartbeat is long t?(double?)Math.Round(Age(t),1):null,
         previousState=Fresh(s)?report?.PreviousState??"unknown":"unknown", wakeClaimed=owner is not null&&!disarmed&&Fresh(s),
         safeToRestore=Fresh(s)&&owner is not null&&report is not null&&report.TransitionId==owner&&Safe(report)&&!disarmed,
-        inhibitionActive=Fresh(s)&&report?.InhibitionActive==true, agentOllamaReachable=Fresh(s)&&report?.OllamaReachable==true,
+        inhibitionActive=Fresh(s)&&report?.InhibitionActive==true, agentOllamaReachable=Fresh(s)&&report?.ProbedNative==s.NativeLlamaEnabled&&report.OllamaReachable,
         transitionPending=Pending,lastAction,idleSeconds=idleAt is long i?(double?)Math.Round(Age(i),1):null
     };
 }

@@ -46,7 +46,7 @@ Back up gateway settings, stop inference, disable automatic restoration and paus
 
 - To keep both engines, use the normal `upgrade-agent.ps1 -LocalModel 'your-model:latest' -ConfirmIdle` command and keep the gateway upstream on desktop port 11434. In the pipeline card, turn on **Use native llama.cpp** to switch model management and inference to the native service on port 11437. For a fresh dual installation, pass `-OllamaDirectory` and your model directory to the installer.
 - To convert a managed installation, first verify the active tag in native mode. Run `.\upgrade-agent.ps1 -LocalModel 'your-model:latest' -ConfirmIdle -Standalone` from the extracted Windows directory. The upgrade retains the existing library and disables launching Ollama. Keep the native switch on, set the gateway upstream to desktop port 11437 and restart the gateway. Confirm the model, heartbeat and a private chat before restoring automatic updates. Do not remove the old model store while using imported tags.
-- An existing Ollama tag needs a single compatible GGUF model layer. Custom system, message and adapter layers are rejected. The native worker uses the GGUF's embedded template and llama.cpp sampling defaults. Ollama-specific template and parameter layers do not transfer. Before switching back on dual installations, select an active tag available to both engines.
+- An existing Ollama tag needs a single compatible GGUF model layer. Custom system, message and adapter layers are rejected. The native worker uses the GGUF's embedded template and llama.cpp sampling defaults. Ollama-specific template and parameter layers do not transfer.
 
 ### Home Assistant settings
 
@@ -59,7 +59,16 @@ Find these controls under **Desktop & GPU Protection** in the pipeline card. App
 | Native llama CPU threads | 0 | Automatic selection, or 1–256 threads. |
 | Native llama context tokens | 8192 | Fallback context, 128–2097152. An explicit request takes precedence, followed by a nonzero warmup context. |
 
-One worker stays resident for the configured keep-alive period. Changing models, switching between embeddings and generation, or changing context or hardware settings can reload it. On dual setups, Ollama may retain a previous load until its own keep-alive expires. Warmup loads weights. Repeated chat requests can reuse matching token prefixes. Prompt prefill during transcription is a separate feature.
+### Switching on dual installations
+
+Use **Use native llama.cpp** in Home Assistant while the desktop is awake and idle. Both services must be reachable. Finish pending model and deferred jobs first. The gateway checks the destination catalog, unloads the previous backend and saves the switch only after release succeeds. A failed switch leaves the previous selection in place. A partially unloaded model may reload on its next request.
+
+- The switch covers local inference, embeddings, warmup, inventory, downloads and health checks. The Windows agent follows the selection on its next heartbeat. Both listeners remain available for switching. Other software calling Ollama directly can load models independently.
+- Leaving Ollama unloads the configured default, overrides and pool models. If other models are loaded, the switch stops before unloading anything. Unload those models separately or enable **Exclusive Ollama model management** on a dedicated desktop to allow all runners to be unloaded.
+- The gateway remembers the default model, profile overrides, pools and cold-load plans separately for each backend. On first use it reuses compatible installed tags. If no compatible default exists, select or download a model in the model library. Cloud routing requires a local default, so select a shared tag or disable cloud routing before that first switch. Missing overrides and incomplete pools are cleared on the destination.
+- For manual upgrades on a dual desktop running native mode, pass `-ValidateNative` to `upgrade-agent.ps1` to validate the native model. Automatic updates use the selected backend.
+
+One worker stays resident for the configured keep-alive period. Changing models, switching between embeddings and generation, or changing context or hardware settings can reload it. Warmup loads weights. Repeated chat requests can reuse matching token prefixes. Prompt prefill during transcription is a separate feature.
 
 The service supports text chat and generation, model discovery, and text embeddings via `/api/embed`, `/api/embeddings` and `/v1/embeddings`. Use a dedicated embedding model for retrieval. Images, legacy generation context arrays and `/v1/responses` are unsupported. Existing cloud permissions still apply. Use a private profile to verify purely local execution.
 

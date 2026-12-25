@@ -7,6 +7,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/BackendProbe.cs" Link="BackendProbe.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/AgentDiagnostics.cs" Link="AgentDiagnostics.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/AudioTseManager.cs" Link="AudioTseManager.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/GpuEngineSampler.cs" Link="GpuEngineSampler.cs" />

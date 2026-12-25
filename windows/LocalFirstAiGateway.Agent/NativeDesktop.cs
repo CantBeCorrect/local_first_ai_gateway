@@ -62,13 +62,18 @@ internal sealed class NativeDesktop : IAsyncDisposable
         hub.Dispose();
     }
 
-    void Stop() {
+    bool Stop() {
         resident=null;
-        if (worker is null) return;
+        if (worker is null) return true;
         try {
-            if (!worker.HasExited) { worker.Kill(); worker.WaitForExit(3000); }
-        } catch (InvalidOperationException) { }
-        finally { worker.Dispose(); worker=null; }
+            if (!worker.HasExited) {
+                worker.Kill();
+                if (!worker.WaitForExit(3000)) return false;
+            }
+        } catch (System.ComponentModel.Win32Exception) { return false; }
+        catch (InvalidOperationException) { }
+        worker.Dispose(); worker=null;
+        return true;
     }
 
     bool Authorized(HttpRequest req) {
@@ -150,7 +155,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
             if (!HttpMethods.IsPost(req.Method)) { res.StatusCode=405; return; }
             if (path=="/native/unload") {
                 await gate.WaitAsync(ct);
-                try { Stop(); res.StatusCode=204; } finally { gate.Release(); }
+                try { res.StatusCode=Stop() ? 204 : 503; } finally { gate.Release(); }
                 return;
             }
             bool embed=path is "/api/embed" or "/api/embeddings" or "/v1/embeddings";
@@ -204,7 +209,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
         });
 
     async Task StartWorker(Load target,CancellationToken ct) {
-        Stop();
+        if (!Stop()) throw new IOException("Previous native worker is still running.");
         var psi=new ProcessStartInfo(binary) {
             UseShellExecute=false, CreateNoWindow=true, WorkingDirectory=Path.GetDirectoryName(binary)!,
             RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true,

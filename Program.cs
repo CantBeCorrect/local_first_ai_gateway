@@ -73,6 +73,7 @@ var installedVersionFile = Path.Combine(AppContext.BaseDirectory,".release-versi
 var installedVersion = File.Exists(installedVersionFile) ? File.ReadAllText(installedVersionFile).Trim() : null;
 var updaterStatusPath = builder.Configuration["Management:UpdaterStatusFile"] ?? "/var/lib/local-first-ai-gateway-updater-public/status.json";
 var admitted = 0;
+var switchingBackend = false;
 long metadataRevalidateTicks=0;
 var inferenceAdmitted = 0;
 // Guarded by admission. A bounded detached attempt may survive a compatible
@@ -106,7 +107,9 @@ var utteranceDeduplicator = new VoiceUtteranceDeduplicator();
 var toolRouteLedger = new ToolCallRouteLedger();
 var localLatency = new LocalLatencyTracker();
 var voiceLatency = new VoiceOfferLatencyTracker();
-var runnerContext=new RunnerContext(Path.TrimEndingDirectorySeparator(cacheDir)+".runner-context.json",log);
+RunnerContext ContextFor(bool native) => new(Path.TrimEndingDirectorySeparator(cacheDir) +
+    (native ? ".native-runner-context.json" : ".runner-context.json"), log);
+var runnerContext=ContextFor(settings.NativeLlamaEnabled);
 var release = installedVersion ?? "v" + typeof(PerformanceStamp).Assembly.GetName().Version!.ToString(3);
 // Do not take the admission lock while holding either SQLite store lock.
 int ArchiveDays() => Volatile.Read(ref settings).PerformanceRetentionDays;
@@ -301,7 +304,7 @@ app.Use(async (ctx, next) => {
     var isWork = HttpMethods.IsPost(ctx.Request.Method) && inference.Contains(ctx.Request.Path.Value ?? "");
     bool blocked;
     lock (admission) {
-        blocked = isWork && operations.Blocked;
+        blocked = switchingBackend || (isWork && operations.Blocked);
         if (!blocked) {
             admitted++;
             if (isWork) { inferenceAdmitted++; power.ObserveWork(true); }
@@ -385,7 +388,7 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
                 ? settings.VoicePreparationContextTokens
                 : router.SelectContext(new JsonObject(), targetModel).Effective;
             bool isNonCapture = report.IsAnnouncement == true || report.ContinuousListening == true || report.IsWakeWordStartup == true;
-            bool blocked = operations.Blocked;
+            bool blocked = switchingBackend || operations.Blocked;
             bool powerPending = power.Pending;
             bool protectionBlocked = ProtectionStatus().BlockLocal;
             bool alreadyReady = !string.IsNullOrWhiteSpace(targetModel) && router.ReadyFor(targetModel, prepCtx);
@@ -504,52 +507,97 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
     if (submitted is null || submitted.Settings is null) return Results.BadRequest(new { error="Settings document required." });
     if(submitted.Settings.Currency=="EUR" && submitted.Settings.UsdToEurRateMicros==0 && exchangeRates.View(submitted.Settings).UsdToEur is null && submitted.Revision==store.Current.Revision)
         await exchangeRates.RefreshAsync(true,ctx.RequestAborted);
-    return ApplySettings(submitted);
-});
-IResult ApplySettings(SettingsDocument submitted) {
-    lock (admission) {
-        if (submitted.Revision != store.Current.Revision) return Results.Conflict(new { error="Configuration revision changed; reload settings." });
-        if (operations.DeploymentActive || operations.WindowsUpdateActive || power.Pending || admitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active) return Results.Conflict(new { error="Gateway busy; retry when idle." });
-        SettingsDocument updated;
-        try {
-            updated = store.Prepare(submitted);
-            if (updated.Settings.NativeLlamaEnabled && string.IsNullOrEmpty(agentToken))
-                throw new SettingsException("Native llama.cpp requires a paired Windows agent (PowerAgent:Token).");
-            var rate=exchangeRates.View(updated.Settings.Currency=="EUR"?updated.Settings:settings).UsdToEur;
-            updated=updated with {Settings=CurrencyBudget.Migrate(settings,updated.Settings,rate)};
-            RuntimeSettings.Validate(updated.Settings);
-        }
-        catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
-        var nextLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
-        var nextResidentModels = new ResidentModelManager(models,desktopProtection);
-        var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,runnerContext,gpuWork.MarkCancelled,nextResidentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad,localClient);
-        var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds), preemptDeferredForInstant:updated.Settings.PreemptDeferredForInstant,preemptBufferedForInstant:updated.Settings.PreemptBufferedForInstant,instantQueueReserve:updated.Settings.InstantQueueReserve,voiceHoldSeconds:updated.Settings.VoiceConversationHoldSeconds,voiceSessionMaxSeconds:updated.Settings.VoiceSessionMaxSeconds);
-        try { store.Commit(updated); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
-        Volatile.Write(ref activeStamp,activeStamp with { Revision=updated.Revision });
-        var oldLifetime = pollLifetime; var oldPoll = readinessPoll;
-        if (!updated.Settings.PowerManagementEnabled) power.Disable();
-        voicePrep.CancelPending("settings_changed"); voicePrep.ResetCooldown();
-        conversations.Clear(); // Always re-evaluate privacy and affinity after a settings change.
-        var next = updated.Settings;
-        if (settings.NativeLlamaEnabled != next.NativeLlamaEnabled ||
-            (settings.NativeLlamaEnabled && (settings.NativeLlamaGpuLayers != next.NativeLlamaGpuLayers ||
-             settings.NativeLlamaThreads != next.NativeLlamaThreads || settings.NativeLlamaContextTokens != next.NativeLlamaContextTokens))) {
-            localLatency.Clear();
-            voiceLatency.Clear();
-            if (settings.NativeLlamaEnabled && !next.NativeLlamaEnabled) _ = nativeTransport.UnloadAsync(log);
-        } else nextRouter.PreserveCalibrationFrom(router, localLatency, voiceLatency);
-        if(settings.LocalModel!=updated.Settings.LocalModel || !settings.Profiles.SequenceEqual(updated.Settings.Profiles)) Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks);
-        power.CancelManualRestore();
-        if (!updated.Settings.AudioClipRetentionEnabled || settings.AudioClipRetentionDays!=updated.Settings.AudioClipRetentionDays
-            || settings.AudioClipMaxSeconds!=updated.Settings.AudioClipMaxSeconds || settings.AudioClipMaxCount!=updated.Settings.AudioClipMaxCount)
-            clipWriter.CancelPending();
-        Volatile.Write(ref settings, updated.Settings); residentModels=nextResidentModels; scheduler = nextScheduler; defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
-        router = nextRouter; pollLifetime = nextLifetime; readinessPoll = router.PollAsync();
-        oldLifetime.Cancel(); _ = oldPoll.ContinueWith(_ => oldLifetime.Dispose(), TaskScheduler.Default);
-        SignalDeferred();
-        return Results.Json(store.Public());
+    SettingsDocument updated;
+    SettingsDocument previous;
+    lock(admission) {
+        if (PrepareSettings(submitted,out updated) is {} error) return error;
+        previous=store.Current;
+        if (updated.Settings.NativeLlamaEnabled == settings.NativeLlamaEnabled) return CommitSettings(updated);
+        // Reserve admission and the execution slot without holding a monitor
+        // over desktop I/O. Heartbeats and status remain available throughout.
+        if (operations.Blocked || modelWork is {IsCompleted:false} || deferred.HasPending ||
+            deferredAttempts.Count!=0 || runnerCancellation.Pending || detachedWarmups.Any(t=>!t.IsCompleted) ||
+            !localGate.Wait(0)) return Results.Conflict(new {error="Finish pending desktop work before switching backends."});
+        switchingBackend=true; admitted++; inferenceAdmitted++; power.ObserveWork(true);
     }
+    try {
+        using var limit=CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted,app.Lifetime.ApplicationStopping);
+        limit.CancelAfter(TimeSpan.FromSeconds(8));
+        var installed=await models.InstalledOn(updated.Settings.NativeLlamaEnabled,limit.Token);
+        updated=updated with { Settings=BackendModels.Restore(previous,updated.Settings,installed) };
+        if (previous.Settings.NativeLlamaEnabled) await nativeTransport.UnloadAsync(limit.Token);
+        else await models.ReleaseOllama(previous.Settings,limit.Token);
+        limit.Token.ThrowIfCancellationRequested();
+        lock(admission) return CommitSettings(updated);
+    } catch (SettingsException ex) {
+        return Results.Conflict(new {error=ex.Message});
+    } catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException or JsonException or InvalidOperationException) {
+        log.LogWarning("Desktop backend handoff failed ({Type}).",ex.GetType().Name);
+        return Results.Conflict(new {error="Could not verify the destination or release the active backend. Check both desktop services and retry."});
+    } finally {
+        lock(admission) {
+            router.InvalidateReadiness();
+            switchingBackend=false; admitted--; inferenceAdmitted--; localGate.Release();
+            power.ObserveWork(PowerBusy()); SignalDeferred();
+        }
+    }
+});
+// Internal settings updates may change models but never switch transports.
+IResult ApplySettings(SettingsDocument submitted) {
+    lock(admission) {
+        if (PrepareSettings(submitted,out var updated) is {} error) return error;
+        if (updated.Settings.NativeLlamaEnabled!=settings.NativeLlamaEnabled)
+            return Results.Conflict(new {error="Backend change requires a desktop handoff."});
+        return CommitSettings(updated);
+    }
+}
+IResult? PrepareSettings(SettingsDocument submitted, out SettingsDocument updated) {
+    updated = submitted;
+    if (submitted.Revision != store.Current.Revision) return Results.Conflict(new { error="Configuration revision changed; reload settings." });
+    if (operations.DeploymentActive || operations.WindowsUpdateActive || power.Pending || admitted != 0 || router.Warming || router.CloudActive != 0 || scheduler.Snapshot().Active) return Results.Conflict(new { error="Gateway busy; retry when idle." });
+    try {
+        updated = store.Prepare(submitted);
+        if (updated.Settings.NativeLlamaEnabled && string.IsNullOrEmpty(agentToken))
+            throw new SettingsException("Native llama.cpp requires a paired Windows agent (PowerAgent:Token).");
+        var rate=exchangeRates.View(updated.Settings.Currency=="EUR"?updated.Settings:settings).UsdToEur;
+        updated=updated with {Settings=CurrencyBudget.Migrate(settings,updated.Settings,rate)};
+        RuntimeSettings.Validate(updated.Settings);
+    }
+    catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
+    return null;
+}
+// Caller holds admission and has validated the document, including the target inventory.
+IResult CommitSettings(SettingsDocument updated) {
+    var nextLifetime = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
+    var nextContext = switchingBackend ? ContextFor(updated.Settings.NativeLlamaEnabled) : runnerContext;
+    var nextResidentModels = new ResidentModelManager(models,desktopProtection);
+    var nextRouter = new HybridRouter(updated.Settings, client, upstream, localGate, ct => EnsureAwake(ct, null), nextLifetime.Token, log, usage, pricing, WaitForPowerTransition, AllowWarmup, WaitForGpuCapacity, gpuWork.Enter, deferredLocalSignal.Pulse, CaptureGamingColdLoad, ConfirmGamingColdLoad,nextContext,gpuWork.MarkCancelled,nextResidentModels,desktopProtection,Probe,OnModelInvalidated,BeforeOllamaModelLoad,localClient);
+    var nextScheduler = new InferenceScheduler(updated.Settings.QueueLimit, TimeSpan.FromSeconds(updated.Settings.PriorityAgingSeconds), preemptDeferredForInstant:updated.Settings.PreemptDeferredForInstant,preemptBufferedForInstant:updated.Settings.PreemptBufferedForInstant,instantQueueReserve:updated.Settings.InstantQueueReserve,voiceHoldSeconds:updated.Settings.VoiceConversationHoldSeconds,voiceSessionMaxSeconds:updated.Settings.VoiceSessionMaxSeconds);
+    try { store.Commit(updated); }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { nextLifetime.Dispose(); return Results.Json(new { error="Unable to persist configuration." },statusCode:500); }
+    Volatile.Write(ref activeStamp,activeStamp with { Revision=updated.Revision });
+    var oldLifetime = pollLifetime; var oldPoll = readinessPoll;
+    if (!updated.Settings.PowerManagementEnabled) power.Disable();
+    voicePrep.CancelPending("settings_changed"); voicePrep.ResetCooldown();
+    conversations.Clear(); // Always re-evaluate privacy and affinity after a settings change.
+    var next = updated.Settings;
+    if (settings.NativeLlamaEnabled != next.NativeLlamaEnabled ||
+        (settings.NativeLlamaEnabled && (settings.NativeLlamaGpuLayers != next.NativeLlamaGpuLayers ||
+         settings.NativeLlamaThreads != next.NativeLlamaThreads || settings.NativeLlamaContextTokens != next.NativeLlamaContextTokens))) {
+        localLatency.Clear();
+        voiceLatency.Clear();
+    } else nextRouter.PreserveCalibrationFrom(router, localLatency, voiceLatency);
+    if(switchingBackend || settings.LocalModel!=updated.Settings.LocalModel || !settings.Profiles.SequenceEqual(updated.Settings.Profiles)) Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks);
+    power.CancelManualRestore();
+    if (!updated.Settings.AudioClipRetentionEnabled || settings.AudioClipRetentionDays!=updated.Settings.AudioClipRetentionDays
+        || settings.AudioClipMaxSeconds!=updated.Settings.AudioClipMaxSeconds || settings.AudioClipMaxCount!=updated.Settings.AudioClipMaxCount)
+        clipWriter.CancelPending();
+    Volatile.Write(ref settings, updated.Settings); residentModels=nextResidentModels; scheduler = nextScheduler; defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
+    if (switchingBackend) models.InvalidateInventory();
+    runnerContext=nextContext; router = nextRouter; pollLifetime = nextLifetime; readinessPoll = router.PollAsync();
+    oldLifetime.Cancel(); _ = oldPoll.ContinueWith(_ => oldLifetime.Dispose(), TaskScheduler.Default);
+    SignalDeferred();
+    return Results.Json(store.Public());
 }
 // Administrator-only model library. No discovery or job endpoint is exposed on the inference API.
 app.MapGet("/gateway/manage/models", async (CancellationToken ct) => {
@@ -614,7 +662,7 @@ app.MapPost("/gateway/manage/models/detail", async (ModelDetailRequest request,C
 app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
     if(!request.Confirm || !ModelLibrary.ValidModel(request.Model) || request.Kind is not ("select" or "pull" or "benchmark" or "delete" or "calibrate")) return Results.BadRequest(new {error="Confirm valid model operation."});
     lock(admission) {
-        if(modelWork is {IsCompleted:false}) return Results.Conflict(new {error="Another model job is pending."});
+        if(switchingBackend || modelWork is {IsCompleted:false}) return Results.Conflict(new {error="Another model job is pending."});
         if(request.Kind=="calibrate" && (!settings.DesktopProtectionEnabled || !settings.ExclusiveOllamaModelManagement || request.CalibrationContext is not (>=128 and <=65536) || request.CalibrationBudgetMiB is not (>=1 and <=131072)))
             return Results.BadRequest(new {error="Calibration requires exclusive Ollama management, desktop protection, an explicit context and VRAM budget."});
         bool IsActiveModel()=>(!string.IsNullOrEmpty(settings.LocalModel) && ModelLibrary.Canonical(settings.LocalModel).Equals(ModelLibrary.Canonical(request.Model),StringComparison.OrdinalIgnoreCase)) || settings.Profiles.Values.Any(p=>(!string.IsNullOrEmpty(p.LocalModelOverride) && ModelLibrary.Canonical(p.LocalModelOverride).Equals(ModelLibrary.Canonical(request.Model),StringComparison.OrdinalIgnoreCase)) || ResidentModelManager.ParsePool(p.LocalPool).Contains(ModelLibrary.Canonical(request.Model),StringComparer.OrdinalIgnoreCase)) || router.IsModelPreparing(request.Model);
@@ -708,6 +756,11 @@ app.MapPost("/gateway/manage/models/load", async (ModelLoadRequest request, Canc
     var canonical=ModelLibrary.Canonical(request.Model);
     RuntimeSettings cfg;
     bool held=false;
+    bool requestedBackend;
+    lock(admission) {
+        if(switchingBackend) return Results.Conflict(new {error="Desktop backend is changing."});
+        requestedBackend=settings.NativeLlamaEnabled;
+    }
     using var gateWait=CancellationTokenSource.CreateLinkedTokenSource(ct,app.Lifetime.ApplicationStopping);
     gateWait.CancelAfter(TimeSpan.FromSeconds(5));
     try {
@@ -716,7 +769,7 @@ app.MapPost("/gateway/manage/models/load", async (ModelLoadRequest request, Canc
         return Results.Conflict(new {error="Local execution slot is busy."});
     }
     lock(admission) {
-        if(operations.Blocked || power.Pending) { localGate.Release(); return Results.Conflict(new {error="Gateway is in maintenance or power transition."}); }
+        if(operations.Blocked || power.Pending || settings.NativeLlamaEnabled!=requestedBackend) { localGate.Release(); return Results.Conflict(new {error="Gateway is in maintenance, changing power state or switching backends."}); }
         cfg=settings; admitted++; inferenceAdmitted++; power.ObserveWork(true);
     }
     IDisposable? reservation=null;
@@ -794,6 +847,11 @@ app.MapPost("/gateway/manage/models/unload", async (ModelUnloadRequest request, 
         return Results.BadRequest(new {error="Confirm a valid local model unload request."});
     string? canonical=string.IsNullOrWhiteSpace(request.Model) ? null : ModelLibrary.Canonical(request.Model);
     bool held=false;
+    bool requestedBackend;
+    lock(admission) {
+        if(switchingBackend) return Results.Conflict(new {error="Desktop backend is changing."});
+        requestedBackend=settings.NativeLlamaEnabled;
+    }
     using var gateWait=CancellationTokenSource.CreateLinkedTokenSource(ct,app.Lifetime.ApplicationStopping);
     gateWait.CancelAfter(TimeSpan.FromSeconds(5));
     try {
@@ -802,7 +860,7 @@ app.MapPost("/gateway/manage/models/unload", async (ModelUnloadRequest request, 
         return Results.Conflict(new {error="Local execution slot is busy."});
     }
     lock(admission) {
-        if(operations.Blocked || power.Pending) { localGate.Release(); return Results.Conflict(new {error="Gateway is in maintenance or power transition."}); }
+        if(operations.Blocked || power.Pending || settings.NativeLlamaEnabled!=requestedBackend) { localGate.Release(); return Results.Conflict(new {error="Gateway is in maintenance, changing power state or switching backends."}); }
         admitted++; inferenceAdmitted++; power.ObserveWork(true);
     }
     try {
@@ -975,7 +1033,7 @@ app.MapPost("/gateway/manage/deferred", (Func<HttpContext,Task<IResult>>)(async 
     catch(BadHttpRequestException ex) { return Results.Json(new {error="Invalid submission."},statusCode:ex.StatusCode); }
     if(submission is null) return Results.BadRequest(new {error="Submission required."});
     lock(admission) {
-        if(operations.Blocked) return Results.Conflict(new {error="Gateway in maintenance."});
+        if(switchingBackend || operations.Blocked) return Results.Conflict(new {error="Gateway in maintenance."});
         if(submission.Id is Guid id && deferredAttempts.Keys.Any(k=>k.Id==id)) return Results.Conflict(new {error="Previous attempt still draining."});
         try { var job=deferred.Submit(settings,submission); SignalDeferred(); return Results.Json(DeferredStore.Public(job)); }
         catch(SettingsException ex) { return Results.BadRequest(new {error=ex.Message}); }
@@ -1012,17 +1070,17 @@ app.MapPost("/gateway/agent/update/check", (WindowsUpdateReport report) => {
         return Results.BadRequest(new {error="Invalid Windows update report."});
     lock(admission) {
         operations.ReportWindowsUpdate(report.InstalledVersion,report.TargetVersion,report.State,report.VerifiedVersion,report.CertificateFingerprint,report.CertificateExpiry,report.RuntimeVersion,report.FailureStage);
-        return Results.Json(new {enabled=settings.WindowsAutomaticUpdatesEnabled, gatewayVersion=installedVersion, localModel=settings.LocalModel, reservationActive=operations.WindowsUpdateActive});
+        return Results.Json(new {enabled=settings.WindowsAutomaticUpdatesEnabled, gatewayVersion=installedVersion, localModel=settings.LocalModel, nativeLlamaEnabled=settings.NativeLlamaEnabled, reservationActive=operations.WindowsUpdateActive});
     }
 });
 app.MapPost("/gateway/agent/update/prepare", (WindowsUpdateRequest request) => {
     if(request.Id==Guid.Empty || !Operations.ValidRelease(request.TargetVersion)) return Results.BadRequest(new {error="Invalid update request."});
     lock(admission) {
-        if(operations.WindowsLease==request.Id) return Results.Json(new {reserved=true,localModel=settings.LocalModel});
+        if(operations.WindowsLease==request.Id) return Results.Json(new {reserved=true,localModel=settings.LocalModel,nativeLlamaEnabled=settings.NativeLlamaEnabled});
         if(!settings.WindowsAutomaticUpdatesEnabled || request.TargetVersion!=installedVersion || string.IsNullOrWhiteSpace(settings.LocalModel) ||
            !operations.BeginWindowsUpdate(request.Id,PowerBusy() || power.Pending || admitted!=0))
             return Results.Conflict(new {error="Windows update disabled, gateway version changed or gateway busy."});
-        return Results.Json(new {reserved=true,localModel=settings.LocalModel});
+        return Results.Json(new {reserved=true,localModel=settings.LocalModel,nativeLlamaEnabled=settings.NativeLlamaEnabled});
     }
 });
 app.MapPost("/gateway/agent/update/release/{id:guid}", (Guid id) => {

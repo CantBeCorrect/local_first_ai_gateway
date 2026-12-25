@@ -94,19 +94,61 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
             return new Model(id,Context:Long(m["context_length"]),InputPrice:Price(p?["prompt"]),OutputPrice:Price(p?["completion"]),Capabilities:caps.ToArray(),Source:"provider_reported",PriceSource:p is not null?"provider_reported":null);
         }).OfType<Model>().DistinctBy(m=>m.Id).Take(2000).ToArray();
     }
-    public async Task<Model[]> Local(CancellationToken ct,bool strictRunning=false) {
-        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        var tags=await Read(new(HttpMethod.Get,new Uri(upstream,"api/tags")),timeout.Token);
+    public static readonly HttpRequestOptionsKey<bool> InventoryBackend = new("Gateway.InventoryBackend");
+    private long inventoryGeneration;
+    public void InvalidateInventory() {
+        lock(sync) {
+            inventoryGeneration++;
+            inventory=[]; inventoryOnline=false; inventoryAt=null; inventoryChecked=0;
+        }
+    }
+
+    private async Task<JsonObject[]> Tags(bool? native,CancellationToken ct) {
+        var request=new HttpRequestMessage(HttpMethod.Get,new Uri(upstream,"api/tags"));
+        if(native is bool target) request.Options.Set(InventoryBackend,target);
+        var tags=await Read(request,ct);
         if(tags["models"] is not JsonArray list) throw new SettingsException("Invalid local catalog.");
+        return list.OfType<JsonObject>().Where(m=>ValidModel(Str(m["name"]??m["model"])) && Long(m["size"])>0 &&
+            string.IsNullOrWhiteSpace(Str(m["remote_model"])) && string.IsNullOrWhiteSpace(Str(m["remote_host"]))).Take(1000).ToArray();
+    }
+    public async Task<HashSet<string>> InstalledOn(bool native,CancellationToken ct) =>
+        (await Tags(native,ct)).Select(m=>Canonical(Str(m["name"]??m["model"])!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    // Caller holds the local execution gate. Check the full runner list rather
+    // than joining it with /api/tags, which can hide deleted or unknown runners.
+    public async Task ReleaseOllama(RuntimeSettings current,CancellationToken ct) {
+        async Task<string[]> Running() {
+            var ps=await Read(new(HttpMethod.Get,new Uri(upstream,"api/ps")),ct);
+            if(ps["models"] is not JsonArray list) throw new SettingsException("Invalid Ollama runner inventory.");
+            return list.Select(item=>{
+                var name=Str(item?["name"]??item?["model"]);
+                if(!ValidModel(name)) throw new SettingsException("Unrecognized Ollama runner. Stop it before switching.");
+                return Canonical(name!);
+            }).Distinct(StringComparer.Ordinal).ToArray();
+        }
+        var running=await Running();
+        if(running.Length==0) return;
+        if(!current.ExclusiveOllamaModelManagement && running.Any(tag=>!GamingEvictionPolicy.Configured(current,tag)))
+            throw new SettingsException("Other Ollama models are loaded. Unload them before switching or enable exclusive management.");
+        foreach(var tag in running) await ChangeResidency(tag,null,0,ct);
+        // Ollama acknowledges scheduling an unload before its runner has exited.
+        while((await Running()).Length!=0) await Task.Delay(100,ct);
+    }
+
+    public async Task<Model[]> Local(CancellationToken ct,bool strictRunning=false) {
+        long generation;
+        lock(sync) generation=inventoryGeneration;
+        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        var list=await Tags(null,timeout.Token);
         JsonArray loaded=new();
         try { var ps=await Read(new(HttpMethod.Get,new Uri(upstream,"api/ps")),timeout.Token); loaded=ps["models"] as JsonArray ?? throw new SettingsException("Invalid running model inventory."); }
         catch(Exception e) when(!strictRunning && (e is HttpRequestException or SettingsException or OperationCanceledException or JsonException)) { }
-        var result=list.OfType<JsonObject>().Where(m=>ValidModel(Str(m["name"]??m["model"])) && Long(m["size"])>0 && string.IsNullOrWhiteSpace(Str(m["remote_model"])) && string.IsNullOrWhiteSpace(Str(m["remote_host"]))).Take(1000).Select(m=> {
+        var result=list.Select(m=> {
             var name=Str(m["name"]??m["model"])!; var running=loaded.OfType<JsonObject>().FirstOrDefault(p=>Str(p["name"]??p["model"]) is string runningName && Canonical(runningName)==Canonical(name));
             var details=m["details"] as JsonObject;
             return new Model(name,Long(m["size"]),Long(running?["size_vram"]),Str(details?["parameter_size"]),Str(details?["quantization_level"]),Source:nativeEnabled?.Invoke()==true ? Str(m["source"]) ?? "native" : "ollama_reported",Digest:Str(m["digest"]),LoadedBytes:Long(running?["size"]),LoadedContext:Long(running?["context_length"]),LoadedDigest:Str(running?["digest"]),Running:running is not null);
         }).ToArray();
-        lock(sync) { inventory=result; inventoryAt=DateTimeOffset.UtcNow; inventoryOnline=true; }
+        lock(sync) { if(generation!=inventoryGeneration) throw new SettingsException("Backend changed during inventory refresh."); inventory=result; inventoryAt=DateTimeOffset.UtcNow; inventoryOnline=true; }
         return result;
     }
     // Caller owns the gateway's exclusive local execution slot. Empty prompts

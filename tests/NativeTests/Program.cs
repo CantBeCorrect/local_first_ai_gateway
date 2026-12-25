@@ -1,6 +1,5 @@
 using LocalFirstAiGateway.Management;
 using LocalFirstAiGateway.Routing;
-using Microsoft.Extensions.Logging.Abstractions;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -79,7 +78,7 @@ try {
     var withTools=await Send("api/chat",new {model="tools",messages=turns,options,stream=false,tools});
     var withoutTools=await Send("api/chat",new {model="tools",messages=turns,options,stream=false});
     Check((int)withTools["prompt_eval_count"]!>(int)withoutTools["prompt_eval_count"]!,"Dropped tool schema");
-    await handler.UnloadAsync(NullLogger.Instance);
+    await handler.UnloadAsync(CancellationToken.None);
     Check((await Send("api/ps"))["models"]!.AsArray().Count==0,"Unload failed");
     await SwitchTest.Run(root.FullName,token);
     Check((await Send("api/ps"))["models"]!.AsArray().Count==0,"Switch left the native worker loaded");

@@ -8,6 +8,17 @@ static void Check(bool condition, string message)
     if (!condition) throw new Exception("WindowsAgentTests failed: " + message);
 }
 
+var probe = new BackendProbe("127.0.0.1", "test-token", false);
+foreach (bool native in new[] {false,true,false}) {
+    probe.Select(native);
+    using var request = probe.Request();
+    Check(request.RequestUri!.Port == (native ? 11437 : 11434), "Incorrect health endpoint");
+    Check((request.Headers.Authorization?.Scheme == "Bearer") == native, "Probe credential isolation");
+}
+var standaloneProbe = new BackendProbe("127.0.0.1", "test-token", true);
+standaloneProbe.Select(false);
+Check(standaloneProbe.Native, "Standalone agent should never probe Ollama");
+
 // 1. RateLimitedErrorLogger: first error logs, duplicates suppress, different key logs, repeat interval logs, recovery logs once.
 var clock = new FakeClock();
 var messages = new List<string>();

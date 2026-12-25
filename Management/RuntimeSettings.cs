@@ -408,7 +408,11 @@ public sealed record RuntimeSettings
     }).ToArray() };
 }
 public sealed class SettingsException(string message) : Exception(message);
-public sealed record SettingsDocument(long Revision, RuntimeSettings Settings);
+public sealed record SettingsDocument(long Revision, RuntimeSettings Settings)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public BackendModels? InactiveModels { get; init; }
+}
 public sealed class SettingsStore
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
@@ -460,7 +464,11 @@ public sealed class SettingsStore
         // Validate shape before key preservation; keys may intentionally be null.
         if(submitted.Settings.Providers is null || submitted.Settings.Providers.Any(p=>p is null)) throw new SettingsException("Invalid providers.");
         var settings=submitted.Settings.PreserveKeys(Current.Settings); RuntimeSettings.Validate(settings);
-        return new(checked(Current.Revision+1),settings.NormalizeInstantPriority());
+        return new(checked(Current.Revision+1),settings.NormalizeInstantPriority()) {
+            // Never accept the inactive selection from an API client.
+            InactiveModels = settings.NativeLlamaEnabled == Current.Settings.NativeLlamaEnabled
+                ? Current.InactiveModels : BackendModels.Capture(Current.Settings)
+        };
     }
     public void Commit(SettingsDocument doc) {
         var dir=Path.GetDirectoryName(Path.GetFullPath(path))!; Directory.CreateDirectory(dir);

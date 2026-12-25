@@ -69,6 +69,7 @@ public sealed class DeferredStore
     }
     private DeferredJob Terminal(DeferredJob j,string state,string? result,string? error) => j with { State=state, Prompt=null, System=null, Messages=null, Result=result, Error=error, FinishedAt=clock.GetUtcNow(), LocalActive=false, CloudActive=false };
     private void Replace(DeferredJob j) => Save(jobs.Select(x=>x.Id==j.Id ? j : x).ToList());
+    public bool HasPending => jobs.Any(Pending);
     public bool HasPendingModel(string model) => !Healthy || jobs.Any(j=>(j.State is "waiting" or "running") && ModelLibrary.Canonical(j.Model).Equals(ModelLibrary.Canonical(model),StringComparison.OrdinalIgnoreCase));
     public DeferredJob? Find(Guid id) => jobs.FirstOrDefault(j=>j.Id==id);
     public static bool ValidMessages(DeferredMessage[] messages) => messages.Length is >0 and <=128 && messages.All(m=>m is not null && m.Role is ("system" or "user" or "assistant") && m.Content is not null) && messages.Last().Role=="user" && messages.Sum(m=>(long)Encoding.UTF8.GetByteCount(m.Content))<=32768;

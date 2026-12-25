@@ -6,6 +6,13 @@ var cfg=new RuntimeSettings { PowerRestorePolicy="restore_previous",PowerIdleSec
 RuntimeSettings.Validate(cfg);
 var clock=new FakeClock(); var power=new PowerCoordinator(true,clock);
 var boot=new AgentReport(Guid.NewGuid(),"shutdown",0,true,false,true);
+var monitor = new PowerCoordinator(true,clock);
+var native = cfg with { NativeLlamaEnabled=true };
+bool Reachable(RuntimeSettings settings) => System.Text.Json.JsonSerializer.SerializeToElement(monitor.Status(settings)).GetProperty("agentOllamaReachable").GetBoolean();
+Check(monitor.Heartbeat(native,boot,false).NativeLlamaEnabled && !Reachable(native),"Ignore stale Ollama report after switch");
+monitor.Heartbeat(native,boot with {ProbedNative=true},false);
+Check(Reachable(native) && !Reachable(cfg),"Health belongs to the selected backend");
+Check(!monitor.Heartbeat(cfg,boot,false).NativeLlamaEnabled && Reachable(cfg),"Return to Ollama health monitoring");
 Check(power.Heartbeat(cfg,boot,false).RestoreAction=="none","Manual boot cannot claim");
 clock.Advance(20); power.NoteWake(cfg); clock.Advance(5);
 var resumed=new AgentReport(Guid.NewGuid(),"sleep",1,true,false,true);

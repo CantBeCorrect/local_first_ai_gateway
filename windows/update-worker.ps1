@@ -46,8 +46,8 @@ function Wait-AgentHeartbeat([string]$Previous='') {
   }
   throw 'Gateway has not observed a healthy Windows heartbeat.'
 }
-function Validate-Current([string]$Model) {
-  & $helper -LocalModel $Model -ConfirmIdle -ValidateOnly -AutomaticReservation | Out-Null
+function Validate-Current([string]$Model,[bool]$Native) {
+  & $helper -LocalModel $Model -ValidateNative:$Native -ConfirmIdle -ValidateOnly -AutomaticReservation | Out-Null
   $script:installed=Read-AgentVersion $bin
   Wait-AgentHeartbeat
 }
@@ -62,7 +62,7 @@ function Recover-Pending {
   $null=ConvertTo-StableVersion $target
   # Only release after the current services and model are validated. If the machine
   # crashed mid-swap, leave the durable reservation in place for administrator recovery.
-  Validate-Current ([string]$record.model)
+  Validate-Current ([string]$record.model) ([bool]$record.nativeLlamaEnabled)
   if ($installed -cne $target) { Set-Content -LiteralPath $failed -Value $target -Encoding ascii; $state='failed' } else { $state='installed' }
   Release-Reservation $record
   $null=Report $state
@@ -130,7 +130,7 @@ try {
   # Persist our reservation ID before asking the gateway. A lost HTTP response or
   # crash cannot leave an unrecoverable reservation without a local matching ID.
   $failureStage='reserve'
-  $record=@{id=[guid]::NewGuid().ToString('D');target=$target;model=[string]$check.localModel}
+  $record=@{id=[guid]::NewGuid().ToString('D');target=$target;model=[string]$check.localModel;nativeLlamaEnabled=[bool]$check.nativeLlamaEnabled}
   $pendingTemp=$pending+'.tmp'
   $f=[IO.File]::Open($pendingTemp,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::None)
   try { $bytes=[Text.Encoding]::UTF8.GetBytes(($record | ConvertTo-Json -Compress)); $f.Write($bytes,0,$bytes.Length); $f.Flush($true) } finally { $f.Dispose() }
@@ -143,7 +143,7 @@ try {
   if (!$reserved) { Release-Reservation $record; $null=Report 'deferred'; Log 'Gateway busy or disabled; update deferred.'; return }
   # Reconfirm model configuration under the acquired exclusive reservation. If the
   # setting changed while downloading, do not install against stale configuration.
-  if ($reply.localModel -cne $record.model) { Release-Reservation $record; $null=Report 'deferred'; return }
+  if ($reply.localModel -cne $record.model -or [bool]$reply.nativeLlamaEnabled -ne $record.nativeLlamaEnabled) { Release-Reservation $record; $null=Report 'deferred'; return }
   $failureStage='install'
   $null=Report 'installing'
   Log "Installing $target under gateway reservation."
@@ -153,14 +153,14 @@ try {
     if (!$previousTransition -and $before.power.agentProtocolCompatibility -eq 'incompatible') { $previousTransition=[string]$before.power.agentIncompatibleTransitionId }
     if (!$previousTransition -or ($before.power.agentOnline -ne $true -and $before.power.agentProtocolCompatibility -ne 'incompatible')) { throw 'No fresh pre-upgrade heartbeat/contact.' }
     $validateHeartbeat={ Wait-AgentHeartbeat $previousTransition }
-    & $helper -LocalModel $record.model -ConfirmIdle -SourceDirectory $source -AutomaticReservation -PostStartValidation $validateHeartbeat | Out-Null
+    & $helper -LocalModel $record.model -ValidateNative:([bool]$record.nativeLlamaEnabled) -ConfirmIdle -SourceDirectory $source -AutomaticReservation -PostStartValidation $validateHeartbeat | Out-Null
     $failureStage='validate'
-    Validate-Current $record.model
+    Validate-Current $record.model ([bool]$record.nativeLlamaEnabled)
     if ($installed -cne $target) { throw 'Installed version mismatch.' }
   } catch {
     Log ('Upgrade failed: '+$_.Exception.GetType().Name)
     # The existing helper attempts rollback. Only release if it really is healthy.
-    Validate-Current $record.model
+    Validate-Current $record.model ([bool]$record.nativeLlamaEnabled)
     Set-Content -LiteralPath $failed -Value $target -Encoding ascii
     Release-Reservation $record
     $null=Report 'failed'; return

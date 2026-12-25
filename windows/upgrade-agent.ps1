@@ -5,6 +5,7 @@ param(
   [Parameter(Mandatory=$true)][switch]$ConfirmIdle,
   [string]$SourceDirectory,
   [switch]$ValidateOnly,
+  [switch]$ValidateNative,
   [switch]$Standalone,
   [switch]$AutomaticReservation,
   [scriptblock]$PostStartValidation
@@ -72,14 +73,17 @@ function Test-NativeModel {
     Invoke-RestMethod -Uri ($nativeUrl+'/api/show') -Headers $nativeHeaders -MaximumRedirection 0 -Method Post -ContentType 'application/json' -Body (@{model=$LocalModel} | ConvertTo-Json -Compress) -TimeoutSec 30 | Out-Null
 }
 function Test-Desktop {
-  if (!$config.ollamaExecutable) { Test-NativeModel; return }
+  if ($ValidateNative -or !$config.ollamaExecutable) { Test-NativeModel; return }
   $listeners=@(Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction Stop | Where-Object { $_.LocalAddress -eq $listen.IPAddressToString })
   if ($listeners.Count -ne 1) { throw 'Expected exactly one managed Ollama listener.' }
   $proc=Get-CimInstance Win32_Process -Filter "ProcessId=$($listeners[0].OwningProcess)"
   $owner=Invoke-CimMethod -InputObject $proc -MethodName GetOwner
   if ($proc.ExecutablePath -ne $config.ollamaExecutable -or $owner.ReturnValue -ne 0 -or ($owner.Domain+'\'+$owner.User) -ne $virtual) { throw 'Unexpected Ollama listener; do not stop or replace unrelated processes.' }
   $tags=Invoke-RestMethod -Uri ($url+'/api/tags') -TimeoutSec 5
-  if (@($tags.models | Where-Object { $_.name -eq $LocalModel -or $_.model -eq $LocalModel }).Count -lt 1) { Test-NativeModel; return }
+  if (@($tags.models | Where-Object { $_.name -eq $LocalModel -or $_.model -eq $LocalModel }).Count -lt 1) {
+    if ($AutomaticReservation) { throw "Ollama model $LocalModel is not visible." }
+    Test-NativeModel; return
+  }
   Invoke-RestMethod -Uri ($url+'/api/show') -Method Post -ContentType 'application/json' -Body (@{model=$LocalModel} | ConvertTo-Json -Compress) -TimeoutSec 30 | Out-Null
 }
 function Stop-Both {
