@@ -27,4 +27,5 @@ Copy-Item "$bin/lfag-native.exe","$bin/*.dll" $Destination
 # Do not ship the upstream network servers or the RPC plugin.
 Copy-Item "$work/plugins/ggml-cpu-*.dll","$work/plugins/ggml-vulkan.dll","$work/plugins/libomp.dll","$work/plugins/LICENSE-LLVM-OpenMP" $Destination
 Copy-Item "$src/LICENSE" "$Destination/LICENSE-llama.cpp"
+Copy-Item "$src/vendor/cpp-httplib/LICENSE" "$Destination/LICENSE-cpp-httplib"
 Copy-Item "$src/licenses/*" $Destination
