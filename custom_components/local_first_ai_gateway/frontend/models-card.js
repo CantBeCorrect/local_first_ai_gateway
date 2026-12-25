@@ -56,7 +56,7 @@ class GatewayModelsCard extends HTMLElement {
     this.remote=elem('div');this.remote.className='models';localPanel.append(this.remote);
     const localrow=elem('div');localrow.className='row';this.tag=elem('input');this.tag.type='text';
     localrow.append(this.tag,this.button('Select / install',()=>this.job('select',this.tag.value.trim())),this.button('Download only',()=>this.job('pull',this.tag.value.trim())));
-    localPanel.append(localrow);const optRow=elem('div');optRow.className='row';this.wake=elem('input');this.wake.type='checkbox';const label=elem('label','Wake desktop if necessary ');label.append(this.wake);this.afterBenchmark=elem('input');this.afterBenchmark.type='checkbox';const benchmarkLabel=elem('label','Benchmark after install/select ');benchmarkLabel.append(this.afterBenchmark);this.scenario=elem('select');this.scenario.setAttribute('aria-label','Benchmark workload');for(const [v,t] of [['simple','Simple generation'],['json','Structured JSON'],['tool','Tool calling'],['context','Context recall']]){const o=elem('option',t);o.value=v;this.scenario.append(o);}optRow.append(label,benchmarkLabel,this.scenario);localPanel.append(optRow);this.local=elem('div');this.local.className='models';localPanel.append(this.local);
+    localPanel.append(localrow);const optRow=elem('div');optRow.className='row';this.wake=elem('input');this.wake.type='checkbox';const label=elem('label','Wake desktop if necessary ');label.append(this.wake);this.afterBenchmark=elem('input');this.afterBenchmark.type='checkbox';const benchmarkLabel=elem('label','Benchmark after install/select ');benchmarkLabel.append(this.afterBenchmark);this.scenario=elem('select');this.scenario.setAttribute('aria-label','Benchmark workload');for(const [v,t] of [['simple','Simple generation'],['json','Structured JSON'],['tool','Tool calling'],['context','Context recall']]){const o=elem('option',t);o.value=v;this.scenario.append(o);}optRow.append(label,benchmarkLabel,this.scenario);localPanel.append(optRow,this.voiceControls());this.local=elem('div');this.local.className='models';localPanel.append(this.local);
     upper.append(localPanel,cloudPanel);card.append(upper);
     const lower=elem('div');lower.className='grid2';lower.style.marginBottom='0';
     const jobsPanel=elem('div');jobsPanel.className='panel';jobsPanel.append(elem('h3','Operations and benchmark results'));this.jobs=elem('div');jobsPanel.append(this.jobs);
@@ -363,6 +363,87 @@ class GatewayModelsCard extends HTMLElement {
     }[m.ollamaShare];
     return typeof label==='string'?[label]:[];
   }
+  voiceControls(){
+    const panel=elem('details');panel.hidden=true;
+    panel.append(elem('summary','Voice benchmark settings'));
+    const field=(title,tag)=>{
+      const label=elem('label',title+' '),control=elem(tag);
+      label.append(control);panel.append(label);return control;
+    };
+    this.voiceAgent=field('Ollama conversation agent','select');
+    this.voiceSpeech=field('Wyoming speech','select');
+    this.voiceWindow=field('Simulated transcription window (ms)','input');
+    Object.assign(this.voiceWindow,{type:'number',min:'0',max:'5000',value:'1000',required:true});
+    panel.append(elem('p','Use a fresh prompt and tool definitions for your administrator account. Choose a Wyoming voice to measure audio without playback. Unload the models before starting.'));
+    this.voicePanel=panel;
+    return panel;
+  }
+  refreshVoice(){
+    const choices=this.doc.voiceChoices;
+    this.voicePanel.hidden=!choices;
+    if(!choices)return;
+    const set=(select,ids,empty)=>{
+      const prev=select.value;
+      select.replaceChildren();
+      if(empty)select.append(new Option(empty,''));
+      for(const id of ids||[])select.append(new Option(this._hass.states?.[id]?.attributes?.friendly_name||id,id));
+      if(prev && ids?.includes(prev))select.value=prev;
+    };
+    set(this.voiceAgent,choices.agents,choices.agents?.length?'':'No available Ollama agent');
+    set(this.voiceSpeech,choices.speech,'Text timing only');
+  }
+  voiceJob(model){
+    const agent=this.voiceAgent.value,speech=this.voiceSpeech.value;
+    if(!agent||!this.voiceWindow.checkValidity()){
+      this.voicePanel.open=true;
+      this.voicePanel.scrollIntoView({block:'nearest'});
+      this.message.textContent='Select an Ollama agent and a window from 0 to 5000 ms.';
+      return;
+    }
+    const engines=this.doc.canCompareBackends?'both local engines':'native llama.cpp';
+    const question='Benchmark '+model+' on '+engines+'? This sends the system prompt and tool definitions prepared for your administrator account by '+agent+' to the desktop. '+(speech?'Generated replies go to '+speech+' for synthesis without playback. ':'Only text replies are timed. ')+'No tools run. This occupies the local inference slot for several minutes.';
+    if(!confirm(question))return;
+    this.run(async()=>{
+      await this.ws('voice',{model,agent,speech,overlap_ms:this.voiceWindow.valueAsNumber,confirm:true,wake:this.wake.checked});
+      await this.refresh();this.jobs.scrollIntoView({block:'nearest'});
+    });
+  }
+  voiceResults(section,voice,model){
+    const ms=n=>Number.isFinite(n)?n.toFixed(1)+' ms':'—';
+    const timing=t=>t?.count?ms(t.p50)+' / '+ms(t.p95)+' ('+t.count+')':'—';
+    const percent=n=>Number.isFinite(n)?n.toFixed(1)+'%':'—';
+    section.append(elem('p',voice.overlapMs+' ms overlap · '+voice.tools+' tools · '+(voice.synthesize?'Wyoming audio':'Text only')));
+    for(const [name,engine] of [['Ollama',voice.ollama],['llama.cpp',voice.native]]){
+      if(!engine)continue;
+      const wrap=elem('div');wrap.className='engine-results';
+      const table=elem('table');table.setAttribute('aria-label',name+' voice benchmark');
+      const head=elem('tr');
+      for(const label of [name,'Model only','Early prompt'])head.append(elem('th',label));
+      table.append(head);
+      const row=(label,format)=>{
+        const tr=elem('tr');tr.append(elem('th',label));
+        for(const mode of [engine.baseline,engine.early])tr.append(elem('td',format(mode)));
+        table.append(tr);
+      };
+      row('First reply',m=>ms(m.firstReplyMs?.p50));
+      row('All replies',m=>timing(m.replyMs));
+      if(voice.synthesize)row('First audio',m=>timing(m.audioMs));
+      row('Complete replies',m=>m.replyMs.count+' / '+m.speechTrials);
+      row('Early processing',m=>ms(m.primeMs?.p50));
+      row('First prompt cached',m=>percent(m.firstCachedPercent));
+      row('Later prompts cached',m=>percent(m.laterCachedPercent));
+      row('Exact tool calls',m=>m.toolTrials?m.toolPasses+' / '+m.toolTrials:'—');
+      wrap.append(table);section.append(wrap);
+      const saved=voice.synthesize?engine.firstAudioSavedMs:engine.firstReplySavedMs;
+      if(saved?.count) section.append(elem('p',name+' · First-turn '+(voice.synthesize?'audio':'reply')+' arrived '+ms(Math.abs(saved.p50))+(saved.p50<0?' later':' earlier')+' with early processing (median of '+saved.count+' pairs).'));
+    }
+    section.append(elem('p','All replies and audio show p50 / p95 (samples) from simulated transcript completion. Audio includes synthesis and network time. Missing values show —. Small samples make p95 sensitive to a single slow turn.'));
+    const reference=elem('p');
+    section.append(this.button('Check recorded Assist timings',()=>this.run(async()=>{
+      const data=await this.ws('voice_reference',{model});
+      reference.textContent='Recorded local runs for this model across backends, from final transcript · First audio '+timing(data.sttFinalToFirstAudioMs)+' · Playback start '+timing(data.sttFinalToPlaybackMs);
+    })),reference);
+  }
   compareEngines(model){
     const text='Compare Ollama and llama.cpp on '+model+'? Both engines must be unloaded. This runs local synthetic prompts and three simulated tool requests on each engine. No tools are executed. The benchmark releases each test model and leaves your settings unchanged.';
     if(!confirm(text))return;
@@ -372,9 +453,10 @@ class GatewayModelsCard extends HTMLElement {
       this.jobs.scrollIntoView({block:'nearest'});
     });
   }
-  engineResults(section,comparison){
+  engineResults(section,comparison,model){
     const {ollama,native,context,phase}=comparison;
     section.append(elem('p',phase+' · '+context+' token context'));
+    if(comparison.voice)return this.voiceResults(section,comparison.voice,model);
     if(!ollama&&!native)return;
     const wrap=elem('div');wrap.className='engine-results';
     const table=elem('table');table.setAttribute('aria-label','Backend benchmark results');
@@ -406,10 +488,16 @@ class GatewayModelsCard extends HTMLElement {
     wrap.append(table);section.append(wrap);
     section.append(elem('p','Warm and repeated times are medians of three trials. First token includes reasoning. VRAM is the sampled desktop increase. A dash means no measurement.'));
   }
-  renderLocal(){this.local.replaceChildren();const models=this.doc.local||[];const loaded=models.filter(m=>m.running);this.local.append(elem('p',`Active: ${this.doc.activeModel||'None'} · ${this.doc.online?'Desktop reachable':'Desktop offline / last known inventory'}`));if(loaded.length){const bar=elem('section');bar.append(elem('strong',`Loaded in VRAM (${loaded.length})`));const barRow=elem('div');barRow.className='row';for(const m of loaded){const label=m.vramBytes!=null?`Unload ${m.id} (${gb(m.vramBytes)})`:`Unload ${m.id}`;barRow.append(this.button(label,()=>this.unloadModel(m.id)));}if(loaded.length>1)barRow.append(this.button('Unload all',()=>this.unloadModel(null)));bar.append(barRow);this.local.append(bar);}for(const m of models){const section=elem('section');section.append(elem('strong',m.id));this.chips(section,[...this.sharingChips(m),...(m.running?['Loaded',...(m.loadedContext?[`Context ${m.loadedContext}`]:[])]:[]),`${gb(m.bytes)} disk`,m.vramBytes===null||m.vramBytes===undefined?'VRAM unknown / not loaded':`${gb(m.vramBytes)} reported VRAM`,m.parameters||'Parameters unknown',m.quantization||'Quantization unknown',...(m.loadedBytes!=null&&m.vramBytes!=null?[`${gb(Math.max(0,m.loadedBytes-m.vramBytes))} reported non-VRAM memory`]:[]),...this.speedChips(m.id,'local')]);const row=elem('div');row.className='row';if(m.running){row.append(this.button('Unload',()=>this.unloadModel(m.id)));}else{row.append(this.button('Load',()=>this.loadModel(m.id)));}row.append(this.button('Details',()=>this.run(async()=>{const d=await this.ws('detail',{model:m.id});section.append(elem('p',`Context: ${d.context??'Unknown'} · Capabilities: ${(d.capabilities||[]).join(', ')||'Unknown'}`));})),this.button('Select',()=>this.job('select',m.id)),this.button('Benchmark',()=>this.job('benchmark',m.id)),this.button('Calibrate VRAM',()=>this.calibrate(m.id)));if(this.doc.canCompareBackends && (!this.native || m.ollamaShare==='shared' || m.source==='ollama_import')){
+  renderLocal(){this.refreshVoice();this.local.replaceChildren();const models=this.doc.local||[];const loaded=models.filter(m=>m.running);this.local.append(elem('p',`Active: ${this.doc.activeModel||'None'} · ${this.doc.online?'Desktop reachable':'Desktop offline / last known inventory'}`));if(loaded.length){const bar=elem('section');bar.append(elem('strong',`Loaded in VRAM (${loaded.length})`));const barRow=elem('div');barRow.className='row';for(const m of loaded){const label=m.vramBytes!=null?`Unload ${m.id} (${gb(m.vramBytes)})`:`Unload ${m.id}`;barRow.append(this.button(label,()=>this.unloadModel(m.id)));}if(loaded.length>1)barRow.append(this.button('Unload all',()=>this.unloadModel(null)));bar.append(barRow);this.local.append(bar);}for(const m of models){const section=elem('section');section.append(elem('strong',m.id));this.chips(section,[...this.sharingChips(m),...(m.running?['Loaded',...(m.loadedContext?[`Context ${m.loadedContext}`]:[])]:[]),`${gb(m.bytes)} disk`,m.vramBytes===null||m.vramBytes===undefined?'VRAM unknown / not loaded':`${gb(m.vramBytes)} reported VRAM`,m.parameters||'Parameters unknown',m.quantization||'Quantization unknown',...(m.loadedBytes!=null&&m.vramBytes!=null?[`${gb(Math.max(0,m.loadedBytes-m.vramBytes))} reported non-VRAM memory`]:[]),...this.speedChips(m.id,'local')]);const row=elem('div');row.className='row';if(m.running){row.append(this.button('Unload',()=>this.unloadModel(m.id)));}else{row.append(this.button('Load',()=>this.loadModel(m.id)));}row.append(this.button('Details',()=>this.run(async()=>{const d=await this.ws('detail',{model:m.id});section.append(elem('p',`Context: ${d.context??'Unknown'} · Capabilities: ${(d.capabilities||[]).join(', ')||'Unknown'}`));})),this.button('Select',()=>this.job('select',m.id)),this.button('Benchmark',()=>this.job('benchmark',m.id)),this.button('Calibrate VRAM',()=>this.calibrate(m.id)));if(this.doc.canCompareBackends && (!this.native || m.ollamaShare==='shared' || m.source==='ollama_import')){
       const button=this.button('Compare backends',()=>this.compareEngines(m.id));
       button.disabled=loaded.length>0 || (this.doc.jobs||[]).some(j=>['running','waiting_for_desktop'].includes(j.state));
       button.title=button.disabled?'Unload running models and finish pending jobs first.':'Run the same GGUF on Ollama and llama.cpp';
+      row.append(button);
+    }
+    if(this.doc.voiceChoices && (!this.doc.canCompareBackends || !this.native || m.ollamaShare==='shared' || m.source==='ollama_import')){
+      const button=this.button('Voice benchmark',()=>this.voiceJob(m.id));
+      button.disabled=loaded.length>0 || (this.doc.jobs||[]).some(j=>['running','waiting_for_desktop'].includes(j.state));
+      button.title=button.disabled?'Unload running models and finish pending jobs first.':'Test the Home Assistant prompt and speech latency';
       row.append(button);
     }
     if((!this.native || m.source==='huggingface') && (this.doc.activeModel||'').replace(/:latest$/,'').toLowerCase()!==m.id.replace(/:latest$/,'').toLowerCase())row.append(this.button('Delete download',()=>this.job('delete',m.id)));section.append(row);this.local.append(section);}}
@@ -425,7 +513,7 @@ class GatewayModelsCard extends HTMLElement {
     const apply=confirm('Apply the resulting conservative cold-load plan automatically if validation passes and settings are unchanged? Cancel keeps the result for manual review.');
     this.run(async()=>{await this.ws('job',{kind:'calibrate',model,confirm:true,wake:this.wake.checked,calibration_context:context,calibration_budget_mib:budget,apply_calibration:apply});await this.refresh();});
   }
-  renderJobs(){this.jobs.replaceChildren();for(const j of (this.doc.jobs||[]).slice(0,20)){const section=elem('section');section.append(elem('strong',`${j.kind} · ${j.model} · ${j.state}${j.kind==='benchmark'?' · '+j.scenario:''}`));if(j.comparison)this.engineResults(section,j.comparison);if(j.total>0&&j.state==='running'){const p=elem('progress');p.max=j.total;p.value=j.completed||0;section.append(p,elem('p',`Current blob: ${gb(j.completed)} / ${gb(j.total)}`));}if(j.seconds!=null)this.chips(section,[`Total ${time(j.seconds)}`,`${j.tokensPerSecond?.toFixed(1)??'Unknown'} tok/s`,`Load ${time(j.loadSeconds)}`,`Prompt ${time(j.promptSeconds)}`,...(j.checkPassed==null?[]:[j.checkPassed?'Check passed':'Check failed'])]);if(j.calibrationPlan){this.chips(section,[`Context ${j.calibrationContext}`,`Observed incremental high-water ${gb(j.calibrationSampledPeakBytes)}`,`Resident ${gb(j.calibrationResidentBytes)}`,`${j.calibrationSamples} distinct samples`,`Sample-based recommendation ${j.calibrationRecommendedMiB??"Unknown"} MiB`,`Reservation ${j.calibrationBudgetMiB} MiB`,j.calibrationApplied?'Plan applied':'Plan not applied']);section.append(elem('code',j.calibrationPlan));}if(j.error)section.append(elem('p',j.error));if(['running','waiting_for_desktop'].includes(j.state))section.append(this.button('Cancel',()=>this.run(async()=>{await this.ws('cancel',{job_id:j.id});await this.refresh();})));if(['failed','cancelled','interrupted','installed_not_selected'].includes(j.state)&&j.kind!=='storage')section.append(this.button('Retry',()=>j.kind==='calibrate'?this.calibrate(j.model):j.kind==='compare'?this.compareEngines(j.model):this.job(j.kind,j.model)));this.jobs.append(section);}if(!this.doc.jobs?.length)this.jobs.append(elem('p','No model jobs yet.'));}
+  renderJobs(){this.jobs.replaceChildren();for(const j of (this.doc.jobs||[]).slice(0,20)){const section=elem('section');section.append(elem('strong',`${j.kind} · ${j.model} · ${j.state}${j.kind==='benchmark'?' · '+j.scenario:''}`));if(j.comparison)this.engineResults(section,j.comparison,j.model);if(j.total>0&&j.state==='running'){const p=elem('progress');p.max=j.total;p.value=j.completed||0;section.append(p,elem('p',`Current blob: ${gb(j.completed)} / ${gb(j.total)}`));}if(j.seconds!=null)this.chips(section,[`Total ${time(j.seconds)}`,`${j.tokensPerSecond?.toFixed(1)??'Unknown'} tok/s`,`Load ${time(j.loadSeconds)}`,`Prompt ${time(j.promptSeconds)}`,...(j.checkPassed==null?[]:[j.checkPassed?'Check passed':'Check failed'])]);if(j.calibrationPlan){this.chips(section,[`Context ${j.calibrationContext}`,`Observed incremental high-water ${gb(j.calibrationSampledPeakBytes)}`,`Resident ${gb(j.calibrationResidentBytes)}`,`${j.calibrationSamples} distinct samples`,`Sample-based recommendation ${j.calibrationRecommendedMiB??"Unknown"} MiB`,`Reservation ${j.calibrationBudgetMiB} MiB`,j.calibrationApplied?'Plan applied':'Plan not applied']);section.append(elem('code',j.calibrationPlan));}if(j.error)section.append(elem('p',j.error));if(['running','waiting_for_desktop'].includes(j.state))section.append(this.button('Cancel',()=>this.run(async()=>{await this.ws('cancel',{job_id:j.id});await this.refresh();})));if(['failed','cancelled','interrupted','installed_not_selected'].includes(j.state)&&j.kind!=='storage')section.append(this.button('Retry',()=>j.kind==='calibrate'?this.calibrate(j.model):j.kind==='compare'?this.compareEngines(j.model):j.kind==='voice'?this.voiceJob(j.model):this.job(j.kind,j.model)));this.jobs.append(section);}if(!this.doc.jobs?.length)this.jobs.append(elem('p','No model jobs yet.'));}
   renderStats(){this.stats.replaceChildren();const metric=this.sort.value;const rows=[...(this.doc.performance||[])].sort((a,b)=>metric==='meanTotalSeconds'?(a[metric]??Infinity)-(b[metric]??Infinity):(b[metric]??-1)-(a[metric]??-1));for(const p of rows){const section=elem('section');section.append(elem('strong',`${p.model} · ${p.provider||p.route||'unknown'}`));this.chips(section,[`${p.samples} accepted requests`,`First byte ${time(p.meanFirstByteSeconds)}`,`Total ${time(p.meanTotalSeconds)}`,...(p.route==='cloud'?[`First content ${time(p.meanCloudFirstContentSeconds)}`,`Observed output ${p.meanObservedCloudTokensPerSecond?.toFixed(1)??'Unknown'} tok/s (estimate)`]:[`Generation ${p.meanTokensPerSecond?.toFixed(1)??'Unknown'} tok/s`,`Local first progress ${time(p.meanLocalFirstProgressSeconds)}`,`Mean prompt cache hit ${p.meanPromptCacheHitPercent?.toFixed(1)??'Unknown'}%`,`Uncached prompt ${p.meanUncachedPromptTokensPerSecond?.toFixed(1)??'Unknown'} tok/s`]),`Effective ${p.meanEffectiveTokensPerSecond?.toFixed(1)??'Unknown'} tok/s`]);this.stats.append(section);}if(!this.doc.performance?.length)this.stats.append(elem('p','No retained successful inference measurements.'));}
 }
 if(!customElements.get('local-first-ai-gateway-models'))customElements.define('local-first-ai-gateway-models',GatewayModelsCard);

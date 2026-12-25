@@ -12,16 +12,16 @@ public sealed partial class ModelLibrary
     public sealed record EngineMetrics(double ColdFirstMs, double WarmFirstMs, double RepeatFirstMs,
         double? TokensPerSecond, double? FreshPromptMs, double? RepeatPromptMs, double? CachedPercent,
         long? ResidentVramDeltaBytes, int ToolPasses, int ToolTrials, bool ToolsRejected);
-    public sealed record BackendComparison(int Context, string Phase, EngineMetrics? Ollama=null, EngineMetrics? Native=null);
+    public sealed record BackendComparison(int Context, string Phase, EngineMetrics? Ollama=null, EngineMetrics? Native=null, VoiceResults? Voice=null);
     public static readonly HttpRequestOptionsKey<bool> BenchmarkBackend=new("Gateway.BenchmarkBackend");
 
     // The model job owns the gateway's local slot. Target each test request
     // explicitly so normal routing, discovery, HA settings and heartbeat never change.
     public async Task<Job> CompareBackends(Job job,RuntimeSettings cfg,DesktopProtection protection,
-                                           Func<bool> allowed,CancellationToken ct) {
-        if (job.Kind!="compare" || !ValidModel(job.Model) || upstream.Port==11437)
+                                           Func<bool> allowed,CancellationToken ct,VoiceInput? voice=null,VoiceAudio? audio=null) {
+        if (job.Kind!=(voice==null ? "compare" : "voice") || !ValidModel(job.Model) || (upstream.Port==11437 && voice==null))
             throw new SettingsException("A paired dual desktop and a local model are required.");
-        int context=cfg.WarmupContextTokens>0 ? cfg.WarmupContextTokens : cfg.NativeLlamaContextTokens;
+        int context=voice?.Context ?? (cfg.WarmupContextTokens>0 ? cfg.WarmupContextTokens : cfg.NativeLlamaContextTokens);
         if (context<1024) throw new SettingsException("Set the warmup or native context to at least 1024 tokens for comparison.");
         using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(TimeSpan.FromMinutes(10));
@@ -33,8 +33,16 @@ public sealed partial class ModelLibrary
         try {
             Report(comparison.Phase);
             var run=new ComparisonRun(this,job.Model,context,protection,cfg.GpuAttributionMaxAgeSeconds,allowed,Report);
+            if (voice!=null) {
+                var engines=upstream.Port==11437 ? new[]{true} : new[]{!cfg.NativeLlamaEnabled,cfg.NativeLlamaEnabled};
+                void Update(VoiceResults result,string phase) {
+                    comparison=comparison with {Voice=result};
+                    Report(phase);
+                }
+                await run.Voice(voice,cfg.VoiceResponseTargetWords,engines,audio,Update,limit.Token);
+            }
             // Test the inactive backend first and finish on the configured one.
-            foreach (bool native in new[]{!cfg.NativeLlamaEnabled,cfg.NativeLlamaEnabled}) {
+            else foreach (bool native in new[]{!cfg.NativeLlamaEnabled,cfg.NativeLlamaEnabled}) {
                 var metrics=await run.Measure(native,limit.Token);
                 comparison=native ? comparison with {Native=metrics} : comparison with {Ollama=metrics};
             }
@@ -48,7 +56,7 @@ public sealed partial class ModelLibrary
         }
     }
 
-    sealed class ComparisonRun(ModelLibrary library,string model,int context,DesktopProtection protection,
+    sealed partial class ComparisonRun(ModelLibrary library,string model,int context,DesktopProtection protection,
                                int maxAge,Func<bool> allowed,Action<string> report)
     {
         string? manifest;
@@ -69,17 +77,18 @@ public sealed partial class ModelLibrary
             JsonNode state;
             try { state=await NativeState(ct); }
             catch (SettingsException) {
-                throw new SettingsException("Cannot inspect the shared GGUF. Check the model and update the paired dual desktop agent.");
+                throw new SettingsException("Cannot inspect the GGUF. Check the model and update the paired desktop agent.");
             }
-            var expected=Str(state["digest"]);
-            var tags=await library.Tags(false,ct);
+            bool standalone=library.Endpoint.Port==11437;
+            var tags=await library.Tags(standalone,ct);
             var tag=tags.SingleOrDefault(m=>Canonical(Str(m["name"]??m["model"])!)==model);
             var digest=Str(tag?["digest"])?.Replace("sha256:","",StringComparison.Ordinal);
+            var expected=standalone ? digest : Str(state["digest"]);
             if (expected is not {Length:64} || digest!=expected || (manifest!=null && manifest!=digest))
-                throw new SettingsException("Both engines must have the same verified local GGUF. Check the sharing status.");
+                throw new SettingsException(standalone ? "Local GGUF missing or changed." : "Both engines must have the same verified local GGUF. Check the sharing status.");
             manifest=digest;
-            if (state["loaded"]!=null || (await OllamaRunners(ct)).Count!=0)
-                throw new SettingsException("Unload models on both engines before comparing. No existing runner was stopped.");
+            if (state["loaded"]!=null || (!standalone && (await OllamaRunners(ct)).Count!=0))
+                throw new SettingsException("Unload all desktop models before comparing. No existing runner was stopped.");
         }
 
         // Capture the first non-empty model output, including reasoning. Ignore
@@ -160,25 +169,43 @@ public sealed partial class ModelLibrary
             } catch (OperationCanceledException) when (work.IsCancellationRequested) {}
         }
 
-        public async Task<EngineMetrics> Measure(bool native,CancellationToken ct) {
+        async Task ConfirmResident(bool native,CancellationToken token) {
+            var runner=native ? await NativeState(token) : (await OllamaRunners(token)).SingleOrDefault();
+            if (runner is null || (native ? Str(runner["loaded"]) : Str(runner["name"]??runner["model"]))!=model ||
+                Long(runner[native ? "context" : "context_length"])!=context)
+                throw new SettingsException("Could not confirm the same resident model and context on both engines.");
+        }
+
+        async Task<T> WithIdle<T>(bool native,Func<CancellationToken,Task<T>> measure,CancellationToken ct,
+                                  Func<CancellationToken,Task>? prepare=null) {
             using var work=CancellationTokenSource.CreateLinkedTokenSource(ct);
             var token=work.Token;
-            void progress(string phase)=>report((native ? "llama.cpp" : "Ollama")+" · "+phase);
             var monitor=Guard(work);
             bool started=false;
             try {
-                progress("Checking idle desktop");
-                var baseline=await MemoryAfter(Stopwatch.GetTimestamp(),token);
+                if(prepare!=null) await prepare(token);
                 await CheckIdle(token);
                 if (!allowed()) throw new SettingsException("Desktop busy or protected.");
-                progress("Cold start");
                 started=true;
+                return await measure(token);
+            } catch(OperationCanceledException) when (!ct.IsCancellationRequested && work.IsCancellationRequested) {
+                throw new SettingsException("Comparison stopped for incoming work or desktop protection.");
+            } finally {
+                work.Cancel();
+                try { await monitor; }
+                finally { if (started) await Cleanup(native); }
+            }
+        }
+
+        public async Task<EngineMetrics> Measure(bool native,CancellationToken ct) {
+            void progress(string phase)=>report((native ? "llama.cpp" : "Ollama")+" · "+phase);
+            progress("Checking idle desktop");
+            long? baseline=null;
+            return await WithIdle<EngineMetrics>(native,async token=>{
+                progress("Cold start");
                 var cold=await Generate(native,"List the first ten positive integers in order.",token);
                 var loadedAt=Stopwatch.GetTimestamp();
-                var runner=native ? await NativeState(token) : (await OllamaRunners(token)).SingleOrDefault();
-                if (runner is null || (native ? Str(runner["loaded"]) : Str(runner["name"]??runner["model"]))!=model ||
-                    Long(runner[native ? "context" : "context_length"])!=context)
-                    throw new SettingsException("Could not confirm the same resident model and context on both engines.");
+                await ConfirmResident(native,token);
                 progress("Testing prompt reuse");
                 List<Sample> fresh=[],repeat=[];
                 foreach (string topic in new[]{"forests","rivers","mountains"}) {
@@ -204,13 +231,7 @@ public sealed partial class ModelLibrary
                     ? samples.Select(s=>s.PromptNs).Order().ElementAt(1)/1e6 : null;
                 return new(cold.FirstMs,Median(fresh),Median(repeat),speed,Prompt(fresh),Prompt(repeat),
                     cached,after>=baseline ? after-baseline : null,passes,trials,rejected);
-            } catch(OperationCanceledException) when (!ct.IsCancellationRequested && work.IsCancellationRequested) {
-                throw new SettingsException("Comparison stopped for incoming work or desktop protection.");
-            } finally {
-                work.Cancel();
-                try { await monitor; }
-                finally { if (started) await Cleanup(native); }
-            }
+            },ct,async token=>{baseline=await MemoryAfter(Stopwatch.GetTimestamp(),token);});
         }
     }
 

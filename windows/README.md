@@ -69,6 +69,8 @@ On a dual installation, the sidecar automatically registers compatible native Hu
 
 ### Comparing backends
 
+For Assist workloads, the [voice benchmark](../docs/home-assistant.md#voice-benchmark) compares model-only warmup with early prompt processing using a Home Assistant agent's prompt and tools. It also works on standalone llama.cpp.
+
 On a paired dual installation, update the gateway, sidecar and Home Assistant integration together. Unload the models on both engines, then open **Models → Compare backends** for a shared chat model. Keep other Ollama clients idle during the test. The gateway checks that both engines refer to the same GGUF and uses the warmup context, falling back to the native context. The comparison needs at least 1024 tokens.
 
 The job runs one engine at a time, starting with the inactive one. It leaves the backend switch, model selection and profiles unchanged. It attempts to unload the test model even on cancellation and stops if it cannot verify cleanup. Check **Jobs** for results or an error. Incoming gateway work and desktop protection can interrupt the test.

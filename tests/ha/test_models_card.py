@@ -27,6 +27,8 @@ def main():
             case 'add':doc.providers[0].keyConfigured=true;doc.configured=[{providerPreset:'openrouter',model:req.model}];return {added:true};
             case 'browse':if(doc.nativeLlamaEnabled)return {models:[{id:req.family?'example/demo:demo-Q4_K_M.gguf':'example/demo',bytes:5368709120}]};return {models:[{id:req.family?'qwen3:8b':'qwen3'}]};
             case 'remote_size':return {bytes:5368709120};
+            case 'voice_reference':return {sttFinalToFirstAudioMs:{count:11,p50:640,p95:950},sttFinalToPlaybackMs:{count:10,p50:710,p95:1040}};
+            case 'voice':doc.jobs=[{id:'2',model:req.model,kind:'voice',state:'waiting_for_desktop'}];return doc.jobs[0];
             case 'job':doc.jobs=[{id:'1',model:req.model,kind:req.kind,state:'waiting_for_desktop'}];return doc.jobs[0];
             default:throw Error('Unexpected request');}}};
           window.card=document.createElement('local-first-ai-gateway-models');card.setConfig({title:'Model library test'});card.hass=hassMock;document.querySelector('main').append(card);
@@ -123,6 +125,31 @@ def main():
         results.get_by_text('95.6%',exact=True).wait_for()
         results.get_by_text('4.00 GiB',exact=True).wait_for()
         assert results.get_by_text('—',exact=True).count()>0
+        page.evaluate("""() => {
+          doc.voiceChoices={agents:['conversation.local'],speech:['tts.piper']};
+          return card.refresh();
+        }""")
+        page.get_by_text('Voice benchmark settings').click()
+        page.get_by_label('Wyoming speech').select_option('tts.piper')
+        page.get_by_label('Simulated transcription window (ms)').fill('850')
+        page.once('dialog',lambda dialog:dialog.accept())
+        page.get_by_role('button',name='Voice benchmark',exact=True).click()
+        page.get_by_text('voice · bench:latest · waiting_for_desktop',exact=True).wait_for()
+        req=page.evaluate('calls.find(x=>x.operation==="voice")')
+        assert req['agent']=='conversation.local' and req['speech']=='tts.piper' and req['overlap_ms']==850
+        assert 'systemPrompt' not in req and 'tools' not in req
+        page.evaluate("""() => {
+          const timing={count:10,p50:221,p95:321}, mode={replyMs:timing,audioMs:timing,toolPasses:4,toolTrials:6,speechTrials:10};
+          const engine={baseline:mode,early:mode,firstAudioSavedMs:{count:2,p50:-65}};
+          Object.assign(doc.jobs[0],{state:'completed',comparison:{context:2048,phase:'Complete',
+            voice:{overlapMs:850,tools:4,synthesize:true,native:engine,ollama:engine}}});
+          return card.refresh();
+        }""")
+        table=page.get_by_role('table',name='llama.cpp voice benchmark')
+        assert table.get_by_text('221.0 ms / 321.0 ms (10)',exact=True).count()==4
+        page.get_by_text('llama.cpp · First-turn audio arrived 65.0 ms later',exact=False).wait_for()
+        page.get_by_role('button',name='Check recorded Assist timings').click()
+        page.get_by_text('Playback start 710.0 ms / 1040.0 ms (10)',exact=False).wait_for()
         count=page.evaluate('calls.length'); page.evaluate('card.hass={...hassMock,user:{id:"admin",is_admin:false}}');page.get_by_text('Model management requires an administrator.').wait_for()
         assert page.get_by_label('Provider API key').count()==0
         assert page.evaluate('calls.length')==count

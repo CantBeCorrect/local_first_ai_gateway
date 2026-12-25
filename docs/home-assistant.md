@@ -6,6 +6,27 @@ On paired dual installations, unload both engines and select **Compare backends*
 
 For existing installations, see the [v1.16 upgrade and performance guide](v1.16-upgrade.md). The [current Assist entity API guide](../README.md#assist-entity-api) describes the available schemas. The older version-specific notes below document previous releases.
 
+## Voice benchmark
+
+Update the gateway, Windows sidecar and Home Assistant integration together. The test works on a paired standalone native desktop or a dual installation with a shared chat model. Standalone still uses the **Home Assistant Ollama integration** as its conversation client. It needs no Ollama desktop installation.
+
+1. Unload the desktop models. In **Models → Voice benchmark settings**, choose an available Ollama conversation entity connected to this gateway. Its context must be between 1,024 and 65,536 tokens.
+2. Choose **Text timing only** or an available Wyoming TTS entity such as Piper. Synthesis sends generated text to that configured engine. No speaker plays audio.
+3. Set the simulated time from model readiness to final transcript, from 0 to 5,000 ms. The default is 1,000 ms. This is a per-run test input. It leaves your runtime settings unchanged.
+4. Choose **Voice benchmark** next to the model. Confirm the agent and destination. Watch progress or cancel in **Operations and benchmark results**. A pending job expires after two minutes. Once running, the benchmark allows ten minutes for inference and synthesis.
+
+Home Assistant renders the selected agent's system prompt and authorized tools for the initiating administrator in a new conversation without a satellite or prior messages. Room hints and user-specific context may differ from a real satellite. The gateway applies its clock normalization and configured spoken-response guidance. The test sends this potentially sensitive prompt and the schemas to the local desktop, bypasses cloud routing and never executes returned tools. Only aggregate benchmark results enter the job journal.
+
+### Reading the results
+
+Each engine runs four passes with freshly loaded weights in the order **model only → early prompt → early prompt → model only**. Model loading is excluded from both measurements. The early pass starts a one-output-token request using the prepared prefix and a placeholder while the transcription clock runs. The real synthetic transcript is sent at the deadline or when that request finishes, whichever comes later. Overruns count against early processing. Live Assist requests never use this experiment.
+
+- **First reply** measures the first complete spoken-text reply per pass. The savings line compares matched first turns in each pair. A slower early pass is shown as time lost.
+- **All replies** includes separate conversations and a follow-up when the preceding reply completed. The sample set uses short English questions at temperature zero. Incomplete replies and unexpected tool requests reduce the completion count. The benchmark does not judge answer quality.
+- **First audio** measures from simulated transcript completion through a buffered reply and Home Assistant's acknowledgement of the first Wyoming WAV payload. It includes network time. **Check recorded Assist timings** separately shows real final-transcript-to-first-audio and playback-start intervals from retained local runs for that model across backends, when the satellite reports them.
+- **Prompt cache** uses the engine's reported cached tokens divided by total prompt tokens, separately for the first and later requests. **Exact tool calls** requires a single matching function and arguments for supported examples validated against the agent's schemas. A dash means no compatible example or measurement.
+- Times show the median and nearest-rank 95th percentile with sample counts. With up to ten spoken replies per mode, the p95 is the slowest observed sample. Repeat runs before drawing conclusions.
+
 ## Historical Dynamic Entity API v2 preview
 
 V1 remains the default. To try the [seven core tools](dynamic-entity-api-v2/README.md), first let any v1 timers and effects finish. They cannot migrate across the change. Back up your HA configuration before installing the preview.

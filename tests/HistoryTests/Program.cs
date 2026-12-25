@@ -620,6 +620,10 @@ try {
     if(rDup.Phase!="listening") throw new Exception("Duplicate sequence overwrote state");
     var ev2=new VoiceRunEventInput("sat-a","sess-1","responding",1,"run-1",2,11.8,voiceClock.Now,"measured","voice","accepted","group-1",FirstAudioMonotonic:11.9,PipelinePath:"llm");
     var r2=voiceStore.ObserveEvent(ev2,null,null,14,100)!;
+    var measured=r2 with {HaSttFinalMonotonic=11.3,HaPlaybackStartMonotonic=12.1};
+    if(measured.SttFinalToFirstAudioMs!=600 || measured.SttFinalToPlaybackMs!=800 ||
+        r2.SttFinalToFirstAudioMs!=null || (measured with {HaSttFinalMonotonic=13}).SttFinalToPlaybackMs!=null)
+        throw new Exception("Invalid transcript-to-audio or playback timing");
     if(r2.EndToEndSpeechEndToAudioMs is not double e2e || Math.Abs(e2e-900.0)>1.0 || r2.PlaybackDurationMs is not null) throw new Exception("Monotonic delta computation or missing-stage null preservation failed");
     var hRow=new HistoryRow(reqId,voiceClock.Now,voiceClock.Now,voiceClock.Now.AddMilliseconds(400),"/api/chat",null,"voice","gateway-voice:latest","voice","instant",true,"local",null,"qwen3.5:9b-mtp-q4_K_M","local_dispatch",0.05,0.35,0.4,50,20,0m,1,200,"completed",ReportedLoadSeconds:0.1,ReportedPromptEvalSeconds:0.05,ReportedEvalSeconds:0.25,FirstByteSeconds:0.12,PromptEvalCachedCount:40,FirstDownstreamTextSeconds:0.11,ModelDigest:"sha256:abc",EffectiveContext:16384,ContextSource:"configured");
     voiceStore.CorrelateGatewayRequest(hRow,r2.RunKey,"inferred_unique",false,false,14,100);

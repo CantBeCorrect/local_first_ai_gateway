@@ -16,7 +16,8 @@ internal static class ComparisonTests
         public bool WrongDigest, ReplaceTag, Preempt, Busy, RejectTools, BreakStream, FailUnload;
         public volatile bool Resident;
         public Action? OnGenerate;
-        public int Calls;
+        public int Calls,Loads,Followups,Primes;
+        bool primed;
         static HttpResponseMessage Reply(object value)=>new(HttpStatusCode.OK) {Content=JsonContent.Create(value)};
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken ct) {
             var uri=req.RequestUri!;
@@ -35,11 +36,36 @@ internal static class ComparisonTests
             var body=await req.Content!.ReadFromJsonAsync<JsonObject>(ct);
             Check((string?)body!["model"]==Model,"Wrong benchmark model");
             if(uri.AbsolutePath=="/api/generate") {
+                if(body["keep_alive"]?.ToString()=="120s") {
+                    Check(!Resident && (int)body["options"]!["num_ctx"]! ==2048,"Start voice pass from idle");
+                    Loads++; Resident=true; primed=false;
+                    return Reply(new {done=true});
+                }
                 Check(!ct.IsCancellationRequested && (int)body["keep_alive"]! == 0 && (string?)body["prompt"]=="","Incorrect cleanup");
                 Released.Add(native); Resident=false;
                 return Reply(new {done=!FailUnload});
             }
             Check(uri.AbsolutePath=="/api/chat" && (int)body["options"]!["num_ctx"]! == 2048,"Incorrect benchmark context");
+            if(Loads>0) {
+                var messages=body["messages"]!.AsArray();
+                var user=(string)messages[^1]!["content"]!;
+                Check(Resident && (string?)messages[0]!["content"]=="private-system-fixture" &&
+                    (string?)body["tools"]![0]!["function"]!["name"]=="search_entities","Replay actual stable prefix");
+                if(user=="Wait.") {
+                    Check(!primed && (int)body["options"]!["num_predict"]! ==1,"Bounded early processing");
+                    Primes++;
+                    await Task.Delay(20,ct);
+                }
+                if(user.StartsWith("And what")) {
+                    Check(messages.Count==4 && (string?)messages[2]!["role"]=="assistant","Missing conversation history");
+                    Followups++;
+                }
+                var cached=primed?80:0;
+                primed=true;
+                if(user=="Find Lamp") return Reply(new {done=true,prompt_eval_count=100,prompt_eval_cached_count=cached,
+                    message=new {tool_calls=new[]{new {function=new {name="search_entities",arguments=new {query=native?"Lamp":"Wrong"}}}}}});
+                return Reply(new {done=true,prompt_eval_count=100,prompt_eval_cached_count=cached,message=new {content="private-reply-fixture"}});
+            }
             Calls++; Resident=true;
             OnGenerate?.Invoke();
             if(Preempt) await Task.Delay(TimeSpan.FromSeconds(3),ct);
@@ -61,7 +87,46 @@ internal static class ComparisonTests
         }
     }
 
+    static async Task Voice(string root,bool failAudio) {
+        var engines=new Engines();
+        using var http=new HttpClient(engines);
+        var path=Path.Combine(root,"voice"+failAudio+".json");
+        var lib=new ModelLibrary(http,new Uri("http://127.0.0.1:11434/"),path);
+        var cfg=new RuntimeSettings {NativeLlamaEnabled=true};
+        var job=lib.Running(lib.Begin(Model,"voice","simple",default,out var token));
+        var input=new VoiceInput("private-system-fixture",JsonNode.Parse("""[{"type":"function","function":{"name":"search_entities"}}]""")!.AsArray(),
+            [new("Find Lamp","search_entities",new JsonObject {["query"]="Lamp"})],2048,0,true);
+        Check(input.Valid() && !(input with {OverlapMs=-1}).Valid() && !(input with {Tools=[]}).Valid(),"Voice validation");
+        var audio=new VoiceAudio(job.Id);
+        async Task Consume() {
+            int seq=0;
+            while(true) {
+                var value=JsonSerializer.SerializeToNode(await audio.Exchange(new(job.Id,seq,!failAudio),token))!;
+                if(value["finished"]!=null) return;
+                Check((int)value["Sequence"]! ==++seq && (string?)value["Text"]=="private-reply-fixture","Only synthesize speech");
+                await Task.Delay(2);
+            }
+        }
+        var worker=Consume();
+        var result=await lib.CompareBackends(job,cfg,new DesktopProtection(),()=>true,token,input,audio);
+        audio.Finish();
+        await worker;
+        lib.Finish(result);
+        if(failAudio) {
+            Check(result.State=="failed" && engines.Released.Count==1 && !engines.Resident,"Failed speech releases runner");
+            return;
+        }
+        var voice=result.Comparison?.Voice;
+        Check(result.State=="completed" && engines.Loads==8 && engines.Released.Count==8 && engines.Primes==4 && engines.Followups==8,"Fresh paired runs");
+        Check(voice?.Native?.Early is { ToolTrials:2,ToolPasses:2,FirstCachedPercent:80,LaterCachedPercent:80,AudioMs.Count:10 } &&
+            voice.Ollama?.Baseline is {ToolPasses:0,FirstCachedPercent:0,LaterCachedPercent:80,ReplyMs.Count:10},"Cache and exact tool arguments");
+        Check(voice!.Native!.FirstReplySavedMs is {Count:2,P50:<0} && voice.Native.Early.AudioMs.P95>=voice.Native.Early.ReplyMs.P95,"Overrun and first audio timing");
+        Check(!File.ReadAllText(path).Contains("private-") && !File.ReadAllText(path).Contains("search_entities"),"No voice content persisted");
+    }
+
     public static async Task Run(string root) {
+        await Voice(root,false);
+        await Voice(root,true);
         async Task<ModelLibrary.Job> Run(Engines engines,string name,bool telemetry=false,bool cancel=false) {
             using var http=new HttpClient(engines);
             var path=Path.Combine(root,name+".json");

@@ -65,6 +65,7 @@ var models = new ModelLibrary(localClient,upstream,Path.TrimEndingDirectorySepar
 var residentModels=new ResidentModelManager(models,desktopProtection);
 GamingEvictionStatus gamingEviction=new("disabled",0,null,null);
 Task? modelWork=null;
+VoiceAudio? voiceAudio=null;
 var scheduler = new InferenceScheduler(settings.QueueLimit, TimeSpan.FromSeconds(settings.PriorityAgingSeconds), preemptDeferredForInstant:settings.PreemptDeferredForInstant,preemptBufferedForInstant:settings.PreemptBufferedForInstant,instantQueueReserve:settings.InstantQueueReserve,voiceHoldSeconds:settings.VoiceConversationHoldSeconds,voiceSessionMaxSeconds:settings.VoiceSessionMaxSeconds);
 var defaultPriority = RuntimeSettings.Priority(settings.DefaultPriority);
 var admission = new object();
@@ -604,7 +605,7 @@ IResult CommitSettings(SettingsDocument updated) {
 app.MapGet("/gateway/manage/models", async (CancellationToken ct) => {
     var cfg=CurrentSettings(); ModelLibrary.Model[] local=[]; bool online=false;
     try { local=await models.Local(ct); online=true; } catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { }
-    return Results.Json(new {online,canCompareBackends=upstream.Port!=11437 && !string.IsNullOrEmpty(agentToken),nativeLlamaEnabled=cfg.NativeLlamaEnabled,local=online?local:models.CachedInventory,activeModel=cfg.LocalModel,
+    return Results.Json(new {online,canBenchmarkVoice=!string.IsNullOrEmpty(agentToken),canCompareBackends=upstream.Port!=11437 && !string.IsNullOrEmpty(agentToken),nativeLlamaEnabled=cfg.NativeLlamaEnabled,local=online?local:models.CachedInventory,activeModel=cfg.LocalModel,
         overrides=cfg.Profiles.Where(p=>!string.IsNullOrWhiteSpace(p.Value.LocalModelOverride)).ToDictionary(p=>p.Key,p=>ModelLibrary.Canonical(p.Value.LocalModelOverride)),
         jobs=models.Jobs,
         providers=ModelLibrary.Providers.Select(p=>new {p.Id,p.Name,keyConfigured=cfg.Providers.Any(x=>x.Endpoint==p.Endpoint && ModelLibrary.ValidKey(x.ApiKey))}),
@@ -660,10 +661,18 @@ app.MapPost("/gateway/manage/models/detail", async (ModelDetailRequest request,C
     try { return Results.Json(await models.Detail(request.Model,ct)); }
     catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { return Results.BadRequest(new {error="Model details unavailable."}); }
 });
+app.MapPost("/gateway/manage/models/voice-audio", async (VoiceAck ack,CancellationToken ct) => {
+    VoiceAudio? audio;
+    lock(admission) audio=voiceAudio;
+    if(audio==null || audio.Job!=ack.Job) return Results.Json(new {finished=true});
+    return Results.Json(await audio.Exchange(ack,ct));
+});
 app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
-    if(!request.Confirm || !ModelLibrary.ValidModel(request.Model) || request.Kind is not ("select" or "pull" or "benchmark" or "compare" or "delete" or "calibrate")) return Results.BadRequest(new {error="Confirm valid model operation."});
+    if(!request.Confirm || !ModelLibrary.ValidModel(request.Model) || request.Kind is not ("select" or "pull" or "benchmark" or "compare" or "voice" or "delete" or "calibrate")) return Results.BadRequest(new {error="Confirm valid model operation."});
     lock(admission) {
         if(switchingBackend || modelWork is {IsCompleted:false}) return Results.Conflict(new {error="Another model job is pending."});
+        if(request.Kind=="voice" ? string.IsNullOrEmpty(agentToken) || request.Voice?.Valid()!=true : request.Voice!=null)
+            return Results.BadRequest(new {error="Invalid voice benchmark or unpaired desktop."});
         if(request.Kind=="compare" && (upstream.Port==11437 || string.IsNullOrEmpty(agentToken)))
             return Results.BadRequest(new {error="Backend comparison requires a paired dual installation."});
         if(request.Kind=="calibrate" && (!settings.DesktopProtectionEnabled || !settings.ExclusiveOllamaModelManagement || request.CalibrationContext is not (>=128 and <=65536) || request.CalibrationBudgetMiB is not (>=1 and <=131072)))
@@ -674,6 +683,8 @@ app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
         try { job=models.Begin(request.Model,request.Kind,request.Scenario,app.Lifetime.ApplicationStopping,out token,request.CalibrationContext,request.CalibrationBudgetMiB); }
         catch(Exception e) when(e is SettingsException or IOException or UnauthorizedAccessException) { return Results.Conflict(new {error="Unable to start model operation."}); }
         var previous=settings.LocalModel;
+        var audio=request.Voice?.Synthesize==true ? new VoiceAudio(job.Id) : null;
+        voiceAudio=audio;
         modelWork=Task.Run(async()=>{
             var result=job; bool held=false; long? calibrationRevision=null;
             try {
@@ -694,13 +705,13 @@ app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
                 if(!(request.Wake?await EnsureAwake(token,null):await Probe(token))) throw new SettingsException("Desktop unavailable.");
                 if(!await WaitForGpuCapacity(token)) throw new SettingsException("Desktop GPU capacity protected.");
                 if(job.Kind is "select" or "pull") await models.CheckDiskSpace(job.Model,token);
-                if(job.Kind=="compare") {
+                if(job.Kind is "compare" or "voice") {
                     bool Allowed() {
                         lock(admission) return !operations.Blocked && !power.Pending && inferenceAdmitted==1 &&
                             !scheduler.Snapshot().Active && !ProtectionStatus().BlockLocal;
                     }
                     using var trackedGpuWork=gpuWork.Enter();
-                    result=await models.CompareBackends(job,settings,desktopProtection,Allowed,token);
+                    result=await models.CompareBackends(job,settings,desktopProtection,Allowed,token,request.Voice,audio);
                 } else if(job.Kind=="calibrate") {
                     RuntimeSettings cfg; lock(admission) { cfg=settings; calibrationRevision=store.Current.Revision; }
                     bool CalibrationAllowed() { lock(admission) { var st=ProtectionStatus(); return !operations.Blocked && !power.Pending && inferenceAdmitted==1 && !scheduler.Snapshot().Active && (!st.BlockLocal || st.State=="unidentified_busy"); } }
@@ -721,7 +732,19 @@ app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
             } catch(OperationCanceledException) { result=job with {State="cancelled",Error="cancelled_or_timed_out"}; }
             catch(SettingsException e) { result=job with {State="failed",Error=e.Message}; }
             catch(Exception e) { log.LogWarning("Model operation failed ({Type})",e.GetType().Name); result=job with {State="failed",Error="model_operation_failed"}; }
-            finally { if(held) lock(admission) { if(job.Kind is "calibrate" or "compare") router.InvalidateReadiness(); localGate.Release(); admitted--; inferenceAdmitted--; power.ObserveWork(PowerBusy()); Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks); SignalDeferred(); } }
+            finally {
+                lock(admission) {
+                    voiceAudio=null;
+                    audio?.Finish();
+                    if(held) {
+                        if(job.Kind is "calibrate" or "compare" or "voice") router.InvalidateReadiness();
+                        localGate.Release(); admitted--; inferenceAdmitted--;
+                        power.ObserveWork(PowerBusy());
+                        Interlocked.Exchange(ref metadataRevalidateTicks,DateTime.UtcNow.Ticks);
+                        SignalDeferred();
+                    }
+                }
+            }
             try {
                 if(job.Kind=="calibrate" && request.ApplyCalibration && result.State=="completed" && result.CalibrationPlan is string candidate) {
                     // Apply only against the exact settings revision used for the test.

@@ -261,12 +261,12 @@ public sealed partial class ModelLibrary(HttpClient client, Uri upstream, string
     }
     public bool Cancel(Guid id) { lock(sync) { if(active is null || jobs.FirstOrDefault()?.Id!=id || jobs[0].State is not ("running" or "waiting_for_desktop")) return false; active.Cancel(); return true; } }
     public Job Begin(string model,string kind,string scenario,CancellationToken stopping,out CancellationToken token,int? calibrationContext=null,int? calibrationBudgetMiB=null) {
-        if(!ValidModel(model)||kind is not ("pull" or "select" or "benchmark" or "compare" or "delete" or "calibrate") || scenario is not ("simple" or "json" or "tool" or "context")) throw new SettingsException("Invalid local model operation.");
+        if(!ValidModel(model)||kind is not ("pull" or "select" or "benchmark" or "compare" or "voice" or "delete" or "calibrate") || scenario is not ("simple" or "json" or "tool" or "context")) throw new SettingsException("Invalid local model operation.");
         lock(sync) {
             if(active is not null) throw new SettingsException("Model job already running.");
             if(jobs.FirstOrDefault()?.Kind=="storage") throw new SettingsException("Model job journal needs recovery.");
             var job=new Job(Guid.NewGuid(),Canonical(model),kind,"waiting_for_desktop",Scenario:scenario,CalibrationContext:calibrationContext,CalibrationBudgetMiB:calibrationBudgetMiB); Save(job);
-            active=CancellationTokenSource.CreateLinkedTokenSource(stopping); active.CancelAfter(TimeSpan.FromDays(7)); token=active.Token; return job;
+            active=CancellationTokenSource.CreateLinkedTokenSource(stopping); active.CancelAfter(kind=="voice"?TimeSpan.FromMinutes(2):TimeSpan.FromDays(7)); token=active.Token; return job;
         }
     }
     public Job Running(Job job) { lock(sync) { var running=job with {State="running"}; Save(running); active?.CancelAfter(TimeSpan.FromHours(job.Kind is "pull" or "select"?6:1)); return running; } }
@@ -408,7 +408,7 @@ public sealed partial class ModelLibrary(HttpClient client, Uri upstream, string
 public sealed record ModelDiscoveryRequest(string Provider,string? ApiKey);
 public sealed record ModelAddRequest(string Provider,string Model,string? ApiKey,bool Confirm,bool Enable=false,bool? SupportsTools=null,bool? SupportsJson=null);
 public sealed record ModelDetailRequest(string Model);
-public sealed record ModelJobRequest(string Model,string Kind,bool Confirm,bool Wake=false,bool Benchmark=false,string Scenario="simple",int? CalibrationContext=null,int? CalibrationBudgetMiB=null,bool ApplyCalibration=false);
+public sealed record ModelJobRequest(string Model,string Kind,bool Confirm,bool Wake=false,bool Benchmark=false,string Scenario="simple",int? CalibrationContext=null,int? CalibrationBudgetMiB=null,bool ApplyCalibration=false,VoiceInput? Voice=null);
 public sealed record ModelLoadRequest(string Model,bool Confirm,int? Context=null,int? KeepAliveSeconds=null,bool Wake=false,bool UnloadOthers=false);
 public sealed record ModelUnloadRequest(string? Model=null,bool Confirm=false);
 
