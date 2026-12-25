@@ -135,7 +135,7 @@ SETTINGS = [
     Setting("audio_desktop_stt_enabled", "Audio desktop STT enabled", ("audioDesktopSttEnabled",), "switch"),
     Setting("audio_desktop_stt_gpu_enabled", "Audio desktop STT GPU enabled", ("audioDesktopSttGpuEnabled",), "switch"),
     Setting("audio_desktop_stt_model", "Audio desktop STT model", ("audioDesktopSttModel",), "select", choices=("large-v3-turbo-q5_0", "medium-q5_0", "small-q5_1")),
-    Setting("audio_desktop_stt_grace_ms", "Audio desktop STT grace period ms", ("audioDesktopSttGraceMs",), "number", 0, 5000, "ms", step=100),
+    Setting("audio_desktop_stt_grace_ms", "Audio desktop STT grace ms", ("audioDesktopSttGraceMs",), "number", 0, 5000, "ms", step=100),
     Setting("audio_desktop_stt_timeout_ms", "Audio desktop STT timeout ms", ("audioDesktopSttTimeoutMs",), "number", 500, 10000, "ms", step=100),
     Setting("audio_desktop_stt_min_free_vram_mib", "Audio desktop STT min free VRAM MiB", ("audioDesktopSttMinFreeVramMiB",), "number", 512, 16384, "MiB", step=256),
     number("audio_max_listen_seconds", "Audio max listen seconds", "audioMaxListenSeconds", 3, 60, "s"),
