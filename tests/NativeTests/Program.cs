@@ -102,6 +102,7 @@ try {
     Console.WriteLine($"Native smoke passed. Reused {last["prompt_eval_cached_count"]} prompt tokens.");
     }
     await StandaloneTest.Run(root.FullName,args[0],args[2]);
+    await SharingTest.Run(root.FullName,args[0],args[2]);
 } finally {
     // Windows can briefly retain the child gateway's working directory
     // after WaitForExitAsync. Retry only sharing violations or a directory

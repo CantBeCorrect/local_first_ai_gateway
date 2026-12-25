@@ -22,7 +22,7 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         new("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions"),
         new("deepseek", "DeepSeek", "https://api.deepseek.com/v1/chat/completions")];
     public sealed record Model(string Id, long? Bytes = null, long? VramBytes = null, string? Parameters = null, string? Quantization = null,
-        long? Context = null, decimal? InputPrice = null, decimal? OutputPrice = null, string[]? Capabilities = null, string Source = "unknown", string? Digest = null, long? LoadedBytes = null, string? PriceSource = null, long? LoadedContext=null,string? LoadedDigest=null,bool Running=false);
+        long? Context = null, decimal? InputPrice = null, decimal? OutputPrice = null, string[]? Capabilities = null, string Source = "unknown", string? Digest = null, long? LoadedBytes = null, string? PriceSource = null, long? LoadedContext=null,string? LoadedDigest=null,bool Running=false,string? OllamaShare=null);
     public sealed record Job(Guid Id, string Model, string Kind, string State, long? Completed = null, long? Total = null, string? Error = null,
         double? Seconds = null, double? TokensPerSecond = null, double? LoadSeconds = null, double? PromptSeconds = null, string Scenario = "simple", bool? CheckPassed = null, int? CalibrationContext = null, int? CalibrationBudgetMiB = null, long? CalibrationSampledPeakBytes = null, long? CalibrationResidentBytes = null, int? CalibrationSamples = null, string? CalibrationPlan = null, bool? CalibrationApplied = null, int? CalibrationRecommendedMiB = null);
     private readonly object sync = new();
@@ -111,8 +111,16 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         return list.OfType<JsonObject>().Where(m=>ValidModel(Str(m["name"]??m["model"])) && Long(m["size"])>0 &&
             string.IsNullOrWhiteSpace(Str(m["remote_model"])) && string.IsNullOrWhiteSpace(Str(m["remote_host"]))).Take(1000).ToArray();
     }
-    public async Task<HashSet<string>> InstalledOn(bool native,CancellationToken ct) =>
-        (await Tags(native,ct)).Select(m=>Canonical(Str(m["name"]??m["model"])!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    public async Task<(HashSet<string> Installed,HashSet<string> Unshared)> HandoffInventory(bool native,CancellationToken ct) {
+        static string Tag(JsonObject m)=>Canonical(Str(m["name"]??m["model"])!);
+        var downloads=await Tags(true,ct);
+        var destination=native ? downloads : await Tags(false,ct);
+        // Same name is not proof of identical weights. A destination's saved
+        // choices remain valid, but never carry an ambiguous tag across engines.
+        var unshared=downloads.Where(m=>Str(m["source"])=="huggingface" && Str(m["ollamaShare"])!="shared");
+        return (destination.Select(Tag).ToHashSet(StringComparer.OrdinalIgnoreCase),
+                unshared.Select(Tag).ToHashSet(StringComparer.OrdinalIgnoreCase));
+    }
 
     // Caller holds the local execution gate. Check the full runner list rather
     // than joining it with /api/tags, which can hide deleted or unknown runners.
@@ -146,7 +154,7 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         var result=list.Select(m=> {
             var name=Str(m["name"]??m["model"])!; var running=loaded.OfType<JsonObject>().FirstOrDefault(p=>Str(p["name"]??p["model"]) is string runningName && Canonical(runningName)==Canonical(name));
             var details=m["details"] as JsonObject;
-            return new Model(name,Long(m["size"]),Long(running?["size_vram"]),Str(details?["parameter_size"]),Str(details?["quantization_level"]),Source:nativeEnabled?.Invoke()==true ? Str(m["source"]) ?? "native" : "ollama_reported",Digest:Str(m["digest"]),LoadedBytes:Long(running?["size"]),LoadedContext:Long(running?["context_length"]),LoadedDigest:Str(running?["digest"]),Running:running is not null);
+            return new Model(name,Long(m["size"]),Long(running?["size_vram"]),Str(details?["parameter_size"]),Str(details?["quantization_level"]),Source:nativeEnabled?.Invoke()==true ? Str(m["source"]) ?? "native" : "ollama_reported",Digest:Str(m["digest"]),LoadedBytes:Long(running?["size"]),LoadedContext:Long(running?["context_length"]),LoadedDigest:Str(running?["digest"]),Running:running is not null,OllamaShare:nativeEnabled?.Invoke()==true ? Str(m["ollamaShare"]) : null);
         }).ToArray();
         lock(sync) { if(generation!=inventoryGeneration) throw new SettingsException("Backend changed during inventory refresh."); inventory=result; inventoryAt=DateTimeOffset.UtcNow; inventoryOnline=true; }
         return result;
@@ -363,7 +371,9 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         } else if(job.Kind=="delete") {
             using var req=new HttpRequestMessage(HttpMethod.Delete,new Uri(upstream,"api/delete")){Content=JsonContent.Create(new {model=job.Model})};
             using var response=await client.SendAsync(req,ct); if(!response.IsSuccessStatusCode) throw new SettingsException("Delete failed.");
-            if((await Local(ct)).Any(m=>Canonical(m.Id).Equals(job.Model,StringComparison.OrdinalIgnoreCase))) throw new SettingsException("Model remains installed.");
+            // Removing a native download can reveal the read-only Ollama tag underneath.
+            if((await Local(ct)).Any(m=>Canonical(m.Id).Equals(job.Model,StringComparison.OrdinalIgnoreCase) &&
+                !(nativeEnabled?.Invoke()==true && m.Source=="ollama_import"))) throw new SettingsException("Model remains installed.");
         } else {
             // Explicit benchmark only: fixed synthetic content, no actual tool execution,
             // no cloud transport, and no user conversation state.

@@ -523,8 +523,9 @@ app.MapPut("/gateway/manage/settings", async (HttpContext ctx) => {
     try {
         using var limit=CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted,app.Lifetime.ApplicationStopping);
         limit.CancelAfter(TimeSpan.FromSeconds(8));
-        var installed=await models.InstalledOn(updated.Settings.NativeLlamaEnabled,limit.Token);
-        updated=updated with { Settings=BackendModels.Restore(previous,updated.Settings,installed) };
+        if (previous.Settings.NativeLlamaEnabled) await nativeTransport.ShareAsync(limit.Token);
+        var (installed,unshared)=await models.HandoffInventory(updated.Settings.NativeLlamaEnabled,limit.Token);
+        updated=updated with { Settings=BackendModels.Restore(previous,updated.Settings,installed,unshared) };
         if (previous.Settings.NativeLlamaEnabled) await nativeTransport.UnloadAsync(limit.Token);
         else await models.ReleaseOllama(previous.Settings,limit.Token);
         limit.Token.ThrowIfCancellationRequested();

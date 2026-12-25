@@ -135,12 +135,12 @@ internal sealed class NativeLibraryStore(string root,string binary,HttpClient hu
                 [arch+".context_length"]=info["context"],[arch+".embedding_length"]=info["dimension"]}};
     }
 
-    public async Task Pull(string tag,Func<long,long,Task> progress,CancellationToken ct) {
+    public async Task<bool> Pull(string tag,Func<long,long,Task> progress,CancellationToken ct) {
         if (!HuggingFace.Valid(tag)) throw new InvalidDataException();
         Directory.CreateDirectory(storage);
         Check(storage);
         string manifest=Manifest(tag);
-        if (File.Exists(manifest)) { _=Downloaded(manifest); return; }
+        if (File.Exists(manifest)) { _=Downloaded(manifest); return false; }
         var file=await HuggingFace.Resolve(hub,tag,ct);
         var partial=Path.Combine(storage,file.Digest+".part");
         await HuggingFace.Download(hub,file,partial,n=>progress(n,file.Size),ct);
@@ -152,11 +152,13 @@ internal sealed class NativeLibraryStore(string root,string binary,HttpClient hu
             File.WriteAllBytes(tmp,JsonSerializer.SerializeToUtf8Bytes(file));
             File.Move(partial,Path.ChangeExtension(manifest,"gguf"),true);
             File.Move(tmp,manifest);
+            return true;
         } finally { File.Delete(tmp); }
     }
 
     public void Delete(string tag) {
         var model=Downloaded(Manifest(tag));
+        OllamaSharing.Forget(model);
         File.Delete(model.FileName);
         File.Delete(Manifest(tag));
     }

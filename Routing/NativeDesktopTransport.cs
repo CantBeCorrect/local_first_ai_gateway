@@ -52,6 +52,14 @@ internal sealed class NativeDesktopTransport(Uri upstream, string? token, Func<R
         return await base.SendAsync(request, ct);
     }
 
+    public async Task ShareAsync(CancellationToken ct) {
+        using var request = new HttpRequestMessage(HttpMethod.Post, (Uri?)null);
+        Target(request, "/native/share");
+        using var response = await base.SendAsync(request, ct);
+        // Older dual-service agents have no registration endpoint.
+        if (response.StatusCode != System.Net.HttpStatusCode.NotFound) response.EnsureSuccessStatusCode();
+    }
+
     public async Task UnloadAsync(CancellationToken ct) {
         using var request = new HttpRequestMessage(HttpMethod.Post, (Uri?)null);
         Target(request, "/native/unload");

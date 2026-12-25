@@ -14,7 +14,7 @@ internal static class StandaloneTest
         if (!success) throw new Exception(message);
     }
 
-    sealed class Hub(byte[] weights,string digest) : HttpMessageHandler {
+    internal sealed class Hub(byte[] weights,string digest) : HttpMessageHandler {
         public bool Resumed, Corrupt, UnsafeRedirect;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken ct) {
             var uri=req.RequestUri!;

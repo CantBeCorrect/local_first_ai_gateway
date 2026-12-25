@@ -15,6 +15,8 @@ internal sealed class NativeDesktop : IAsyncDisposable
     readonly string binary, verifierPath;
     readonly HttpClient hub;
     readonly NativeLibraryStore library;
+    readonly OllamaSharing? sharing;
+    readonly SemaphoreSlim mutations=new(1,1);
     readonly SemaphoreSlim gate = new(1,1);
     readonly Timer expiry;
     readonly CancellationTokenSource stopping = new();
@@ -24,9 +26,10 @@ internal sealed class NativeDesktop : IAsyncDisposable
     bool supportsTools;
     long idleUntil;
 
-    NativeDesktop(IPAddress address,int port,string root,string binary,string verifierPath,HttpMessageHandler? downloadHandler=null) {
+    NativeDesktop(IPAddress address,int port,string root,string binary,string verifierPath,HttpMessageHandler? downloadHandler=null,OllamaSharing? sharing=null) {
         hub=new HttpClient(downloadHandler ?? new SocketsHttpHandler {AllowAutoRedirect=false,UseProxy=false,UseCookies=false,
             ConnectTimeout=TimeSpan.FromSeconds(15)}) {Timeout=Timeout.InfiniteTimeSpan};
+        this.sharing=sharing;
         library=new NativeLibraryStore(root,binary,hub);
         this.binary=binary; this.verifierPath=verifierPath;
         var builder=WebApplication.CreateSlimBuilder();
@@ -45,10 +48,24 @@ internal sealed class NativeDesktop : IAsyncDisposable
         },null,1000,1000);
     }
 
-    public static async Task<NativeDesktop> StartAsync(IPAddress address,int port,string root,string binary,string verifierPath,HttpMessageHandler? downloadHandler=null) {
-        var host=new NativeDesktop(address,port,root,binary,verifierPath,downloadHandler);
+    public static async Task<NativeDesktop> StartAsync(IPAddress address,int port,string root,string binary,string verifierPath,HttpMessageHandler? downloadHandler=null,OllamaSharing? sharing=null) {
+        var host=new NativeDesktop(address,port,root,binary,verifierPath,downloadHandler,sharing);
         try { await host.app.StartAsync(); return host; }
         catch { await host.DisposeAsync(); throw; }
+    }
+
+    // Backfill older native downloads after the managed Ollama listener starts.
+    // Hashing old files never occupies the generation slot.
+    public async Task ShareExisting() {
+        if (sharing is null) return;
+        var ct=stopping.Token;
+        await mutations.WaitAsync(ct);
+        try {
+            foreach (var model in library.List().Where(m=>m.Source=="huggingface")) {
+                ct.ThrowIfCancellationRequested();
+                await sharing.Register(model,false,ct);
+            }
+        } finally { mutations.Release(); }
     }
 
     public async ValueTask DisposeAsync() {
@@ -58,6 +75,8 @@ internal sealed class NativeDesktop : IAsyncDisposable
         try { Stop(); } finally { gate.Release(); }
         await app.StopAsync();
         await app.DisposeAsync();
+        await mutations.WaitAsync();
+        try { sharing?.Dispose(); } finally { mutations.Release(); }
         stopping.Dispose();
         hub.Dispose();
     }
@@ -113,7 +132,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
                 if (path=="/api/version") { await res.WriteAsJsonAsync(new {version="llama.cpp-b13368"},ct); return; }
                 if (path=="/api/tags") {
                     await res.WriteAsJsonAsync(new {models=library.List().Select(m=>new {
-                        name=m.Tag,model=m.Tag,size=m.Size,digest=m.Digest,source=m.Source,
+                        name=m.Tag,model=m.Tag,size=m.Size,digest=m.Digest,source=m.Source,ollamaShare=sharing?.Status(m),
                         modified_at=File.GetLastWriteTimeUtc(m.FileName),details=NativeLibraryStore.Details(m)})},ct);
                     return;
                 }
@@ -137,22 +156,31 @@ internal sealed class NativeDesktop : IAsyncDisposable
                 var query=await JsonNode.ParseAsync(req.Body,cancellationToken:ct);
                 string name=(query?["model"] ?? query?["name"])?.GetValue<string>() ?? throw new InvalidDataException();
                 if (path=="/api/show") { await res.WriteAsJsonAsync(await library.Show(name,ct),ct); return; }
-                await gate.WaitAsync(ct);
+                await mutations.WaitAsync(ct);
                 try {
-                    if (path=="/api/delete") {
-                        if (resident?.Model.Tag==name) { res.StatusCode=409; return; }
-                        library.Delete(name);
-                        await res.WriteAsJsonAsync(new {status="success"},ct);
-                    } else {
-                        res.ContentType="application/x-ndjson";
-                        await library.Pull(name,(completed,total)=>res.WriteAsync(
-                            JsonSerializer.Serialize(new {status="downloading",completed,total})+"\n",ct),ct);
-                        await res.WriteAsync("{\"status\":\"success\"}\n",ct);
-                    }
-                } finally { gate.Release(); }
+                    await gate.WaitAsync(ct);
+                    try {
+                        if (path=="/api/delete") {
+                            if (resident?.Model.Tag==name) { res.StatusCode=409; return; }
+                            library.Delete(name);
+                            await res.WriteAsJsonAsync(new {status="success"},ct);
+                        } else {
+                            res.ContentType="application/x-ndjson";
+                            bool fresh=await library.Pull(name,(completed,total)=>res.WriteAsync(
+                                JsonSerializer.Serialize(new {status="downloading",completed,total})+"\n",ct),ct);
+                            if (sharing is not null) await sharing.Register(library.Find(name),fresh,ct);
+                            await res.WriteAsync("{\"status\":\"success\"}\n",ct);
+                        }
+                    } finally { gate.Release(); }
+                } finally { mutations.Release(); }
                 return;
             }
             if (!HttpMethods.IsPost(req.Method)) { res.StatusCode=405; return; }
+            if (path=="/native/share") {
+                await ShareExisting();
+                res.StatusCode=204;
+                return;
+            }
             if (path=="/native/unload") {
                 await gate.WaitAsync(ct);
                 try { res.StatusCode=Stop() ? 204 : 503; } finally { gate.Release(); }

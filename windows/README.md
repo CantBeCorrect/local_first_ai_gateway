@@ -59,6 +59,14 @@ Find these controls under **Desktop & GPU Protection** in the pipeline card. App
 | Native llama CPU threads | 0 | Automatic selection, or 1–256 threads. |
 | Native llama context tokens | 8192 | Fallback context, 128–2097152. An explicit request takes precedence, followed by a nonzero warmup context. |
 
+### Sharing downloads with Ollama
+
+On a dual installation, the sidecar automatically registers compatible native Hugging Face downloads with the Ollama process it manages. It uses the same tag, creates a hard link to the verified GGUF in the Ollama blob directory, and asks Ollama to create the model using that local digest. This needs a filesystem with hard links such as NTFS. It does not download the weights again or fall back to making a second copy. Manually supplied files remain local to llama.cpp. Standalone installations do not contact Ollama.
+
+- **Existing downloads** are checked after the managed Ollama listener starts. The sidecar verifies older files against their recorded SHA-256 before linking. It retries pending registrations when switching to Ollama. On a large migration let verification finish before retrying a busy switch.
+- **Models** shows sharing status in native mode. An existing tag with different weights is left alone. Tags with a dotted owner or a component longer than 80 characters cannot be shared under the same name. The native download remains usable if Ollama rejects it, is unavailable or the filesystem does not support hard links. Avoid changing Ollama tags directly during registration.
+- **Deletion** affects the selected library. Deleting the native entry leaves the Ollama entry accessible as a read-only import. Deleting the Ollama entry leaves the verified native file and the sidecar remembers the removal. To reclaim the space, remove both entries after selecting another model. Other tags that reference the same bytes can also keep them on disk.
+
 ### Switching on dual installations
 
 Use **Use native llama.cpp** in Home Assistant while the desktop is awake and idle. Both services must be reachable. Finish pending model and deferred jobs first. The gateway checks the destination catalog, unloads the previous backend and saves the switch only after release succeeds. A failed switch leaves the previous selection in place. A partially unloaded model may reload on its next request.

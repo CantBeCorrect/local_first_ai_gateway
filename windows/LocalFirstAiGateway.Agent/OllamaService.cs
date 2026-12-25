@@ -44,16 +44,23 @@ sealed class OllamaService : ServiceBase
         stdoutLog?.Flush();
         stderrLog?.Flush();
     }
+    private bool ManagedOllamaRunning() {
+        try { return child is {HasExited:false}; }
+        catch (InvalidOperationException) { return false; }
+    }
     private void Run() {
         using var http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseProxy=false,UseCookies=false }) { Timeout=TimeSpan.FromSeconds(2) };
         string probe=$"http://{cfg.ListenAddress}:11434/api/version";
         NativeDesktop? native = null;
+        bool sharePending=true;
         try {
             while(!stop.IsSet) {
                 if (native is null && File.Exists(NativeProvisioning.Binary) && File.Exists(NativeProvisioning.KeyFile)) {
                     try {
                         native = NativeDesktop.StartAsync(IPAddress.Parse(cfg.ListenAddress), 11437, cfg.ModelsDirectory,
-                            NativeProvisioning.Binary, NativeProvisioning.KeyFile).GetAwaiter().GetResult();
+                            NativeProvisioning.Binary, NativeProvisioning.KeyFile,
+                            sharing:string.IsNullOrEmpty(cfg.OllamaExecutable) ? null :
+                                new OllamaSharing(cfg.ModelsDirectory,IPAddress.Parse(cfg.ListenAddress),ManagedOllamaRunning,Log)).GetAwaiter().GetResult();
                         Log("Native desktop inference available.");
                     } catch (Exception ex) { Log("Native startup failed: " + ex.GetType().Name); }
                 }
@@ -68,8 +75,16 @@ sealed class OllamaService : ServiceBase
                         bool existing=false;
                         try { using var response=http.GetAsync(probe,HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult(); existing=response.IsSuccessStatusCode; }
                         catch(Exception ex) when(ex is HttpRequestException or OperationCanceledException) { }
-                        if(!existing && !stop.IsSet) Launch();
+                        if(!existing && !stop.IsSet) { Launch(); sharePending=true; }
                         else if(existing) Log("Another Ollama instance is listening; not launching a duplicate.");
+                    }
+                    else if (sharePending && native is not null) {
+                        using var response=http.GetAsync(probe,HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
+                        if (response.IsSuccessStatusCode) {
+                            sharePending=false;
+                            _=native.ShareExisting().ContinueWith(task=>Log("Model sharing unavailable: "+task.Exception!.GetBaseException().GetType().Name),
+                                TaskContinuationOptions.OnlyOnFaulted);
+                        }
                     }
                 } catch(Exception ex) { Log("Ollama supervisor error: "+ex.GetType().Name); }
                 stop.Wait(TimeSpan.FromSeconds(10));
