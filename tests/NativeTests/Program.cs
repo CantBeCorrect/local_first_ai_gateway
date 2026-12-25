@@ -102,4 +102,14 @@ try {
     Console.WriteLine($"Native smoke passed. Reused {last["prompt_eval_cached_count"]} prompt tokens.");
     }
     await StandaloneTest.Run(root.FullName,args[0],args[2]);
-} finally { root.Delete(true); }
+} finally {
+    // Windows can briefly retain the child gateway's working directory
+    // after WaitForExitAsync. Retry only sharing violations or a directory
+    // still waiting for its last child to disappear. Persistent failures fail CI.
+    for (int attempt=0; ; attempt++) {
+        try { Directory.Delete(root.FullName,recursive:true); break; }
+        catch (IOException ex) when (OperatingSystem.IsWindows() && attempt<30 && (ex.HResult & 0xffff) is 32 or 145) {
+            await Task.Delay(100);
+        }
+    }
+}
