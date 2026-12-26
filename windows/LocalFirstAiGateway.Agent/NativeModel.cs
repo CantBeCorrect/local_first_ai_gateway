@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
-internal sealed record NativeModel(string Tag, string FileName, string Digest, long Size, string Source="ollama_import")
+internal sealed record NativeModel(string Tag, string FileName, string Digest, long Size, string Source="ollama_import", string? DraftFileName=null)
 {
     // Current Windows Ollama uses regular files under manifests-v2. Prefer
     // them to older tags and never follow a link out of the selected library.
@@ -10,7 +10,7 @@ internal sealed record NativeModel(string Tag, string FileName, string Digest, l
         ("manifests-v2","ollama.com"), ("manifests","registry.ollama.ai"), ("manifests","ollama.com")
     ];
 
-    private static (string Blob, string ResolvedDigest, string OuterDigest, long Size) ParseManifestBytes(
+    private static (string Blob, string ResolvedDigest, string OuterDigest, long Size, string? DraftBlob) ParseManifestBytes(
         string root, byte[] manifest, Func<string?, string> blobResolver)
     {
         static byte[] ReadManifest(string path) {
@@ -34,11 +34,15 @@ internal sealed record NativeModel(string Tag, string FileName, string Digest, l
         }
         var layers = doc?["layers"] as JsonArray ?? throw new InvalidDataException();
         string? digest = null;
+        string? draftDigest = null;
         foreach (var layer in layers) {
             switch (layer?["mediaType"]?.GetValue<string>()) {
                 case "application/vnd.ollama.image.model":
                     if (digest is not null) throw new InvalidDataException();
                     digest = layer["digest"]?.GetValue<string>();
+                    break;
+                case "application/vnd.ollama.image.draft":
+                    if (draftDigest is null) draftDigest = layer["digest"]?.GetValue<string>();
                     break;
                 case "application/vnd.ollama.image.adapter":
                 case "application/vnd.ollama.image.system":
@@ -51,7 +55,20 @@ internal sealed record NativeModel(string Tag, string FileName, string Digest, l
         Span<byte> magic = stackalloc byte[4];
         file.ReadExactly(magic);
         if (!magic.SequenceEqual("GGUF"u8)) throw new InvalidDataException();
-        return (blob, resolvedDigest, outerDigest, file.Length);
+
+        string? draftBlob = null;
+        if (draftDigest is not null) {
+            try {
+                var candidate = blobResolver(draftDigest);
+                using var draftFile = File.OpenRead(candidate);
+                Span<byte> draftMagic = stackalloc byte[4];
+                draftFile.ReadExactly(draftMagic);
+                if (draftMagic.SequenceEqual("GGUF"u8)) draftBlob = candidate;
+            } catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException) {
+                draftBlob = null;
+            }
+        }
+        return (blob, resolvedDigest, outerDigest, file.Length, draftBlob);
     }
 
     public static NativeModel Resolve(string root, string model)
@@ -85,8 +102,8 @@ internal sealed record NativeModel(string Tag, string FileName, string Digest, l
             } catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) {}
         }
         if (manifest is null) throw new FileNotFoundException();
-        var (blob, resolvedDigest, _, size) = ParseManifestBytes(root, manifest, Blob);
-        return new(parts[0]+":"+tag, blob, resolvedDigest, size);
+        var (blob, resolvedDigest, _, size, draftBlob) = ParseManifestBytes(root, manifest, Blob);
+        return new(parts[0]+":"+tag, blob, resolvedDigest, size, "ollama_import", draftBlob);
     }
 
     // Collect every verified Ollama manifest digest across layouts (including both
@@ -114,7 +131,7 @@ internal sealed record NativeModel(string Tag, string FileName, string Digest, l
                 var dir = Child(Child(root,directory),registry);
                 var path = Child(Child(Child(dir, name.Length == 2 ? name[0] : "library"), name[^1]), tag);
                 if (new FileInfo(path).Length > 1024*1024) continue;
-                var (blob, resolvedDigest, outerDigest, _) = ParseManifestBytes(root, File.ReadAllBytes(path), Blob);
+                var (blob, resolvedDigest, outerDigest, _, _) = ParseManifestBytes(root, File.ReadAllBytes(path), Blob);
                 if (!string.Equals(Path.GetFullPath(blob), expectedFull, StringComparison.OrdinalIgnoreCase))
                     continue;
                 if (!digests.Contains(resolvedDigest, StringComparer.Ordinal)) digests.Add(resolvedDigest);

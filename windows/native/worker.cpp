@@ -2,11 +2,20 @@
 // model downloads, subprocess tools or server command-line argument parsing.
 #include "server-context.h"
 #include "common/chat.h"
+#include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <thread>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 // Use the same template and tokenizer as the authoritative chat. Comparing
@@ -63,6 +72,30 @@ int main(int argc, char ** argv) {
 #endif
     common_init();
     ggml_backend_load_all();
+#ifdef _WIN32
+    if (!inspect) {
+        if (const char * cuda_dir = std::getenv("LFAG_CUDA_DIR"); cuda_dir && cuda_dir[0] != '\0') {
+            std::error_code ec;
+            std::filesystem::path dir(cuda_dir);
+            auto plugin = dir / "ggml-cuda.dll";
+            if (std::filesystem::is_regular_file(plugin, ec)) {
+                auto wdir = dir.wstring();
+                SetDllDirectoryW(wdir.c_str());
+                auto * cuda_reg = ggml_backend_load(plugin.string().c_str());
+                if (cuda_reg && ggml_backend_reg_dev_count(cuda_reg) > 0) {
+                    if (auto * vk = ggml_backend_reg_by_name("Vulkan")) {
+                        ggml_backend_unload(vk);
+                    }
+                } else {
+                    if (cuda_reg) {
+                        ggml_backend_unload(cuda_reg);
+                    }
+                    SetDllDirectoryW(nullptr);
+                }
+            }
+        }
+    }
+#endif
     llama_backend_init();
     // Read tokenizer + metadata without loading weights or disturbing the resident worker.
     if (inspect) {
@@ -102,7 +135,15 @@ int main(int argc, char ** argv) {
         params.embedding = true;
         if (std::string(argv[5]) == "embed") params.pooling_type = LLAMA_POOLING_TYPE_LAST;
         params.n_ubatch = params.n_batch;
+    } else {
+        params.n_batch = 1024;
+        params.n_ubatch = 1024;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
+#ifdef _WIN32
+    // Match Ollama's Windows loader: sequential buffered reads avoid slow Windows mmap page-faults on GPU upload.
+    params.load_mode = LLAMA_LOAD_MODE_NONE;
+#endif
     params.model.path = argv[1];
     params.n_ctx = std::stoi(argv[2]);
     params.n_gpu_layers = std::stoi(argv[3]);
@@ -110,6 +151,20 @@ int main(int argc, char ** argv) {
     if (params.cpuparams.n_threads == 0) params.cpuparams.n_threads = -1;
     postprocess_cpu_params(params.cpuparams, nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
+    if (!params.embedding) {
+        if (const char * draft_model = std::getenv("LFAG_DRAFT_MODEL"); draft_model && draft_model[0] != '\0') {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(draft_model, ec)) {
+                params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+                params.speculative.draft.mparams.path = draft_model;
+                params.speculative.draft.n_max = 3;
+                params.speculative.draft.backend_sampling = true;
+                params.speculative.draft.n_gpu_layers = params.n_gpu_layers;
+                params.speculative.draft.cpuparams = params.cpuparams;
+                params.speculative.draft.cpuparams_batch = params.cpuparams_batch;
+            }
+        }
+    }
     params.n_parallel = 1;
     params.cache_ram_mib = 0;
     params.cache_idle_slots = false;

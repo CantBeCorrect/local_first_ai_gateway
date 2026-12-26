@@ -16,20 +16,24 @@ internal sealed class NativeDesktop : IAsyncDisposable
     readonly HttpClient hub;
     readonly NativeLibraryStore library;
     readonly OllamaSharing? sharing;
+    readonly Func<string?>? cudaDir;
+    readonly Action<string>? log;
     readonly SemaphoreSlim mutations=new(1,1);
     readonly SemaphoreSlim gate = new(1,1);
     readonly Timer expiry;
     readonly CancellationTokenSource stopping = new();
-    sealed record Load(NativeModel Model,int Context,int Layers,int Threads,string Mode="chat");
+    sealed record Load(NativeModel Model,int Context,int Layers,int Threads,string Mode="chat",string? CudaDir=null);
     volatile Load? resident;
     Process? worker;
     bool supportsTools,generated;
     long idleUntil;
 
-    NativeDesktop(IPAddress address,int port,string root,string binary,string verifierPath,HttpMessageHandler? downloadHandler=null,OllamaSharing? sharing=null) {
+    NativeDesktop(IPAddress address,int port,string root,string binary,string verifierPath,HttpMessageHandler? downloadHandler=null,OllamaSharing? sharing=null,Func<string?>? cudaDir=null,Action<string>? log=null) {
         hub=new HttpClient(downloadHandler ?? new SocketsHttpHandler {AllowAutoRedirect=false,UseProxy=false,UseCookies=false,
             ConnectTimeout=TimeSpan.FromSeconds(15)}) {Timeout=Timeout.InfiniteTimeSpan};
         this.sharing=sharing;
+        this.cudaDir=cudaDir;
+        this.log=log;
         library=new NativeLibraryStore(root,binary,hub);
         this.binary=binary; this.verifierPath=verifierPath;
         var builder=WebApplication.CreateSlimBuilder();
@@ -48,8 +52,8 @@ internal sealed class NativeDesktop : IAsyncDisposable
         },null,1000,1000);
     }
 
-    public static async Task<NativeDesktop> StartAsync(IPAddress address,int port,string root,string binary,string verifierPath,HttpMessageHandler? downloadHandler=null,OllamaSharing? sharing=null) {
-        var host=new NativeDesktop(address,port,root,binary,verifierPath,downloadHandler,sharing);
+    public static async Task<NativeDesktop> StartAsync(IPAddress address,int port,string root,string binary,string verifierPath,HttpMessageHandler? downloadHandler=null,OllamaSharing? sharing=null,Func<string?>? cudaDir=null,Action<string>? log=null) {
+        var host=new NativeDesktop(address,port,root,binary,verifierPath,downloadHandler,sharing,cudaDir,log);
         try { await host.app.StartAsync(); return host; }
         catch { await host.DisposeAsync(); throw; }
     }
@@ -129,7 +133,9 @@ internal sealed class NativeDesktop : IAsyncDisposable
         if(body["messages"] is not JsonArray {Count:2} messages || messages[0]?["role"]?.ToString()!="system" ||
            messages[1]?["role"]?.ToString()!="user" || messages[1]?["content"]?.ToString()!="") throw new InvalidDataException();
         var chat=new NativeChat("/api/chat",body);
-        var target=new Load(library.Find(chat.Model),Context(req,body),Number(req,"Layers",-1,1024),Number(req,"Threads",0,256));
+        var layers=Number(req,"Layers",-1,1024);
+        var activeCuda=layers==0 ? null : cudaDir?.Invoke();
+        var target=new Load(library.Find(chat.Model),Context(req,body),layers,Number(req,"Threads",0,256),"chat",activeCuda);
         var command="P"+JsonSerializer.Serialize(new {chat=JsonNode.Parse(chat.Command()[1..]),
             limit=Number(req,"Limit",64,65536),batch=Number(req,"Batch",32,2048)});
         bool freshOnly=Number(req,"Fresh",0,1)==1;
@@ -273,7 +279,9 @@ internal sealed class NativeDesktop : IAsyncDisposable
             int keep=Keep(req,body);
             var model=library.Find(chat.Model);
             string mode=embed ? ((await library.Inspect(model,ct))["pooled"]!.GetValue<bool>() ? "pooled" : "embed") : "chat";
-            var target=new Load(model,Context(req,body),Number(req,"Layers",-1,1024),Number(req,"Threads",0,256),mode);
+            var layers=Number(req,"Layers",-1,1024);
+            var activeCuda=layers==0 ? null : cudaDir?.Invoke();
+            var target=new Load(model,Context(req,body),layers,Number(req,"Threads",0,256),mode,activeCuda);
             var command=embed ? EmbeddingRequest(body,path) : chat.Residency ? null : chat.Command();
             await gate.WaitAsync(ct);
             try {
@@ -325,6 +333,9 @@ internal sealed class NativeDesktop : IAsyncDisposable
             ArgumentList={target.Model.FileName,target.Context.ToString(),target.Layers.ToString(),target.Threads.ToString()}
         };
         if (target.Mode!="chat") psi.ArgumentList.Add(target.Mode);
+        if (!string.IsNullOrEmpty(target.CudaDir)) psi.Environment["LFAG_CUDA_DIR"]=target.CudaDir;
+        bool useDraft=target.Mode=="chat" && !string.IsNullOrEmpty(target.Model.DraftFileName) && File.Exists(target.Model.DraftFileName);
+        if (useDraft) psi.Environment["LFAG_DRAFT_MODEL"]=target.Model.DraftFileName!;
         worker=Process.Start(psi) ?? throw new IOException();
         // Native diagnostics can contain prompts. Drain without recording them.
         worker.BeginErrorReadLine();
@@ -336,6 +347,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
         supportsTools=fields[2]=="tools";
         generated=false;
         resident=target;
+        log?.Invoke($"Native llama.cpp worker ready (model={target.Model.Tag}, ctx={target.Context}, backend={(string.IsNullOrEmpty(target.CudaDir) ? "Vulkan" : "CUDA")}, draftMtp={useDraft}).");
     }
 
     static string EmbeddingRequest(JsonObject body,string path) {

@@ -490,10 +490,26 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
         File.WriteAllBytes(Path.Combine(v2Dir.FullName, "12b"), outerManifest);
 
         var resolved = NativeModel.Resolve(tmpRoot.FullName, "gemma4:12b");
-        Check(resolved.Digest == childDigest, $"Expected resolved child manifest digest {childDigest}, got {resolved.Digest}");
+        Check(resolved.Digest == childDigest && resolved.DraftFileName is null, $"Expected resolved child manifest digest {childDigest} with no draft, got {resolved.Digest} draft={resolved.DraftFileName}");
         var allDigests = NativeModel.ManifestDigests(tmpRoot.FullName, "gemma4:12b", resolved.FileName);
         Check(allDigests.Contains(childDigest) && allDigests.Contains(outerDigest),
             $"Expected both child and outer verified digests, got [{string.Join(", ", allDigests)}]");
+
+        // Companion MTP draft layer (application/vnd.ollama.image.draft) is resolved and GGUF-verified.
+        var draftBytes = "GGUF\x03\x00\x00\x00test-mtp-draft-weights"u8.ToArray();
+        var draftDigest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(draftBytes));
+        var draftPath = Path.Combine(blobs.FullName, "sha256-" + draftDigest);
+        File.WriteAllBytes(draftPath, draftBytes);
+        var mtpManifest = Encoding.UTF8.GetBytes($"{{\"layers\":[{{\"mediaType\":\"application/vnd.ollama.image.model\",\"digest\":\"sha256:{ggufDigest}\"}},{{\"mediaType\":\"application/vnd.ollama.image.draft\",\"digest\":\"sha256:{draftDigest}\"}}]}}");
+        File.WriteAllBytes(Path.Combine(v2Dir.FullName, "12b-mtp"), mtpManifest);
+        var resolvedMtp = NativeModel.Resolve(tmpRoot.FullName, "gemma4:12b-mtp");
+        Check(string.Equals(resolvedMtp.DraftFileName, draftPath, StringComparison.OrdinalIgnoreCase),
+            $"Expected verified MTP draft blob {draftPath}, got {resolvedMtp.DraftFileName}");
+
+        // NativeCudaProvisioner pack selection: >=13000 -> cu135, 12040..12999 -> cu124, <12040 -> null.
+        Check(NativeCudaProvisioner.SelectPack(13050)?.Id == "cu135", "Expected CUDA 13.5 pack for driver 13050");
+        Check(NativeCudaProvisioner.SelectPack(12080)?.Id == "cu124", "Expected CUDA 12.4 pack for driver 12080");
+        Check(NativeCudaProvisioner.SelectPack(12000) is null && NativeCudaProvisioner.SelectPack(0) is null, "Expected null CUDA pack for unsupported driver");
     }
     finally
     {

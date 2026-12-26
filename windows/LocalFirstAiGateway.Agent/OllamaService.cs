@@ -50,17 +50,23 @@ sealed class OllamaService : ServiceBase
     }
     private void Run() {
         using var http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseProxy=false,UseCookies=false }) { Timeout=TimeSpan.FromSeconds(2) };
+        using var stoppingCts=new CancellationTokenSource();
         string probe=$"http://{cfg.ListenAddress}:11434/api/version";
         NativeDesktop? native = null;
+        NativeCudaProvisioner? cuda = null;
         bool sharePending=true;
         try {
             while(!stop.IsSet) {
                 if (native is null && File.Exists(NativeProvisioning.Binary) && File.Exists(NativeProvisioning.KeyFile)) {
                     try {
+                        cuda ??= new NativeCudaProvisioner(cfg.ModelsDirectory, Log);
+                        _ = cuda.EnsureInBackgroundAsync(stoppingCts.Token);
                         native = NativeDesktop.StartAsync(IPAddress.Parse(cfg.ListenAddress), 11437, cfg.ModelsDirectory,
                             NativeProvisioning.Binary, NativeProvisioning.KeyFile,
                             sharing:string.IsNullOrEmpty(cfg.OllamaExecutable) ? null :
-                                new OllamaSharing(cfg.ModelsDirectory,IPAddress.Parse(cfg.ListenAddress),ManagedOllamaRunning,Log)).GetAwaiter().GetResult();
+                                new OllamaSharing(cfg.ModelsDirectory,IPAddress.Parse(cfg.ListenAddress),ManagedOllamaRunning,Log),
+                            cudaDir:() => cuda.ReadyDirectory,
+                            log:Log).GetAwaiter().GetResult();
                         Log("Native desktop inference available.");
                     } catch (Exception ex) { Log("Native startup failed: " + ex.GetType().Name); }
                 }
@@ -90,6 +96,7 @@ sealed class OllamaService : ServiceBase
                 stop.Wait(TimeSpan.FromSeconds(10));
             }
         } finally {
+            stoppingCts.Cancel();
             native?.DisposeAsync().AsTask().GetAwaiter().GetResult();
             try { if(child is { HasExited:false }) { child.Kill(entireProcessTree:true); child.WaitForExit(3000); } } catch(Exception) { }
             child?.Dispose();
