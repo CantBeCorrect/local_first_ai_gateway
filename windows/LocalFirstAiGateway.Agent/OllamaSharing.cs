@@ -50,6 +50,14 @@ internal sealed class OllamaSharing : IDisposable
             ? imported.Digest : null;
     }
 
+    public string[] BenchmarkManifests(NativeModel model) {
+        if (!managed()) return [];
+        var imported=NativeModel.Resolve(root,model.Tag);
+        bool matches=(model.Source=="ollama_import" && imported.Digest==model.Digest) ||
+                     (model.Source=="huggingface" && Path.GetFileName(imported.FileName)=="sha256-"+model.Digest);
+        return matches ? NativeModel.ManifestDigests(root,model.Tag,imported.FileName) : [];
+    }
+
     string Match(NativeModel model) {
         try {
             var imported=NativeModel.Resolve(root,model.Tag);

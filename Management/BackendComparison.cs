@@ -84,7 +84,12 @@ public sealed partial class ModelLibrary
             var tag=tags.SingleOrDefault(m=>Canonical(Str(m["name"]??m["model"])!)==model);
             var digest=Str(tag?["digest"])?.Replace("sha256:","",StringComparison.Ordinal);
             var expected=standalone ? digest : Str(state["digest"]);
-            if (expected is not {Length:64} || digest!=expected || (manifest!=null && manifest!=digest))
+            var accepted=new HashSet<string>(StringComparer.Ordinal);
+            if (expected is {Length:64}) accepted.Add(expected);
+            if (!standalone && state["digests"] is JsonArray list)
+                foreach (var item in list)
+                    if (Str(item)?.Replace("sha256:","",StringComparison.Ordinal) is {Length:64} alt) accepted.Add(alt);
+            if (digest is not {Length:64} || !accepted.Contains(digest) || (manifest!=null && manifest!=digest))
                 throw new SettingsException(standalone ? "Local GGUF missing or changed." : "Both engines must have the same verified local GGUF. Check the sharing status.");
             manifest=digest;
             if (state["loaded"]!=null || (!standalone && (await OllamaRunners(ct)).Count!=0))

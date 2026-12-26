@@ -237,6 +237,7 @@ public sealed class DesktopWhisperEngine : IDisposable
     }
 
     private readonly SemaphoreSlim runLock = new(1, 1);
+    private readonly SemaphoreSlim cpuPreloadLock = new(1, 1);
     private readonly VulkanDeviceSelection? selectedGpu;
     private readonly int cpuThreads;
 
@@ -315,6 +316,12 @@ public sealed class DesktopWhisperEngine : IDisposable
                 {
                     throw;
                 }
+                catch (Exception) when (ct.IsCancellationRequested)
+                {
+                    // Whisper.net can surface caller cancellation as WhisperProcessingException;
+                    // preserve the loaded GPU context instead of forcing a cold reload.
+                    throw new OperationCanceledException(ct);
+                }
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"AudioTse Whisper GPU failed ({ex.GetType().Name}): {ex.Message}; unloading GPU context.");
@@ -338,6 +345,11 @@ public sealed class DesktopWhisperEngine : IDisposable
                 {
                     throw;
                 }
+                catch (Exception) when (ct.IsCancellationRequested)
+                {
+                    // Preserve the preloaded CPU context in RAM when aborted by caller timeout/cancellation.
+                    throw new OperationCanceledException(ct);
+                }
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"AudioTse Whisper CPU failed ({ex.GetType().Name}): {ex.Message}");
@@ -352,6 +364,65 @@ public sealed class DesktopWhisperEngine : IDisposable
         {
             if (preview) lock (previewGate) activePreview = null;
             runLock.Release();
+        }
+    }
+
+    public async Task<bool> PreloadCpuAsync(string modelPath, CancellationToken ct = default)
+    {
+        if (disposed || string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath)) return false;
+        if (Volatile.Read(ref cpuFactory) is not null &&
+            string.Equals(cpuModelPath, modelPath, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        await cpuPreloadLock.WaitAsync(ct);
+        try
+        {
+            if (disposed || !File.Exists(modelPath)) return false;
+            if (Volatile.Read(ref cpuFactory) is not null &&
+                string.Equals(cpuModelPath, modelPath, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            // Build and warm up the CPU context off runLock so startup preloading never stalls
+            // early GPU transcriptions or /stt/unload-gpu requests.
+            WhisperFactory? loaded = null;
+            try
+            {
+                loaded = await Task.Run(() => CreateCpuFactory(modelPath), ct);
+                await runLock.WaitAsync(ct);
+                try
+                {
+                    if (disposed || (cpuFactory is not null &&
+                        string.Equals(cpuModelPath, modelPath, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        loaded.Dispose();
+                        return !disposed && cpuFactory is not null;
+                    }
+                    DisposeCpuFactoryLocked();
+                    cpuFactory = loaded;
+                    cpuModelPath = modelPath;
+                    loaded = null;
+                    return true;
+                }
+                finally
+                {
+                    runLock.Release();
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                loaded?.Dispose();
+                return false;
+            }
+            catch (Exception ex)
+            {
+                loaded?.Dispose();
+                Console.Error.WriteLine($"AudioTse Whisper CPU preload failed ({ex.GetType().Name}): {ex.Message}");
+                return false;
+            }
+        }
+        finally
+        {
+            cpuPreloadLock.Release();
         }
     }
 
@@ -416,12 +487,8 @@ public sealed class DesktopWhisperEngine : IDisposable
         return loaded;
     }
 
-    private WhisperFactory EnsureCpuFactoryLocked(string modelPath)
+    private WhisperFactory CreateCpuFactory(string modelPath)
     {
-        if (cpuFactory is not null && string.Equals(cpuModelPath, modelPath, StringComparison.OrdinalIgnoreCase))
-            return cpuFactory;
-
-        DisposeCpuFactoryLocked();
         var sw = Stopwatch.StartNew();
         var opts = new WhisperFactoryOptions
         {
@@ -436,10 +503,20 @@ public sealed class DesktopWhisperEngine : IDisposable
         {
             Console.Error.WriteLine($"AudioTse Whisper CPU warmup warning ({ex.GetType().Name}): {ex.Message}");
         }
-        cpuFactory = loaded;
-        cpuModelPath = modelPath;
         sw.Stop();
         Console.WriteLine($"AudioTse Whisper CPU loaded ({cpuThreads} threads, runtime={RuntimeOptions.LoadedLibrary}) in {sw.ElapsedMilliseconds}ms.");
+        return loaded;
+    }
+
+    private WhisperFactory EnsureCpuFactoryLocked(string modelPath)
+    {
+        if (cpuFactory is not null && string.Equals(cpuModelPath, modelPath, StringComparison.OrdinalIgnoreCase))
+            return cpuFactory;
+
+        DisposeCpuFactoryLocked();
+        var loaded = CreateCpuFactory(modelPath);
+        cpuFactory = loaded;
+        cpuModelPath = modelPath;
         return loaded;
     }
 
@@ -517,6 +594,7 @@ public sealed class DesktopWhisperEngine : IDisposable
     {
         disposed = true;
         UnloadAll();
+        cpuPreloadLock.Dispose();
         runLock.Dispose();
     }
 }

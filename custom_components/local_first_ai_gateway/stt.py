@@ -382,9 +382,11 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                                 # locks in a premature silence comparison before speech starts.
                                 if is_speech or (total_bytes >= min_quiet_bytes and elapsed_ms >= min_quiet_ms):
                                     should_report = True
-                            elif abs(eff_sig.score - reported_score) >= 0.5 or (now_mono - last_report_mono) >= 1.5:
-                                # Refresh on score changes or periodically during long listening
-                                # so the live audio metric never expires while the satellite is still listening.
+                            elif abs(eff_sig.score - reported_score) >= 0.5 or (
+                                now_mono - last_report_mono
+                            ) >= (0.25 if elapsed_ms <= 2500.0 else 1.0):
+                                # Refresh frequently during early speech so periodic mid-speech loser pruning
+                                # converges within ~0.8 s, and keep the live metric alive on long listening.
                                 should_report = True
                             if should_report:
                                 reported_score = eff_sig.score

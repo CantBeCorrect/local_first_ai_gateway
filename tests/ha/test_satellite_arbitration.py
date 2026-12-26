@@ -2168,6 +2168,122 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(far_sig)
         self.assertGreater(close_sig.score - far_sig.score, 10.0)
 
+    async def test_first_to_endpoint_mid_speech_periodic_pruning_scales_to_4_satellites(self) -> None:
+        """Clear acoustic losers are pruned mid-speech after stabilization + 2 checks, sparing close ties & late wakers."""
+        clock = VirtualClock(12000.0)
+        adapter = adapters.SimulatedNativeGateAdapter()
+        cfg = adapters.build_arbitration_config(
+            "entry-mid-prune-4sat",
+            [
+                "assist_satellite.near_a",
+                "assist_satellite.mid_b",
+                "assist_satellite.far_c",
+                "assist_satellite.late_d",
+            ],
+            mode="active",
+            timing_mode="first_to_endpoint",
+            endpoint_sibling_grace_ms=500,
+            endpoint_wait_ms=1200,
+            endpoint_prune_losers=True,
+            audio_tie_epsilon=3.0,
+        )
+        coord = arb.SatelliteArbitrationCoordinator(cfg, adapter, clock=clock, sleep_fn=clock.sleep)
+
+        for rid, sat in (
+            ("r-a", "assist_satellite.near_a"),
+            ("r-b", "assist_satellite.mid_b"),
+            ("r-c", "assist_satellite.far_c"),
+        ):
+            d = await coord.submit_and_wait(arb.ArbitrationCandidate(rid, sat, clock(), 1, entity_id=sat))
+            self.assertTrue(d.admitted)
+
+        # At t=+0.35s (below 0.6s stabilization): reporting speech must NOT prune yet.
+        clock.advance(0.35)
+        coord.report_audio_metric("assist_satellite.near_a", arb.AudioQualitySignal(score=-8.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        coord.report_audio_metric("assist_satellite.mid_b", arb.AudioQualitySignal(score=-22.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        coord.report_audio_metric("assist_satellite.far_c", arb.AudioQualitySignal(score=-36.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(adapter.cancelled_runs, [])
+
+        # Late D wakes up at t=+0.50s.
+        clock.advance(0.15)
+        await coord.submit_and_wait(arb.ArbitrationCandidate("r-d", "assist_satellite.late_d", clock(), 1, entity_id="assist_satellite.late_d"))
+
+        # At t=+0.65s (1st check past 0.6s for A/B/C; Late D only 0.15s old): losing streak=1, not pruned yet.
+        clock.advance(0.15)
+        coord.report_audio_metric("assist_satellite.near_a", arb.AudioQualitySignal(score=-8.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        coord.report_audio_metric("assist_satellite.late_d", arb.AudioQualitySignal(score=-30.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(adapter.cancelled_runs, [])
+
+        # At t=+0.85s (2nd check >= 150ms later): Mid B & Far C hit streak=2 -> pruned mid-speech!
+        # Near A (leader) and Late D (only 0.35s old < 0.6s) must remain untouched.
+        clock.advance(0.20)
+        coord.report_audio_metric("assist_satellite.near_a", arb.AudioQualitySignal(score=-8.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual({rid for rid, _ in adapter.cancelled_runs}, {"r-b", "r-c"})
+        self.assertEqual(coord.diagnostics_snapshot()["counters"]["mid_speech_pruned_losers"], 2)
+
+        # After Late D crosses 0.6s stabilization (t=+1.15s check 1, t=+1.35s check 2), it is pruned too.
+        clock.advance(0.30)
+        coord.report_audio_metric("assist_satellite.late_d", arb.AudioQualitySignal(score=-30.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual({rid for rid, _ in adapter.cancelled_runs}, {"r-b", "r-c"})
+
+        clock.advance(0.20)
+        coord.report_audio_metric("assist_satellite.late_d", arb.AudioQualitySignal(score=-30.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual({rid for rid, _ in adapter.cancelled_runs}, {"r-b", "r-c", "r-d"})
+
+        # Only Near A reaches Whisper & endpoint -> wins immediately!
+        ep_a = await coord.resolve_endpoint_arbitration("assist_satellite.near_a", transcript_text="mach das licht an")
+        self.assertIsNotNone(ep_a)
+        self.assertTrue(ep_a.admitted)
+
+    async def test_first_to_endpoint_mid_speech_pruning_spares_close_ties_and_leader_swaps(self) -> None:
+        """Close ties (<= audio_tie_epsilon) and leader reversals must not be prematurely pruned mid-speech."""
+        clock = VirtualClock(13000.0)
+        adapter = adapters.SimulatedNativeGateAdapter()
+        cfg = adapters.build_arbitration_config(
+            "entry-mid-prune-tie",
+            ["assist_satellite.sat_a", "assist_satellite.sat_b"],
+            mode="active",
+            timing_mode="first_to_endpoint",
+            endpoint_sibling_grace_ms=500,
+            endpoint_prune_losers=True,
+            audio_tie_epsilon=3.0,
+        )
+        coord = arb.SatelliteArbitrationCoordinator(cfg, adapter, clock=clock, sleep_fn=clock.sleep)
+        await coord.submit_and_wait(arb.ArbitrationCandidate("r-a", "assist_satellite.sat_a", clock(), 1, entity_id="assist_satellite.sat_a"))
+        await coord.submit_and_wait(arb.ArbitrationCandidate("r-b", "assist_satellite.sat_b", clock(), 1, entity_id="assist_satellite.sat_b"))
+
+        # Check 1 (t=+0.65s): A leads by 6 dB (streak=1 on B)
+        clock.advance(0.65)
+        coord.report_audio_metric("assist_satellite.sat_a", arb.AudioQualitySignal(score=-12.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        coord.report_audio_metric("assist_satellite.sat_b", arb.AudioQualitySignal(score=-18.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(adapter.cancelled_runs, [])
+
+        # Check 2 (t=+0.85s): B closes within tie epsilon (-14 dB, gap 2 dB <= 3 dB) -> resets streak!
+        clock.advance(0.20)
+        coord.report_audio_metric("assist_satellite.sat_b", arb.AudioQualitySignal(score=-14.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(adapter.cancelled_runs, [])
+
+        # Check 3 (t=+1.05s): Still within tie epsilon -> neither pruned!
+        clock.advance(0.20)
+        coord.report_audio_metric("assist_satellite.sat_a", arb.AudioQualitySignal(score=-12.0, metric_kind="stt_snr_composite", calibrated=True, scale_id="pcm16_16k_v1"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(adapter.cancelled_runs, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

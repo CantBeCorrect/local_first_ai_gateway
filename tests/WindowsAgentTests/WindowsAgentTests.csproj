@@ -16,6 +16,8 @@
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/HardwareReporter.cs" Link="HardwareReporter.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/LogShipper.cs" Link="LogShipper.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/NvmlGpuReader.cs" Link="NvmlGpuReader.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/NativeModel.cs" Link="NativeModel.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/ResumeEventPolicy.cs" Link="ResumeEventPolicy.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.AudioTse/WhisperPreview.cs" Link="WhisperPreview.cs" />
   </ItemGroup>
 </Project>

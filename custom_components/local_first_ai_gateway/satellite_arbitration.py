@@ -465,6 +465,8 @@ class _CandidateRecord:
     cluster_id: str | None = None
     decision: ArbitrationDecision | None = None
     pending_processing_at: float | None = None
+    mid_speech_losing_checks: int = 0
+    last_mid_speech_check_at: float = 0.0
 
 
 @dataclass
@@ -597,10 +599,12 @@ class SatelliteArbitrationCoordinator:
             "audio_metric_reports": 0,
             "endpoint_resolutions": 0,
             "endpoint_pruned_losers": 0,
+            "mid_speech_pruned_losers": 0,
         }
         self._winner_reasons: dict[str, int] = {}
         self._last_audio_status_by_group: dict[str, dict[str, Any]] = {}
         self._pending_tasks: set[asyncio.Task[Any]] = set()
+        self._mid_speech_prune_scheduled: bool = False
 
     @property
     def generation(self) -> int:
@@ -682,7 +686,143 @@ class SatelliteArbitrationCoordinator:
 
         self._refresh_active_listening_locked(satellite_key, now)
         self._notify_waiters()
+        if (
+            self._config.timing_mode == "first_to_endpoint"
+            and self._config.endpoint_prune_losers
+            and self.active_enforcement_enabled
+        ):
+            self._schedule_mid_speech_prune()
         return True
+
+    def _schedule_mid_speech_prune(self) -> None:
+        if self._closed or self._mid_speech_prune_scheduled:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._mid_speech_prune_scheduled = True
+        task = loop.create_task(self._run_mid_speech_prune())
+        self._pending_tasks.add(task)
+        task.add_done_callback(self._pending_tasks.discard)
+
+    def _has_speech_above_floor_locked(self, rec: _CandidateRecord, sig: AudioQualitySignal, now: float) -> bool:
+        floor_entry = self._active_audio_floor_by_sat.get(rec.candidate.satellite_key)
+        if floor_entry is not None and (now - floor_entry[0]) <= 30.0:
+            return sig.score > (floor_entry[1] + 6.0)
+        if sig.metric_kind == _PCM16_METRIC_KIND:
+            return sig.score > -45.0
+        return True
+
+    async def _run_mid_speech_prune(self) -> None:
+        """Periodically prune clear acoustic losers during speech in first_to_endpoint mode.
+
+        Scales to N overlapping satellites (2, 3, 4+) so losing satellites abort their STT stream
+        before hitting Whisper GPU, while sparing freshly-woken siblings and close ties.
+        """
+        events_to_emit: list[VoiceRunEvent] = []
+        cancels_to_run: list[tuple[ArbitrationCandidate, str, str | None]] = []
+
+        async with self._lock:
+            self._mid_speech_prune_scheduled = False
+            if (
+                self._closed
+                or self._config.operator_disabled
+                or self._config.timing_mode != "first_to_endpoint"
+                or not self._config.endpoint_prune_losers
+                or not self.active_enforcement_enabled
+            ):
+                return
+            now = self._clock()
+            self._prune_expired_locked(now)
+            stabilize_s = max(0.6, self._config.endpoint_sibling_grace_ms / 1000.0)
+
+            by_group: dict[str, list[_CandidateRecord]] = {}
+            for rec in self._records.values():
+                if (
+                    rec.group_key
+                    and rec.state == CandidateState.ADMISSION_GRANTED
+                    and rec.pending_processing_at is None
+                    and (now - rec.registered_at) <= 30.0
+                ):
+                    by_group.setdefault(rec.group_key, []).append(rec)
+
+            for group_key, group_recs in by_group.items():
+                if len(group_recs) < 2:
+                    continue
+                for rec in group_recs:
+                    self._attach_live_audio_locked(rec, now)
+
+                scored = [
+                    rec for rec in group_recs
+                    if rec.candidate.audio_metric is not None and rec.candidate.audio_metric.is_valid()
+                ]
+                if len(scored) < 2:
+                    continue
+
+                leader = max(scored, key=lambda r: r.candidate.audio_metric.score)  # type: ignore[union-attr]
+                leader_sig = leader.candidate.audio_metric
+                assert leader_sig is not None
+                leader.mid_speech_losing_checks = 0
+                leader.last_mid_speech_check_at = now
+
+                if (now - leader.registered_at) < stabilize_s:
+                    continue
+                if not self._has_speech_above_floor_locked(leader, leader_sig, now):
+                    continue
+
+                for other in scored:
+                    if other is leader:
+                        continue
+                    if other.candidate.satellite_key == leader.candidate.satellite_key:
+                        continue
+                    other_sig = other.candidate.audio_metric
+                    if (
+                        other_sig is None
+                        or (other_sig.metric_kind, other_sig.scale_id)
+                        != (leader_sig.metric_kind, leader_sig.scale_id)
+                    ):
+                        continue
+                    if (now - other.registered_at) < stabilize_s:
+                        continue
+                    if (leader_sig.score - other_sig.score) > self._config.audio_tie_epsilon:
+                        if other.last_mid_speech_check_at == 0.0 or (now - other.last_mid_speech_check_at) >= 0.15:
+                            other.mid_speech_losing_checks += 1
+                            other.last_mid_speech_check_at = now
+                        if other.mid_speech_losing_checks >= 2:
+                            self._counters["duplicate_suppressions"] += 1
+                            self._counters["mid_speech_pruned_losers"] += 1
+                            other.state = CandidateState.SUPPRESSED_DUPLICATE
+                            self._finalize_record_decision_locked(
+                                other,
+                                outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
+                                admitted=False,
+                                winner_run_id=leader.candidate.run_id,
+                                winner_satellite_key=leader.candidate.satellite_key,
+                                winner_reason="calibrated_audio",
+                                audio_comparable=True,
+                                audio_skip_reason=None,
+                                reason="suppressed_duplicate:mid_speech_pruned_loser:calibrated_audio",
+                                now=now,
+                                events_out=events_to_emit,
+                                phase="suppressed",
+                            )
+                            cancels_to_run.append((other.candidate, group_key, leader.candidate.run_id))
+                    else:
+                        other.mid_speech_losing_checks = 0
+                        other.last_mid_speech_check_at = now
+
+            if cancels_to_run:
+                self._notify_waiters()
+
+        for cand, grp, win_id in cancels_to_run:
+            if hasattr(self._adapter, "cancel_run"):
+                try:
+                    await self._adapter.cancel_run(cand, grp, winner_run_id=win_id)
+                except Exception as exc:
+                    async with self._lock:
+                        self._record_gate_error_locked(grp, f"cancel_error:{type(exc).__name__}", self._clock())
+        await self._emit_events(events_to_emit)
 
     def refresh_active_listening(self, satellite_key: str) -> bool:
         """Keep an active-listening grant alive while the satellite is verified still listening."""

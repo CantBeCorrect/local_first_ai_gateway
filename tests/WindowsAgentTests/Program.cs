@@ -376,7 +376,88 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
         "POST /stt/unload-gpu must forward to sidecar and keep sidecar alive");
 }
 
-Console.WriteLine("Windows AudioTseManager VRAM gating, unload cleanup, desktop protection, and timeout tests passed.");
+// 8. WhisperPreview per-session cache isolation & realistic trailing-silence guard.
+{
+    var cache = new LocalFirstAiGateway.AudioTse.WhisperPreviewCache();
+    var prefix = new float[1600];
+    for (int i = 0; i < prefix.Length; i++) prefix[i] = 0.05f * MathF.Sin(i * 0.1f);
+    var idA = Guid.NewGuid();
+    var idB = Guid.NewGuid();
+    var idA2 = Guid.NewGuid();
+    long now = 100_000;
+
+    cache.Store(new(idA, "sess-a", "de", "model.bin", prefix, "licht an", now), now);
+    cache.Store(new(idB, "sess-b", "de", "model.bin", prefix, "licht aus", now + 50), now + 50);
+
+    // Dual-satellite isolation: Satellite B's preview must NOT overwrite Satellite A's preview.
+    Check(cache.TryTake(idA, out var takenA) && takenA is not null && takenA.Text == "licht an",
+        "Second satellite preview overwrote first satellite preview");
+    Check(cache.TryTake(idB, out var takenB) && takenB is not null && takenB.Text == "licht aus",
+        "Second satellite preview missing after taking first");
+
+    // Same-session replacement: a newer preview on sess-a replaces the older preview on sess-a.
+    cache.Store(new(idA, "sess-a", "de", "model.bin", prefix, "old", now), now);
+    cache.Store(new(idA2, "sess-a", "de", "model.bin", prefix, "new", now + 200), now + 200);
+    Check(!cache.TryTake(idA, out _), "Older preview from same session should have been superseded");
+    Check(cache.TryTake(idA2, out var takenA2) && takenA2?.Text == "new", "Newer preview from same session missing");
+
+    // Quiet room floor + VoxLock STFT flush tail (~-50 dBFS RMS, peak ~0.006f) must be covered.
+    var quietFinal = new float[prefix.Length + 4800];
+    Array.Copy(prefix, quietFinal, prefix.Length);
+    for (int i = prefix.Length; i < quietFinal.Length; i++)
+        quietFinal[i] = 0.004f * MathF.Sin(i * 0.37f); // RMS ~0.0028f (-51 dBFS), peak 0.004f
+    var quietEval = takenA!.EvaluateCoverage(idA, "sess-a", "de", "model.bin", quietFinal, now + 400);
+    Check(quietEval.Covered, $"Quiet room/VoxLock tail should be covered, got {quietEval.Reason}");
+
+    // Last-moment spoken correction in tail (~-26 dBFS speech burst) must be rejected.
+    var speechFinal = (float[])quietFinal.Clone();
+    for (int i = prefix.Length + 1000; i < prefix.Length + 2000; i++)
+        speechFinal[i] = 0.08f * MathF.Sin(i * 0.2f);
+    var speechEval = takenA.EvaluateCoverage(idA, "sess-a", "de", "model.bin", speechFinal, now + 400);
+    Check(!speechEval.Covered && speechEval.Reason is "tail_peak" or "tail_rms",
+        $"Spoken tail must be rejected, got covered={speechEval.Covered} reason={speechEval.Reason}");
+
+    // Excessively long trailing audio (> 1.0 s) must be rejected.
+    var longFinal = new float[prefix.Length + 17_000];
+    Array.Copy(prefix, longFinal, prefix.Length);
+    var longEval = takenA.EvaluateCoverage(idA, "sess-a", "de", "model.bin", longFinal, now + 400);
+    Check(!longEval.Covered && longEval.Reason == "tail_too_long",
+        $"Overlong tail must be rejected, got {longEval.Reason}");
+}
+
+// 9. NativeModel manifests-v2 multi-variant digest resolution matches Ollama's resolved variant digest & collects all verified digests.
+{
+    var tmpRoot = Directory.CreateTempSubdirectory();
+    try
+    {
+        var blobs = Directory.CreateDirectory(Path.Combine(tmpRoot.FullName, "blobs"));
+        var ggufBytes = "GGUF\x03\x00\x00\x00test-model-weights"u8.ToArray();
+        var ggufDigest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(ggufBytes));
+        var ggufPath = Path.Combine(blobs.FullName, "sha256-" + ggufDigest);
+        File.WriteAllBytes(ggufPath, ggufBytes);
+
+        var childManifest = Encoding.UTF8.GetBytes($"{{\"layers\":[{{\"mediaType\":\"application/vnd.ollama.image.model\",\"digest\":\"sha256:{ggufDigest}\"}}]}}");
+        var childDigest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(childManifest));
+        File.WriteAllBytes(Path.Combine(blobs.FullName, "sha256-" + childDigest), childManifest);
+
+        var outerManifest = Encoding.UTF8.GetBytes($"{{\"manifests\":[{{\"runner\":\"mlx\",\"digest\":\"sha256:{new string('0', 64)}\"}},{{\"runner\":\"llamacpp\",\"digest\":\"sha256:{childDigest}\"}}]}}");
+        var outerDigest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(outerManifest));
+        var v2Dir = Directory.CreateDirectory(Path.Combine(tmpRoot.FullName, "manifests-v2", "ollama.com", "library", "gemma4"));
+        File.WriteAllBytes(Path.Combine(v2Dir.FullName, "12b"), outerManifest);
+
+        var resolved = NativeModel.Resolve(tmpRoot.FullName, "gemma4:12b");
+        Check(resolved.Digest == childDigest, $"Expected resolved child manifest digest {childDigest}, got {resolved.Digest}");
+        var allDigests = NativeModel.ManifestDigests(tmpRoot.FullName, "gemma4:12b", resolved.FileName);
+        Check(allDigests.Contains(childDigest) && allDigests.Contains(outerDigest),
+            $"Expected both child and outer verified digests, got [{string.Join(", ", allDigests)}]");
+    }
+    finally
+    {
+        Directory.Delete(tmpRoot.FullName, recursive: true);
+    }
+}
+
+Console.WriteLine("Windows AudioTseManager VRAM gating, unload cleanup, desktop protection, timeout, WhisperPreview, and NativeModel v2 digest tests passed.");
 
 sealed record AgentConfig(string GatewayUrl, string Token, string ListenAddress);
 

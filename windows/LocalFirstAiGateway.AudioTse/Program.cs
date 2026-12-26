@@ -47,7 +47,9 @@ using var whisperEngine = new DesktopWhisperEngine();
 string activeWhisperModelKey = modelManager.FindFirstReadyWhisperModelKey() ?? TseModelManager.DefaultWhisperModelKey;
 
 // Best-effort preload if VoxLock 16 kHz and Smart Turn v3.2 models are already verified on disk.
-// Whisper is loaded lazily on first /stt/finish so idle VRAM remains 0 MiB until needed.
+// Whisper GPU is loaded lazily on first GPU /stt/finish so idle VRAM remains 0 MiB until needed;
+// Whisper CPU is preloaded into system RAM in the background after startup so llm_reservation
+// GPU->CPU downgrades never hit a ~9 s cold CPU model load.
 var initialStatus = modelManager.Inspect();
 if (initialStatus.Ready && initialStatus.Verified)
 {
@@ -69,6 +71,22 @@ if (initialSmartTurn.Ready && initialSmartTurn.Verified)
     else
         logger.LogWarning("AudioTse SmartTurn-CPU preload failed.");
 }
+
+void StartWhisperCpuPreload(string modelKey, string modelPath)
+{
+    _ = Task.Run(async () =>
+    {
+        if (await whisperEngine.PreloadCpuAsync(modelPath, app.Lifetime.ApplicationStopping))
+            logger.LogInformation("AudioTse Whisper-CPU preloaded into RAM (model={Model}).", modelKey);
+    }, app.Lifetime.ApplicationStopping);
+}
+
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    var initialWhisper = modelManager.InspectWhisper(activeWhisperModelKey);
+    if (initialWhisper.Ready && initialWhisper.Verified)
+        StartWhisperCpuPreload(initialWhisper.Key, initialWhisper.Path);
+});
 
 // Loopback + fixed-time Bearer auth required on every endpoint.
 app.Use(async (ctx, next) =>
@@ -169,7 +187,10 @@ app.MapPost("/models/download", async (HttpContext ctx) =>
     }
 
     if (all.Whisper.Ready && all.Whisper.Verified)
+    {
         activeWhisperModelKey = all.Whisper.Key;
+        StartWhisperCpuPreload(all.Whisper.Key, all.Whisper.Path);
+    }
 
     return Results.Json(new
     {
@@ -315,13 +336,8 @@ app.MapPost("/audio/smart-turn", async (HttpContext ctx) =>
     });
 });
 
-WhisperPreview? lastPreview = null;
-using var expiry = new Timer(_ =>
-{
-    var entry = Volatile.Read(ref lastPreview);
-    if (entry != null && Environment.TickCount64 - entry.Created > 5000)
-        Interlocked.CompareExchange(ref lastPreview, null, entry);
-}, null, 1000, 1000);
+var previewCache = new WhisperPreviewCache();
+using var expiry = new Timer(_ => previewCache.PruneExpired(Environment.TickCount64), null, 1000, 1000);
 
 app.MapPost("/stt/preview", (Func<HttpContext, Task<IResult>>)(ctx => RecognizeAsync(ctx, true)));
 app.MapPost("/stt/finish", (Func<HttpContext, Task<IResult>>)(ctx => RecognizeAsync(ctx, false)));
@@ -369,13 +385,14 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
 
     try
     {
-        var entry = tagged && !preview ? Volatile.Read(ref lastPreview) : null;
-        bool covered = entry != null && allowGpu && entry.Covers(id, sessionId, language, whisperModel.Path, audio);
-        if (entry?.Id == id)
-            Interlocked.CompareExchange(ref lastPreview, null, entry);
+        var entry = tagged && !preview && previewCache.TryTake(id, out var cached) ? cached : null;
+        var (covered, coverReason) = entry != null && allowGpu
+            ? entry.EvaluateCoverage(id, sessionId, language, whisperModel.Path, audio)
+            : (false, entry is null ? "missing" : "gpu_disallowed");
         if (covered && ctx.Request.Headers["X-Stt-Reuse"] == "1")
         {
-            logger.LogInformation("Whisper preview reused after endpoint validation");
+            logger.LogInformation("Whisper preview reused after endpoint validation (tailSamples={TailSamples})",
+                audio.Length - entry!.Samples.Length);
             return Results.Json(new { text = entry!.Text, backend = "desktop_gpu", elapsedMs = 0, reused = true });
         }
         var result = await whisperEngine.TranscribeAsync(
@@ -394,14 +411,15 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
         if (preview)
         {
             if (!string.IsNullOrWhiteSpace(result.Text))
-                Interlocked.Exchange(ref lastPreview, new WhisperPreview(id, sessionId, language,
+                previewCache.Store(new WhisperPreview(id, sessionId, language,
                     whisperModel.Path, audio, result.Text, Environment.TickCount64));
             // No speculative text crosses the service boundary.
             return Results.Json(new { backend = result.Backend, elapsedMs = result.ElapsedMs });
         }
         if (tagged)
-            logger.LogInformation("Whisper preview covered={Covered} agreed={Agreed}", covered,
-                covered && entry!.Text.Trim() == result.Text.Trim());
+            logger.LogInformation("Whisper preview covered={Covered} agreed={Agreed} reason={Reason} tailSamples={TailSamples}",
+                covered, covered && entry!.Text.Trim() == result.Text.Trim(), coverReason,
+                entry is not null ? audio.Length - entry.Samples.Length : -1);
 
         logger.LogInformation("AudioTse /stt/finish completed: backend={Backend} model={Model} elapsedMs={ElapsedMs} samples={Samples} textLen={TextLen}",
             result.Backend, whisperModel.Key, result.ElapsedMs, audio.Length, result.Text.Length);
@@ -422,7 +440,7 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
 
 app.MapPost("/stt/unload-gpu", async (HttpContext ctx) =>
 {
-    Interlocked.Exchange(ref lastPreview, null);
+    previewCache.Clear();
     await whisperEngine.UnloadGpuAsync(ctx.RequestAborted);
     return Results.Json(new { unloaded = true, whisperGpuLoaded = whisperEngine.IsGpuLoaded });
 });
@@ -430,6 +448,7 @@ app.MapPost("/stt/unload-gpu", async (HttpContext ctx) =>
 app.MapPost("/tse/unload", (IHostApplicationLifetime lifetime) =>
 {
     logger.LogInformation("AudioTse full unload requested; releasing all models and exiting.");
+    previewCache.Clear();
     whisperEngine.UnloadAll();
     smartTurnEngine.Unload();
     engine.Unload();

@@ -230,14 +230,16 @@ internal sealed class NativeDesktop : IAsyncDisposable
                 // with different GPU/thread settings that /api/ps would hide.
                 var query=await JsonNode.ParseAsync(req.Body,cancellationToken:ct);
                 var name=query?["model"]?.GetValue<string>() ?? throw new InvalidDataException();
-                var digest=sharing?.BenchmarkManifest(library.Find(name));
+                var found=library.Find(name);
+                var digest=sharing?.BenchmarkManifest(found);
+                var digests=sharing?.BenchmarkManifests(found) ?? [];
                 Load? current;
                 await gate.WaitAsync(ct);
                 try {
                     current=resident;
                     if (current==null && worker!=null) { res.StatusCode=503; return; }
                 } finally { gate.Release(); }
-                await res.WriteAsJsonAsync(new {digest,loaded=current?.Model.Tag,context=current?.Context},ct);
+                await res.WriteAsJsonAsync(new {digest,digests,loaded=current?.Model.Tag,context=current?.Context},ct);
                 return;
             }
             if (path=="/native/share") {

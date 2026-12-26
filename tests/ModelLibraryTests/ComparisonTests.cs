@@ -13,7 +13,7 @@ internal static class ComparisonTests
     sealed class Engines : HttpMessageHandler {
         public readonly List<bool> Released=[];
         public readonly List<string>[] Prompts=[[],[]];
-        public bool WrongDigest, ReplaceTag, Preempt, Busy, RejectTools, BreakStream, FailUnload;
+        public bool WrongDigest, AltDigestMatch, ReplaceTag, Preempt, Busy, RejectTools, BreakStream, FailUnload;
         public volatile bool Resident;
         public Action? OnGenerate;
         public int Calls,Loads,Followups,Primes;
@@ -36,6 +36,8 @@ internal static class ComparisonTests
             if(uri.AbsolutePath=="/api/tags") return Reply(new {models=new[]{new {name=Model,digest,size=512000}}});
             if(uri.AbsolutePath=="/native/benchmark") {
                 Check(native,"Native inspection sent to Ollama");
+                if(AltDigestMatch)
+                    return Reply(new {digest=new string('b',64),digests=new[]{new string('b',64),digest},loaded=Resident ? Model : null,context=2048});
                 return Reply(new {digest=WrongDigest ? new string('b',64) : digest,loaded=Resident ? Model : null,context=2048});
             }
             if(uri.AbsolutePath=="/api/ps")
@@ -200,6 +202,8 @@ internal static class ComparisonTests
             CachedPercent:90,ResidentVramDeltaBytes:4000000 } && job.Comparison.Ollama?.CachedPercent==null,"Measured metrics");
         var unknown=await Run(new Engines{RejectTools=true},"no-telemetry");
         Check(unknown.Comparison?.Native is {ToolsRejected:true,ResidentVramDeltaBytes:null},"Rejected tools and missing memory");
+        var altDigest=await Run(new Engines{AltDigestMatch=true},"alt-digest");
+        Check(altDigest.State=="completed","Accept verified alternate manifest digest from manifests-v2");
         foreach (var refused in new[]{new Engines{WrongDigest=true},new Engines{Busy=true}}) {
             Check((await Run(refused,"refused"+refused.Busy)).State=="failed" && refused.Calls==0 && refused.Released.Count==0,"Reject mismatched or busy devices without unloading");
         }
