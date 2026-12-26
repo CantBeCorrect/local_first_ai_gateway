@@ -33,6 +33,7 @@ public sealed record RuntimeSettings
     public int VoiceSessionMaxSeconds { get; init; } = 180;
     public string VoiceGpuMode { get; init; } = "auto";
     public int VoiceLlmReserveMiB { get; init; } = 0;
+    public bool VoiceGpuConcurrentWhisper { get; init; } = false;
     public bool VoicePrefillEnabled { get; init; } = false;
     public bool VoicePrefillColdOnly { get; init; } = true;
     public int VoicePrefillMaxTokens { get; init; } = 4096;
@@ -236,6 +237,7 @@ public sealed record RuntimeSettings
             InferenceEnabled = g.GetValue("InferenceEnabled",true), WakeEnabled = g.GetValue("WakeEnabled",true), WakeRetrySeconds = g.GetValue("WakeRetrySeconds",5), WakePollSeconds = g.GetValue("WakePollSeconds",1),
             MetadataCacheSeconds = g.GetValue("MetadataCacheSeconds",60), ProbeTimeoutSeconds = g.GetValue("ProbeTimeoutSeconds",2), MetadataTimeoutSeconds = g.GetValue("MetadataTimeoutSeconds",3),
             VoiceGpuMode = r["VoiceGpuMode"] ?? "auto", VoiceLlmReserveMiB = r.GetValue("VoiceLlmReserveMiB",0),
+            VoiceGpuConcurrentWhisper = r.GetValue("VoiceGpuConcurrentWhisper",false),
             VoicePrefillYieldMs = r.GetValue("VoicePrefillYieldMs",150),
             VoicePrefillColdOnly = r.GetValue("VoicePrefillColdOnly",true),
             VoicePrefillEnabled = r.GetValue("VoicePrefillEnabled",false), VoicePrefillMaxTokens = r.GetValue("VoicePrefillMaxTokens",4096),

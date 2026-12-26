@@ -49,10 +49,34 @@ static class HardwareReporter
         var errors=new RateLimitedErrorLogger(log ?? (_=>{}));
         long lastFallbackSmiAt=0;
         Gpu[] cachedFallbackGpus=[];
+        bool hadReliable=false;
+        int consecutiveUnreliable=0;
         try { while(!stopping.IsCancellationRequested) {
             try {
                 var observedAt=Stopwatch.GetTimestamp();
                 var sample=sampler.Sample();
+                if(!sample.Reliable && sampler.LastFailureReason!="priming") {
+                    await Task.Delay(120,stopping);
+                    observedAt=Stopwatch.GetTimestamp();
+                    sample=sampler.Sample();
+                }
+                if(!sample.Reliable) {
+                    var reason=sampler.LastFailureReason ?? "unknown";
+                    if(reason!="priming")
+                        errors.RecordError("pdh_sample",reason,$"GPU attribution sample unreliable: {reason}.");
+                    consecutiveUnreliable++;
+                    // Tolerate a single transient PDH hiccup right after a fresh reliable sample without
+                    // immediately clobbering DesktopProtection to unknown; still fail closed on >=2 consecutive
+                    // unreliable polls (4s, well within maxAge=8s).
+                    if(hadReliable && consecutiveUnreliable==1 && reason!="priming") {
+                        await Task.Delay(TimeSpan.FromSeconds(1),stopping);
+                        continue;
+                    }
+                } else {
+                    hadReliable=true;
+                    consecutiveUnreliable=0;
+                    errors.RecordSuccess("pdh_sample","GPU attribution PDH sampling restored.");
+                }
                 Gpu[] gpus;
                 if(nvml.TryQuery(out gpus)) {
                     errors.RecordSuccess("nvml","NVML GPU telemetry active.");

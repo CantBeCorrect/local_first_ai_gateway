@@ -178,6 +178,7 @@ const PROFILES = [
 const VOICE_GPU_FIELDS = [
   [`select.${PFX}voice_gpu_mode`, 'Voice GPU mode'],
   [`number.${PFX}voice_llm_reserve_mib`, 'Voice LLM reserve MiB'],
+  [`switch.${PFX}voice_gpu_concurrent_whisper`, 'Voice GPU concurrent Whisper'],
   [`switch.${PFX}voice_prefill_enabled`, 'Voice speculative prefill'],
   [`switch.${PFX}voice_prefill_cold_only`, 'Voice prefill cold only'],
   [`number.${PFX}voice_prefill_max_tokens`, 'Voice prefill max tokens'],
@@ -616,6 +617,7 @@ const DEFAULTS = {
   "voice_delivery_mode": "adaptive",
   "voice_duplicate_utterance_window_milliseconds": 4000,
   "voice_first_content_milliseconds": 750,
+  "voice_gpu_concurrent_whisper": false,
   "voice_gpu_mode": "auto",
   "voice_handover_queue_wait_milliseconds": -1,
   "voice_llm_reserve_mib": 0,
@@ -964,6 +966,7 @@ const HELP = {
   voice_active_progress_max_milliseconds: 'Hard wall-clock ceiling for local voice generation after live tokens begin streaming (0 disables extension).',
   voice_gpu_mode: 'Auto keeps Whisper on the GPU when the measured free memory covers a known model load plus headroom. Exclusive always releases Whisper for loads. Legacy uses the previous behavior.',
   voice_llm_reserve_mib: 'Minimum VRAM budget for loading the model in auto mode. Zero uses a matching calibration and releases Whisper if no estimate exists. Pool headroom is added separately.',
+  voice_gpu_concurrent_whisper: 'When on, keep using GPU Whisper during an LLM cold load if Whisper is already resident and free VRAM covers the LLM reserve plus headroom. When off, downgrade Whisper to CPU during LLM loads.',
   voice_prefill_enabled: 'Prepare the authorized system prompt and tools while listening. Requires native llama.cpp, proactive preparation and a matching Assist agent and context size.',
   voice_prefill_cold_only: 'Skip prefill after the resident model has answered a request to protect its existing prompt cache.',
   voice_prefill_max_tokens: 'Maximum number of shared prompt tokens to evaluate while listening.',

@@ -212,6 +212,7 @@ internal sealed class AudioTseManager : IDisposable
     private readonly SemaphoreSlim gpuGate = new(1,1);
     private Guid owner;
     private long expires;
+    private volatile bool allowConcurrentWhisperDuringLoad;
     private bool Loading => Environment.TickCount64 < Interlocked.Read(ref expires);
     private long whisperMiB;
     private readonly Func<bool> isModelReady;
@@ -364,7 +365,7 @@ internal sealed class AudioTseManager : IDisposable
         } catch { return false; }
     }
 
-    private sealed record Claim(Guid Id, bool Release, int PeakMiB, int HeadroomMiB, int LeaseSeconds);
+    private sealed record Claim(Guid Id, bool Release, int PeakMiB, int HeadroomMiB, int LeaseSeconds, bool AllowConcurrentWhisper = false);
 
     private async Task HandleClaim(Stream stream,byte[] body,CancellationToken ct) {
         Claim? claim=null;
@@ -377,7 +378,7 @@ internal sealed class AudioTseManager : IDisposable
         await gpuGate.WaitAsync(ct);
         try {
             if(claim.Release) {
-                if(owner==claim.Id) { owner=Guid.Empty; Interlocked.Exchange(ref expires,0); }
+                if(owner==claim.Id) { owner=Guid.Empty; Interlocked.Exchange(ref expires,0); allowConcurrentWhisperDuringLoad=false; }
                 await WriteJsonResponseAsync(stream,200,"OK",new {released=true},ct);
                 return;
             }
@@ -394,8 +395,9 @@ internal sealed class AudioTseManager : IDisposable
                 return;
             }
             owner=claim.Id;
+            allowConcurrentWhisperDuringLoad=claim.AllowConcurrentWhisper && fits && whisperGpuLoaded;
             Interlocked.Exchange(ref expires,Environment.TickCount64+claim.LeaseSeconds*1000L);
-            await WriteJsonResponseAsync(stream,200,"OK",new {reserved=true,whisperGpuLoaded,whisperMiB},ct);
+            await WriteJsonResponseAsync(stream,200,"OK",new {reserved=true,whisperGpuLoaded,whisperMiB,concurrentWhisper=allowConcurrentWhisperDuringLoad},ct);
         } finally { gpuGate.Release(); }
     }
 
@@ -426,6 +428,7 @@ internal sealed class AudioTseManager : IDisposable
         {
             while (!stopping.IsCancellationRequested)
             {
+                bool quickRetry = false;
                 try
                 {
                     var diskWhisper = FindVerifiedDefaultWhisperModelOnDisk();
@@ -442,6 +445,8 @@ internal sealed class AudioTseManager : IDisposable
                         // very first voice turn after boot/update never hits a cold-start failure.
                         if (sidecar.TryEnsureStarted(bearerToken, out _))
                             await WaitForSidecarReadyAsync(TimeSpan.FromSeconds(10), stopping);
+                        else
+                            quickRetry = true;
                     }
 
                     bool smartTurnReady = diskSmartTurn;
@@ -498,13 +503,17 @@ internal sealed class AudioTseManager : IDisposable
                     using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, stopping);
                     if (resp.IsSuccessStatusCode) errors.RecordSuccess("audio_tse", "Audio TSE status reporting restored.");
                     else if (resp.StatusCode != HttpStatusCode.NotFound)
+                    {
+                        quickRetry = true;
                         errors.RecordError("audio_tse", $"http_{(int)resp.StatusCode}", $"Audio TSE status rejected: HTTP {(int)resp.StatusCode}.");
+                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !stopping.IsCancellationRequested)
                 {
+                    quickRetry = true;
                     errors.RecordError("audio_tse", ex.GetType().Name, $"Audio TSE status error: {ex.GetType().Name}.");
                 }
-                await Task.Delay(TimeSpan.FromSeconds(10), stopping);
+                await Task.Delay(TimeSpan.FromSeconds(quickRetry ? 2 : 10), stopping);
             }
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
@@ -719,15 +728,17 @@ internal sealed class AudioTseManager : IDisposable
                             long required = whisperGpuLoaded ? Math.Max(512, minVram - WhisperGpuResidentCreditMiB)
                                 : Math.Max(minVram, whisperMiB);
                             bool loading = Loading;
+                            bool concurrentAllowed = loading && allowConcurrentWhisperDuringLoad && whisperGpuLoaded && sidecar.IsRunning;
+                            bool blockedByLoad = loading && !concurrentAllowed;
                             bool insufficient = free is null || free < required;
-                            if (preview && (loading || insufficient || !whisperGpuLoaded || !sidecar.IsRunning))
+                            if (preview && (blockedByLoad || insufficient || !whisperGpuLoaded || !sidecar.IsRunning))
                             {
                                 await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "preview_busy" }, ct);
                                 return;
                             }
-                            if (loading || insufficient)
+                            if (blockedByLoad || insufficient)
                             {
-                                string reason = loading ? "llm_reservation"
+                                string reason = blockedByLoad ? "llm_reservation"
                                     : $"vram_insufficient(free={free?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}MiB,min={required}MiB)";
                                 proxyErrors.RecordError("stt_gpu_guard", reason,
                                     $"Desktop Whisper /stt/finish downgraded GPU -> CPU ({reason}).");

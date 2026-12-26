@@ -120,6 +120,7 @@ SETTINGS = [
     number("voice_session_max_seconds", "Voice session max seconds", "voiceSessionMaxSeconds", 30, 900),
     Setting("voice_gpu_mode", "Voice GPU mode", ("voiceGpuMode",), "select", choices=("auto", "exclusive", "legacy")),
     number("voice_llm_reserve_mib", "Voice LLM reserve MiB", "voiceLlmReserveMiB", 0, 131072, "MiB"),
+    Setting("voice_gpu_concurrent_whisper", "Voice GPU concurrent Whisper", ("voiceGpuConcurrentWhisper",), "switch"),
     Setting("voice_prefill_enabled", "Voice prefill enabled", ("voicePrefillEnabled",), "switch"),
     Setting("voice_prefill_cold_only", "Voice prefill cold only", ("voicePrefillColdOnly",), "switch"),
     number("voice_prefill_max_tokens", "Voice prefill max tokens", "voicePrefillMaxTokens", 64, 65536, None),

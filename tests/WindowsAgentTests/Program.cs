@@ -77,7 +77,7 @@ Check(
     GpuEngineSampler.TryParseCounterItem(1, 0.0, "pid_99_luid_0x0_engtype_Compute", out var pid2, out _)
     == GpuEngineSampler.CounterParseOutcome.Valid && pid2 == 99,
     "PDH_CSTATUS_NEW_DATA should parse");
-foreach (uint transient in new uint[] { 0x800007D0, 0x800007D1, 0x800007D3, 0x800007D6, 0x800007D8, 0xC0000BC6 })
+foreach (uint transient in new uint[] { 0x800007D0, 0x800007D1, 0x800007D3, 0x800007D4, 0x800007D5, 0x800007D6, 0x800007D7, 0x800007D8, 0xC0000BBA, 0xC0000BC6 })
 {
     Check(
         GpuEngineSampler.TryParseCounterItem(transient, double.NaN, "pid_1234_luid_0x0_engtype_3D", out _, out _)
@@ -333,8 +333,8 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
     Check(sidecarHandler.LastSttMode == "gpu_then_cpu", $"Expected forwarded X-Stt-Mode=gpu_then_cpu, got {sidecarHandler.LastSttMode}");
 
     var leaseId=Guid.NewGuid();
-    async Task<HttpStatusCode> Claim(Guid id,bool release,int peak=2048) {
-        var json=System.Text.Json.JsonSerializer.Serialize(new {id,release,peakMiB=peak,headroomMiB=512,leaseSeconds=60});
+    async Task<HttpStatusCode> Claim(Guid id,bool release,int peak=2048,bool concurrent=false) {
+        var json=System.Text.Json.JsonSerializer.Serialize(new {id,release,peakMiB=peak,headroomMiB=512,leaseSeconds=60,allowConcurrentWhisper=concurrent});
         using var resp=await sttClient.PostAsync("/gpu/llm",new StringContent(json));
         return resp.StatusCode;
     }
@@ -350,6 +350,30 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
         Check(preview.IsSuccessStatusCode, "Preview resumes once the model load releases the GPU");
     using(var resumed=await sttClient.PostAsync("/stt/finish",new ByteArrayContent([1,2])))
         Check(resumed.IsSuccessStatusCode && sidecarHandler.LastSttMode=="gpu_then_cpu","Resume GPU after model load");
+
+    // Concurrent GPU Whisper switch enabled: when Whisper GPU is already resident and fits passes,
+    // allow /stt/preview and /stt/finish to stay on GPU concurrently during the LLM load.
+    var concurrentLeaseId = Guid.NewGuid();
+    Check(await Claim(concurrentLeaseId, false, peak: 2048, concurrent: true) == HttpStatusCode.OK && sttMgr.WhisperGpuLoaded,
+        "Keep Whisper resident when concurrent mode is enabled and VRAM fits");
+    using (var cPreview = await sttClient.PostAsync("/stt/preview", new ByteArrayContent([1, 2])))
+        Check(cPreview.IsSuccessStatusCode && sidecarHandler.LastSttMode == "gpu_then_cpu",
+            "Allow Whisper GPU preview during LLM load when concurrent mode is on and VRAM fits");
+    using (var cFinish = await sttClient.PostAsync("/stt/finish", new ByteArrayContent([1, 2])))
+        Check(cFinish.IsSuccessStatusCode && sidecarHandler.LastSttMode == "gpu_then_cpu",
+            "Allow Whisper GPU finish during LLM load when concurrent mode is on and VRAM fits");
+    Check(await Claim(concurrentLeaseId, true) == HttpStatusCode.OK, "Release concurrent GPU lease");
+
+    // Concurrent GPU Whisper switch enabled, but VRAM does NOT fit: must still unload Whisper GPU and downgrade to CPU.
+    var overflowLeaseId = Guid.NewGuid();
+    Check(await Claim(overflowLeaseId, false, peak: 9999, concurrent: true) == HttpStatusCode.OK && !sttMgr.WhisperGpuLoaded,
+        "Unload Whisper GPU when concurrent mode is on but VRAM does not fit");
+    using (var oFinish = await sttClient.PostAsync("/stt/finish", new ByteArrayContent([1, 2])))
+        Check(oFinish.IsSuccessStatusCode && sidecarHandler.LastSttMode == "cpu_only",
+            "Downgrade to CPU when concurrent mode is on but Whisper GPU was unloaded");
+    Check(await Claim(overflowLeaseId, true) == HttpStatusCode.OK, "Release overflow GPU lease");
+    using (var reload = await sttClient.PostAsync("/stt/finish", new ByteArrayContent([1, 2])))
+        Check(reload.IsSuccessStatusCode && sttMgr.WhisperGpuLoaded, "Reload Whisper GPU after overflow lease");
 
     // Drop free VRAM below running floor (1536 - 896 = 640 MiB -> set 400 MiB): must unload GPU + downgrade to cpu_only and return 200!
     int unloadsBefore = sidecarHandler.UnloadGpuCalls;

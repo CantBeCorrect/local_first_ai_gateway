@@ -37,7 +37,8 @@ public sealed class VoiceGpuArbiter(HttpClient client,string? token,ModelLibrary
             timeout.CancelAfter(TimeSpan.FromMilliseconds(release?1000:cfg.AudioDesktopSttTimeoutMs+1000));
             using var request=new HttpRequestMessage(HttpMethod.Post,endpoint.TrimEnd('/')+"/gpu/llm") {
                 Content=new StringContent(JsonSerializer.Serialize(new {id,release,peakMiB=budget,
-                    headroomMiB=cfg.LocalPoolHeadroomMiB,leaseSeconds=cfg.WarmupTimeoutSeconds}),Encoding.UTF8,"application/json")
+                    headroomMiB=cfg.LocalPoolHeadroomMiB,leaseSeconds=cfg.WarmupTimeoutSeconds,
+                    allowConcurrentWhisper=cfg.VoiceGpuConcurrentWhisper}),Encoding.UTF8,"application/json")
             };
             request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",token);
             using var response=await client.SendAsync(request,timeout.Token);

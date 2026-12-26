@@ -23,6 +23,7 @@ def check_search_scroll(browser, mobile):
         card.hass = {user:{id:'test',is_admin:true},states:{
           'select.local_first_ai_gateway_voice_gpu_mode':{state:'auto', attributes:{options:['auto','exclusive','legacy']}},
           'number.local_first_ai_gateway_voice_llm_reserve_mib':{state:'0', attributes:{min:0,max:131072}},
+          'switch.local_first_ai_gateway_voice_gpu_concurrent_whisper':{state:'off'},
           'switch.local_first_ai_gateway_voice_prefill_enabled':{state:'off'},
           'switch.local_first_ai_gateway_voice_prefill_cold_only':{state:'on'},
           'number.local_first_ai_gateway_voice_prefill_max_tokens':{state:'4096', attributes:{min:64,max:65536}},
