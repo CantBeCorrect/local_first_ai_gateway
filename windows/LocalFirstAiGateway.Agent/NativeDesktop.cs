@@ -342,12 +342,13 @@ internal sealed class NativeDesktop : IAsyncDisposable
         using var interrupt=Interrupt(worker,ct);
         var ready=await worker.StandardOutput.ReadLineAsync(ct);
         var fields=ready?.Split(' ');
-        if (fields is not ["READY",var size,"tools" or "text"] || !int.TryParse(size,out var actual) || actual<target.Context)
+        if (fields is not ["READY",_,"tools" or "text",..] || fields.Length>4 || !int.TryParse(fields[1],out var actual) || actual<target.Context)
             throw new IOException();
         supportsTools=fields[2]=="tools";
+        var mtp=fields.Length>=4 ? fields[3] : (useDraft ? "external" : "none");
         generated=false;
         resident=target;
-        log?.Invoke($"Native llama.cpp worker ready (model={target.Model.Tag}, ctx={target.Context}, backend={(string.IsNullOrEmpty(target.CudaDir) ? "Vulkan" : "CUDA")}, draftMtp={useDraft}).");
+        log?.Invoke($"Native llama.cpp worker ready (model={target.Model.Tag}, ctx={target.Context}, backend={(string.IsNullOrEmpty(target.CudaDir) ? "Vulkan" : "CUDA")}, mtp={mtp}).");
     }
 
     static string EmbeddingRequest(JsonObject body,string path) {

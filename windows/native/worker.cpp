@@ -2,9 +2,14 @@
 // model downloads, subprocess tools or server command-line argument parsing.
 #include "server-context.h"
 #include "common/chat.h"
+#include "gguf.h"
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <string>
 #include <thread>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -17,6 +22,43 @@
 #endif
 #include <windows.h>
 #endif
+
+// Header-only check for embedded NextN/MTP draft weights inside the main GGUF
+// (e.g. Qwen4, DeepSeek, Qwen3.5 full GGUFs). Verifies both the metadata layer
+// count and the first NextN projection tensor so trunk-only GGUFs that retain
+// nextn_predict_layers metadata are not misidentified.
+static bool has_embedded_mtp(const char * path) {
+    struct gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    struct gguf_context * ctx = gguf_init_from_file(path, gp);
+    if (!ctx) return false;
+    auto read_u32 = [&](const std::string & key, uint32_t & out) -> bool {
+        int64_t id = gguf_find_key(ctx, key.c_str());
+        if (id < 0) return false;
+        constexpr uint64_t u32_max = std::numeric_limits<uint32_t>::max();
+        switch (gguf_get_kv_type(ctx, id)) {
+            case GGUF_TYPE_UINT32: out = gguf_get_val_u32(ctx, id); return true;
+            case GGUF_TYPE_INT32:  { auto v = gguf_get_val_i32(ctx, id); if (v < 0) return false; out = (uint32_t)v; return true; }
+            case GGUF_TYPE_UINT64: { auto v = gguf_get_val_u64(ctx, id); if (v > u32_max) return false; out = (uint32_t)v; return true; }
+            case GGUF_TYPE_INT64:  { auto v = gguf_get_val_i64(ctx, id); if (v < 0 || (uint64_t)v > u32_max) return false; out = (uint32_t)v; return true; }
+            default: return false;
+        }
+    };
+    bool result = false;
+    int64_t arch_id = gguf_find_key(ctx, "general.architecture");
+    if (arch_id >= 0 && gguf_get_kv_type(ctx, arch_id) == GGUF_TYPE_STRING) {
+        std::string arch = gguf_get_val_str(ctx, arch_id);
+        uint32_t n_layer_all = 0, n_layer_nextn = 0;
+        if (read_u32(arch + ".block_count", n_layer_all) &&
+            read_u32(arch + ".nextn_predict_layers", n_layer_nextn) &&
+            n_layer_nextn > 0 && n_layer_nextn < n_layer_all) {
+            uint32_t first_mtp = n_layer_all - n_layer_nextn;
+            std::string probe = "blk." + std::to_string(first_mtp) + ".nextn.eh_proj.weight";
+            result = gguf_find_tensor(ctx, probe.c_str()) >= 0;
+        }
+    }
+    gguf_free(ctx);
+    return result;
+}
 
 // Use the same template and tokenizer as the authoritative chat. Comparing
 // two different first user tokens excludes the generation marker and any
@@ -151,6 +193,8 @@ int main(int argc, char ** argv) {
     if (params.cpuparams.n_threads == 0) params.cpuparams.n_threads = -1;
     postprocess_cpu_params(params.cpuparams, nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
+    bool auto_embedded_mtp = false;
+    std::string mtp_mode = "none";
     if (!params.embedding) {
         if (const char * draft_model = std::getenv("LFAG_DRAFT_MODEL"); draft_model && draft_model[0] != '\0') {
             std::error_code ec;
@@ -162,34 +206,62 @@ int main(int argc, char ** argv) {
                 params.speculative.draft.n_gpu_layers = params.n_gpu_layers;
                 params.speculative.draft.cpuparams = params.cpuparams;
                 params.speculative.draft.cpuparams_batch = params.cpuparams_batch;
+                mtp_mode = "external";
             }
+        } else if (has_embedded_mtp(argv[1])) {
+            params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+            params.speculative.draft.n_max = 4;
+            params.speculative.draft.backend_sampling = true;
+            params.speculative.draft.n_gpu_layers = params.n_gpu_layers;
+            params.speculative.draft.cpuparams = params.cpuparams;
+            params.speculative.draft.cpuparams_batch = params.cpuparams_batch;
+            auto_embedded_mtp = true;
+            mtp_mode = "embedded";
         }
+    }
+    // Pre-allocate tensor_buft_overrides for common_fit_params (matching common/arg.cpp).
+    // Without this buffer, common_fit_params aborts on models larger than free VRAM (e.g. MoE
+    // models), leaving all layers on GPU and causing slow Windows WDDM shared-memory paging.
+    const size_t ntbo = llama_max_tensor_buft_overrides();
+    while (params.tensor_buft_overrides.size() < ntbo) {
+        params.tensor_buft_overrides.push_back({nullptr, nullptr});
     }
     params.n_parallel = 1;
     params.cache_ram_mib = 0;
     params.cache_idle_slots = false;
     params.offline = true;
     params.use_jinja = true;
-    server_context ctx;
-    server_routes routes(params, ctx);
-    if (!ctx.load_model(params)) return 3;
-    routes.update_meta(ctx);
-    std::thread loop([&] { ctx.start_loop(); });
-    const auto meta = ctx.get_meta();
+    auto ctx = std::make_unique<server_context>();
+    auto routes = std::make_unique<server_routes>(params, *ctx);
+    if (!ctx->load_model(params)) {
+        if (!auto_embedded_mtp) return 3;
+        // Fallback: retry without embedded MTP if an architecture has NextN weights but cannot open an MTP context.
+        routes.reset();
+        ctx.reset();
+        params.speculative.types.clear();
+        params.tensor_buft_overrides.assign(ntbo, {nullptr, nullptr});
+        mtp_mode = "none";
+        ctx = std::make_unique<server_context>();
+        routes = std::make_unique<server_routes>(params, *ctx);
+        if (!ctx->load_model(params)) return 3;
+    }
+    routes->update_meta(*ctx);
+    std::thread loop([&] { ctx->start_loop(); });
+    const auto meta = ctx->get_meta();
     const auto & caps = meta.chat_template_caps;
     bool tools = caps.value("supports_tools", false) && caps.value("supports_tool_calls", false);
-    std::cout << "READY " << meta.slot_n_ctx << " " << (tools ? "tools" : "text") << std::endl;
+    std::cout << "READY " << meta.slot_n_ctx << " " << (tools ? "tools" : "text") << " " << mtp_mode << std::endl;
     const std::function<bool()> stop = [] { return false; };
     std::string input;
     while (std::getline(std::cin, input)) {
         if (input.empty()) break;
         try {
             if (input.front() == 'P') {
-                prefill(routes, json::parse(input.substr(1)), meta.slot_n_ctx);
+                prefill(*routes, json::parse(input.substr(1)), meta.slot_n_ctx);
                 continue;
             }
             server_http_req req{{}, {}, {}, {}, input.substr(1), {}, stop};
-            auto & handler = input.front() == 'E' ? routes.post_embeddings_oai : input.front() == 'G' ? routes.post_completions_oai : routes.post_chat_completions;
+            auto & handler = input.front() == 'E' ? routes->post_embeddings_oai : input.front() == 'G' ? routes->post_completions_oai : routes->post_chat_completions;
             auto res = handler(req);
             if (!res || res->status != 200) throw std::runtime_error("inference failed");
             std::cout << res->data << std::flush;
@@ -207,6 +279,6 @@ int main(int argc, char ** argv) {
             std::cout << "\nERROR" << std::endl;
         }
     }
-    ctx.terminate();
+    ctx->terminate();
     loop.join();
 }
