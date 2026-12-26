@@ -67,6 +67,10 @@ public sealed record RuntimeSettings
     public int AudioSpeakerGateAnchorMs { get; init; } = 800;
     public int AudioSpeakerGateMismatchMs { get; init; } = 600;
     public int AudioSpeakerGateTimeoutMs { get; init; } = 150;
+    public int AudioVoxLockChunkMs { get; init; } = 100;
+    public bool AudioEarlySttEnabled { get; init; } = false;
+    public bool AudioEarlySttReuse { get; init; } = false;
+    public bool VoiceLocalAcknowledgements { get; init; } = true;
     public int AudioGpuTseTimeoutMs { get; init; } = 150;
     public int AudioGpuTseMinFreeVramMiB { get; init; } = 1536;
     public int AudioUpstreamSttTimeoutSeconds { get; init; } = 10;
@@ -266,6 +270,8 @@ public sealed record RuntimeSettings
         Range(s.AudioSpeakerGateAnchorMs,400,2000,nameof(s.AudioSpeakerGateAnchorMs));
         Range(s.AudioSpeakerGateMismatchMs,200,2000,nameof(s.AudioSpeakerGateMismatchMs));
         Range(s.AudioSpeakerGateTimeoutMs,30,1000,nameof(s.AudioSpeakerGateTimeoutMs));
+        Range(s.AudioVoxLockChunkMs,50,250,nameof(s.AudioVoxLockChunkMs));
+        if (s.AudioVoxLockChunkMs % 10 != 0) throw new SettingsException("VoxLock batch must be a multiple of 10 ms.");
         Range(s.AudioGpuTseTimeoutMs,30,1000,nameof(s.AudioGpuTseTimeoutMs));
         Range(s.AudioGpuTseMinFreeVramMiB,512,16384,nameof(s.AudioGpuTseMinFreeVramMiB));
         Range(s.AudioDesktopSttGraceMs,0,5000,nameof(s.AudioDesktopSttGraceMs));

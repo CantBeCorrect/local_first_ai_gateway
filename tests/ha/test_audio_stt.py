@@ -70,6 +70,7 @@ async def validate_smart_stt_and_audio_entities():
         "audio_speaker_gate_anchor_ms",
         "audio_speaker_gate_mismatch_ms",
         "audio_speaker_gate_timeout_ms",
+        "audio_voxlock_chunk_ms", "audio_early_stt_enabled", "audio_early_stt_reuse",
         "audio_voxlock_timeout_ms",
         "audio_legacy_sidecar_min_free_vram_mib",
         "audio_upstream_stt_timeout_seconds",
@@ -83,6 +84,8 @@ async def validate_smart_stt_and_audio_entities():
         "audio_clip_max_seconds",
     }
     assert set(audio_settings) == expected_keys, set(audio_settings) ^ expected_keys
+    batch = audio_settings["audio_voxlock_chunk_ms"]
+    assert (batch.minimum, batch.maximum, batch.step) == (50, 250, 10)
     assert audio_settings["audio_speaker_anchor_mode"].choices == ("onset_only", "enrolled_preferred", "enrolled_only")
     assert audio_settings["audio_desktop_stt_model"].choices == ("large-v3-turbo-q5_0", "medium-q5_0", "small-q5_1")
     assert (audio_settings["audio_desktop_stt_grace_ms"].minimum, audio_settings["audio_desktop_stt_grace_ms"].maximum, audio_settings["audio_desktop_stt_grace_ms"].step) == (0, 5000, 100)

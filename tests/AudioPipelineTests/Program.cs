@@ -74,6 +74,37 @@ try
     var modelMgr = new AudioModelManager(Path.Combine(tempDir, "models"), dummyHttp, NullLogger.Instance);
 
     // -----------------------------------------------------------------------
+    {
+        var id = Guid.NewGuid();
+        var preview = new LocalFirstAiGateway.AudioTse.WhisperPreview(id, "speaker", "en", "m",
+            [.2f, .4f], "lights on", Environment.TickCount64);
+        Check(preview.Covers(id, "speaker", "en", "m", [.2f,.4f,0f]), "Silent tail permitted");
+        Check(!preview.Covers(id, "speaker", "en", "m", [.2f,.4f,.12f]), "Correction invalidates preview");
+        Check(!preview.Covers(id, "speaker", "en", "m", [.1f,.4f]), "Changed prefix");
+        Check(!preview.Covers(id, "other", "en", "m", [.2f,.4f]), "Different speaker");
+        Check(!preview.Covers(Guid.NewGuid(), "speaker", "en", "m", [.2f,.4f]), "Different turn");
+    }
+
+    Check(new RuntimeSettings().AudioVoxLockChunkMs == 100, "Default batch");
+    foreach (var ms in new[] {50, 100, 250})
+    {
+        var desktop = new FakeDesktopAudioClient();
+        using var coord = new AudioPipelineCoordinator(modelMgr, new DelayableUpstreamStt("backup", 300),
+            desktop, _ => new VoxLockEligibility(true, null, "http://localhost:11435", "tok", 6144),
+            NullLogger.Instance, vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([.99f]));
+        coord.ReportAgentTseStatus(new AgentAudioTseReport(true,11435,true,true,WhisperReady:true,
+            WhisperGpuLoaded:true, WhisperPreview:true),"http://localhost:11435");
+        var pcm = Concat(MakeTonePcm(1800,.4f,300),MakeSilencePcm(1200));
+        var cfg = DefaultAudioSettings() with { AudioVoxLockChunkMs=ms, AudioGpuTseEnabled=true,
+            AudioEarlySttEnabled=true, AudioEarlySttReuse=true };
+        var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm),
+            new AudioStreamRequest("en",16000,null,null,null,null), cfg, CancellationToken.None);
+        Check(desktop.FirstBatch == ms*32, "Configured PCM batch");
+        Check(desktop.Previews >= 2 && desktop.FinalReuse && res.Text == "desktop transcript",
+              "Capture continues through previews until a single final result");
+    }
+
     // 1. Addendum 1 (a): Live chunk streaming with rolling tail flush on smart_turn.
     //    Clean single-speaker command with mid-sentence pause:
     //    - Wyoming session opens early on speech onset and receives live chunks while speaking.
@@ -207,7 +238,7 @@ try
         var cfg = DefaultAudioSettings() with
         {
             AudioGpuTseEnabled = true,
-            AudioGpuTseTimeoutMs = 60,
+            AudioVoxLockChunkMs = 250, AudioGpuTseTimeoutMs = 60,
             AudioSpeakerGateAnchorMs = 800,
             AudioSileroMinSilenceMs = 350
         };
@@ -1509,6 +1540,8 @@ sealed class FakeDesktopAudioClient(
     int sttDelayMs = 0,
     string? sttError = null) : IDesktopAudioClient
 {
+    public int FirstBatch, Previews;
+    public bool FinalReuse;
     public int ChunkCalls { get; private set; }
     public int SmartTurnCalls { get; private set; }
     public int SttFinishCalls { get; private set; }
@@ -1521,7 +1554,7 @@ sealed class FakeDesktopAudioClient(
 
     public Task<(byte[]? CleanedPcm16, string? FailReason)> ProcessChunkAsync(string endpointUrl, string? bearerToken, string sessionId, ReadOnlyMemory<byte> mixedPcm16, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
     {
-        ChunkCalls++;
+        if (ChunkCalls++ == 0) FirstBatch = mixedPcm16.Length;
         return Task.FromResult<(byte[]?, string?)>((mixedPcm16.ToArray(), null));
     }
 
@@ -1538,8 +1571,14 @@ sealed class FakeDesktopAudioClient(
         return new DesktopSmartTurnResponse(smartTurnProb, smartTurnDelayMs, "desktop_cpu");
     }
 
-    public async Task<DesktopSttResult?> FinishDesktopSttAsync(string endpointUrl, string? bearerToken, string? sessionId, ReadOnlyMemory<byte> fallbackPcm16, string? language, string mode, string model, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct)
+    public async Task<DesktopSttResult?> FinishDesktopSttAsync(string endpointUrl, string? bearerToken, string? sessionId, ReadOnlyMemory<byte> fallbackPcm16, string? language, string mode, string model, int minFreeVramMiB, TimeSpan timeout, CancellationToken ct, EarlyDecode? early = null)
     {
+        if (early?.Preview == true)
+        {
+            Previews++;
+            return new DesktopSttResult("never deliver partial text", "desktop_gpu", 1);
+        }
+        FinalReuse = early?.Reuse == true;
         SttFinishCalls++;
         LastSttMode = mode;
         if (sttDelayMs > 0)

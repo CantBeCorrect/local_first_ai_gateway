@@ -414,6 +414,7 @@ internal sealed class AudioTseManager : IDisposable
                     bool whisperReady = diskWhisper.Ready;
                     string? whisperModel = diskWhisper.ModelKey;
                     bool gpuLoaded = whisperGpuLoaded;
+                    bool whisperPreview = false;
 
                     if (sidecar.IsRunning)
                     {
@@ -424,6 +425,7 @@ internal sealed class AudioTseManager : IDisposable
                             whisperReady = health.WhisperReady;
                             whisperModel = health.WhisperModel ?? whisperModel;
                             gpuLoaded = health.WhisperGpuLoaded;
+                            whisperPreview = health.WhisperPreview;
                             whisperGpuLoaded = gpuLoaded;
                         }
                     }
@@ -450,7 +452,8 @@ internal sealed class AudioTseManager : IDisposable
                         smartTurnReady,
                         whisperReady,
                         whisperModel,
-                        whisperGpuLoaded = gpuLoaded
+                        whisperGpuLoaded = gpuLoaded,
+                        whisperPreview
                     };
                     using var req = new HttpRequestMessage(HttpMethod.Post, cfg.GatewayUrl.TrimEnd('/') + "/gateway/agent/audio-tse")
                     {
@@ -472,7 +475,7 @@ internal sealed class AudioTseManager : IDisposable
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
     }
 
-    private sealed record SidecarHealthSnapshot(bool SmartTurnReady, bool WhisperReady, string? WhisperModel, bool WhisperGpuLoaded);
+    private sealed record SidecarHealthSnapshot(bool SmartTurnReady, bool WhisperReady, string? WhisperModel, bool WhisperGpuLoaded, bool WhisperPreview);
 
     private async Task<SidecarHealthSnapshot?> ProbeSidecarHealthAsync(CancellationToken ct)
     {
@@ -490,7 +493,8 @@ internal sealed class AudioTseManager : IDisposable
             bool wReady = root.TryGetProperty("whisperReady", out var wr) && wr.ValueKind == JsonValueKind.True;
             string? wModel = root.TryGetProperty("whisperModel", out var wm) && wm.ValueKind == JsonValueKind.String ? wm.GetString() : null;
             bool wGpu = root.TryGetProperty("whisperGpuLoaded", out var wg) && wg.ValueKind == JsonValueKind.True;
-            return new SidecarHealthSnapshot(stReady, wReady, wModel, wGpu);
+            bool preview = root.TryGetProperty("whisperPreview", out var wp) && wp.ValueKind == JsonValueKind.True;
+            return new SidecarHealthSnapshot(stReady, wReady, wModel, wGpu, preview);
         }
         catch
         {
@@ -620,8 +624,14 @@ internal sealed class AudioTseManager : IDisposable
                     return;
                 }
 
-                if (req.Method == "POST" && req.Path == "/stt/finish")
+                if (req.Method == "POST" && req.Path is ("/stt/finish" or "/stt/preview"))
                 {
+                    bool preview = req.Path == "/stt/preview";
+                    if (preview && (!sidecar.IsRunning || !whisperGpuLoaded || isDesktopProtected() || isOllamaWarming()))
+                    {
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "preview_unavailable" }, ct);
+                        return;
+                    }
                     if (isDesktopProtected())
                     {
                         proxyErrors.RecordError("tse_guard", "desktop_protected", $"AudioTse rejected {req.Path}: desktop_protected.");
@@ -676,6 +686,11 @@ internal sealed class AudioTseManager : IDisposable
                             }
                         }
 
+                        if (downgradeToCpu && preview)
+                        {
+                            await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "preview_busy" }, ct);
+                            return;
+                        }
                         if (downgradeToCpu)
                         {
                             proxyErrors.RecordError("stt_gpu_guard", downgradeReason ?? "downgraded",
@@ -851,6 +866,8 @@ internal sealed class AudioTseManager : IDisposable
             ForwardHeader("x-tse-flush", "X-Tse-Flush");
             ForwardHeader("x-stt-language", "X-Stt-Language");
             ForwardHeader("x-stt-mode", "X-Stt-Mode");
+            ForwardHeader("x-stt-preview-id", "X-Stt-Preview-Id");
+            ForwardHeader("x-stt-reuse", "X-Stt-Reuse");
             ForwardHeader("x-stt-model", "X-Stt-Model");
 
             msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);

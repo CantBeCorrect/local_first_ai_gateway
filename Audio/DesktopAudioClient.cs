@@ -24,11 +24,13 @@ public sealed record DesktopSmartTurnResponse(
     double ElapsedMs,
     string Backend);
 
+public sealed record EarlyDecode(Guid Id, bool Preview, bool Reuse = false);
+
 public sealed record DesktopSttResult(
     string Text,
     string Backend,
     double ElapsedMs,
-    string? Error = null);
+    string? Error = null, bool Reused = false);
 
 public interface IDesktopAudioClient
 {
@@ -96,7 +98,7 @@ public interface IDesktopAudioClient
         string model,
         int minFreeVramMiB,
         TimeSpan timeout,
-        CancellationToken ct) => Task.FromResult<DesktopSttResult?>(null);
+        CancellationToken ct, EarlyDecode? early = null) => Task.FromResult<DesktopSttResult?>(null);
 
     Task UnloadDesktopWhisperGpuAsync(
         string endpointUrl,
@@ -276,14 +278,15 @@ public sealed class HttpDesktopAudioClient(HttpClient http) : IDesktopAudioClien
         string model,
         int minFreeVramMiB,
         TimeSpan timeout,
-        CancellationToken ct)
+        CancellationToken ct, EarlyDecode? early = null)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeout);
 
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Post, endpointUrl.TrimEnd('/') + "/stt/finish")
+            string path = early?.Preview == true ? "/stt/preview" : "/stt/finish";
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpointUrl.TrimEnd('/') + path)
             {
                 Content = new ByteArrayContent(fallbackPcm16.IsEmpty ? [] : fallbackPcm16.ToArray())
             };
@@ -292,6 +295,11 @@ public sealed class HttpDesktopAudioClient(HttpClient http) : IDesktopAudioClien
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
             if (!string.IsNullOrEmpty(sessionId))
                 req.Headers.TryAddWithoutValidation("X-Tse-Session-Id", sessionId);
+            if (early is not null)
+            {
+                req.Headers.TryAddWithoutValidation("X-Stt-Preview-Id", early.Id.ToString("N"));
+                if (early.Reuse) req.Headers.TryAddWithoutValidation("X-Stt-Reuse", "1");
+            }
             if (!string.IsNullOrEmpty(language))
                 req.Headers.TryAddWithoutValidation("X-Stt-Language", language);
             req.Headers.TryAddWithoutValidation("X-Stt-Mode", string.IsNullOrEmpty(mode) ? "gpu_then_cpu" : mode);
@@ -310,7 +318,8 @@ public sealed class HttpDesktopAudioClient(HttpClient http) : IDesktopAudioClien
             string text = root.TryGetProperty("text", out var tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() ?? "" : "";
             string backend = root.TryGetProperty("backend", out var bEl) && bEl.ValueKind == JsonValueKind.String ? bEl.GetString() ?? "desktop_cpu" : "desktop_cpu";
             double elapsedMs = root.TryGetProperty("elapsedMs", out var emEl) && emEl.TryGetDouble(out var em) ? em : 0;
-            return new DesktopSttResult(text, backend, elapsedMs);
+            bool reused = root.TryGetProperty("reused", out var hit) && hit.ValueKind == JsonValueKind.True;
+            return new DesktopSttResult(text, backend, elapsedMs, Reused: reused);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

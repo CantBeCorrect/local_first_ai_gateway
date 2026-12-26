@@ -15,7 +15,7 @@ public sealed record AgentAudioTseReport(
     bool SmartTurnReady = false,
     bool WhisperReady = false,
     string? WhisperModel = null,
-    bool WhisperGpuLoaded = false);
+    bool WhisperGpuLoaded = false, bool WhisperPreview = false);
 
 /// <summary>
 /// Orchestrates the 4-stage fail-open voice audio endpointing, speaker-isolation, and STT pipeline:
@@ -23,7 +23,7 @@ public sealed record AgentAudioTseReport(
 ///   - Stage 2 (Smart Turn v3.2): Desktop CPU ONNX when awake &amp; enabled (~25-40 ms), falling back to Proxmox N100.
 ///   - Stage 3 (WeSpeaker Speaker Gate): Proxmox CPU when Stage 4 VoxLock is inactive or hard-fails
 ///     (skipped while Stage 4 VoxLock is actively isolating the target speaker to avoid ~1.3 s N100 CPU contention).
-///   - Stage 4 (VoxLock 16 kHz TSE): Desktop CPU INT8 (~35 ms / 250 ms chunk, 0 MiB VRAM), buffering cleaned PCM.
+///   - Stage 4 (VoxLock 16 kHz TSE): Desktop CPU INT8 (configurable batches, 0 MiB VRAM), buffering cleaned PCM.
 ///   - Whisper STT: When Desktop Whisper is enabled and ready, streams live to both Desktop and Proxmox N100,
 ///     then runs a desktop-preferred parallel race at end-of-speech (Desktop Vulkan GPU -&gt; Desktop CPU
 ///     vs. Proxmox N100 Wyoming Whisper).
@@ -369,7 +369,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
         var rawPcmForAnchor = new MemoryStream();
         var rawFloats = new List<float>(AudioConstants.SampleRate * 4);
         var vadFloats = new List<float>(AudioConstants.SampleRate * 4);
-        var voxLockPendingRaw = new List<byte>(AudioConstants.TseChunkBytes);
+        int batchBytes = cfg.AudioVoxLockChunkMs * AudioConstants.BytesPerSecond / 1000;
+        var voxLockPendingRaw = new List<byte>(batchBytes);
 
         var readBuffer = new byte[AudioConstants.SileroFrameBytes * 2]; // 64 ms read granularity
         string endpointReason = EndpointReasons.UpstreamEof;
@@ -386,6 +387,44 @@ public sealed class AudioPipelineCoordinator : IDisposable
         double lastSpeechAudioMs = 0;
         double totalVadAudioMs = 0;
         bool discardTailOnFinish = false;
+
+        // A preview never closes a VoxLock session or competes in the STT race.
+        bool canPreview = cfg.AudioEarlySttEnabled && desktopSttEligible && cfg.AudioDesktopSttGpuEnabled
+            && agentReport is { WhisperPreview: true, WhisperGpuLoaded: true, SidecarRunning: true };
+        using var previewStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task? previewJob = null;
+        Guid? candidate = null;
+        double previewAt = -1000;
+        double pauseAt = -1;
+
+        async Task PreviewAsync(Guid id, string? session, byte[] snapshot)
+        {
+            try
+            {
+                using var lease = enterGpuWork?.Invoke();
+                await tseClient.FinishDesktopSttAsync(desktopEndpoint!, desktopToken, session, snapshot,
+                    request.Language, "gpu_then_cpu", cfg.AudioDesktopSttModel, cfg.AudioDesktopSttMinFreeVramMiB,
+                    TimeSpan.FromMilliseconds(cfg.AudioDesktopSttTimeoutMs), previewStop.Token, new(id, true));
+            }
+            catch (Exception ex) { log.LogDebug("Preview skipped ({Type})", ex.GetType().Name); }
+        }
+
+        void ConsiderPreview(VadUpdate vad)
+        {
+            if (!canPreview || !vad.HasDetectedSpeech) return;
+            if (vad.SpeechResumed || vad.LastSpeechAudioMs > previewAt) candidate = null;
+            bool pause = !vad.InSpeech && vad.SilenceDurationMs >= 96 && pauseAt != vad.LastSpeechAudioMs;
+            if (previewJob is { IsCompleted: false } ||
+                (!pause && (!vad.InSpeech || vad.TotalAudioMs < 1000 || vad.TotalAudioMs - previewAt < 500))) return;
+
+            var session = tseCleanBufferIntact ? tseSessionId : null;
+            if (session is null && desktopSttAccumulator!.Length < AudioConstants.BytesPerSecond / 4) return;
+            previewAt = vad.TotalAudioMs;
+            var id = Guid.NewGuid();
+            if (pause) pauseAt = vad.LastSpeechAudioMs;
+            candidate = id;
+            previewJob = PreviewAsync(id, session, session is null ? desktopSttAccumulator!.ToArray() : []);
+        }
 
         async Task EnsureSttOpenAsync()
         {
@@ -556,6 +595,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 lastSmartTurnEvalSilenceMs = 0;
             }
 
+            ConsiderPreview(vadUpdate);
             if (vadUpdate.HasDetectedSpeech)
             {
                 bool smartTurnAvailable = cfg.AudioSmartTurnEnabled && (desktopSmartTurnEligible || smartTurnStage is { IsAvailable: true });
@@ -724,15 +764,15 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 bytesReceivedTotal += alignedBytes;
                 var chunkBytes = readBuffer.AsSpan(0, alignedBytes).ToArray();
 
-                // If Stage 4 TSE session is already active, pipeline ~250 ms chunks!
+                // If Stage 4 TSE session is already active, process configured batches!
                 if (tseEligibleForTurn && tseSessionId is not null)
                 {
                     voxLockPendingRaw.AddRange(chunkBytes);
                     bool shouldStop = false;
-                    while (voxLockPendingRaw.Count >= AudioConstants.TseChunkBytes)
+                    while (voxLockPendingRaw.Count >= batchBytes)
                     {
-                        var batch = voxLockPendingRaw.GetRange(0, AudioConstants.TseChunkBytes).ToArray();
-                        voxLockPendingRaw.RemoveRange(0, AudioConstants.TseChunkBytes);
+                        var batch = voxLockPendingRaw.GetRange(0, batchBytes).ToArray();
+                        voxLockPendingRaw.RemoveRange(0, batchBytes);
                         if (await ProcessTseBatchAsync(batch))
                         {
                             shouldStop = true;
@@ -850,7 +890,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             if (bytesReceivedTotal >= maxBytes && endpointReason == EndpointReasons.UpstreamEof)
                 endpointReason = EndpointReasons.MaxListenTimeout;
 
-            // Flush any partial trailing Stage 4 batch (< 250 ms) on normal end-of-turn.
+            // Flush any partial trailing Stage 4 batch on normal end-of-turn.
             if (!discardTailOnFinish && voxLockPendingRaw.Count > 0)
             {
                 var tailBatch = voxLockPendingRaw.ToArray();
@@ -903,6 +943,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     useSessionBuffer: tseSessionId is not null && tseCleanBufferIntact && !discardTailOnFinish,
                     sessionId: tseSessionId,
                     fallbackPcm: desktopSttAccumulator is { Length: > 0 } ? desktopSttAccumulator.ToArray() : [],
+                    early: candidate is Guid id && !discardTailOnFinish && endpointReason is
+                        (EndpointReasons.SmartTurn or EndpointReasons.SileroSilence or EndpointReasons.SmartTurnMaxWait)
+                        ? new EarlyDecode(id, false, cfg.AudioEarlySttReuse) : null,
                     sttSession: sttSession,
                     language: request.Language,
                     cfg: cfg,
@@ -952,6 +995,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         }
         finally
         {
+            previewStop.Cancel();
             if (sttSession is not null)
                 await sttSession.DisposeAsync();
         }
@@ -963,6 +1007,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         bool useSessionBuffer,
         string? sessionId,
         byte[] fallbackPcm,
+        EarlyDecode? early,
         IUpstreamSttSession? sttSession,
         string? language,
         RuntimeSettings cfg,
@@ -987,7 +1032,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     cfg.AudioDesktopSttModel,
                     cfg.AudioDesktopSttMinFreeVramMiB,
                     desktopTimeout,
-                    raceCts.Token);
+                    raceCts.Token, early);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
@@ -1057,7 +1102,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
             string backend = string.IsNullOrWhiteSpace(desktop.Backend)
                 ? (cfg.AudioDesktopSttGpuEnabled ? "desktop_gpu" : "desktop_cpu")
                 : desktop.Backend;
-            string reason = waitingForDesktop ? "desktop_within_grace"
+            string reason = desktop.Reused ? "desktop_preview_reused"
+                : waitingForDesktop ? "desktop_within_grace"
                 : first == desktopTask ? "desktop_first" : "n100_unavailable";
             return (desktop.Text.Trim(), backend, new(true, true, desktopMs, reason, graceMs));
         }

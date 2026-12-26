@@ -587,6 +587,10 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `number.local_first_ai_gateway_audio_speaker_gate_anchor_ms`
 - `number.local_first_ai_gateway_audio_speaker_gate_mismatch_ms`
 - `number.local_first_ai_gateway_audio_speaker_gate_timeout_ms`
+- `number.local_first_ai_gateway_audio_voxlock_chunk_ms`
+- `switch.local_first_ai_gateway_audio_early_stt_enabled`
+- `switch.local_first_ai_gateway_audio_early_stt_reuse`
+- `switch.local_first_ai_gateway_voice_local_acknowledgements`
 - `number.local_first_ai_gateway_audio_voxlock_timeout_ms`
 - `number.local_first_ai_gateway_audio_legacy_sidecar_min_free_vram_mib`
 - `number.local_first_ai_gateway_audio_upstream_stt_timeout_seconds`

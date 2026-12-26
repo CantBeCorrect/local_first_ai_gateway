@@ -266,20 +266,37 @@ public sealed class DesktopWhisperEngine : IDisposable
         }
     }
 
+    private readonly object previewGate = new();
+    private CancellationTokenSource? activePreview;
+
     public async Task<DesktopWhisperResult?> TranscribeAsync(
         float[] pcm16k,
         string? language,
         string modelPath,
         bool allowGpu,
         bool allowCpu,
-        CancellationToken ct)
+        CancellationToken ct, bool preview = false)
     {
         if (pcm16k.Length == 0 || !File.Exists(modelPath)) return null;
 
-        await runLock.WaitAsync(ct);
+        using var cancel = preview ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
+        if (preview)
+        {
+            lock (previewGate)
+            {
+                if (!runLock.Wait(0)) return null;
+                activePreview = cancel;
+                ct = cancel!.Token;
+            }
+        }
+        else
+        {
+            lock (previewGate) activePreview?.Cancel();
+            await runLock.WaitAsync(ct);
+        }
         try
         {
-            if (disposed) return null;
+            if (disposed || (preview && (gpuFactory is null || gpuModelPath != modelPath))) return null;
 
             string? normalizedLang = NormalizeLanguage(language);
 
@@ -333,6 +350,7 @@ public sealed class DesktopWhisperEngine : IDisposable
         }
         finally
         {
+            if (preview) lock (previewGate) activePreview = null;
             runLock.Release();
         }
     }

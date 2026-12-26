@@ -122,6 +122,7 @@ app.MapGet("/health", (HttpContext ctx) =>
         whisperReady = whisper.Ready && whisper.Verified,
         whisperModel = whisperKey,
         whisperGpuLoaded = whisperEngine.IsGpuLoaded,
+        whisperPreview = true,
         whisperCpuLoaded = whisperEngine.IsCpuLoaded,
         whisperGpuDevice = whisperEngine.SelectedGpuDeviceIndex,
         whisperGpuAdapter = whisperEngine.SelectedGpuAdapterName
@@ -314,8 +315,22 @@ app.MapPost("/audio/smart-turn", async (HttpContext ctx) =>
     });
 });
 
-app.MapPost("/stt/finish", async (HttpContext ctx) =>
+WhisperPreview? lastPreview = null;
+using var expiry = new Timer(_ =>
 {
+    var entry = Volatile.Read(ref lastPreview);
+    if (entry != null && Environment.TickCount64 - entry.Created > 5000)
+        Interlocked.CompareExchange(ref lastPreview, null, entry);
+}, null, 1000, 1000);
+
+app.MapPost("/stt/preview", (Func<HttpContext, Task<IResult>>)(ctx => RecognizeAsync(ctx, true)));
+app.MapPost("/stt/finish", (Func<HttpContext, Task<IResult>>)(ctx => RecognizeAsync(ctx, false)));
+
+async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
+{
+    bool tagged = Guid.TryParseExact(ctx.Request.Headers["X-Stt-Preview-Id"].ToString(), "N", out var id);
+    if (preview && (!tagged || !whisperEngine.IsGpuLoaded))
+        return Results.StatusCode(503);
     var sessionId = ctx.Request.Headers["X-Tse-Session-Id"].ToString().Trim();
     var language = ctx.Request.Headers["X-Stt-Language"].ToString().Trim();
     var mode = ctx.Request.Headers["X-Stt-Mode"].ToString().Trim().ToLowerInvariant();
@@ -331,7 +346,7 @@ app.MapPost("/stt/finish", async (HttpContext ctx) =>
         logger.LogWarning("AudioTse /stt/finish rejected: whisper model '{Model}' unavailable (error={Error})", modelKey, whisperModel.Error ?? "missing");
         return Results.Json(new { error = "whisper_model_unavailable", model = modelKey, modelError = whisperModel.Error }, statusCode: 503);
     }
-    activeWhisperModelKey = whisperModel.Key;
+    if (!preview) activeWhisperModelKey = whisperModel.Key;
 
     using var ms = new MemoryStream();
     await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
@@ -345,7 +360,8 @@ app.MapPost("/stt/finish", async (HttpContext ctx) =>
     }
     else if (!string.IsNullOrEmpty(sessionId))
     {
-        audio = engine.FlushAndGetSessionAudio(sessionId);
+        audio = preview ? engine.GetTrailingCleanedAudio(sessionId, int.MaxValue)
+                        : engine.FlushAndGetSessionAudio(sessionId);
     }
 
     if (audio is null || audio.Length == 0)
@@ -353,18 +369,39 @@ app.MapPost("/stt/finish", async (HttpContext ctx) =>
 
     try
     {
+        var entry = tagged && !preview ? Volatile.Read(ref lastPreview) : null;
+        bool covered = entry != null && allowGpu && entry.Covers(id, sessionId, language, whisperModel.Path, audio);
+        if (entry?.Id == id)
+            Interlocked.CompareExchange(ref lastPreview, null, entry);
+        if (covered && ctx.Request.Headers["X-Stt-Reuse"] == "1")
+        {
+            logger.LogInformation("Whisper preview reused after endpoint validation");
+            return Results.Json(new { text = entry!.Text, backend = "desktop_gpu", elapsedMs = 0, reused = true });
+        }
         var result = await whisperEngine.TranscribeAsync(
             audio,
             string.IsNullOrEmpty(language) ? null : language,
             whisperModel.Path,
             allowGpu: allowGpu,
-            allowCpu: true,
-            ctx.RequestAborted);
+            allowCpu: !preview,
+            ctx.RequestAborted, preview);
 
         if (ctx.RequestAborted.IsCancellationRequested)
             return Results.StatusCode(499);
         if (result is null)
             return Results.Json(new { error = "whisper_transcription_failed" }, statusCode: 503);
+
+        if (preview)
+        {
+            if (!string.IsNullOrWhiteSpace(result.Text))
+                Interlocked.Exchange(ref lastPreview, new WhisperPreview(id, sessionId, language,
+                    whisperModel.Path, audio, result.Text, Environment.TickCount64));
+            // No speculative text crosses the service boundary.
+            return Results.Json(new { backend = result.Backend, elapsedMs = result.ElapsedMs });
+        }
+        if (tagged)
+            logger.LogInformation("Whisper preview covered={Covered} agreed={Agreed}", covered,
+                covered && entry!.Text.Trim() == result.Text.Trim());
 
         logger.LogInformation("AudioTse /stt/finish completed: backend={Backend} model={Model} elapsedMs={ElapsedMs} samples={Samples} textLen={TextLen}",
             result.Backend, whisperModel.Key, result.ElapsedMs, audio.Length, result.Text.Length);
@@ -381,10 +418,11 @@ app.MapPost("/stt/finish", async (HttpContext ctx) =>
     {
         return Results.StatusCode(499);
     }
-});
+}
 
 app.MapPost("/stt/unload-gpu", async (HttpContext ctx) =>
 {
+    Interlocked.Exchange(ref lastPreview, null);
     await whisperEngine.UnloadGpuAsync(ctx.RequestAborted);
     return Results.Json(new { unloaded = true, whisperGpuLoaded = whisperEngine.IsGpuLoaded });
 });

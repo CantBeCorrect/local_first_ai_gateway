@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import asyncio
 import math
 from typing import Any
 
@@ -135,3 +136,37 @@ def expected_outcome(
         return True
 
     return check
+
+
+class VerificationWindow:
+    """Listen before dispatch, then bound the batch wait independently of target count."""
+
+    def __init__(self):
+        self.changed = asyncio.Event()
+        self.unsubscribe = None
+
+    def start(self, executor, ids):
+        subscribe = getattr(executor, "subscribe_updates", None)
+        if subscribe and ids:
+            self.unsubscribe = subscribe(ids, self.changed.set)
+
+    def close(self):
+        if self.unsubscribe:
+            self.unsubscribe()
+            self.unsubscribe = None
+
+    async def verify(self, checks, timeout=0.75):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while checks:
+            # Read after subscribing and again on timeout, even if a device
+            # reported synchronously inside its service call.
+            self.changed.clear()
+            expired = loop.time() >= deadline
+            checks = [check for check in checks if not check()]
+            if not checks or expired:
+                return
+            try:
+                await asyncio.wait_for(self.changed.wait(), max(0, deadline - loop.time()))
+            except TimeoutError:
+                pass

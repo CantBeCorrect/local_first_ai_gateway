@@ -466,6 +466,44 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await lookup(below=20))["error"], "incompatible_units")
         self.assertEqual((await lookup(aggregation="sum", unit="%"))["value"], 43.5)
 
+    async def test_verification_cancellation_unsubscribes(self):
+        from local_first_ai_gateway.dynamic_entities.verification import VerificationWindow
+        removed = asyncio.Event()
+        executor = types.SimpleNamespace(subscribe_updates=lambda targets, notify: removed.set)
+
+        async def verify():
+            window = VerificationWindow()
+            window.start(executor, {"switch.pump"})
+            try:
+                await window.verify([lambda: False])
+            finally:
+                window.close()
+
+        task = asyncio.create_task(verify())
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(removed.is_set())
+
+    def test_ack_requires_a_complete_simple_verified_command(self):
+        from local_first_ai_gateway.dynamic_entities.ha_adapter import verified_reply
+        suite, *_ = make_fixture()
+        args = dict(entity_id="light.desk_lamp", action="turn_on")
+        row = dict(status="completed", entity_id="light.desk_lamp", service_accepted=True, state_verified=True)
+        result = dict(ok=True, results=[row])
+        text = "Schalte die Schreibtischlampe an"
+
+        def reply(data, phrase=text):
+            return verified_reply(suite, "control_entities", args, data, phrase, "de-DE")
+
+        self.assertEqual(reply(result), "Erledigt.")
+        self.assertIsNone(reply(result, text + " und die Küche aus"))
+        self.assertIsNone(reply(dict(result, truncated=True)))
+        self.assertIsNone(reply(dict(result, status="pending_confirmation")))
+        self.assertIsNone(reply(dict(result, results=[row, row])))
+        self.assertIsNone(reply(dict(result, results=[dict(row, state_verified=False)])))
+
     async def test_ha_verification_waits_for_reports_without_reissuing_commands(self):
         from unittest.mock import AsyncMock, Mock, patch
         from local_first_ai_gateway.dynamic_entities import ha_adapter
@@ -474,6 +512,15 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         hass = types.SimpleNamespace(services=types.SimpleNamespace(async_call=service), states=Mock())
         suite, *_ = make_fixture(executor=ha_adapter.HaActionExecutor(hass))
         caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation")
+
+        unsubscribed = []
+        def subscribe(ids, notify):
+            self.assertEqual(ids, {"light.desk_lamp"})
+            # Two actual events arrive after the initial state reads.
+            for delay in (0.01, 0.02):
+                asyncio.get_running_loop().call_later(delay, notify)
+            return lambda: unsubscribed.append(True)
+        suite.action_controller._executor.subscribe_updates = subscribe
 
         async def run(action, readings, **params):
             service.reset_mock()
@@ -497,6 +544,7 @@ class DynamicToolsActionsHistoryTests(unittest.IsolatedAsyncioTestCase):
         delayed = await run("turn_off", [on, None, RuntimeError("read failed"), off])
         self.assertEqual(delayed["status"], "completed")
         self.assertTrue(delayed["state_verified"])
+        self.assertEqual(len(unsubscribed), 2)
         self.assertEqual(delayed["state"], "off")
         toggle = await run("toggle", [off, on])
         self.assertTrue(toggle["state_verified"])

@@ -492,6 +492,27 @@ async def validate_web_lookup():
                     assert result.data["status"] == "accepted_unverified", result
                     execute.assert_awaited_once()
                     assert await engine.journal.storage.async_load()
+
+                    # The stock HA chat log supplies the utterance. Only a
+                    # verified, complete action can register an acknowledgement.
+                    options["model"] = "gateway-voice:latest"
+                    gateway.entry_id = "entry"
+                    gateway.runtime_data = SimpleNamespace(
+                        status=SimpleNamespace(data={"assistContextV1": True, "voiceLocalAcknowledgements": True}),
+                        voice_options_snapshot=(["assist_satellite.kitchen"],))
+                    registry.async_get.return_value.device_id = context.device_id = "kitchen"
+                    chat.turn_start = len(chat.content)
+                    chat.content.append(adapter.ha_chat_log.UserContent("Turn off the pump"))
+                    suite.route_checker = Mock(register_completion=AsyncMock())
+                    completed = dict(ok=True, status="completed", results=[dict(
+                        entity_id=rec.entity_id, status="completed", service_accepted=True, state_verified=True)])
+                    args = {"entity_id": rec.entity_id, "action": "turn_off"}
+                    with patch.object(suite, "call_tool", AsyncMock(return_value=completed)):
+                        await api_v2.async_call_tool(llm.ToolInput(tool_name="control", tool_args=args))
+                    suite.route_checker.register_completion.assert_awaited_once()
+                    receipt = suite.route_checker.register_completion.await_args.args[0]
+                    assert receipt["reply"] == "Done." and receipt["arguments"] == args
+                    assert receipt["result"] == completed and len(receipt["satellite"]) == 64
                 finally:
                     await engine.close()
 

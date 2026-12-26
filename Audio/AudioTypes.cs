@@ -16,8 +16,6 @@ public static class AudioConstants
     public const int SmartTurnMaxWindowSamples = SampleRate * 8; // 8 seconds
     public const int SpeakerCheckStepSamples = SampleRate / 2; // 500 ms
     public const int SpeakerWindowSamples = SampleRate; // 1000 ms
-    public const int TseChunkSamples = SampleRate * 250 / 1000; // 250 ms (4000 samples)
-    public const int TseChunkBytes = TseChunkSamples * BytesPerSample;
 }
 
 public static class EndpointReasons

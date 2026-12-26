@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
+
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -9,6 +11,7 @@ import math
 import time
 from typing import TYPE_CHECKING, Any, Protocol
 
+from .verification import VerificationWindow
 from .index import EntityRecord, IndexSnapshot
 from .ranking import normalize_text, resolve_action_targets
 from .scope import DynamicEntitiesConfig
@@ -715,7 +718,9 @@ class ActionController:
         had_unknown = False
         had_error = False
 
+        window = VerificationWindow()
         try:
+            window.start(self._executor, {rec.entity_id for rec, _ in preflighted})
             for rec, clean_params in preflighted:
                 # Re-check live visibility/authorization right before dispatch.
                 if not (is_visible(rec) and can_control(rec)):
@@ -803,23 +808,19 @@ class ActionController:
                         "error": type(err).__name__,
                     })
 
-            # Allow delayed reports one shared window after dispatch. Never
-            # repeat a service call or stall each frame of a timed light program.
-            for delay in (0.05, 0.1, 0.2, 0.4):
-                if not pending:
-                    break
-                await asyncio.sleep(delay)
-                waiting = []
-                for target, row, observe in pending:
-                    if not is_visible(target):
-                        row["state"] = None
-                        continue
-                    verified, row["state"] = observe()
-                    if verified:
-                        row.update(status="completed", state_verified=True)
-                    else:
-                        waiting.append((target, row, observe))
-                pending = waiting
+            def resolved(target, row, observe):
+                if not is_visible(target) or not can_control(target):
+                    row["state"] = None
+                    return True
+                verified, row["state"] = observe()
+                if verified:
+                    row.update(status="completed", state_verified=True)
+                return verified
+
+            await window.verify([
+                partial(resolved, target, row, observe)
+                for target, row, observe in pending
+            ])
 
             final_summary: dict[str, Any] = {
                 "ok": not had_error and not had_unknown,
@@ -857,3 +858,5 @@ class ActionController:
                     summary={"ok": False, "error": "aborted_before_dispatch"},
                 )
             raise
+        finally:
+            window.close()

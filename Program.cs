@@ -104,6 +104,7 @@ var exchangeRates=new ExchangeRates(Path.TrimEndingDirectorySeparator(cacheDir)+
 var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".usage.json", log,exchangeRate:cfg=>exchangeRates.View(cfg).UsdToEur);
 var conversations = new ConversationTracker();
 var utteranceDeduplicator = new VoiceUtteranceDeduplicator();
+using var acknowledgements = new VoiceAcknowledgements();
 var toolRouteLedger = new ToolCallRouteLedger();
 var localLatency = new LocalLatencyTracker();
 var voiceLatency = new VoiceOfferLatencyTracker();
@@ -464,6 +465,18 @@ app.MapDelete("/gateway/manage/voice/runs/{runKey}", (string runKey) => {
         return Results.BadRequest(new { error = "Invalid voice run key." });
     clipWriter.Delete(runKey);
     return Results.Json(new { deleted = voiceRuns.Delete(runKey) });
+});
+app.MapPost("/gateway/manage/voice/verified", async (HttpContext ctx) => {
+    if (!CurrentSettings().VoiceLocalAcknowledgements || ctx.Request.ContentLength is not (> 0 and <= 16384))
+        return Results.BadRequest();
+    try {
+        var doc = await JsonNode.ParseAsync(ctx.Request.Body, cancellationToken:ctx.RequestAborted) as JsonObject;
+        var session = doc?["satellite"] is JsonValue sv && sv.TryGetValue<string>(out var satellite)
+            ? scheduler.VoiceSessionFor(satellite) : null;
+        return Results.Json(new {registered=session is not null && acknowledgements.Register(doc!,session.Id)});
+    } catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException) {
+        return Results.BadRequest();
+    }
 });
 app.MapPost("/gateway/manage/tool-route-check", async (HttpContext ctx) => {
     var size = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
@@ -1200,7 +1213,7 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
     await models.RefreshInventory(reachable,ct);
     object powerStatus, deploymentStatus, deferredStatus, desktopProtectionStatus; bool powerPending, workActive, desktopWorkActive; RuntimeSettings observed; HybridRouter observedRouter; QueueSnapshot snapshot;
     lock (admission) { observed=settings; observedRouter=router; snapshot=scheduler.Snapshot(); desktopProtectionStatus=ProtectionStatus(); powerStatus = power.Status(settings,PowerBusy() || operations.Blocked || ProtectionStatus().BlockLocal,operations.DelayForWindowsUpdate(settings,installedVersion)); powerPending = power.Pending; desktopWorkActive=PowerBusy(); workActive=GatewayWorkBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); deferredStatus=deferred.Status(settings); }
-    return Results.Json(new { ollamaReachable = reachable, assistContextV1 = observedRouter.Enabled, queue = snapshot.Queue,
+    return Results.Json(new { ollamaReachable = reachable, assistContextV1 = observedRouter.Enabled, voiceLocalAcknowledgements = observed.VoiceLocalAcknowledgements, queue = snapshot.Queue,
         active = workActive || powerPending, desktopWorkActive,
         localModelReady = observedRouter.LatestReady, warmupStage = observedRouter.WarmupStage, runnerContext=observedRouter.RunnerStatus(),
         cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), audio=audioPipeline.Status(observed),audioPersistence=clipWriter.Status(), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
@@ -1459,6 +1472,26 @@ app.MapFallback("{**path}", async ctx => {
                 }
                 return;
             }
+        }
+        if (settings.VoiceLocalAcknowledgements && profile?.Name is ("voice" or "voice-private") &&
+            assist?.Satellite is string ackSatellite && scheduler.VoiceSessionFor(ackSatellite) is {} ackSession &&
+            acknowledgements.Consume(input!, assist, ackSession.Id) is string reply) {
+            const string route = "verified_acknowledgement";
+            ctx.Response.Headers["X-Gateway-Route"] = route;
+            if (observation is not null) {
+                observation.CommitRoute = observation.Reason = observation.CommitReason = route;
+                observation.CloudDispatchCount = 0;
+                observation.TerminalStatus = "completed";
+            }
+            var frame = new { model=alias, created_at=DateTime.UtcNow, message=new { role="assistant",content=reply },
+                done=true, done_reason="stop", prompt_eval_count=0, eval_count=0 };
+            if (input!["stream"] is JsonValue flag && flag.TryGetValue<bool>(out var streamAck) && !streamAck)
+                await ctx.Response.WriteAsJsonAsync(frame, ct);
+            else {
+                ctx.Response.ContentType = "application/x-ndjson";
+                await ctx.Response.WriteAsync(JsonSerializer.Serialize(frame)+"\n", ct);
+            }
+            return;
         }
         // Stabilize the KV-cache prefix after history capture, conversation correlation, and
         // duplicate utterance suppression so per-second HA timestamps in the system prompt

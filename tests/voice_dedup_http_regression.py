@@ -203,6 +203,29 @@ def main():
                 a, b = 'a' * 64, 'b' * 64
                 event(a, 'processing')
                 event(b, 'processing')
+                # The management receipt authorizes only this exact verified result, once.
+                for streaming in (False, True):
+                    chat = "4" * 32
+                    doc = dict(model="gateway-voice-private:latest", conversation="ha-" + chat, satellite=a,
+                               user="Turn on the lamp", tool="control", reply="Done.",
+                               arguments=dict(entity_id="light.lamp", action="turn_on"),
+                               result=dict(ok=True, status="completed", results=[dict(
+                                   entity_id="light.lamp", status="completed", service_accepted=True, state_verified=True)]))
+                    status, payload, _ = call_raw("/gateway/manage/voice/verified", doc, headers=auth)
+                    assert status == 200 and json.loads(payload)["registered"], payload
+                    request = dict(model=doc["model"], stream=streaming, messages=[
+                        dict(role="system", content=f"[lfag-v1:{chat}:{a}]"),
+                        dict(role="user", content=doc["user"]),
+                        dict(role="assistant", tool_calls=[dict(function=dict(name="control", arguments=doc["arguments"]))]),
+                        dict(role="tool", content=json.dumps(dict(data=doc["result"], error=False)))])
+                    count = len(CALLS)
+                    code, response, headers = call_raw("/api/chat", request)
+                    assert code == 200 and headers.get("X-Gateway-Route") == "verified_acknowledgement", (headers, response)
+                    assert json.loads(response)["message"]["content"] == "Done." and len(CALLS) == count
+                    code, _, headers = call_raw("/api/chat", request)
+                    assert headers.get("X-Gateway-Route") != "verified_acknowledgement"
+                    assert len(CALLS) == count + 1
+
                 first = tagged(a, '1' * 32, 'user', 'Wetter morgen in Münster?')
                 duplicate = tagged(b, '2' * 32, 'user', 'Das Wetter morgen in Münster?')
                 retry = tagged(a, '3' * 32, 'user', 'Wetter morgen in Münster?')

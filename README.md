@@ -139,3 +139,20 @@ The gateway skips WeSpeaker while VoxLock is active to avoid competing for CPU t
 The gateway can stream audio to a [Wyoming speech-to-text server](Audio/WyomingSttClient.cs), so transcription remains available while the GPU host sleeps.
 
 When [desktop transcription](windows/LocalFirstAiGateway.AudioTse/DesktopWhisperEngine.cs) is enabled and ready, **Whisper.net** runs Whisper on the Windows host. **Whisper.net.Runtime.Vulkan** provides GPU acceleration and **Whisper.net.Runtime** provides CPU execution. The gateway runs desktop and Wyoming transcription in parallel. When Wyoming returns usable text first, the gateway gives desktop Whisper up to 500 ms more to finish. A desktop error, empty reply or timeout releases the backup immediately. An empty Wyoming reply leaves the full desktop timeout available. Set **Desktop Whisper grace period** (`audioDesktopSttGraceMs`, 0–5000 ms) to zero for first-response selection. History details and debug exports record desktop readiness at turn start, whether it ran, elapsed request time up to completion or cancellation, and the selection reason. Running both uses compute on two hosts. Wyoming alone keeps the Windows host free for inference.
+
+### Voice latency controls
+
+Update the gateway, Home Assistant integration and Windows agent together for all controls. In **AI Gateway → Configuration → Voice & Assist** you can change the following settings between commands.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| VoxLock batch duration | 100 ms | Under Audio thresholds, choose 50–250 ms in steps of 10. Set 250 ms to restore the previous batching. Smaller batches increase CPU and network load. The separate processing timeout stays at 150 ms by default. |
+| Early desktop Whisper | Off | On a compatible, awake desktop with GPU Whisper already loaded, try recognition while listening and at the first short pause. The normal final transcription still runs. This costs extra GPU work. |
+| Reuse early Whisper results | Off | With early recognition enabled, allow a completed preview after end detection if the audio prefix still matches and the remaining samples are quiet. Corrections, stale previews and unavailable results use normal transcription. |
+| Local voice acknowledgements | On | Under Voice Streaming & Turn Behavior, reply directly to a single verified on/off command for a named light or switch. Both English and German are supported for simple phrases. Requires a participating satellite, Dynamic Home Control and a voice profile. |
+
+Dynamic Home Control listens for Home Assistant state changes while dispatching actions. A batch that still needs verification has a shared 750 ms deadline. Missing confirmation remains unverified. Required approvals before device control still apply.
+
+Early recognition uses separate snapshots, keeps partial text on the desktop and never acts on a preview. The Windows audio service holds one preview in memory for up to five seconds plus cleanup time. Compare coverage and agreement in its log before trying reuse. Look for **desktop preview reused** in STT selection and **verified_acknowledgement** in gateway history. The integration sends the gateway a short-lived authenticated completion record for eligible replies. It contains the utterance, tool arguments and verified result. An unmatched or expired record falls back to the model.
+
+Compare the same commands in **History → Performance** before and after each change. See the [implementation and measurement plan](docs/voice-latency-plan.md).

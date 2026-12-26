@@ -519,6 +519,9 @@ class HaToolRouteChecker:
     def __init__(self, api: Any) -> None:
         self._api = api
 
+    async def register_completion(self, payload):
+        await self._api.request("/gateway/manage/voice/verified", method="POST", data=payload, timeout=0.15)
+
     async def check_tool_route(self, fingerprint: str) -> str:
         try:
             res = await self._api.request(
@@ -539,6 +542,18 @@ class HaActionExecutor(ActionExecutor):
 
     def __init__(self, hass: Any) -> None:
         self._hass = hass
+
+    def subscribe_updates(self, entity_ids, notify):
+        if not HA_AVAILABLE:
+            return None
+        from homeassistant.core import callback
+        from homeassistant.helpers.event import async_track_state_change_event
+
+        @callback
+        def changed(event):
+            notify()
+
+        return async_track_state_change_event(self._hass, list(entity_ids), changed)
 
     async def execute(
         self,
@@ -995,9 +1010,48 @@ def _v2_scoped_control_spec(
     return scoped
 
 
+def verified_reply(suite, name, args, result, text, language):
+    """Match the entire utterance against the verified target, never a prefix."""
+    if name not in ("control", "control_entities") or not result.get("ok"):
+        return None
+    if result.get("status", "completed") != "completed" or any(
+        result.get(k) for k in ("truncated", "error", "side_effect_disclosure", "next_action")
+    ):
+        return None
+    if set(args) - {"entity_id", "entity_ids", "query", "domain", "action", "params"} or args.get("params"):
+        return None
+    rows = result.get("results", [])
+    if len(rows) != 1 or args.get("action") not in ("turn_on", "turn_off"):
+        return None
+    row = rows[0]
+    if row.get("status") != "completed" or row.get("state_verified") is not True or row.get("service_accepted") is not True:
+        return None
+    record = suite.index.snapshot.records_by_id.get(row.get("entity_id"))
+    if not record or record.is_group or record.domain not in ("light", "switch"):
+        return None
+    if args.get("entity_id", record.entity_id) != record.entity_id or args.get("entity_ids", [record.entity_id]) != [record.entity_id]:
+        return None
+    target = record.name.casefold()
+    if not target or sum(r.name.casefold() == target for r in suite.index.snapshot.records_by_id.values()) != 1:
+        return None
+    on = args["action"] == "turn_on"
+    utterance = text.casefold().strip().rstrip(".!")
+    if language.startswith("en"):
+        state = "on" if on else "off"
+        if any(utterance in (f"turn {state} {noun}", f"turn {noun} {state}",
+                             f"switch {state} {noun}", f"switch {noun} {state}")
+               for noun in (target, "the " + target)):
+            return "Done."
+    if language.startswith("de"):
+        state = "an" if on else "aus"
+        if any(utterance == f"schalte {article}{target} {state}" for article in ("", "das ", "die ", "den ")):
+            return "Erledigt."
+    return None
+
+
 if HA_AVAILABLE:
 
-    def _history_tag(hass: HomeAssistant, caller: CallerInfo) -> str:
+    def _history_tag(hass: HomeAssistant, caller: CallerInfo, *, acknowledgement=False) -> str:
         # Only send to a gateway that advertises support for stripping diagnostic labels.
         origin = normalize_url_origin(caller.agent_endpoint_url or "")
         if not origin:
@@ -1007,6 +1061,8 @@ if HA_AVAILABLE:
                 continue
             runtime = getattr(entry, "runtime_data", None)
             if runtime and (runtime.status.data or {}).get("assistContextV1") is True:
+                if acknowledgement and runtime.status.data.get("voiceLocalAcknowledgements") is not True:
+                    return ""
                 satellites = runtime.voice_options_snapshot[0] if runtime.voice_options_snapshot else ()
                 return assist_tag(entry.entry_id, caller.conversation_id, caller.device_id, satellites, er.async_get(hass))
         return ""
@@ -1073,6 +1129,24 @@ if HA_AVAILABLE:
                 invocation_id=getattr(tool_input, "id", None),
                 turn=_user_turn() if self._suite.v2 else None,
             )
+            if self.name in ("control", "control_entities") and caller.agent_model in (
+                "gateway-voice:latest", "gateway-voice-private:latest", "gateway-voice", "gateway-voice-private"
+            ):
+                try:
+                    turn = _user_turn()
+                    reply = turn and verified_reply(self._suite, self.name, tool_input.tool_args, result,
+                                                    turn[1], caller.language or "")
+                    if reply and (tag := _history_tag(hass, caller, acknowledgement=True)):
+                        _, conversation, satellite = tag.strip()[1:-1].split(":")
+                        if "-" not in (conversation, satellite):
+                            await self._suite.route_checker.register_completion({
+                                "conversation": "ha-" + conversation, "satellite": satellite,
+                                "user": turn[1], "model": caller.agent_model, "reply": reply,
+                                "tool": self.name, "arguments": tool_input.tool_args, "result": result,
+                            })
+                except Exception:
+                    # An optional acknowledgement failure must never retry the action.
+                    _LOGGER.debug("Local acknowledgement unavailable")
             if hasattr(llm, "ToolResult"):
                 return llm.ToolResult(data=result, error=not result.get("ok", True))
             return result

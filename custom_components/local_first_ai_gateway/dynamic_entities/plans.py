@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
+
 from datetime import datetime
 
+from .verification import VerificationWindow
 from .contract import Rejected, require
 from .queries import selected
 from .resolver import LIVE, Policy, identity, matches_live
@@ -256,15 +259,23 @@ async def dispatch(engine, view, commands, skipped, operation, *, background=Fal
                 result.update(status="unknown", error="dispatch_uncertain")
         return result
 
-    rows = await asyncio.gather(*(run(cmd) for cmd in commands))
-    for delay in (0.05, 0.1, 0.2, 0.4):
-        if not pending:
-            break
-        await asyncio.sleep(delay)
-        for row, observe in list(pending):
-            if view.current() and observe()[0]:
-                row.update(state_verified=True, status="completed")
-                pending.remove((row, observe))
+    def resolved(row, observe):
+        rec = view.records[row["entity_id"]]
+        if engine.closed or not view.current() or not view.can_control(rec):
+            return True
+        if not observe()[0]:
+            return False
+        row.update(state_verified=True, status="completed")
+        return True
+
+    window = VerificationWindow()
+    window.start(controller._executor, {cmd["eid"] for cmd in commands})
+    try:
+        rows = await asyncio.gather(*(run(cmd) for cmd in commands))
+        await window.verify([partial(resolved, row, observe) for row, observe in pending])
+    finally:
+        window.close()
+
     accepted = []
     for row, cmd in zip(rows, commands):
         eid = cmd["eid"]
