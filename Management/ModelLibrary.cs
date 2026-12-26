@@ -11,7 +11,7 @@ namespace LocalFirstAiGateway.Management;
 
 // Only the configured desktop, Hugging Face Hub and fixed provider endpoints
 // are accessed here. No user-supplied catalog URL or upstream response is proxied.
-public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePath, Func<bool>? nativeEnabled=null)
+public sealed partial class ModelLibrary(HttpClient client, Uri upstream, string statePath, Func<bool>? nativeEnabled=null)
 {
     public sealed record Provider(string Id, string Name, string Endpoint);
     public static readonly Provider[] Providers = [
@@ -22,9 +22,9 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         new("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions"),
         new("deepseek", "DeepSeek", "https://api.deepseek.com/v1/chat/completions")];
     public sealed record Model(string Id, long? Bytes = null, long? VramBytes = null, string? Parameters = null, string? Quantization = null,
-        long? Context = null, decimal? InputPrice = null, decimal? OutputPrice = null, string[]? Capabilities = null, string Source = "unknown", string? Digest = null, long? LoadedBytes = null, string? PriceSource = null, long? LoadedContext=null,string? LoadedDigest=null,bool Running=false);
+        long? Context = null, decimal? InputPrice = null, decimal? OutputPrice = null, string[]? Capabilities = null, string Source = "unknown", string? Digest = null, long? LoadedBytes = null, string? PriceSource = null, long? LoadedContext=null,string? LoadedDigest=null,bool Running=false,string? OllamaShare=null);
     public sealed record Job(Guid Id, string Model, string Kind, string State, long? Completed = null, long? Total = null, string? Error = null,
-        double? Seconds = null, double? TokensPerSecond = null, double? LoadSeconds = null, double? PromptSeconds = null, string Scenario = "simple", bool? CheckPassed = null, int? CalibrationContext = null, int? CalibrationBudgetMiB = null, long? CalibrationSampledPeakBytes = null, long? CalibrationResidentBytes = null, int? CalibrationSamples = null, string? CalibrationPlan = null, bool? CalibrationApplied = null, int? CalibrationRecommendedMiB = null);
+        double? Seconds = null, double? TokensPerSecond = null, double? LoadSeconds = null, double? PromptSeconds = null, string Scenario = "simple", bool? CheckPassed = null, int? CalibrationContext = null, int? CalibrationBudgetMiB = null, long? CalibrationSampledPeakBytes = null, long? CalibrationResidentBytes = null, int? CalibrationSamples = null, string? CalibrationPlan = null, bool? CalibrationApplied = null, int? CalibrationRecommendedMiB = null, BackendComparison? Comparison = null);
     private readonly object sync = new();
     private Job[] jobs = Load(statePath);
     private Model[] inventory=[];
@@ -111,8 +111,16 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         return list.OfType<JsonObject>().Where(m=>ValidModel(Str(m["name"]??m["model"])) && Long(m["size"])>0 &&
             string.IsNullOrWhiteSpace(Str(m["remote_model"])) && string.IsNullOrWhiteSpace(Str(m["remote_host"]))).Take(1000).ToArray();
     }
-    public async Task<HashSet<string>> InstalledOn(bool native,CancellationToken ct) =>
-        (await Tags(native,ct)).Select(m=>Canonical(Str(m["name"]??m["model"])!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    public async Task<(HashSet<string> Installed,HashSet<string> Unshared)> HandoffInventory(bool native,CancellationToken ct) {
+        static string Tag(JsonObject m)=>Canonical(Str(m["name"]??m["model"])!);
+        var downloads=await Tags(true,ct);
+        var destination=native ? downloads : await Tags(false,ct);
+        // Same name is not proof of identical weights. A destination's saved
+        // choices remain valid, but never carry an ambiguous tag across engines.
+        var unshared=downloads.Where(m=>Str(m["source"])=="huggingface" && Str(m["ollamaShare"])!="shared");
+        return (destination.Select(Tag).ToHashSet(StringComparer.OrdinalIgnoreCase),
+                unshared.Select(Tag).ToHashSet(StringComparer.OrdinalIgnoreCase));
+    }
 
     // Caller holds the local execution gate. Check the full runner list rather
     // than joining it with /api/tags, which can hide deleted or unknown runners.
@@ -135,6 +143,15 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         while((await Running()).Length!=0) await Task.Delay(100,ct);
     }
 
+    public async Task<bool> RunningWithContext(string model,int? context,bool native,CancellationToken ct) {
+        using var request=new HttpRequestMessage(HttpMethod.Get,new Uri(upstream,"api/ps"));
+        request.Options.Set(BenchmarkBackend,native);
+        var ps=await Read(request,ct);
+        return ps["models"] is JsonArray runners && runners.OfType<JsonObject>().Any(m=>
+            Str(m["name"]??m["model"]) is string name && Canonical(name)==Canonical(model) &&
+            (context==null || Long(m["context_length"])==context));
+    }
+
     public async Task<Model[]> Local(CancellationToken ct,bool strictRunning=false) {
         long generation;
         lock(sync) generation=inventoryGeneration;
@@ -146,7 +163,7 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         var result=list.Select(m=> {
             var name=Str(m["name"]??m["model"])!; var running=loaded.OfType<JsonObject>().FirstOrDefault(p=>Str(p["name"]??p["model"]) is string runningName && Canonical(runningName)==Canonical(name));
             var details=m["details"] as JsonObject;
-            return new Model(name,Long(m["size"]),Long(running?["size_vram"]),Str(details?["parameter_size"]),Str(details?["quantization_level"]),Source:nativeEnabled?.Invoke()==true ? Str(m["source"]) ?? "native" : "ollama_reported",Digest:Str(m["digest"]),LoadedBytes:Long(running?["size"]),LoadedContext:Long(running?["context_length"]),LoadedDigest:Str(running?["digest"]),Running:running is not null);
+            return new Model(name,Long(m["size"]),Long(running?["size_vram"]),Str(details?["parameter_size"]),Str(details?["quantization_level"]),Source:nativeEnabled?.Invoke()==true ? Str(m["source"]) ?? "native" : "ollama_reported",Digest:Str(m["digest"]),LoadedBytes:Long(running?["size"]),LoadedContext:Long(running?["context_length"]),LoadedDigest:Str(running?["digest"]),Running:running is not null,OllamaShare:nativeEnabled?.Invoke()==true ? Str(m["ollamaShare"]) : null);
         }).ToArray();
         lock(sync) { if(generation!=inventoryGeneration) throw new SettingsException("Backend changed during inventory refresh."); inventory=result; inventoryAt=DateTimeOffset.UtcNow; inventoryOnline=true; }
         return result;
@@ -253,12 +270,12 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
     }
     public bool Cancel(Guid id) { lock(sync) { if(active is null || jobs.FirstOrDefault()?.Id!=id || jobs[0].State is not ("running" or "waiting_for_desktop")) return false; active.Cancel(); return true; } }
     public Job Begin(string model,string kind,string scenario,CancellationToken stopping,out CancellationToken token,int? calibrationContext=null,int? calibrationBudgetMiB=null) {
-        if(!ValidModel(model)||kind is not ("pull" or "select" or "benchmark" or "delete" or "calibrate") || scenario is not ("simple" or "json" or "tool" or "context")) throw new SettingsException("Invalid local model operation.");
+        if(!ValidModel(model)||kind is not ("pull" or "select" or "benchmark" or "compare" or "voice" or "delete" or "calibrate") || scenario is not ("simple" or "json" or "tool" or "context")) throw new SettingsException("Invalid local model operation.");
         lock(sync) {
             if(active is not null) throw new SettingsException("Model job already running.");
             if(jobs.FirstOrDefault()?.Kind=="storage") throw new SettingsException("Model job journal needs recovery.");
             var job=new Job(Guid.NewGuid(),Canonical(model),kind,"waiting_for_desktop",Scenario:scenario,CalibrationContext:calibrationContext,CalibrationBudgetMiB:calibrationBudgetMiB); Save(job);
-            active=CancellationTokenSource.CreateLinkedTokenSource(stopping); active.CancelAfter(TimeSpan.FromDays(7)); token=active.Token; return job;
+            active=CancellationTokenSource.CreateLinkedTokenSource(stopping); active.CancelAfter(kind=="voice"?TimeSpan.FromMinutes(2):TimeSpan.FromDays(7)); token=active.Token; return job;
         }
     }
     public Job Running(Job job) { lock(sync) { var running=job with {State="running"}; Save(running); active?.CancelAfter(TimeSpan.FromHours(job.Kind is "pull" or "select"?6:1)); return running; } }
@@ -363,7 +380,9 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
         } else if(job.Kind=="delete") {
             using var req=new HttpRequestMessage(HttpMethod.Delete,new Uri(upstream,"api/delete")){Content=JsonContent.Create(new {model=job.Model})};
             using var response=await client.SendAsync(req,ct); if(!response.IsSuccessStatusCode) throw new SettingsException("Delete failed.");
-            if((await Local(ct)).Any(m=>Canonical(m.Id).Equals(job.Model,StringComparison.OrdinalIgnoreCase))) throw new SettingsException("Model remains installed.");
+            // Removing a native download can reveal the read-only Ollama tag underneath.
+            if((await Local(ct)).Any(m=>Canonical(m.Id).Equals(job.Model,StringComparison.OrdinalIgnoreCase) &&
+                !(nativeEnabled?.Invoke()==true && m.Source=="ollama_import"))) throw new SettingsException("Model remains installed.");
         } else {
             // Explicit benchmark only: fixed synthetic content, no actual tool execution,
             // no cloud transport, and no user conversation state.
@@ -398,7 +417,7 @@ public sealed class ModelLibrary(HttpClient client, Uri upstream, string statePa
 public sealed record ModelDiscoveryRequest(string Provider,string? ApiKey);
 public sealed record ModelAddRequest(string Provider,string Model,string? ApiKey,bool Confirm,bool Enable=false,bool? SupportsTools=null,bool? SupportsJson=null);
 public sealed record ModelDetailRequest(string Model);
-public sealed record ModelJobRequest(string Model,string Kind,bool Confirm,bool Wake=false,bool Benchmark=false,string Scenario="simple",int? CalibrationContext=null,int? CalibrationBudgetMiB=null,bool ApplyCalibration=false);
+public sealed record ModelJobRequest(string Model,string Kind,bool Confirm,bool Wake=false,bool Benchmark=false,string Scenario="simple",int? CalibrationContext=null,int? CalibrationBudgetMiB=null,bool ApplyCalibration=false,VoiceInput? Voice=null);
 public sealed record ModelLoadRequest(string Model,bool Confirm,int? Context=null,int? KeepAliveSeconds=null,bool Wake=false,bool UnloadOthers=false);
 public sealed record ModelUnloadRequest(string? Model=null,bool Confirm=false);
 

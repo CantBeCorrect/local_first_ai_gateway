@@ -59,6 +59,31 @@ Find these controls under **Desktop & GPU Protection** in the pipeline card. App
 | Native llama CPU threads | 0 | Automatic selection, or 1–256 threads. |
 | Native llama context tokens | 8192 | Fallback context, 128–2097152. An explicit request takes precedence, followed by a nonzero warmup context. |
 
+### Sharing downloads with Ollama
+
+On a dual installation, the sidecar automatically registers compatible native Hugging Face downloads with the Ollama process it manages. It uses the same tag, creates a hard link to the verified GGUF in the Ollama blob directory, and asks Ollama to create the model using that local digest. This needs a filesystem with hard links such as NTFS. It does not download the weights again or fall back to making a second copy. Manually supplied files remain local to llama.cpp. Standalone installations do not contact Ollama.
+
+- **Existing downloads** are checked after the managed Ollama listener starts. The sidecar verifies older files against their recorded SHA-256 before linking. It retries pending registrations when switching to Ollama. On a large migration let verification finish before retrying a busy switch.
+- **Models** shows sharing status in native mode. An existing tag with different weights is left alone. Tags with a dotted owner or a component longer than 80 characters cannot be shared under the same name. The native download remains usable if Ollama rejects it, is unavailable or the filesystem does not support hard links. Avoid changing Ollama tags directly during registration.
+- **Deletion** affects the selected library. Deleting the native entry leaves the Ollama entry accessible as a read-only import. Deleting the Ollama entry leaves the verified native file and the sidecar remembers the removal. To reclaim the space, remove both entries after selecting another model. Other tags that reference the same bytes can also keep them on disk.
+
+### Voice GPU scheduling
+
+The paired audio agent reserves the GPU for gateway model loads and can release Whisper without unloading CPU audio models. Native speculative prefill requires the matching bundled worker. Its pinned server build stops before sampling on internal zero-generation requests. When changing the llama.cpp pin, review the server patch in `native/target.cmake` and run the native cache reuse tests. See [HA controls and prerequisites](../docs/home-assistant.md#whisper-gpu-arbitration-and-speculative-prefill).
+
+## Comparing backends
+
+For Assist workloads, the [voice benchmark](../docs/home-assistant.md#voice-benchmark) compares model-only warmup with early prompt processing using a Home Assistant agent's prompt and tools. It also works on standalone llama.cpp.
+
+On a paired dual installation, update the gateway, sidecar and Home Assistant integration together. Unload the models on both engines, then open **Models → Compare backends** for a shared chat model. Keep other Ollama clients idle during the test. The gateway checks that both engines refer to the same GGUF and uses the warmup context, falling back to the native context. The comparison needs at least 1024 tokens.
+
+The job runs one engine at a time, starting with the inactive one. It leaves the backend switch, model selection and profiles unchanged. It attempts to unload the test model even on cancellation and stops if it cannot verify cleanup. Check **Jobs** for results or an error. Incoming gateway work and desktop protection can interrupt the test.
+
+- **Cold first token** includes loading the model. The operating system may still have the file in memory. All first-token times include any reasoning output.
+- **Warm** and **repeated** timings are medians from three prompts, each repeated immediately. Prompt time and generation speed use the engine's own counters. The cache percentage requires explicit cached-token counts.
+- **Resident VRAM increase** measures the change in sampled desktop GPU memory from idle. Other applications can affect the reading. A dash means a measurement was unavailable.
+- **Valid tool calls** counts how often the model returned exactly one requested function with the correct argument in three synthetic trials. No tool runs or controls a device. Job history stores aggregate measurements without prompt or response text.
+
 ### Switching on dual installations
 
 Use **Use native llama.cpp** in Home Assistant while the desktop is awake and idle. Both services must be reachable. Finish pending model and deferred jobs first. The gateway checks the destination catalog, unloads the previous backend and saves the switch only after release succeeds. A failed switch leaves the previous selection in place. A partially unloaded model may reload on its next request.

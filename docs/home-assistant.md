@@ -1,8 +1,48 @@
 # Home Assistant management integration
 
-Version 1.17 supports [standalone llama.cpp on Windows](../windows/README.md#native-llamacpp). The Home Assistant Ollama client can connect to the Linux gateway even when the desktop has no Ollama application. In native mode the Models card searches Hugging Face for public GGUF files. Download or select one before configuring an Assist alias.
+Version 1.17 supports [standalone llama.cpp on Windows](../windows/README.md#native-llamacpp). The Home Assistant Ollama client can connect to the Linux gateway even when the desktop has no Ollama application. In native mode the Models card searches Hugging Face for public GGUF files. Download or select one before configuring an Assist alias. Dual installations [automatically share compatible native downloads with Ollama](../windows/README.md#sharing-downloads-with-ollama). In native mode the Models card shows the sharing status. Deleting one entry leaves the other backend’s entry intact.
+
+On paired dual installations, unload both engines and select **Compare backends** on the Models card for a shared GGUF. The [comparison job](../windows/README.md#comparing-backends) shows first-token latency, prompt reuse, generation speed, VRAM and simulated tool-call results side by side. It keeps your selected backend and profiles unchanged.
 
 For existing installations, see the [v1.16 upgrade and performance guide](v1.16-upgrade.md). The [current Assist entity API guide](../README.md#assist-entity-api) describes the available schemas. The older version-specific notes below document previous releases.
+
+## Whisper GPU arbitration and speculative prefill
+
+Update the gateway, Windows agent (including its native worker) and HA integration together. The eight settings below are HA entities in **Pipeline → Voice & Assist → Whisper GPU arbitration & speculative prefill**.
+
+**Voice GPU mode** defaults to **auto**. With a paired, reporting audio agent, both Ollama and native GPU model loads wait for an active Whisper GPU transcription. During a load, new desktop transcription uses CPU. Auto keeps Whisper resident when free VRAM covers the greater of **Voice LLM reserve MiB** (default 0) and a matching model digest and context calibration, plus the existing pool headroom. Unknown or insufficient capacity requires verified Whisper release. **Exclusive** always requests release for GPU loads. **Legacy** restores previous handling and is the fallback with older agents. The existing warmup timeout bounds an abandoned reservation. This controls load contention and speculative work, without preempting an answer already streaming.
+
+To opt in to prefill on native llama.cpp, track the Assist satellite in the integration options. Choose **awake_only** or **wake_and_prepare** under Proactive Voice Preparation. Match the profile and preparation context to the HA Ollama conversation agent pointing at this gateway. Enable **Voice speculative prefill** (default off). **Voice prefill cold only** defaults on to preserve the cache after a real answer.
+
+| Entity | Default | Effect |
+| --- | ---: | --- |
+| Voice prefill max tokens | 4096 | Cap on common prefix tokens |
+| Voice prefill batch tokens | 256 | Tokens per cancellation checkpoint |
+| Voice prefill yield time | 150 ms | Desktop Whisper switches to CPU if prefill has yet to stop. The N100 path continues independently. |
+| Voice prefill timeout | 3000 ms | Total budget from listening, including HA prompt construction and waiting for the model |
+
+During listening, the integration uses the current Assist run's own context to render the system prompt and tools. These may contain sensitive home information and go to the local gateway and desktop before the transcript is known, even if HA subsequently handles the command locally. No tools execute during prefill. The final request carries the full conversation and llama.cpp reuses only matching tokens. Prefill skips ambiguous runs, existing conversations, model pools, mismatched contexts and unavailable HA pipeline internals. It cannot wake or load the desktop on its own. Check the **Voice preparation state** sensor's **prefill** attribute for the last outcome and token count. Compare with cached prompt counts in real requests to verify reuse.
+
+## Voice benchmark
+
+Update the gateway, Windows sidecar and Home Assistant integration together. The test works on a paired standalone native desktop or a dual installation with a shared chat model. Standalone still uses the **Home Assistant Ollama integration** as its conversation client. It needs no Ollama desktop installation.
+
+1. Unload the desktop models. In **Models → Voice benchmark settings**, choose an available Ollama conversation entity connected to this gateway. Its context must be between 1,024 and 65,536 tokens.
+2. Choose **Text timing only** or an available Wyoming TTS entity such as Piper. Synthesis sends generated text to that configured engine. No speaker plays audio.
+3. Set the simulated time from model readiness to final transcript, from 0 to 5,000 ms. The default is 1,000 ms. This is a per-run test input. It leaves your runtime settings unchanged.
+4. Choose **Voice benchmark** next to the model. Confirm the agent and destination. Watch progress or cancel in **Operations and benchmark results**. A pending job expires after two minutes. Once running, the benchmark allows ten minutes for inference and synthesis.
+
+Home Assistant renders the selected agent's system prompt and authorized tools for the initiating administrator in a new conversation without a satellite or prior messages. Room hints and user-specific context may differ from a real satellite. The gateway applies its clock normalization and configured spoken-response guidance. The test sends this potentially sensitive prompt and the schemas to the local desktop, bypasses cloud routing and never executes returned tools. Only aggregate benchmark results enter the job journal.
+
+### Reading the results
+
+Each engine runs four passes with freshly loaded weights in the order **model only → early prompt → early prompt → model only**. Model loading is excluded from both measurements. During the simulated transcription interval, native llama.cpp evaluates the shared prompt prefix without sampling. Ollama runs a one-output-token request with a placeholder. The real synthetic transcript is sent at the deadline or when that request finishes, whichever comes later. Overruns count against early processing. Live Assist prefill is a separate opt-in setting.
+
+- **First reply** measures the first complete spoken-text reply per pass. The savings line compares matched first turns in each pair. A slower early pass is shown as time lost.
+- **All replies** includes separate conversations and a follow-up when the preceding reply completed. The sample set uses short English questions at temperature zero. Incomplete replies and unexpected tool requests reduce the completion count. The benchmark does not judge answer quality.
+- **First audio** measures from simulated transcript completion through a buffered reply and Home Assistant's acknowledgement of the first Wyoming WAV payload. It includes network time. **Check recorded Assist timings** separately shows real final-transcript-to-first-audio and playback-start intervals from retained local runs for that model across backends, when the satellite reports them.
+- **Prompt cache** uses the engine's reported cached tokens divided by total prompt tokens, separately for the first and later requests. **Exact tool calls** requires a single matching function and arguments for supported examples validated against the agent's schemas. A dash means no compatible example or measurement.
+- Times show the median and nearest-rank 95th percentile with sample counts. With up to ten spoken replies per mode, the p95 is the slowest observed sample. Repeat runs before drawing conclusions.
 
 ## Historical Dynamic Entity API v2 preview
 

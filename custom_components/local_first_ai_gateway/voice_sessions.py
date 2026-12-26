@@ -32,6 +32,30 @@ _PIPELINE_MARKS = {
 _ENDPOINT_FIELDS = {"listeningMonotonic", "respondingMonotonic", "lastSpeechMonotonic", "vadSilenceTargetMs"}
 
 
+def _listening_run(hass, entity):
+    """Fail closed if HA cannot identify one live STT run with its own caller."""
+    data = hass.data.get("assist_pipeline")
+    pipelines = getattr(getattr(data, "pipeline_runs", None), "_pipeline_runs", {})
+    match = None
+    for pipeline, runs in pipelines.items():
+        for key, run in runs.items():
+            if run.satellite_id != entity or not run._started or run._ended:
+                continue
+            if match is not None or run.context is None or run.end_stage not in ("intent", "tts"):
+                return None
+            record = data.pipeline_debug.get(pipeline, {}).get(key)
+            if not record or not record.events or record.events[0].type != "run-start":
+                return None
+            start = record.events[0].data or {}
+            stages = {event.type for event in record.events}
+            if (start.get("satellite_id") != entity or not start.get("conversation_id")
+                    or start["conversation_id"] in hass.data.get("conversation_chat_logs", {})
+                    or "stt-start" not in stages or stages & {"stt-end", "intent-start", "run-end", "error"}):
+                return None
+            match = run
+    return match
+
+
 def _assist_pipeline_marks(hass, entity, run):
     """Match one STT start to the listening transition, then pin that run locally."""
     debug = getattr(getattr(hass, "data", {}).get("assist_pipeline"), "pipeline_debug", None)
@@ -148,6 +172,7 @@ class VoiceSessionBridge:
         self.runs = {}
         self.locks = {entity: asyncio.Lock() for entity in self.entities}
         self.closed = False
+        self.prefill_tasks = set()
         self.unsubscribe = None
         self.task = None
         self._legacy_fallback = False
@@ -517,6 +542,25 @@ class VoiceSessionBridge:
             payload.setdefault("intentStartMonotonic", run["processing"])
         return payload
 
+    async def _prefill(self, entity, expected, satellite, ticket):
+        # Never delay a phase report, send history or retry a private prompt.
+        try:
+            from .voice_benchmark import _prepare
+
+            run = _listening_run(self.hass, entity)
+            if run is None or self.closed or self.sessions.get(entity) != expected:
+                return
+            data = await _prepare(self.hass, None, run.pipeline.conversation_engine,
+                                  None, 0, self.api.url, run=run)
+            if self.closed or self.sessions.get(entity) != expected or _listening_run(self.hass, entity) is not run:
+                return
+            await self.api.request(
+                "/gateway/manage/voice/prefill", method="POST", timeout=32,
+                data={**data, "satellite": satellite, "session": expected[0], "ticket": ticket},
+            )
+        except Exception:
+            return  # Optional optimization. Never log prompt or engine exceptions.
+
     async def _send(self, entity, expected, *, is_heartbeat=False, force_extended=False):
         async with self.locks[entity]:
             if self.closed or self.sessions.get(entity) != expected:
@@ -524,6 +568,11 @@ class VoiceSessionBridge:
             payload = self._build_payload(entity, expected, is_heartbeat=is_heartbeat, force_extended=force_extended)
             try:
                 reply = await self.api.request("/gateway/manage/voice/session", method="POST", timeout=3, data=payload)
+                if (not is_heartbeat and expected[1] == "listening" and isinstance(reply, dict)
+                        and (ticket := reply.get("prefillTicket")) and not self.closed):
+                    task = self.hass.async_create_task(self._prefill(entity, expected, payload["satellite"], ticket))
+                    self.prefill_tasks.add(task)
+                    task.add_done_callback(self.prefill_tasks.discard)
                 if isinstance(reply, dict) and isinstance(reply.get("capabilities"), dict):
                     self.gateway_capabilities = reply["capabilities"]
                     if not reply["capabilities"].get("runEvents"):
@@ -551,6 +600,8 @@ class VoiceSessionBridge:
 
     def close(self):
         self.closed = True
+        for task in self.prefill_tasks:
+            task.cancel()
         if self.unsubscribe:
             self.unsubscribe()
         if self.task:

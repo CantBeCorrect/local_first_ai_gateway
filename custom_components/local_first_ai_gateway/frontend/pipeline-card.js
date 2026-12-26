@@ -175,6 +175,17 @@ const PROFILES = [
   },
 ];
 
+const VOICE_GPU_FIELDS = [
+  [`select.${PFX}voice_gpu_mode`, 'Voice GPU mode'],
+  [`number.${PFX}voice_llm_reserve_mib`, 'Voice LLM reserve MiB'],
+  [`switch.${PFX}voice_prefill_enabled`, 'Voice speculative prefill'],
+  [`switch.${PFX}voice_prefill_cold_only`, 'Voice prefill cold only'],
+  [`number.${PFX}voice_prefill_max_tokens`, 'Voice prefill max tokens'],
+  [`number.${PFX}voice_prefill_batch_tokens`, 'Voice prefill batch tokens'],
+  [`number.${PFX}voice_prefill_yield_ms`, 'Voice prefill yield time'],
+  [`number.${PFX}voice_prefill_timeout_ms`, 'Voice prefill timeout'],
+];
+
 const PERFORMANCE_FIELDS = [
   [`number.${PFX}history_retention_days`, 'Request history retention'],
   [`number.${PFX}history_max_rows`, 'Request history max rows'],
@@ -266,6 +277,7 @@ const ALL_SEARCHABLE_GROUPS = [
       [`number.${PFX}voice_session_max_seconds`, 'Voice session max duration'],
       [`number.${PFX}voice_telemetry_retention_days`, 'Voice telemetry retention'],
       [`number.${PFX}voice_telemetry_max_rows`, 'Voice telemetry max rows'],
+      ...VOICE_GPU_FIELDS,
       ...PERFORMANCE_FIELDS,
       [`select.${PFX}voice_progress_cue_sound`, 'Progress cue sound'],
       [`number.${PFX}voice_progress_cue_threshold`, 'Progress cue delay'],
@@ -604,7 +616,9 @@ const DEFAULTS = {
   "voice_delivery_mode": "adaptive",
   "voice_duplicate_utterance_window_milliseconds": 4000,
   "voice_first_content_milliseconds": 750,
+  "voice_gpu_mode": "auto",
   "voice_handover_queue_wait_milliseconds": -1,
+  "voice_llm_reserve_mib": 0,
   "voice_local_acknowledgements": true,
   "voice_local_fallback_milliseconds": -1,
   "voice_local_maximum_execution_seconds": 0,
@@ -612,6 +626,12 @@ const DEFAULTS = {
   "voice_local_pool": "",
   "voice_local_wait_seconds": 0,
   "voice_max_cloud_grace_milliseconds": -1,
+  "voice_prefill_batch_tokens": 256,
+  "voice_prefill_cold_only": true,
+  "voice_prefill_enabled": false,
+  "voice_prefill_max_tokens": 4096,
+  "voice_prefill_timeout_ms": 3000,
+  "voice_prefill_yield_ms": 150,
   "voice_preparation_context_tokens": 0,
   "voice_preparation_cooldown_seconds": 15,
   "voice_preparation_mode": "off",
@@ -732,6 +752,7 @@ const DRAWER_BY_KEY = new Map([
   ['voice_session_max_seconds', 'voice-limits'],
   ['voice_telemetry_retention_days', 'voice-limits'],
   ['voice_telemetry_max_rows', 'voice-limits'],
+  ...VOICE_GPU_FIELDS.map(([eid]) => [settingKey(eid), 'voice-gpu']),
   ...PERFORMANCE_FIELDS.map(([eid]) => [settingKey(eid), 'performance-settings']),
   ['audio_max_listen_seconds', 'audio-tuning'],
   ['audio_silero_threshold_percent', 'audio-tuning'],
@@ -941,6 +962,14 @@ const HELP = {
   voice_adaptive_first_content_max_milliseconds: 'Upper limit on the adaptive wait for the first local voice content.',
   voice_progress_extension_scope: 'Choose which voice turns may extend past the first-content budget once local tokens start streaming (off, local_affinity_tools, local_affinity, or all_warm).',
   voice_active_progress_max_milliseconds: 'Hard wall-clock ceiling for local voice generation after live tokens begin streaming (0 disables extension).',
+  voice_gpu_mode: 'Auto keeps Whisper on the GPU when the measured free memory covers a known model load plus headroom. Exclusive always releases Whisper for loads. Legacy uses the previous behavior.',
+  voice_llm_reserve_mib: 'Minimum VRAM budget for loading the model in auto mode. Zero uses a matching calibration and releases Whisper if no estimate exists. Pool headroom is added separately.',
+  voice_prefill_enabled: 'Prepare the authorized system prompt and tools while listening. Requires native llama.cpp, proactive preparation and a matching Assist agent and context size.',
+  voice_prefill_cold_only: 'Skip prefill after the resident model has answered a request to protect its existing prompt cache.',
+  voice_prefill_max_tokens: 'Maximum number of shared prompt tokens to evaluate while listening.',
+  voice_prefill_batch_tokens: 'Check for cancellation after this many tokens. Smaller batches let Whisper take over sooner.',
+  voice_prefill_yield_ms: 'Maximum time desktop Whisper waits for prefill to stop. If exceeded, the desktop uses CPU for this transcription.',
+  voice_prefill_timeout_ms: 'Total listening preparation budget, including prompt rendering and waiting for the model.',
   voice_preparation_mode: 'Prepare the voice model ahead of a turn, only while awake or with permission to wake the desktop.',
   voice_preparation_profile: 'Choose which profile supplies the model to prepare for voice requests.',
   voice_preparation_context_tokens: 'Size of the context window to prepare. Larger windows use more memory.',
@@ -2426,6 +2455,8 @@ class GatewayPipelineCard extends HTMLElement {
     }
     grid.append(p2);
     wrap.append(grid);
+
+    wrap.append(this._renderDrawer('voice-gpu', 'Whisper GPU arbitration & speculative prefill', VOICE_GPU_FIELDS, true));
 
     wrap.append(this._renderDrawer('voice-limits', 'Voice session caps & telemetry retention', [
       [`number.${PFX}voice_session_max_seconds`, 'Voice session max duration'],

@@ -86,7 +86,6 @@ sealed class DesktopService : ServiceBase
                 new NvmlVramHeadroomProvider(),
                 new ProcessTseSidecarRuntime(log: Log),
                 isDesktopProtected: () => suspended,
-                isOllamaWarming: () => false,
                 log: Log,
                 requireGpuVram: false);
             audioTse.Start();

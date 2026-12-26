@@ -510,6 +510,14 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `number.local_first_ai_gateway_voice_adaptive_first_content_max_milliseconds`
 - `select.local_first_ai_gateway_voice_progress_extension_scope`
 - `number.local_first_ai_gateway_voice_active_progress_max_milliseconds`
+- `select.local_first_ai_gateway_voice_gpu_mode`
+- `number.local_first_ai_gateway_voice_llm_reserve_mib`
+- `switch.local_first_ai_gateway_voice_prefill_enabled`
+- `switch.local_first_ai_gateway_voice_prefill_cold_only`
+- `number.local_first_ai_gateway_voice_prefill_max_tokens`
+- `number.local_first_ai_gateway_voice_prefill_batch_tokens`
+- `number.local_first_ai_gateway_voice_prefill_yield_ms`
+- `number.local_first_ai_gateway_voice_prefill_timeout_ms`
 - `select.local_first_ai_gateway_voice_preparation_mode`
 - `select.local_first_ai_gateway_voice_preparation_profile`
 - `number.local_first_ai_gateway_voice_preparation_context_tokens`

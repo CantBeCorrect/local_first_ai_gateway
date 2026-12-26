@@ -92,8 +92,19 @@ try {
     Check(lines.Length>1 && (bool)last["done"]! && (int)last["prompt_eval_cached_count"]!>0,"Cache miss or truncated stream: "+last);
     Check((await Send("v1/chat/completions",new {model,messages=turns,max_tokens=3}))["choices"]!=null,"OpenAI chat");
     Check((await Send("api/generate",new {model,prompt="Hi",raw=true,stream=false,options}))["response"]!=null,"Raw completion");
+    var library=new ModelLibrary(client,upstream,Path.Combine(root.FullName,"journal"));
+    await Send("api/generate",new {model="tools",prompt=""});
+    var prefix=JsonContentNode(new {model="tools",messages=new[]{turns[0],new {role="user",content=""}},tools,options=new {num_ctx=1024}}).AsObject();
+    cfg=cfg with {VoicePrefillEnabled=true,VoicePrefillBatchTokens=32};
+    int count=await library.Prefill(prefix,false,default);
+    Check(count>32,"No multi-batch native prefill");
     var withTools=await Send("api/chat",new {model="tools",messages=turns,options,stream=false,tools});
+    Check((int)withTools["prompt_eval_cached_count"]!>=count-1,"Real request lost prefilled tool prefix");
+    try { await library.Prefill(prefix,false,default); throw new Exception("Overwrote conversation KV"); } catch(SettingsException) {}
+    cfg=cfg with {VoicePrefillColdOnly=false};
+    await library.Prefill(prefix,false,default);
     var withoutTools=await Send("api/chat",new {model="tools",messages=turns,options,stream=false});
+    Check((int)withoutTools["prompt_eval_cached_count"]!<count,"Mismatched tools reused invalid prefix");
     Check((int)withTools["prompt_eval_count"]!>(int)withoutTools["prompt_eval_count"]!,"Dropped tool schema");
     await handler.UnloadAsync(CancellationToken.None);
     Check((await Send("api/ps"))["models"]!.AsArray().Count==0,"Unload failed");
@@ -102,6 +113,7 @@ try {
     Console.WriteLine($"Native smoke passed. Reused {last["prompt_eval_cached_count"]} prompt tokens.");
     }
     await StandaloneTest.Run(root.FullName,args[0],args[2]);
+    await SharingTest.Run(root.FullName,args[0],args[2]);
 } finally {
     // Windows can briefly retain the child gateway's working directory
     // after WaitForExitAsync. Retry only sharing violations or a directory

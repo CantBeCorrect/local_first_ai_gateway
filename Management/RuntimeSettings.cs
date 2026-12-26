@@ -31,6 +31,14 @@ public sealed record RuntimeSettings
     public int InstantModelResidencySeconds { get; init; } = 60;
     public int VoiceConversationHoldSeconds { get; init; } = 0;
     public int VoiceSessionMaxSeconds { get; init; } = 180;
+    public string VoiceGpuMode { get; init; } = "auto";
+    public int VoiceLlmReserveMiB { get; init; } = 0;
+    public bool VoicePrefillEnabled { get; init; } = false;
+    public bool VoicePrefillColdOnly { get; init; } = true;
+    public int VoicePrefillMaxTokens { get; init; } = 4096;
+    public int VoicePrefillBatchTokens { get; init; } = 256;
+    public int VoicePrefillYieldMs { get; init; } = 150;
+    public int VoicePrefillTimeoutMs { get; init; } = 3000;
     public string VoicePreparationMode { get; init; } = "off";
     public string VoicePreparationProfile { get; init; } = "voice";
     public int VoicePreparationContextTokens { get; init; } = 0;
@@ -227,6 +235,11 @@ public sealed record RuntimeSettings
             DefaultPriority = (g["DefaultPriority"] ?? "normal").Trim().ToLowerInvariant(), WakeTimeoutSeconds = g.GetValue("WakeTimeoutSeconds",120),
             InferenceEnabled = g.GetValue("InferenceEnabled",true), WakeEnabled = g.GetValue("WakeEnabled",true), WakeRetrySeconds = g.GetValue("WakeRetrySeconds",5), WakePollSeconds = g.GetValue("WakePollSeconds",1),
             MetadataCacheSeconds = g.GetValue("MetadataCacheSeconds",60), ProbeTimeoutSeconds = g.GetValue("ProbeTimeoutSeconds",2), MetadataTimeoutSeconds = g.GetValue("MetadataTimeoutSeconds",3),
+            VoiceGpuMode = r["VoiceGpuMode"] ?? "auto", VoiceLlmReserveMiB = r.GetValue("VoiceLlmReserveMiB",0),
+            VoicePrefillYieldMs = r.GetValue("VoicePrefillYieldMs",150),
+            VoicePrefillColdOnly = r.GetValue("VoicePrefillColdOnly",true),
+            VoicePrefillEnabled = r.GetValue("VoicePrefillEnabled",false), VoicePrefillMaxTokens = r.GetValue("VoicePrefillMaxTokens",4096),
+            VoicePrefillBatchTokens = r.GetValue("VoicePrefillBatchTokens",256), VoicePrefillTimeoutMs = r.GetValue("VoicePrefillTimeoutMs",3000),
             NativeLlamaEnabled = r.GetValue("NativeLlamaEnabled",false),
             NativeLlamaGpuLayers = r.GetValue("NativeLlamaGpuLayers",-1),
             NativeLlamaThreads = r.GetValue("NativeLlamaThreads",0),
@@ -247,6 +260,12 @@ public sealed record RuntimeSettings
         Range(s.LocalPoolHeadroomMiB,0,131072,nameof(s.LocalPoolHeadroomMiB));
         Range(s.InstantModelResidencySeconds,0,3600,nameof(s.InstantModelResidencySeconds));
         Range(s.VoiceConversationHoldSeconds,0,120,nameof(s.VoiceConversationHoldSeconds)); Range(s.VoiceSessionMaxSeconds,30,900,nameof(s.VoiceSessionMaxSeconds));
+        if(s.VoiceGpuMode is not ("auto" or "exclusive" or "legacy")) throw new SettingsException("Invalid voice GPU mode.");
+        Range(s.VoiceLlmReserveMiB,0,131072,nameof(s.VoiceLlmReserveMiB));
+        Range(s.VoicePrefillMaxTokens,64,65536,nameof(s.VoicePrefillMaxTokens));
+        Range(s.VoicePrefillBatchTokens,32,2048,nameof(s.VoicePrefillBatchTokens));
+        Range(s.VoicePrefillYieldMs,10,2000,nameof(s.VoicePrefillYieldMs));
+        Range(s.VoicePrefillTimeoutMs,100,30000,nameof(s.VoicePrefillTimeoutMs));
         if(s.VoicePreparationMode is not ("off" or "awake_only" or "wake_and_prepare")) throw new SettingsException("Voice preparation mode must be off, awake_only or wake_and_prepare.");
         Range(s.VoicePreparationContextTokens,0,2097152,nameof(s.VoicePreparationContextTokens));
         Range(s.VoicePreparationTtlSeconds,5,300,nameof(s.VoicePreparationTtlSeconds));

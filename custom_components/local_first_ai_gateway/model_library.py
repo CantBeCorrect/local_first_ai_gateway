@@ -25,12 +25,15 @@ def comparison_settings(doc):
 
 @websocket_api.websocket_command({
     vol.Required("type"): DOMAIN + "/models",
-    vol.Required("operation"): vol.In(("list", "discover", "add", "detail", "job", "cancel", "browse", "remote_size", "load", "unload")),
+    vol.Required("operation"): vol.In(("list", "voice", "voice_reference", "discover", "add", "detail", "job", "cancel", "browse", "remote_size", "load", "unload")),
     vol.Optional("config_entry_id"): str,
     vol.Optional("provider"): str,
     vol.Optional("model"): str,
+    vol.Optional("agent"): str,
+    vol.Optional("speech"): str,
+    vol.Optional("overlap_ms", default=1000): vol.All(int, vol.Range(min=0, max=5000)),
     vol.Optional("api_key"): str,
-    vol.Optional("kind"): vol.In(("select", "pull", "benchmark", "delete", "calibrate")),
+    vol.Optional("kind"): vol.In(("select", "pull", "benchmark", "compare", "delete", "calibrate")),
     vol.Optional("confirm", default=False): bool,
     vol.Optional("wake", default=False): bool,
     vol.Optional("job_id"): str,
@@ -62,8 +65,22 @@ async def async_models(hass, connection, msg):
     api = runtime.settings.api
     op = msg["operation"]
     try:
-        if op == "list":
+        if op == "voice":
+            from .voice_benchmark import start
+            if not msg.get("model"):
+                raise GatewayError("invalid_value")
+            result = await start(hass, entries[0], connection.user.id, msg)
+        elif op == "voice_reference":
+            reference = await api.voice_runs(limit=1, route="local", model=msg.get("model"))
+            timings = reference["summary"].get("percentiles", {})
+            result = {key: {k: v for k, v in timings.get(key, {}).items()
+                            if k in ("p50", "p95", "count") and type(v) in (float, int)}
+                      for key in ("sttFinalToFirstAudioMs", "sttFinalToPlaybackMs")}
+        elif op == "list":
             result = await api.request("/gateway/manage/models", timeout=15)
+            if result.get("canBenchmarkVoice"):
+                from .voice_benchmark import choices
+                result["voiceChoices"] = choices(hass, api.url)
             # Only expose routing references needed to compare and assign local models.
             doc = runtime.settings.data
             if doc and runtime.settings.last_update_success:
@@ -103,6 +120,9 @@ async def async_models(hass, connection, msg):
             result = await api.request("/gateway/manage/models/job/" + job + "/cancel", method="POST")
         connection.send_result(msg["id"], result)
     except GatewayError as exc:
+        if exc.code == "voice_configuration":
+            connection.send_error(msg["id"], exc.code, "Check the selected Ollama agent, tool permissions and Wyoming TTS entity.")
+            return
         connection.send_error(msg["id"], exc.code, "Model operation failed. Check credentials, model availability and gateway activity.")
 
 

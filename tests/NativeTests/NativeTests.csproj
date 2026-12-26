@@ -11,5 +11,6 @@
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/NativeDesktop.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/NativeModel.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/NativeLibraryStore.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/OllamaSharing.cs" />
   </ItemGroup>
 </Project>

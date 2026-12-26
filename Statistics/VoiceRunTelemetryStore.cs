@@ -133,6 +133,8 @@ public sealed record VoiceRunRecord
         ? null : DeltaMs(HaLastSpeechMonotonic, HaSpeechEndMonotonic);
     public double? SpeechDurationMs => DeltaMs(HaSpeechStartMonotonic, HaSpeechEndMonotonic);
     public double? SpeechEndToSttFinalMs => DeltaMs(HaSpeechEndMonotonic, HaSttFinalMonotonic);
+    public double? SttFinalToFirstAudioMs => DeltaMs(HaSttFinalMonotonic, HaFirstAudioMonotonic);
+    public double? SttFinalToPlaybackMs => DeltaMs(HaSttFinalMonotonic, HaPlaybackStartMonotonic);
     public double? SttFinalToIntentStartMs => DeltaMs(HaSttFinalMonotonic, HaIntentStartMonotonic);
     public double? IntentFirstProgressMs => DeltaMs(HaIntentStartMonotonic, HaIntentFirstProgressMonotonic);
     public double? IntentDurationMs => DeltaMs(HaIntentStartMonotonic, HaIntentEndMonotonic);
@@ -756,6 +758,8 @@ public sealed class VoiceRunTelemetryStore
                 processingToRespondingMs = Percentiles(runs.Select(r => r.ProcessingToRespondingMs)),
                 speechEndToRespondingMs = Percentiles(runs.Select(r => r.SpeechEndToRespondingMs)),
                 listeningToRespondingMs = Percentiles(runs.Select(r => r.ListeningToRespondingMs)),
+                sttFinalToFirstAudioMs = Percentiles(runs.Select(r => r.SttFinalToFirstAudioMs)),
+                sttFinalToPlaybackMs = Percentiles(runs.Select(r => r.SttFinalToPlaybackMs)),
                 endToEndSpeechEndToAudioMs = Percentiles(runs.Select(r => r.EndToEndSpeechEndToAudioMs)),
                 gatewayTotalMs = Percentiles(runs.Select(r => r.GatewayTotalMs)),
                 gatewayFirstByteMs = Percentiles(runs.Select(r => r.GatewayFirstByteMs)),

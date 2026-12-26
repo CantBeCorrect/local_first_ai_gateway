@@ -52,6 +52,25 @@ class Api:
 
 
 class VoiceRunEventBridgeTests(unittest.IsolatedAsyncioTestCase):
+    def test_prefill_requires_unique_live_stt_context(self):
+        obj = types.SimpleNamespace
+        entity = "assist_satellite.kitchen"
+        run = obj(context=object(), satellite_id=entity, _started=True, _ended=False, end_stage="tts")
+        events = [obj(type="run-start", data={"satellite_id":entity, "conversation_id":"turn"}), obj(type="stt-start")]
+        runs = {"run":run}
+        hass = obj(data={"assist_pipeline":obj(pipeline_debug={"pipeline":{"run":obj(events=events)}},
+                                               pipeline_runs=obj(_pipeline_runs={"pipeline":runs}))})
+        self.assertIs(mod._listening_run(hass, entity), run)
+        self.assertIsNone(mod._listening_run(hass, "assist_satellite.other"))
+        runs["other"] = run
+        self.assertIsNone(mod._listening_run(hass, entity))
+        del runs["other"]
+        hass.data["conversation_chat_logs"] = {"turn":object()}
+        self.assertIsNone(mod._listening_run(hass, entity))
+        del hass.data["conversation_chat_logs"]
+        events.append(obj(type="stt-end"))
+        self.assertIsNone(mod._listening_run(hass, entity))
+
     async def test_legacy_default_payload_unchanged(self):
         hass = FakeHass()
         api = Api({'protocolVersion': 1, 'runEvents': True})

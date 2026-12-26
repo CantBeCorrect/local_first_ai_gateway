@@ -29,6 +29,12 @@ class GatewayModelsCard extends HTMLElement {
       .vram { display:flex; background:var(--divider-color,#ddd); height:10px; border-radius:6px; overflow:hidden; }
       .vram span { flex-shrink:0 }
       .compare section button { margin:4px; }
+      .engine-results { overflow:auto; margin:10px 0; }
+      .engine-results table { width:100%; border-collapse:collapse; font-size:.86rem; font-variant-numeric:tabular-nums; }
+      .engine-results td, .engine-results th { padding:7px 4px; border-bottom:1px solid var(--divider-color); text-align:end; }
+      .engine-results th:first-child { text-align:start; font-weight:500; color:var(--secondary-text-color); }
+      .engine-results td { white-space:nowrap; }
+      .engine-results .better { font-weight:700; color:var(--primary-color); }
     `;
     this.comparison=elem('div');this.comparison.className='panel compare';this.comparison.hidden=true;card.append(this.comparison);
     const upper=elem('div');upper.className='grid2';
@@ -50,7 +56,7 @@ class GatewayModelsCard extends HTMLElement {
     this.remote=elem('div');this.remote.className='models';localPanel.append(this.remote);
     const localrow=elem('div');localrow.className='row';this.tag=elem('input');this.tag.type='text';
     localrow.append(this.tag,this.button('Select / install',()=>this.job('select',this.tag.value.trim())),this.button('Download only',()=>this.job('pull',this.tag.value.trim())));
-    localPanel.append(localrow);const optRow=elem('div');optRow.className='row';this.wake=elem('input');this.wake.type='checkbox';const label=elem('label','Wake desktop if necessary ');label.append(this.wake);this.afterBenchmark=elem('input');this.afterBenchmark.type='checkbox';const benchmarkLabel=elem('label','Benchmark after install/select ');benchmarkLabel.append(this.afterBenchmark);this.scenario=elem('select');this.scenario.setAttribute('aria-label','Benchmark workload');for(const [v,t] of [['simple','Simple generation'],['json','Structured JSON'],['tool','Tool calling'],['context','Context recall']]){const o=elem('option',t);o.value=v;this.scenario.append(o);}optRow.append(label,benchmarkLabel,this.scenario);localPanel.append(optRow);this.local=elem('div');this.local.className='models';localPanel.append(this.local);
+    localPanel.append(localrow);const optRow=elem('div');optRow.className='row';this.wake=elem('input');this.wake.type='checkbox';const label=elem('label','Wake desktop if necessary ');label.append(this.wake);this.afterBenchmark=elem('input');this.afterBenchmark.type='checkbox';const benchmarkLabel=elem('label','Benchmark after install/select ');benchmarkLabel.append(this.afterBenchmark);this.scenario=elem('select');this.scenario.setAttribute('aria-label','Benchmark workload');for(const [v,t] of [['simple','Simple generation'],['json','Structured JSON'],['tool','Tool calling'],['context','Context recall']]){const o=elem('option',t);o.value=v;this.scenario.append(o);}optRow.append(label,benchmarkLabel,this.scenario);localPanel.append(optRow,this.voiceControls());this.local=elem('div');this.local.className='models';localPanel.append(this.local);
     upper.append(localPanel,cloudPanel);card.append(upper);
     const lower=elem('div');lower.className='grid2';lower.style.marginBottom='0';
     const jobsPanel=elem('div');jobsPanel.className='panel';jobsPanel.append(elem('h3','Operations and benchmark results'));this.jobs=elem('div');jobsPanel.append(this.jobs);
@@ -315,7 +321,7 @@ class GatewayModelsCard extends HTMLElement {
     this.tag.value='';
     this.localHeading.textContent=native?'Local GGUF models':'Local Ollama models';
     this.localNote.textContent=native
-      ? 'Search public Hugging Face repositories, choose a single GGUF file and check its size. Downloads resume on retry and are verified before installation. Use Details to check tool support.'
+      ? 'Search public Hugging Face repositories, choose a single GGUF file and check its size. Downloads resume on retry and are verified before installation. Dual installations share compatible downloads with Ollama. Use Details to check tool support.'
       : 'Select an installed model or enter an exact Ollama library tag. A missing model is downloaded and verified before changing the active model.';
     this.libraryLink.textContent=native?'Browse GGUF models':'Browse Ollama library';
     this.libraryLink.href=native?'https://huggingface.co/models?library=gguf':'https://ollama.com/search';
@@ -348,10 +354,156 @@ class GatewayModelsCard extends HTMLElement {
       return;
     }
     this.remote.replaceChildren();for(const m of models.slice(0,200)){const section=elem('section');section.append(elem('strong',m.id));const row=elem('div');row.className='row';if(!tags){row.append(this.button('Variants',()=>this.run(async()=>{const r=await this.ws('browse',{family:m.id});this.renderRemote(r.models||[],true);})));}row.append(this.button('Check download size',()=>this.run(async()=>{const r=await this.ws('remote_size',{model:m.id});const label=elem('p',`Download layers: ${gb(r.bytes)} (public manifest; not a VRAM estimate)`);section.append(label);const hardware=this.doc.hardware;if(!hardware?.stale&&r.bytes>0&&hardware.sample?.diskFreeBytes!=null&&r.bytes>hardware.sample.diskFreeBytes)section.append(elem('p','Download may exceed free disk space.'));if(!hardware?.stale&&r.bytes>0&&hardware.sample?.gpus?.length){const total=Math.max(...hardware.sample.gpus.map(g=>g.vramTotalBytes||0));const free=Math.max(...hardware.sample.gpus.map(g=>Math.max(0,(g.vramTotalBytes||0)-(g.vramUsedBytes||0))));if(total>0)section.append(elem('p',r.bytes>total?'Model files exceed a single GPU’s total VRAM; offload may be needed.':r.bytes>free?'Model files exceed currently free VRAM; loading may require evicting models.':'Model files fit within currently free VRAM by size alone; context and runtime overhead are not included.'));}})),this.button('Select / install',()=>this.job('select',m.id)));section.append(row);this.remote.append(section);}if(!models.length)this.remote.append(elem('p','No results. Enter an exact model tag instead.'));}
-  renderLocal(){this.local.replaceChildren();const models=this.doc.local||[];const loaded=models.filter(m=>m.running);this.local.append(elem('p',`Active: ${this.doc.activeModel||'None'} · ${this.doc.online?'Desktop reachable':'Desktop offline / last known inventory'}`));if(loaded.length){const bar=elem('section');bar.append(elem('strong',`Loaded in VRAM (${loaded.length})`));const barRow=elem('div');barRow.className='row';for(const m of loaded){const label=m.vramBytes!=null?`Unload ${m.id} (${gb(m.vramBytes)})`:`Unload ${m.id}`;barRow.append(this.button(label,()=>this.unloadModel(m.id)));}if(loaded.length>1)barRow.append(this.button('Unload all',()=>this.unloadModel(null)));bar.append(barRow);this.local.append(bar);}for(const m of models){const section=elem('section');section.append(elem('strong',m.id));this.chips(section,[...(m.running?['Loaded',...(m.loadedContext?[`Context ${m.loadedContext}`]:[])]:[]),`${gb(m.bytes)} disk`,m.vramBytes===null||m.vramBytes===undefined?'VRAM unknown / not loaded':`${gb(m.vramBytes)} reported VRAM`,m.parameters||'Parameters unknown',m.quantization||'Quantization unknown',...(m.loadedBytes!=null&&m.vramBytes!=null?[`${gb(Math.max(0,m.loadedBytes-m.vramBytes))} reported non-VRAM memory`]:[]),...this.speedChips(m.id,'local')]);const row=elem('div');row.className='row';if(m.running){row.append(this.button('Unload',()=>this.unloadModel(m.id)));}else{row.append(this.button('Load',()=>this.loadModel(m.id)));}row.append(this.button('Details',()=>this.run(async()=>{const d=await this.ws('detail',{model:m.id});section.append(elem('p',`Context: ${d.context??'Unknown'} · Capabilities: ${(d.capabilities||[]).join(', ')||'Unknown'}`));})),this.button('Select',()=>this.job('select',m.id)),this.button('Benchmark',()=>this.job('benchmark',m.id)),this.button('Calibrate VRAM',()=>this.calibrate(m.id)));if((!this.native || m.source==='huggingface') && (this.doc.activeModel||'').replace(/:latest$/,'').toLowerCase()!==m.id.replace(/:latest$/,'').toLowerCase())row.append(this.button('Delete download',()=>this.job('delete',m.id)));section.append(row);this.local.append(section);}}
+  sharingChips(m){
+    if(!this.native)return [];
+    if(m.source==='ollama_import')return ['From Ollama · read only'];
+    const label={
+      shared:'Shared with Ollama',pending:'Ollama sharing pending',failed:'Ollama sharing failed · native available',
+      unsupported:'Tag unsupported by Ollama',conflict:'Ollama tag already in use',unlinked:'Ollama entry removed'
+    }[m.ollamaShare];
+    return typeof label==='string'?[label]:[];
+  }
+  voiceControls(){
+    const panel=elem('details');panel.hidden=true;
+    panel.append(elem('summary','Voice benchmark settings'));
+    const field=(title,tag)=>{
+      const label=elem('label',title+' '),control=elem(tag);
+      label.append(control);panel.append(label);return control;
+    };
+    this.voiceAgent=field('Ollama conversation agent','select');
+    this.voiceSpeech=field('Wyoming speech','select');
+    this.voiceWindow=field('Simulated transcription window (ms)','input');
+    Object.assign(this.voiceWindow,{type:'number',min:'0',max:'5000',value:'1000',required:true});
+    panel.append(elem('p','Use a fresh prompt and tool definitions for your administrator account. Choose a Wyoming voice to measure audio without playback. Unload the models before starting.'));
+    this.voicePanel=panel;
+    return panel;
+  }
+  refreshVoice(){
+    const choices=this.doc.voiceChoices;
+    this.voicePanel.hidden=!choices;
+    if(!choices)return;
+    const set=(select,ids,empty)=>{
+      const prev=select.value;
+      select.replaceChildren();
+      if(empty)select.append(new Option(empty,''));
+      for(const id of ids||[])select.append(new Option(this._hass.states?.[id]?.attributes?.friendly_name||id,id));
+      if(prev && ids?.includes(prev))select.value=prev;
+    };
+    set(this.voiceAgent,choices.agents,choices.agents?.length?'':'No available Ollama agent');
+    set(this.voiceSpeech,choices.speech,'Text timing only');
+  }
+  voiceJob(model){
+    const agent=this.voiceAgent.value,speech=this.voiceSpeech.value;
+    if(!agent||!this.voiceWindow.checkValidity()){
+      this.voicePanel.open=true;
+      this.voicePanel.scrollIntoView({block:'nearest'});
+      this.message.textContent='Select an Ollama agent and a window from 0 to 5000 ms.';
+      return;
+    }
+    const engines=this.doc.canCompareBackends?'both local engines':'native llama.cpp';
+    const question='Benchmark '+model+' on '+engines+'? This sends the system prompt and tool definitions prepared for your administrator account by '+agent+' to the desktop. '+(speech?'Generated replies go to '+speech+' for synthesis without playback. ':'Only text replies are timed. ')+'No tools run. This occupies the local inference slot for several minutes.';
+    if(!confirm(question))return;
+    this.run(async()=>{
+      await this.ws('voice',{model,agent,speech,overlap_ms:this.voiceWindow.valueAsNumber,confirm:true,wake:this.wake.checked});
+      await this.refresh();this.jobs.scrollIntoView({block:'nearest'});
+    });
+  }
+  voiceResults(section,voice,model){
+    const ms=n=>Number.isFinite(n)?n.toFixed(1)+' ms':'—';
+    const timing=t=>t?.count?ms(t.p50)+' / '+ms(t.p95)+' ('+t.count+')':'—';
+    const percent=n=>Number.isFinite(n)?n.toFixed(1)+'%':'—';
+    section.append(elem('p',voice.overlapMs+' ms overlap · '+voice.tools+' tools · '+(voice.synthesize?'Wyoming audio':'Text only')));
+    for(const [name,engine] of [['Ollama',voice.ollama],['llama.cpp',voice.native]]){
+      if(!engine)continue;
+      const wrap=elem('div');wrap.className='engine-results';
+      const table=elem('table');table.setAttribute('aria-label',name+' voice benchmark');
+      const head=elem('tr');
+      for(const label of [name,'Model only','Early prompt'])head.append(elem('th',label));
+      table.append(head);
+      const row=(label,format)=>{
+        const tr=elem('tr');tr.append(elem('th',label));
+        for(const mode of [engine.baseline,engine.early])tr.append(elem('td',format(mode)));
+        table.append(tr);
+      };
+      row('First reply',m=>ms(m.firstReplyMs?.p50));
+      row('All replies',m=>timing(m.replyMs));
+      if(voice.synthesize)row('First audio',m=>timing(m.audioMs));
+      row('Complete replies',m=>m.replyMs.count+' / '+m.speechTrials);
+      row('Early processing',m=>ms(m.primeMs?.p50));
+      row('First prompt cached',m=>percent(m.firstCachedPercent));
+      row('Later prompts cached',m=>percent(m.laterCachedPercent));
+      row('Exact tool calls',m=>m.toolTrials?m.toolPasses+' / '+m.toolTrials:'—');
+      wrap.append(table);section.append(wrap);
+      const saved=voice.synthesize?engine.firstAudioSavedMs:engine.firstReplySavedMs;
+      if(saved?.count) section.append(elem('p',name+' · First-turn '+(voice.synthesize?'audio':'reply')+' arrived '+ms(Math.abs(saved.p50))+(saved.p50<0?' later':' earlier')+' with early processing (median of '+saved.count+' pairs).'));
+    }
+    section.append(elem('p','All replies and audio show p50 / p95 (samples) from simulated transcript completion. Audio includes synthesis and network time. Missing values show —. Small samples make p95 sensitive to a single slow turn.'));
+    const reference=elem('p');
+    section.append(this.button('Check recorded Assist timings',()=>this.run(async()=>{
+      const data=await this.ws('voice_reference',{model});
+      reference.textContent='Recorded local runs for this model across backends, from final transcript · First audio '+timing(data.sttFinalToFirstAudioMs)+' · Playback start '+timing(data.sttFinalToPlaybackMs);
+    })),reference);
+  }
+  compareEngines(model){
+    const text='Compare Ollama and llama.cpp on '+model+'? Both engines must be unloaded. This runs local synthetic prompts and three simulated tool requests on each engine. No tools are executed. The benchmark releases each test model and leaves your settings unchanged.';
+    if(!confirm(text))return;
+    this.run(async()=>{
+      await this.ws('job',{kind:'compare',model,confirm:true,wake:this.wake.checked});
+      await this.refresh();
+      this.jobs.scrollIntoView({block:'nearest'});
+    });
+  }
+  engineResults(section,comparison,model){
+    const {ollama,native,context,phase}=comparison;
+    section.append(elem('p',phase+' · '+context+' token context'));
+    if(comparison.voice)return this.voiceResults(section,comparison.voice,model);
+    if(!ollama&&!native)return;
+    const wrap=elem('div');wrap.className='engine-results';
+    const table=elem('table');table.setAttribute('aria-label','Backend benchmark results');
+    const header=elem('tr');
+    for(const text of ['Measurement','Ollama','llama.cpp']){
+      const th=elem('th',text);th.scope='col';header.append(th);
+    }
+    table.append(header);
+    const row=(title,field,format,direction=0)=>{
+      const tr=elem('tr'),label=elem('th',title);label.scope='row';tr.append(label);
+      for(const [engine,other] of [[ollama,native],[native,ollama]]){
+        const value=engine?.[field],alt=other?.[field];
+        const cell=elem('td',Number.isFinite(value)?format(value,engine):'—');
+        if(Number.isFinite(value)&&Number.isFinite(alt)&&(value-alt)*direction>0)cell.className='better';
+        tr.append(cell);
+      }
+      table.append(tr);
+    };
+    const ms=n=>n.toFixed(1)+' ms';
+    row('Cold first token','coldFirstMs',ms,-1);
+    row('Warm first token','warmFirstMs',ms,-1);
+    row('Repeated first token','repeatFirstMs',ms,-1);
+    row('Generation','tokensPerSecond',n=>n.toFixed(1)+' tok/s',1);
+    row('Fresh prompt','freshPromptMs',ms,-1);
+    row('Repeated prompt','repeatPromptMs',ms,-1);
+    row('Repeated tokens cached','cachedPercent',n=>n.toFixed(1)+'%',1);
+    row('Resident VRAM increase','residentVramDeltaBytes',gb,-1);
+    row('Valid tool calls','toolPasses',(n,e)=>e.toolsRejected?'Rejected':n+' / '+e.toolTrials);
+    wrap.append(table);section.append(wrap);
+    section.append(elem('p','Warm and repeated times are medians of three trials. First token includes reasoning. VRAM is the sampled desktop increase. A dash means no measurement.'));
+  }
+  renderLocal(){this.refreshVoice();this.local.replaceChildren();const models=this.doc.local||[];const loaded=models.filter(m=>m.running);this.local.append(elem('p',`Active: ${this.doc.activeModel||'None'} · ${this.doc.online?'Desktop reachable':'Desktop offline / last known inventory'}`));if(loaded.length){const bar=elem('section');bar.append(elem('strong',`Loaded in VRAM (${loaded.length})`));const barRow=elem('div');barRow.className='row';for(const m of loaded){const label=m.vramBytes!=null?`Unload ${m.id} (${gb(m.vramBytes)})`:`Unload ${m.id}`;barRow.append(this.button(label,()=>this.unloadModel(m.id)));}if(loaded.length>1)barRow.append(this.button('Unload all',()=>this.unloadModel(null)));bar.append(barRow);this.local.append(bar);}for(const m of models){const section=elem('section');section.append(elem('strong',m.id));this.chips(section,[...this.sharingChips(m),...(m.running?['Loaded',...(m.loadedContext?[`Context ${m.loadedContext}`]:[])]:[]),`${gb(m.bytes)} disk`,m.vramBytes===null||m.vramBytes===undefined?'VRAM unknown / not loaded':`${gb(m.vramBytes)} reported VRAM`,m.parameters||'Parameters unknown',m.quantization||'Quantization unknown',...(m.loadedBytes!=null&&m.vramBytes!=null?[`${gb(Math.max(0,m.loadedBytes-m.vramBytes))} reported non-VRAM memory`]:[]),...this.speedChips(m.id,'local')]);const row=elem('div');row.className='row';if(m.running){row.append(this.button('Unload',()=>this.unloadModel(m.id)));}else{row.append(this.button('Load',()=>this.loadModel(m.id)));}row.append(this.button('Details',()=>this.run(async()=>{const d=await this.ws('detail',{model:m.id});section.append(elem('p',`Context: ${d.context??'Unknown'} · Capabilities: ${(d.capabilities||[]).join(', ')||'Unknown'}`));})),this.button('Select',()=>this.job('select',m.id)),this.button('Benchmark',()=>this.job('benchmark',m.id)),this.button('Calibrate VRAM',()=>this.calibrate(m.id)));if(this.doc.canCompareBackends && (!this.native || m.ollamaShare==='shared' || m.source==='ollama_import')){
+      const button=this.button('Compare backends',()=>this.compareEngines(m.id));
+      button.disabled=loaded.length>0 || (this.doc.jobs||[]).some(j=>['running','waiting_for_desktop'].includes(j.state));
+      button.title=button.disabled?'Unload running models and finish pending jobs first.':'Run the same GGUF on Ollama and llama.cpp';
+      row.append(button);
+    }
+    if(this.doc.voiceChoices && (!this.doc.canCompareBackends || !this.native || m.ollamaShare==='shared' || m.source==='ollama_import')){
+      const button=this.button('Voice benchmark',()=>this.voiceJob(m.id));
+      button.disabled=loaded.length>0 || (this.doc.jobs||[]).some(j=>['running','waiting_for_desktop'].includes(j.state));
+      button.title=button.disabled?'Unload running models and finish pending jobs first.':'Test the Home Assistant prompt and speech latency';
+      row.append(button);
+    }
+    if((!this.native || m.source==='huggingface') && (this.doc.activeModel||'').replace(/:latest$/,'').toLowerCase()!==m.id.replace(/:latest$/,'').toLowerCase())row.append(this.button('Delete download',()=>this.job('delete',m.id)));section.append(row);this.local.append(section);}}
   loadModel(model){if(!model)return;this.run(async()=>{await this.ws('load',{model,confirm:true,wake:this.wake.checked});await this.refresh();});}
   unloadModel(model){this.run(async()=>{await this.ws('unload',{...(model?{model}:{}),confirm:true});await this.refresh();});}
-  job(kind,model){if(!model)return;if(!confirm(`${kind} ${model}? ${kind==='delete'?'This removes the downloaded model from this desktop.':'Local model work can temporarily occupy the inference slot.'}`))return;this.run(async()=>{await this.ws('job',{kind,model,confirm:true,wake:this.wake.checked,benchmark:kind==='select'&&this.afterBenchmark.checked,scenario:this.scenario.value});await this.refresh();});}
+  job(kind,model){if(!model)return;if(!confirm(`${kind} ${model}? ${kind==='delete'?'This removes the entry from the selected backend. A shared model stays available through the other backend and may still occupy disk space.':'Local model work can temporarily occupy the inference slot.'}`))return;this.run(async()=>{await this.ws('job',{kind,model,confirm:true,wake:this.wake.checked,benchmark:kind==='select'&&this.afterBenchmark.checked,scenario:this.scenario.value});await this.refresh();});}
   calibrate(model){
     const context=Number(prompt('Allocated context (tokens, 128–65536)','4096'));
     if(!Number.isInteger(context)||context<128||context>65536)return;
@@ -361,7 +513,7 @@ class GatewayModelsCard extends HTMLElement {
     const apply=confirm('Apply the resulting conservative cold-load plan automatically if validation passes and settings are unchanged? Cancel keeps the result for manual review.');
     this.run(async()=>{await this.ws('job',{kind:'calibrate',model,confirm:true,wake:this.wake.checked,calibration_context:context,calibration_budget_mib:budget,apply_calibration:apply});await this.refresh();});
   }
-  renderJobs(){this.jobs.replaceChildren();for(const j of (this.doc.jobs||[]).slice(0,20)){const section=elem('section');section.append(elem('strong',`${j.kind} · ${j.model} · ${j.state}${j.kind==='benchmark'?' · '+j.scenario:''}`));if(j.total>0&&j.state==='running'){const p=elem('progress');p.max=j.total;p.value=j.completed||0;section.append(p,elem('p',`Current blob: ${gb(j.completed)} / ${gb(j.total)}`));}if(j.seconds!=null)this.chips(section,[`Total ${time(j.seconds)}`,`${j.tokensPerSecond?.toFixed(1)??'Unknown'} tok/s`,`Load ${time(j.loadSeconds)}`,`Prompt ${time(j.promptSeconds)}`,...(j.checkPassed==null?[]:[j.checkPassed?'Check passed':'Check failed'])]);if(j.calibrationPlan){this.chips(section,[`Context ${j.calibrationContext}`,`Observed incremental high-water ${gb(j.calibrationSampledPeakBytes)}`,`Resident ${gb(j.calibrationResidentBytes)}`,`${j.calibrationSamples} distinct samples`,`Sample-based recommendation ${j.calibrationRecommendedMiB??"Unknown"} MiB`,`Reservation ${j.calibrationBudgetMiB} MiB`,j.calibrationApplied?'Plan applied':'Plan not applied']);section.append(elem('code',j.calibrationPlan));}if(j.error)section.append(elem('p',j.error));if(['running','waiting_for_desktop'].includes(j.state))section.append(this.button('Cancel',()=>this.run(async()=>{await this.ws('cancel',{job_id:j.id});await this.refresh();})));if(['failed','cancelled','interrupted','installed_not_selected'].includes(j.state)&&j.kind!=='storage')section.append(this.button('Retry',()=>j.kind==='calibrate'?this.calibrate(j.model):this.job(j.kind,j.model)));this.jobs.append(section);}if(!this.doc.jobs?.length)this.jobs.append(elem('p','No model jobs yet.'));}
+  renderJobs(){this.jobs.replaceChildren();for(const j of (this.doc.jobs||[]).slice(0,20)){const section=elem('section');section.append(elem('strong',`${j.kind} · ${j.model} · ${j.state}${j.kind==='benchmark'?' · '+j.scenario:''}`));if(j.comparison)this.engineResults(section,j.comparison,j.model);if(j.total>0&&j.state==='running'){const p=elem('progress');p.max=j.total;p.value=j.completed||0;section.append(p,elem('p',`Current blob: ${gb(j.completed)} / ${gb(j.total)}`));}if(j.seconds!=null)this.chips(section,[`Total ${time(j.seconds)}`,`${j.tokensPerSecond?.toFixed(1)??'Unknown'} tok/s`,`Load ${time(j.loadSeconds)}`,`Prompt ${time(j.promptSeconds)}`,...(j.checkPassed==null?[]:[j.checkPassed?'Check passed':'Check failed'])]);if(j.calibrationPlan){this.chips(section,[`Context ${j.calibrationContext}`,`Observed incremental high-water ${gb(j.calibrationSampledPeakBytes)}`,`Resident ${gb(j.calibrationResidentBytes)}`,`${j.calibrationSamples} distinct samples`,`Sample-based recommendation ${j.calibrationRecommendedMiB??"Unknown"} MiB`,`Reservation ${j.calibrationBudgetMiB} MiB`,j.calibrationApplied?'Plan applied':'Plan not applied']);section.append(elem('code',j.calibrationPlan));}if(j.error)section.append(elem('p',j.error));if(['running','waiting_for_desktop'].includes(j.state))section.append(this.button('Cancel',()=>this.run(async()=>{await this.ws('cancel',{job_id:j.id});await this.refresh();})));if(['failed','cancelled','interrupted','installed_not_selected'].includes(j.state)&&j.kind!=='storage')section.append(this.button('Retry',()=>j.kind==='calibrate'?this.calibrate(j.model):j.kind==='compare'?this.compareEngines(j.model):j.kind==='voice'?this.voiceJob(j.model):this.job(j.kind,j.model)));this.jobs.append(section);}if(!this.doc.jobs?.length)this.jobs.append(elem('p','No model jobs yet.'));}
   renderStats(){this.stats.replaceChildren();const metric=this.sort.value;const rows=[...(this.doc.performance||[])].sort((a,b)=>metric==='meanTotalSeconds'?(a[metric]??Infinity)-(b[metric]??Infinity):(b[metric]??-1)-(a[metric]??-1));for(const p of rows){const section=elem('section');section.append(elem('strong',`${p.model} · ${p.provider||p.route||'unknown'}`));this.chips(section,[`${p.samples} accepted requests`,`First byte ${time(p.meanFirstByteSeconds)}`,`Total ${time(p.meanTotalSeconds)}`,...(p.route==='cloud'?[`First content ${time(p.meanCloudFirstContentSeconds)}`,`Observed output ${p.meanObservedCloudTokensPerSecond?.toFixed(1)??'Unknown'} tok/s (estimate)`]:[`Generation ${p.meanTokensPerSecond?.toFixed(1)??'Unknown'} tok/s`,`Local first progress ${time(p.meanLocalFirstProgressSeconds)}`,`Mean prompt cache hit ${p.meanPromptCacheHitPercent?.toFixed(1)??'Unknown'}%`,`Uncached prompt ${p.meanUncachedPromptTokensPerSecond?.toFixed(1)??'Unknown'} tok/s`]),`Effective ${p.meanEffectiveTokensPerSecond?.toFixed(1)??'Unknown'} tok/s`]);this.stats.append(section);}if(!this.doc.performance?.length)this.stats.append(elem('p','No retained successful inference measurements.'));}
 }
 if(!customElements.get('local-first-ai-gateway-models'))customElements.define('local-first-ai-gateway-models',GatewayModelsCard);

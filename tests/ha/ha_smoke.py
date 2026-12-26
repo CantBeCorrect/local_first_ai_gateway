@@ -412,6 +412,46 @@ async def validate_web_lookup():
                 home_tools = [tool.name for tool in home.tools]
                 assert "control_entities" in home_tools and "search_web" not in home_tools
 
+                # Use HA's real ChatLog and Ollama formatter with the authorized
+                # dynamic API. Neither the conversation agent nor a tool should run.
+                from contextvars import ContextVar
+                from homeassistant.components import conversation, tts
+                voice = importlib.import_module(PREFIX + ".voice_benchmark")
+                agent = SimpleNamespace(entry=ollama, subentry=SimpleNamespace(
+                    data={**options, "prompt": "Synthetic voice check", "num_ctx": 4096}))
+                active = ContextVar("benchmark", default=None)
+                with (
+                    patch.object(voice, "choices", return_value={"agents":["conversation.web"], "speech":["tts.piper"]}),
+                    patch.object(adapter.ha_chat_log, "current_chat_log", active),
+                    patch.object(conversation, "async_get_agent", return_value=agent),
+                    patch.object(llm, "async_get_api", AsyncMock(return_value=home)) as authorize,
+                ):
+                    data = await voice._prepare(hass, None, "conversation.web", "tts.piper", 750, gateway.data["url"])
+                    assert active.get() is None and data["context"] == 4096 and data["synthesize"]
+                    assert data["systemPrompt"].startswith("Synthetic voice check") and data["overlapMs"] == 750
+                    assert authorize.await_args.args[2].agent_id == "conversation.web"
+                    assert any(p["tool"] == "search_entities" for p in data["probes"])
+                    assert data["tools"] == [_format_tool(t, home.custom_serializer) for t in home.tools]
+                    from homeassistant.core import Context
+                    run = SimpleNamespace(context=Context(), device_id="kitchen", satellite_id="assist_satellite.kitchen",
+                                          pipeline=SimpleNamespace(conversation_language="en"))
+                    live = await voice._prepare(hass, None, "conversation.web", None, 0, gateway.data["url"], run=run)
+                    caller = authorize.await_args.args[2]
+                    assert caller.context is run.context and caller.device_id == run.device_id
+                    assert live["alias"] == options["model"] and live["tools"] == data["tools"]
+                    assert set(live) == {"systemPrompt", "tools", "context", "think", "alias"}
+                    assert active.get() is None
+                    assert not requests
+                    async def audio_chunks():
+                        yield b"RIFF" + bytes(4) + b"WAVE" + bytes(24) + b"data" + bytes(4)
+                        yield b"pcm"
+                    stream = Mock()
+                    stream.async_stream_result = audio_chunks
+                    with patch.object(tts, "async_create_stream", return_value=stream):
+                        assert await voice._first_audio(hass, "tts.piper", "Short test")
+                        assert not await voice._first_audio(hass, "tts.other", "Short test")
+                        assert await anext(stream.async_set_message_stream.call_args.args[0]) == "Short test"
+
                 gateway.options[adapter.CONF_BRAVE_SEARCH_KEY] = "search-secret"
                 instance = await get_api()
                 assert [tool.name for tool in instance.tools] == [*home_tools, "search_web"]

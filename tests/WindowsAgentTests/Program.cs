@@ -158,7 +158,6 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
     var fakeVram = new FakeVramProvider { FreeVramMiB = 512 };
     var fakeSidecar = new FakeSidecarRuntime();
     bool desktopProtected = false;
-    bool ollamaWarming = false;
     var sidecarHandler = new FakeSidecarHttpHandler();
     using var sidecarHttp = new HttpClient(sidecarHandler);
 
@@ -170,7 +169,6 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
         fakeVram,
         fakeSidecar,
         isDesktopProtected: () => desktopProtected,
-        isOllamaWarming: () => ollamaWarming,
         sidecarHttp: sidecarHttp,
         sidecarProxyTimeout: TimeSpan.FromMilliseconds(80),
         log: msg => { lock (tseLogs) tseLogs.Add(msg); });
@@ -284,7 +282,6 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
         fakeVram,
         new FakeSidecarRuntime(),
         isDesktopProtected: () => false,
-        isOllamaWarming: () => false,
         sidecarHttp: sidecarHttp,
         sidecarProxyTimeout: TimeSpan.FromMilliseconds(80),
         requireGpuVram: false);
@@ -317,7 +314,6 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
         fakeVram,
         cpuSidecar,
         isDesktopProtected: () => desktopProtected,
-        isOllamaWarming: () => ollamaWarming,
         sidecarHttp: sidecarHttp,
         sidecarProxyTimeout: TimeSpan.FromMilliseconds(80),
         requireGpuVram: false);
@@ -336,6 +332,25 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
         $"Sufficient VRAM /stt/finish must run GPU and mark WhisperGpuLoaded=true, got {(int)gpuSttResp.StatusCode}: {gpuSttBody}");
     Check(sidecarHandler.LastSttMode == "gpu_then_cpu", $"Expected forwarded X-Stt-Mode=gpu_then_cpu, got {sidecarHandler.LastSttMode}");
 
+    var leaseId=Guid.NewGuid();
+    async Task<HttpStatusCode> Claim(Guid id,bool release,int peak=2048) {
+        var json=System.Text.Json.JsonSerializer.Serialize(new {id,release,peakMiB=peak,headroomMiB=512,leaseSeconds=60});
+        using var resp=await sttClient.PostAsync("/gpu/llm",new StringContent(json));
+        return resp.StatusCode;
+    }
+    Check(await Claim(leaseId,false)==HttpStatusCode.OK && sttMgr.WhisperGpuLoaded,"Keep Whisper when both fit");
+    Check(await Claim(Guid.NewGuid(),true)==HttpStatusCode.OK && await Claim(Guid.NewGuid(),false)==HttpStatusCode.Conflict,"Stale release displaced active load");
+    using (var preview = await sttClient.PostAsync("/stt/preview", new ByteArrayContent([1, 2])))
+        Check(preview.StatusCode == HttpStatusCode.ServiceUnavailable && sttMgr.WhisperGpuLoaded,
+            "Skip Whisper preview during model load and preserve the resident context");
+    using(var claimed=await sttClient.PostAsync("/stt/finish",new ByteArrayContent([1,2])))
+        Check(claimed.IsSuccessStatusCode && sidecarHandler.LastSttMode=="cpu_only" && sttMgr.WhisperGpuLoaded,"Serve STT on CPU during load without discarding resident state");
+    Check(await Claim(leaseId,true)==HttpStatusCode.OK,"Release GPU");
+    using (var preview = await sttClient.PostAsync("/stt/preview", new ByteArrayContent([1, 2])))
+        Check(preview.IsSuccessStatusCode, "Preview resumes once the model load releases the GPU");
+    using(var resumed=await sttClient.PostAsync("/stt/finish",new ByteArrayContent([1,2])))
+        Check(resumed.IsSuccessStatusCode && sidecarHandler.LastSttMode=="gpu_then_cpu","Resume GPU after model load");
+
     // Drop free VRAM below running floor (1536 - 896 = 640 MiB -> set 400 MiB): must unload GPU + downgrade to cpu_only and return 200!
     int unloadsBefore = sidecarHandler.UnloadGpuCalls;
     fakeVram.FreeVramMiB = 400;
@@ -350,6 +365,10 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
     Check(sidecarHandler.UnloadGpuCalls == unloadsBefore + 1 && cpuSidecar.IsRunning && cpuSidecar.StopCalls == 0,
         "VRAM downgrade must call /stt/unload-gpu without killing sidecar");
 
+    sidecarHandler.RejectRelease=true;
+    Check(await Claim(leaseId,false,9999)==HttpStatusCode.ServiceUnavailable,"Unverified GPU release granted a lease");
+    sidecarHandler.RejectRelease=false;
+    Check(await Claim(leaseId,false,9999)==HttpStatusCode.OK && await Claim(leaseId,true)==HttpStatusCode.OK,"Recover after verified unload");
     // 7n. /stt/unload-gpu releases GPU context while preserving sidecar liveness.
     int gpuUnloads2 = sidecarHandler.UnloadGpuCalls;
     var unloadGpuResp = await sttClient.PostAsync("/stt/unload-gpu", new StringContent(""));
@@ -404,6 +423,7 @@ sealed class FakeSidecarHttpHandler : HttpMessageHandler
 {
     public int DelayMs { get; set; }
     public string? LastSttMode { get; private set; }
+    public bool RejectRelease;
     public int UnloadGpuCalls { get; private set; }
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -436,7 +456,7 @@ sealed class FakeSidecarHttpHandler : HttpMessageHandler
             {
                 Content = new StringContent("{\"probability\":0.91,\"elapsedMs\":24.5,\"backend\":\"desktop_cpu\"}", Encoding.UTF8, "application/json")
             };
-        if (path == "/stt/finish")
+        if (path is "/stt/finish" or "/stt/preview")
         {
             LastSttMode = request.Headers.TryGetValues("X-Stt-Mode", out var vals) ? vals.FirstOrDefault() : "gpu_then_cpu";
             var backend = LastSttMode == "cpu_only" ? "desktop_cpu" : "desktop_gpu";
@@ -448,6 +468,7 @@ sealed class FakeSidecarHttpHandler : HttpMessageHandler
         if (path == "/stt/unload-gpu")
         {
             UnloadGpuCalls++;
+            if(RejectRelease) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent("{\"unloaded\":true,\"whisperGpuLoaded\":false}", Encoding.UTF8, "application/json")

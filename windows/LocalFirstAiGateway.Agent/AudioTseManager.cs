@@ -207,7 +207,13 @@ internal sealed class AudioTseManager : IDisposable
     private readonly IVramHeadroomProvider vramProvider;
     private readonly ITseSidecarRuntime sidecar;
     private readonly Func<bool> isDesktopProtected;
-    private readonly Func<bool> isOllamaWarming;
+    // A cold load and a GPU transcription cannot both pass admission. Only
+    // hold this lock for a real transcription or while changing the lease.
+    private readonly SemaphoreSlim gpuGate = new(1,1);
+    private Guid owner;
+    private long expires;
+    private bool Loading => Environment.TickCount64 < Interlocked.Read(ref expires);
+    private long whisperMiB;
     private readonly Func<bool> isModelReady;
     private readonly bool requireGpuVram;
     private readonly HttpClient sidecarHttp;
@@ -299,7 +305,6 @@ internal sealed class AudioTseManager : IDisposable
         IVramHeadroomProvider vramProvider,
         ITseSidecarRuntime sidecar,
         Func<bool>? isDesktopProtected = null,
-        Func<bool>? isOllamaWarming = null,
         HttpClient? sidecarHttp = null,
         TimeSpan? sidecarProxyTimeout = null,
         Action<string>? log = null,
@@ -314,7 +319,6 @@ internal sealed class AudioTseManager : IDisposable
         this.vramProvider = vramProvider;
         this.sidecar = sidecar;
         this.isDesktopProtected = isDesktopProtected ?? (() => false);
-        this.isOllamaWarming = isOllamaWarming ?? (() => false);
         this.isModelReady = isModelReady ?? HasVerifiedDefaultTseModelOnDisk;
         this.requireGpuVram = requireGpuVram;
         this.sidecarHttp = sidecarHttp ?? new HttpClient(new SocketsHttpHandler
@@ -341,28 +345,58 @@ internal sealed class AudioTseManager : IDisposable
         log($"AudioTse proxy listening on {listenIp}:{boundPort}.");
     }
 
-    public async Task UnloadWhisperGpuNowAsync(string reason, CancellationToken ct = default)
+    public async Task<bool> UnloadWhisperGpuNowAsync(string reason, CancellationToken ct = default)
     {
-        if (!sidecar.IsRunning)
-        {
-            whisperGpuLoaded = false;
-            return;
-        }
-        log($"Unloading Desktop Whisper GPU context ({reason}); keeping AudioTse sidecar alive.");
-        try
-        {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromMilliseconds(500));
+        if (!sidecar.IsRunning) { whisperGpuLoaded = false; return true; }
+        log($"Requesting Whisper GPU release ({reason}).");
+        try {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
             using var req = new HttpRequestMessage(HttpMethod.Post, sidecar.EndpointUrl.TrimEnd('/') + "/stt/unload-gpu");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
-            using var resp = await sidecarHttp.SendAsync(req, cts.Token);
-            if (resp.IsSuccessStatusCode)
-                whisperGpuLoaded = false;
+            using var resp = await sidecarHttp.SendAsync(req, timeout.Token);
+            if (!resp.IsSuccessStatusCode) return false;
+            using var result=JsonDocument.Parse(await resp.Content.ReadAsByteArrayAsync(timeout.Token));
+            if(result.RootElement.GetProperty("unloaded").ValueKind!=JsonValueKind.True ||
+               result.RootElement.GetProperty("whisperGpuLoaded").ValueKind!=JsonValueKind.False) return false;
+            whisperGpuLoaded=false;
+            return true;
+        } catch { return false; }
+    }
+
+    private sealed record Claim(Guid Id, bool Release, int PeakMiB, int HeadroomMiB, int LeaseSeconds);
+
+    private async Task HandleClaim(Stream stream,byte[] body,CancellationToken ct) {
+        Claim? claim=null;
+        try { claim=JsonSerializer.Deserialize<Claim>(body,JsonSerializerOptions.Web); } catch(JsonException) {}
+        if(claim==null || claim.Id==Guid.Empty || claim.PeakMiB is <0 or >131072 ||
+           claim.HeadroomMiB is <0 or >131072 || claim.LeaseSeconds is <1 or >3600) {
+            await WriteJsonResponseAsync(stream,400,"Bad Request",new {error="invalid_claim"},ct);
+            return;
         }
-        catch
-        {
-            whisperGpuLoaded = false;
-        }
+        await gpuGate.WaitAsync(ct);
+        try {
+            if(claim.Release) {
+                if(owner==claim.Id) { owner=Guid.Empty; Interlocked.Exchange(ref expires,0); }
+                await WriteJsonResponseAsync(stream,200,"OK",new {released=true},ct);
+                return;
+            }
+            if(isDesktopProtected() || (Loading && owner!=claim.Id)) {
+                await WriteJsonResponseAsync(stream,409,"Conflict",new {error="gpu_busy"},ct);
+                return;
+            }
+            // Free VRAM already excludes a loaded Whisper. Keep it resident
+            // only when the calibrated peak plus desktop margin fits.
+            long? free=vramProvider.GetFreeVramMiB();
+            bool fits=claim.PeakMiB>0 && free>=claim.PeakMiB+claim.HeadroomMiB;
+            if(!fits && !await UnloadWhisperGpuNowAsync("llm_reservation",ct)) {
+                await WriteJsonResponseAsync(stream,503,"Service Unavailable",new {error="whisper_release_unverified"},ct);
+                return;
+            }
+            owner=claim.Id;
+            Interlocked.Exchange(ref expires,Environment.TickCount64+claim.LeaseSeconds*1000L);
+            await WriteJsonResponseAsync(stream,200,"OK",new {reserved=true,whisperGpuLoaded,whisperMiB},ct);
+        } finally { gpuGate.Release(); }
     }
 
     public async Task UnloadNowAsync(string reason, CancellationToken ct = default)
@@ -453,7 +487,8 @@ internal sealed class AudioTseManager : IDisposable
                         whisperReady,
                         whisperModel,
                         whisperGpuLoaded = gpuLoaded,
-                        whisperPreview
+                        whisperPreview,
+                        gpuArbitration = true
                     };
                     using var req = new HttpRequestMessage(HttpMethod.Post, cfg.GatewayUrl.TrimEnd('/') + "/gateway/agent/audio-tse")
                     {
@@ -538,6 +573,10 @@ internal sealed class AudioTseManager : IDisposable
                     return;
                 }
 
+                if (req.Method=="POST" && req.Path=="/gpu/llm") {
+                    await HandleClaim(stream,req.Body,reqCts.Token);
+                    return;
+                }
                 if (req.Method == "GET" && req.Path == "/health")
                 {
                     await WriteJsonResponseAsync(stream, 200, "OK", new
@@ -551,7 +590,7 @@ internal sealed class AudioTseManager : IDisposable
                         whisperGpuLoaded,
                         freeVramMiB = vramProvider.GetFreeVramMiB(),
                         desktopProtected = isDesktopProtected(),
-                        ollamaWarming = isOllamaWarming()
+                        ollamaWarming = Loading
                     }, ct);
                     return;
                 }
@@ -575,10 +614,10 @@ internal sealed class AudioTseManager : IDisposable
 
                 if (req.Method == "POST" && req.Path == "/stt/unload-gpu")
                 {
-                    await UnloadWhisperGpuNowAsync("gateway_requested_gpu_unload", ct);
-                    await WriteJsonResponseAsync(stream, 200, "OK", new
+                    bool released=await UnloadWhisperGpuNowAsync("gateway_requested_gpu_unload", ct);
+                    await WriteJsonResponseAsync(stream, released?200:503, released?"OK":"Service Unavailable", new
                     {
-                        unloaded = true,
+                        unloaded = released,
                         whisperGpuLoaded,
                         sidecarRunning = sidecar.IsRunning
                     }, ct);
@@ -627,7 +666,7 @@ internal sealed class AudioTseManager : IDisposable
                 if (req.Method == "POST" && req.Path is ("/stt/finish" or "/stt/preview"))
                 {
                     bool preview = req.Path == "/stt/preview";
-                    if (preview && (!sidecar.IsRunning || !whisperGpuLoaded || isDesktopProtected() || isOllamaWarming()))
+                    if (preview && (!sidecar.IsRunning || !whisperGpuLoaded || isDesktopProtected()))
                     {
                         await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "preview_unavailable" }, ct);
                         return;
@@ -652,69 +691,72 @@ internal sealed class AudioTseManager : IDisposable
                         ? modeHdr.Trim().ToLowerInvariant()
                         : "gpu_then_cpu";
 
-                    Dictionary<string, string>? overrides = null;
-                    if (requestedMode is "gpu_then_cpu" or "gpu")
+                    bool gpu = preview || requestedMode is "gpu_then_cpu" or "gpu";
+                    if (preview)
                     {
-                        int minVram = DefaultMinFreeVramMiB;
-                        if (req.Headers.TryGetValue("x-tse-min-free-vram-mib", out var vramHdr) &&
-                            int.TryParse(vramHdr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedMin) &&
-                            parsedMin is >= 512 and <= 16384)
-                        {
-                            minVram = parsedMin;
-                        }
-
-                        bool downgradeToCpu = false;
-                        string? downgradeReason = null;
-
-                        if (isOllamaWarming())
-                        {
-                            downgradeToCpu = true;
-                            downgradeReason = "ollama_warming";
-                        }
-                        else
-                        {
-                            bool gpuResident = whisperGpuLoaded;
-                            int effectiveMinVram = gpuResident
-                                ? Math.Max(512, minVram - WhisperGpuResidentCreditMiB)
-                                : minVram;
-
-                            var freeVram = vramProvider.GetFreeVramMiB();
-                            if (freeVram is not long free || free < effectiveMinVram)
-                            {
-                                downgradeToCpu = true;
-                                downgradeReason = $"vram_insufficient(free={freeVram?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}MiB,min={effectiveMinVram}MiB)";
-                            }
-                        }
-
-                        if (downgradeToCpu && preview)
+                        if (!await gpuGate.WaitAsync(0, ct))
                         {
                             await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "preview_busy" }, ct);
                             return;
                         }
-                        if (downgradeToCpu)
-                        {
-                            proxyErrors.RecordError("stt_gpu_guard", downgradeReason ?? "downgraded",
-                                $"Desktop Whisper /stt/finish downgraded GPU -> CPU ({downgradeReason}).");
-                            if (whisperGpuLoaded)
-                                await UnloadWhisperGpuNowAsync(downgradeReason ?? "vram_downgrade", ct);
-                            overrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-                            {
-                                ["X-Stt-Mode"] = "cpu_only"
-                            };
-                        }
                     }
-
-                    bool wasRunning = sidecar.IsRunning;
-                    if (!sidecar.TryEnsureStarted(bearerToken, out var startErr))
+                    else if (gpu)
                     {
-                        proxyErrors.RecordError("tse_guard", startErr ?? "sidecar_unavailable",
-                            $"AudioTse rejected {req.Path}: {startErr ?? "sidecar_unavailable"}.");
-                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
-                            new { error = startErr ?? "sidecar_unavailable" }, ct);
-                        return;
+                        await gpuGate.WaitAsync(ct);
                     }
-
-                    await ProxyToSidecarAsync(stream, req, effectiveTimeout, freshlyStarted: !wasRunning, headerOverrides: overrides, ct, onSuccessBody: UpdateWhisperGpuStateFromResponse);
+                    try
+                    {
+                        Dictionary<string, string>? overrides = null;
+                        long? before = null;
+                        if (gpu)
+                        {
+                            int minVram = DefaultMinFreeVramMiB;
+                            if (req.Headers.TryGetValue("x-tse-min-free-vram-mib", out var raw) &&
+                                int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int min) &&
+                                min is >= 512 and <= 16384)
+                                minVram = min;
+                            var free = vramProvider.GetFreeVramMiB();
+                            long required = whisperGpuLoaded ? Math.Max(512, minVram - WhisperGpuResidentCreditMiB)
+                                : Math.Max(minVram, whisperMiB);
+                            bool loading = Loading;
+                            bool insufficient = free is null || free < required;
+                            if (preview && (loading || insufficient || !whisperGpuLoaded || !sidecar.IsRunning))
+                            {
+                                await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "preview_busy" }, ct);
+                                return;
+                            }
+                            if (loading || insufficient)
+                            {
+                                string reason = loading ? "llm_reservation"
+                                    : $"vram_insufficient(free={free?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}MiB,min={required}MiB)";
+                                proxyErrors.RecordError("stt_gpu_guard", reason,
+                                    $"Desktop Whisper /stt/finish downgraded GPU -> CPU ({reason}).");
+                                if (!loading && whisperGpuLoaded) await UnloadWhisperGpuNowAsync(reason, ct);
+                                overrides = new(StringComparer.OrdinalIgnoreCase) { ["X-Stt-Mode"] = "cpu_only" };
+                            }
+                            else if (!whisperGpuLoaded)
+                            {
+                                before = free;
+                            }
+                        }
+                        bool wasRunning = sidecar.IsRunning;
+                        if (!sidecar.TryEnsureStarted(bearerToken, out var startErr))
+                        {
+                            proxyErrors.RecordError("tse_guard", startErr ?? "sidecar_unavailable",
+                                $"AudioTse rejected {req.Path}: {startErr ?? "sidecar_unavailable"}.");
+                            await WriteJsonResponseAsync(stream, 503, "Service Unavailable",
+                                new { error = startErr ?? "sidecar_unavailable" }, ct);
+                            return;
+                        }
+                        await ProxyToSidecarAsync(stream, req, effectiveTimeout, freshlyStarted: !wasRunning,
+                            headerOverrides: overrides, ct, onSuccessBody: UpdateWhisperGpuStateFromResponse);
+                        if (before is long available && whisperGpuLoaded && vramProvider.GetFreeVramMiB() is long remaining && available > remaining)
+                            whisperMiB = available - remaining;
+                    }
+                    finally
+                    {
+                        if (gpu) gpuGate.Release();
+                    }
                     return;
                 }
 
@@ -728,7 +770,7 @@ internal sealed class AudioTseManager : IDisposable
                         await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "desktop_protected" }, ct);
                         return;
                     }
-                    if (isOllamaWarming())
+                    if (requireGpuVram && Loading)
                     {
                         proxyErrors.RecordError("tse_guard", "ollama_warming", $"AudioTse rejected {req.Path}: ollama_warming.");
                         await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "ollama_warming" }, ct);

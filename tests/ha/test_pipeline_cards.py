@@ -21,6 +21,14 @@ def check_search_scroll(browser, mobile):
         const card = document.createElement('local-first-ai-gateway-pipeline');
         card.setConfig({});
         card.hass = {user:{id:'test',is_admin:true},states:{
+          'select.local_first_ai_gateway_voice_gpu_mode':{state:'auto', attributes:{options:['auto','exclusive','legacy']}},
+          'number.local_first_ai_gateway_voice_llm_reserve_mib':{state:'0', attributes:{min:0,max:131072}},
+          'switch.local_first_ai_gateway_voice_prefill_enabled':{state:'off'},
+          'switch.local_first_ai_gateway_voice_prefill_cold_only':{state:'on'},
+          'number.local_first_ai_gateway_voice_prefill_max_tokens':{state:'4096', attributes:{min:64,max:65536}},
+          'number.local_first_ai_gateway_voice_prefill_batch_tokens':{state:'256', attributes:{min:32,max:2048}},
+          'number.local_first_ai_gateway_voice_prefill_yield_ms':{state:'150', attributes:{min:10,max:2000}},
+          'number.local_first_ai_gateway_voice_prefill_timeout_ms':{state:'3000', attributes:{min:100,max:30000}},
           'switch.local_first_ai_gateway_use_native_llama_cpp':{state:'off'},
           'number.local_first_ai_gateway_native_llama_gpu_layers':{state:'-1', attributes:{min:-1,max:1024}},
           'number.local_first_ai_gateway_native_llama_cpu_threads':{state:'0', attributes:{min:0,max:256}},
@@ -62,6 +70,15 @@ def check_search_scroll(browser, mobile):
     for key, expected in (("gpu_layers", "-1"), ("cpu_threads", "0"), ("context_tokens", "8192")):
         field = card.locator(f'.field[data-setting$="native_llama_{key}"]')
         assert field.get_by_role("spinbutton").input_value() == expected
+    search.fill("voice_prefill_enabled")
+    card.locator('.search-option[data-setting$="voice_prefill_enabled"]').click()
+    card.get_by_role("switch", name="Voice speculative prefill").wait_for()
+    card.get_by_role("switch", name="Voice prefill cold only").wait_for()
+    assert card.locator('.field[data-setting$="voice_gpu_mode"] select').input_value() == "auto"
+    for key, value in (("llm_reserve_mib", "0"), ("prefill_max_tokens", "4096"),
+                       ("prefill_batch_tokens", "256"), ("prefill_yield_ms", "150"), ("prefill_timeout_ms", "3000")):
+        field = card.locator(f'.field[data-setting$="voice_{key}"]')
+        assert field.get_by_role("spinbutton").input_value() == value
     page.close()
 
 
