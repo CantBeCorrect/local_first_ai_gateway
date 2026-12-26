@@ -461,8 +461,12 @@ app.MapPost("/gateway/manage/voice/prefill", async (PrefillInput input,Cancellat
     }
     if(work==null) return Results.Json(new {outcome="stale"});
     string outcome="skipped";
+    string? reason=null;
+    string? detail=null;
+    string? targetModel=null;
     int count=0;
     bool held=false,dispatched=false,released=true;
+    var startedAt=System.Diagnostics.Stopwatch.GetTimestamp();
     bool Allowed() {
         var session=scheduler.VoiceSessionFor(input.Satellite);
         return ReferenceEquals(settings,cfg) && session is {Phase:"listening"} && session.Id==input.Session &&
@@ -475,9 +479,10 @@ app.MapPost("/gateway/manage/voice/prefill", async (PrefillInput input,Cancellat
         var session=scheduler.VoiceSessionFor(input.Satellite);
         var expected=RuntimeSettings.CanonicalProfile(session?.Profile??cfg.VoicePreparationProfile);
         var model=selected.TargetModelForProfile(expected);
+        targetModel=model;
         if(string.IsNullOrEmpty(model) || !cfg.Profiles.TryGetValue(expected,out var target) || target.LocalPool.Length!=0 ||
             (profile==null ? !HybridRouter.MatchesModel(input.Alias,model) : profile!=expected))
-            { outcome="profile_mismatch"; return Results.Json(new {outcome}); }
+            { outcome="profile_mismatch"; reason=$"alias={input.Alias} expected={expected}"; return Results.Json(new {outcome,reason}); }
         var body=input.Prepare(model,profile=="instant",cfg);
         if(body==null) return Results.BadRequest();
         // Let normal voice preparation finish. Never load a model, change
@@ -485,7 +490,7 @@ app.MapPost("/gateway/manage/voice/prefill", async (PrefillInput input,Cancellat
         while(true) {
             work.Token.ThrowIfCancellationRequested();
             lock(admission) {
-                if(!Allowed()) { outcome="busy"; return Results.Json(new {outcome}); }
+                if(!Allowed()) { outcome="busy"; reason="not_allowed_while_waiting"; return Results.Json(new {outcome,reason}); }
                 if(selected.ReadyFor(model,input.Context) && localGate.Wait(0)) {
                     held=true; admitted++; power.ObserveWork(true); break;
                 }
@@ -494,11 +499,25 @@ app.MapPost("/gateway/manage/voice/prefill", async (PrefillInput input,Cancellat
         }
         using var tracked=gpuWork.Enter();
         dispatched=true;
-        count=await models.Prefill(body,false,work.Token);
-        outcome=count>0?"prepared":"no_prefix";
-    } catch(OperationCanceledException) { outcome="yielded"; }
+        var res=await models.PrefillDetailed(body,false,work.Token);
+        if(res.Ok) {
+            count=res.Tokens;
+            outcome=count>0?"prepared":"no_prefix";
+        } else if(res.StatusCode==409 && res.Reason=="already_warm") {
+            outcome="already_warm";
+            reason=res.Reason;
+        } else if(res.StatusCode==409 && res.Reason=="worker_busy") {
+            outcome="busy";
+            reason=res.Reason;
+        } else {
+            outcome="unavailable";
+            reason=res.Reason;
+            detail=res.Detail;
+        }
+    } catch(OperationCanceledException) { outcome="yielded"; reason="cancelled_or_timeout"; }
     catch(Exception e) when(e is SettingsException or HttpRequestException or JsonException or IOException or InvalidOperationException) {
         outcome="unavailable";
+        reason=e.GetType().Name;
     } finally {
         if(dispatched && work.IsCancellationRequested) {
             using var timeout=new CancellationTokenSource(TimeSpan.FromMilliseconds(cfg.VoicePrefillYieldMs));
@@ -506,11 +525,18 @@ app.MapPost("/gateway/manage/voice/prefill", async (PrefillInput input,Cancellat
             catch(Exception e) when(e is OperationCanceledException or HttpRequestException or IOException) { released=false; }
         }
         lock(admission) {
-            prefill.Finish(outcome,count,released);
+            prefill.Finish(outcome,count,released,reason);
             if(held) { admitted--; localGate.Release(); power.ObserveWork(PowerBusy()); SignalDeferred(); }
         }
+        var elapsedMs=Math.Round(System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds,1);
+        if(outcome=="unavailable")
+            log.LogWarning("Voice prefill unavailable: model={Model} ctx={Context} reason={Reason} detail={Detail} elapsedMs={ElapsedMs}",
+                targetModel??input.Alias,input.Context,reason??"unknown",detail??"none",elapsedMs);
+        else
+            log.LogInformation("Voice prefill completed: outcome={Outcome} tokens={Tokens} model={Model} ctx={Context} reason={Reason} elapsedMs={ElapsedMs}",
+                outcome,count,targetModel??input.Alias,input.Context,reason??"ok",elapsedMs);
     }
-    return Results.Json(new {outcome,tokens=count});
+    return Results.Json(new {outcome,reason,tokens=count});
 });
 app.MapGet("/gateway/manage/voice/runs", (int? limit, int? offset, string? route, string? outcome, string? profile, string? model) => {
     var cfg = CurrentSettings();
@@ -793,12 +819,24 @@ app.MapPost("/gateway/manage/models/job", (ModelJobRequest request) => {
                 if(!await WaitForGpuCapacity(token)) throw new SettingsException("Desktop GPU capacity protected.");
                 if(job.Kind is "select" or "pull") await models.CheckDiskSpace(job.Model,token);
                 if(job.Kind is "compare" or "voice") {
-                    bool Allowed() {
-                        lock(admission) return !operations.Blocked && !power.Pending && inferenceAdmitted==1 &&
-                            !scheduler.Snapshot().Active && !ProtectionStatus().BlockLocal;
+                    string? CompareBlockReason() {
+                        lock(admission) {
+                            if(operations.Blocked) return "operations_blocked";
+                            if(power.Pending) return "power_pending";
+                            if(inferenceAdmitted!=1) return $"inference_admitted={inferenceAdmitted}";
+                            if(scheduler.Snapshot().Active) return "incoming_work";
+                            var st=ProtectionStatus();
+                            // A freshly spawned Ollama or native llama.cpp runner is classified Unidentified for its first
+                            // PDH observation window (born > windowStart); BackendComparison's Guard enforces the streak cap.
+                            if(st.BlockLocal && st.State!="unidentified_busy") return $"desktop_protection:{st.State}:{st.Reason}";
+                            return null;
+                        }
                     }
+                    bool Allowed() => CompareBlockReason() is null;
                     using var trackedGpuWork=gpuWork.Enter();
-                    result=await models.CompareBackends(job,settings,desktopProtection,Allowed,token,request.Voice,audio);
+                    result=await models.CompareBackends(job,settings,desktopProtection,Allowed,token,request.Voice,audio,
+                        onCancelReason: reason => log.LogWarning("Backend comparison ({Kind} {Model}) stopped: {Reason}", job.Kind, job.Model, reason),
+                        blockReason: CompareBlockReason);
                 } else if(job.Kind=="calibrate") {
                     RuntimeSettings cfg; lock(admission) { cfg=settings; calibrationRevision=store.Current.Revision; }
                     bool CalibrationAllowed() { lock(admission) { var st=ProtectionStatus(); return !operations.Blocked && !power.Pending && inferenceAdmitted==1 && !scheduler.Snapshot().Active && (!st.BlockLocal || st.State=="unidentified_busy"); } }

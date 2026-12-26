@@ -54,6 +54,7 @@ public sealed class TseModelManager
     public const string SmartTurnExpectedSha256 = "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f";
 
     public const string DefaultWhisperModelKey = "large-v3-turbo-q5_0";
+    public const string CpuFallbackWhisperModelKey = "small-q5_1";
     private const string WhisperBaseUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/";
 
     public static readonly IReadOnlyDictionary<string, WhisperModelSpec> WhisperModels =
@@ -168,6 +169,14 @@ public sealed class TseModelManager
         }
     }
 
+    public SingleAudioModelStatus ResolveCpuFallbackWhisper(string? primaryModelKey)
+    {
+        var fast = InspectWhisper(CpuFallbackWhisperModelKey);
+        if (fast.Ready && fast.Verified)
+            return fast;
+        return InspectWhisper(primaryModelKey);
+    }
+
     public async Task<AllModelsDownloadResult> EnsureAllDownloadedAsync(string? whisperModelKey, CancellationToken ct)
     {
         await downloadLock.WaitAsync(ct);
@@ -191,6 +200,15 @@ public sealed class TseModelManager
                 var wPath = Path.Combine(modelsDir, wSpec.FileName);
                 var wRes = await EnsureSingleFileAsync(wPath, wSpec.FileName, wSpec.DownloadUrl, wSpec.ExpectedSha256, ct);
                 whisper = new(wSpec.Key, wSpec.FileName, wPath, wRes.Ok, wRes.Ok, wRes.Size, wRes.Sha256, wRes.Error);
+
+                // Also ensure the fast CPU fallback model (small-q5_1, ~190 MB) is downloaded and verified
+                // so llm_reservation GPU->CPU downgrades stay fast (~300-500 ms) on Desktop CPU.
+                if (!string.Equals(wSpec.Key, CpuFallbackWhisperModelKey, StringComparison.OrdinalIgnoreCase) &&
+                    TryGetWhisperSpec(CpuFallbackWhisperModelKey, out var cpuSpec))
+                {
+                    var cpuPath = Path.Combine(modelsDir, cpuSpec.FileName);
+                    _ = await EnsureSingleFileAsync(cpuPath, cpuSpec.FileName, cpuSpec.DownloadUrl, cpuSpec.ExpectedSha256, ct);
+                }
             }
 
             return new AllModelsDownloadResult(voxLock, smartTurn, whisper);

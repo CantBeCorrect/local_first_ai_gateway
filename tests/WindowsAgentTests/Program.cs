@@ -407,7 +407,27 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
     for (int i = prefix.Length; i < quietFinal.Length; i++)
         quietFinal[i] = 0.004f * MathF.Sin(i * 0.37f); // RMS ~0.0028f (-51 dBFS), peak 0.004f
     var quietEval = takenA!.EvaluateCoverage(idA, "sess-a", "de", "model.bin", quietFinal, now + 400);
-    Check(quietEval.Covered, $"Quiet room/VoxLock tail should be covered, got {quietEval.Reason}");
+    Check(quietEval.Covered && quietEval.MaxPeak > 0f && quietEval.MaxRms > 0f,
+        $"Quiet room/VoxLock tail should be covered, got {quietEval.Reason}");
+
+    // Breath/post-consonant room tail (peak ~0.05f, RMS ~0.012f) + single-sample VoxLock flush boundary spike
+    // inside the final 512 samples (low frame RMS) must still be covered.
+    var breathFinal = new float[prefix.Length + 4800];
+    Array.Copy(prefix, breathFinal, prefix.Length);
+    for (int i = prefix.Length; i < breathFinal.Length; i++)
+        breathFinal[i] = 0.015f * MathF.Sin(i * 0.23f); // RMS ~0.0106f <= 0.020f
+    breathFinal[prefix.Length + 400] = 0.055f; // breath transient <= 0.12f
+    breathFinal[^120] = 0.16f; // single-sample STFT flush boundary spike in last 512 samples
+    var breathEval = takenA.EvaluateCoverage(idA, "sess-a", "de", "model.bin", breathFinal, now + 400);
+    Check(breathEval.Covered && breathEval.MaxPeak >= 0.15f,
+        $"Breath tail + VoxLock boundary spike should be covered, got {breathEval.Reason} peak={breathEval.MaxPeak:F4} rms={breathEval.MaxRms:F4}");
+
+    // Loud plosive before the final 512-sample flush tail must be rejected with tail_peak.
+    var plosiveFinal = (float[])quietFinal.Clone();
+    plosiveFinal[prefix.Length + 1200] = 0.20f;
+    var plosiveEval = takenA.EvaluateCoverage(idA, "sess-a", "de", "model.bin", plosiveFinal, now + 400);
+    Check(!plosiveEval.Covered && plosiveEval.Reason == "tail_peak" && plosiveEval.MaxPeak >= 0.19f,
+        $"Loud plosive in tail must be rejected with tail_peak, got covered={plosiveEval.Covered} reason={plosiveEval.Reason}");
 
     // Last-moment spoken correction in tail (~-26 dBFS speech burst) must be rejected.
     var speechFinal = (float[])quietFinal.Clone();

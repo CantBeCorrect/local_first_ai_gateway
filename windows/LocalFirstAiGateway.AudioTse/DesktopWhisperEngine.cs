@@ -256,7 +256,7 @@ public sealed class DesktopWhisperEngine : IDisposable
     public DesktopWhisperEngine()
     {
         selectedGpu = VulkanDeviceSelector.SelectBestDevice();
-        cpuThreads = Math.Clamp(Environment.ProcessorCount / 2, 2, 8);
+        cpuThreads = Math.Clamp(Environment.ProcessorCount / 2, 2, 16);
         if (selectedGpu is not null)
         {
             Console.WriteLine($"AudioTse Whisper Vulkan selected device [{selectedGpu.DeviceIndex}]: {selectedGpu.DeviceName} ({selectedGpu.DedicatedVramMiB} MiB VRAM).");
@@ -276,9 +276,14 @@ public sealed class DesktopWhisperEngine : IDisposable
         string modelPath,
         bool allowGpu,
         bool allowCpu,
-        CancellationToken ct, bool preview = false)
+        CancellationToken ct,
+        bool preview = false,
+        string? cpuFallbackModelPath = null)
     {
-        if (pcm16k.Length == 0 || !File.Exists(modelPath)) return null;
+        string effectiveCpuPath = !string.IsNullOrWhiteSpace(cpuFallbackModelPath) && File.Exists(cpuFallbackModelPath)
+            ? cpuFallbackModelPath
+            : modelPath;
+        if (pcm16k.Length == 0 || (!File.Exists(modelPath) && (!allowCpu || !File.Exists(effectiveCpuPath)))) return null;
 
         using var cancel = preview ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
         if (preview)
@@ -331,11 +336,11 @@ public sealed class DesktopWhisperEngine : IDisposable
             }
 
             // 2. Desktop CPU fallback (or explicit cpu_only mode).
-            if (allowCpu)
+            if (allowCpu && File.Exists(effectiveCpuPath))
             {
                 try
                 {
-                    var factory = EnsureCpuFactoryLocked(modelPath);
+                    var factory = EnsureCpuFactoryLocked(effectiveCpuPath);
                     var sw = Stopwatch.StartNew();
                     var text = await RunProcessorAsync(factory, pcm16k, normalizedLang, useGpu: false, ct);
                     sw.Stop();

@@ -18,7 +18,8 @@ public sealed partial class ModelLibrary
     // The model job owns the gateway's local slot. Target each test request
     // explicitly so normal routing, discovery, HA settings and heartbeat never change.
     public async Task<Job> CompareBackends(Job job,RuntimeSettings cfg,DesktopProtection protection,
-                                           Func<bool> allowed,CancellationToken ct,VoiceInput? voice=null,VoiceAudio? audio=null) {
+                                           Func<bool> allowed,CancellationToken ct,VoiceInput? voice=null,VoiceAudio? audio=null,
+                                           Action<string>? onCancelReason=null,Func<string?>? blockReason=null) {
         if (job.Kind!=(voice==null ? "compare" : "voice") || !ValidModel(job.Model) || (upstream.Port==11437 && voice==null))
             throw new SettingsException("A paired dual desktop and a local model are required.");
         int context=voice?.Context ?? (cfg.WarmupContextTokens>0 ? cfg.WarmupContextTokens : cfg.NativeLlamaContextTokens);
@@ -32,7 +33,8 @@ public sealed partial class ModelLibrary
         }
         try {
             Report(comparison.Phase);
-            var run=new ComparisonRun(this,job.Model,context,protection,cfg.GpuAttributionMaxAgeSeconds,allowed,Report);
+            var run=new ComparisonRun(this,job.Model,context,protection,cfg.GpuAttributionMaxAgeSeconds,
+                cfg.DesktopProtectionEnabled,cfg.ExternalGpuThresholdPercent,allowed,Report,onCancelReason,blockReason);
             if (voice!=null) {
                 var engines=upstream.Port==11437 ? new[]{true} : new[]{!cfg.NativeLlamaEnabled,cfg.NativeLlamaEnabled};
                 void Update(VoiceResults result,string phase) {
@@ -57,7 +59,8 @@ public sealed partial class ModelLibrary
     }
 
     sealed partial class ComparisonRun(ModelLibrary library,string model,int context,DesktopProtection protection,
-                               int maxAge,Func<bool> allowed,Action<string> report)
+                               int maxAge,bool protectionEnabled,int externalThreshold,Func<bool> allowed,Action<string> report,
+                               Action<string>? onCancelReason=null,Func<string?>? blockReason=null)
     {
         string? manifest;
         sealed record Sample(double FirstMs,long? PromptNs,long? Cached,long? PromptTokens,long? Count,long? EvalNs);
@@ -166,10 +169,33 @@ public sealed partial class ModelLibrary
         }
 
         async Task Guard(CancellationTokenSource work) {
+            long lastUnidentifiedStamp=0;
+            int unidentifiedStreak=0;
             try {
                 while (true) {
                     await Task.Delay(200,work.Token);
-                    if (!allowed()) { work.Cancel(); return; }
+                    if (!allowed()) {
+                        onCancelReason?.Invoke(blockReason?.Invoke() ?? "not_allowed");
+                        work.Cancel();
+                        return;
+                    }
+                    if (protectionEnabled && protection.CalibrationMemory(maxAge) is {} sample) {
+                        if (sample.External>=externalThreshold && sample.ConfirmedExternal<externalThreshold) {
+                            if (sample.Stamp!=lastUnidentifiedStamp) {
+                                lastUnidentifiedStamp=sample.Stamp;
+                                unidentifiedStreak++;
+                            }
+                            // A freshly spawned Ollama or llama.cpp runner is classified Unidentified for its first
+                            // PDH observation window (born > windowStart). Allow up to 2 distinct samples to settle.
+                            if (unidentifiedStreak>2) {
+                                onCancelReason?.Invoke($"persistent_unidentified_gpu:{sample.Unidentified:0.#}%_streak_{unidentifiedStreak}");
+                                work.Cancel();
+                                return;
+                            }
+                        } else if (sample.Stamp!=lastUnidentifiedStamp) {
+                            unidentifiedStreak=0;
+                        }
+                    }
                 }
             } catch (OperationCanceledException) when (work.IsCancellationRequested) {}
         }
@@ -190,7 +216,10 @@ public sealed partial class ModelLibrary
             try {
                 if(prepare!=null) await prepare(token);
                 await CheckIdle(token);
-                if (!allowed()) throw new SettingsException("Desktop busy or protected.");
+                if (!allowed()) {
+                    onCancelReason?.Invoke(blockReason?.Invoke() ?? "not_allowed_before_start");
+                    throw new SettingsException("Desktop busy or protected.");
+                }
                 started=true;
                 return await measure(token);
             } catch(OperationCanceledException) when (!ct.IsCancellationRequested && work.IsCancellationRequested) {

@@ -133,12 +133,26 @@ internal sealed class NativeDesktop : IAsyncDisposable
         var command="P"+JsonSerializer.Serialize(new {chat=JsonNode.Parse(chat.Command()[1..]),
             limit=Number(req,"Limit",64,65536),batch=Number(req,"Batch",32,2048)});
         bool freshOnly=Number(req,"Fresh",0,1)==1;
-        if(!await gate.WaitAsync(0,ct)) {res.StatusCode=409;return;}
+        async Task Reject(int code,string reason,string? expected=null,string? requested=null) {
+            res.StatusCode=code;
+            if(expected!=null || requested!=null)
+                await res.WriteAsJsonAsync(new {reason,expected,requested},ct);
+            else
+                await res.WriteAsJsonAsync(new {reason},ct);
+        }
+        if(!await gate.WaitAsync(0,ct)) {await Reject(409,"worker_busy");return;}
         yielding=false;
         int count=0;
         try {
-            if(worker is not {HasExited:false} proc || target!=resident || (freshOnly && generated) ||
-               (chat.RequiresTools && !supportsTools)) {res.StatusCode=409;return;}
+            if(worker is not {HasExited:false} proc) {await Reject(409,"worker_not_loaded");return;}
+            if(target!=resident) {
+                var exp=resident is null ? "none" : $"{resident.Model.Tag}@{resident.Context}/L{resident.Layers}/T{resident.Threads}/{resident.Mode}";
+                var reqSpec=$"{target.Model.Tag}@{target.Context}/L{target.Layers}/T{target.Threads}/{target.Mode}";
+                await Reject(409,"worker_mismatch",exp,reqSpec);
+                return;
+            }
+            if(freshOnly && generated) {await Reject(409,"already_warm");return;}
+            if(chat.RequiresTools && !supportsTools) {await Reject(409,"tools_unsupported");return;}
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(60));
             using var interrupt=Interrupt(proc,timeout.Token);
@@ -151,7 +165,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
                     continue;
                 }
                 if(response.Length==0) continue;
-                if(response=="ERROR") {res.StatusCode=422;return;}
+                if(response=="ERROR") {await Reject(422,"native_error");return;}
                 if(!response.StartsWith("PREFILLED ",StringComparison.Ordinal) ||
                    !int.TryParse(response.AsSpan(10),out count) || count<0) throw new IOException();
                 break;

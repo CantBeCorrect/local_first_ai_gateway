@@ -83,9 +83,9 @@ void StartWhisperCpuPreload(string modelKey, string modelPath)
 
 app.Lifetime.ApplicationStarted.Register(() =>
 {
-    var initialWhisper = modelManager.InspectWhisper(activeWhisperModelKey);
-    if (initialWhisper.Ready && initialWhisper.Verified)
-        StartWhisperCpuPreload(initialWhisper.Key, initialWhisper.Path);
+    var initialCpuWhisper = modelManager.ResolveCpuFallbackWhisper(activeWhisperModelKey);
+    if (initialCpuWhisper.Ready && initialCpuWhisper.Verified)
+        StartWhisperCpuPreload(initialCpuWhisper.Key, initialCpuWhisper.Path);
 });
 
 // Loopback + fixed-time Bearer auth required on every endpoint.
@@ -139,6 +139,7 @@ app.MapGet("/health", (HttpContext ctx) =>
         smartTurnReady = smartTurn.Ready && smartTurn.Verified,
         whisperReady = whisper.Ready && whisper.Verified,
         whisperModel = whisperKey,
+        whisperCpuModel = modelManager.ResolveCpuFallbackWhisper(whisperKey).Key,
         whisperGpuLoaded = whisperEngine.IsGpuLoaded,
         whisperPreview = true,
         whisperCpuLoaded = whisperEngine.IsCpuLoaded,
@@ -189,7 +190,9 @@ app.MapPost("/models/download", async (HttpContext ctx) =>
     if (all.Whisper.Ready && all.Whisper.Verified)
     {
         activeWhisperModelKey = all.Whisper.Key;
-        StartWhisperCpuPreload(all.Whisper.Key, all.Whisper.Path);
+        var cpuWhisper = modelManager.ResolveCpuFallbackWhisper(all.Whisper.Key);
+        if (cpuWhisper.Ready && cpuWhisper.Verified)
+            StartWhisperCpuPreload(cpuWhisper.Key, cpuWhisper.Path);
     }
 
     return Results.Json(new
@@ -386,22 +389,26 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
     try
     {
         var entry = tagged && !preview && previewCache.TryTake(id, out var cached) ? cached : null;
-        var (covered, coverReason) = entry != null && allowGpu
+        var coverage = entry != null && allowGpu
             ? entry.EvaluateCoverage(id, sessionId, language, whisperModel.Path, audio)
-            : (false, entry is null ? "missing" : "gpu_disallowed");
-        if (covered && ctx.Request.Headers["X-Stt-Reuse"] == "1")
+            : new PreviewCoverageResult(false, entry is null ? "missing" : "gpu_disallowed", 0f, 0f);
+        if (coverage.Covered && ctx.Request.Headers["X-Stt-Reuse"] == "1")
         {
-            logger.LogInformation("Whisper preview reused after endpoint validation (tailSamples={TailSamples})",
-                audio.Length - entry!.Samples.Length);
+            logger.LogInformation("Whisper preview reused after endpoint validation (tailSamples={TailSamples} tailPeak={TailPeak:F4} tailRms={TailRms:F4})",
+                audio.Length - entry!.Samples.Length, coverage.MaxPeak, coverage.MaxRms);
             return Results.Json(new { text = entry!.Text, backend = "desktop_gpu", elapsedMs = 0, reused = true });
         }
+        var cpuWhisperModel = !preview ? modelManager.ResolveCpuFallbackWhisper(whisperModel.Key) : null;
+        string? cpuFallbackPath = cpuWhisperModel is { Ready: true, Verified: true } ? cpuWhisperModel.Path : null;
         var result = await whisperEngine.TranscribeAsync(
             audio,
             string.IsNullOrEmpty(language) ? null : language,
             whisperModel.Path,
             allowGpu: allowGpu,
             allowCpu: !preview,
-            ctx.RequestAborted, preview);
+            ctx.RequestAborted,
+            preview,
+            cpuFallbackPath);
 
         if (ctx.RequestAborted.IsCancellationRequested)
             return Results.StatusCode(499);
@@ -417,19 +424,26 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
             return Results.Json(new { backend = result.Backend, elapsedMs = result.ElapsedMs });
         }
         if (tagged)
-            logger.LogInformation("Whisper preview covered={Covered} agreed={Agreed} reason={Reason} tailSamples={TailSamples}",
-                covered, covered && entry!.Text.Trim() == result.Text.Trim(), coverReason,
-                entry is not null ? audio.Length - entry.Samples.Length : -1);
+            logger.LogInformation("Whisper preview covered={Covered} agreed={Agreed} reason={Reason} tailSamples={TailSamples} tailPeak={TailPeak:F4} tailRms={TailRms:F4}",
+                coverage.Covered,
+                entry is not null && string.Equals(entry.Text.Trim(), result.Text.Trim(), StringComparison.OrdinalIgnoreCase),
+                coverage.Reason,
+                entry is not null ? audio.Length - entry.Samples.Length : -1,
+                coverage.MaxPeak,
+                coverage.MaxRms);
 
+        string usedModelKey = result.Backend == "desktop_cpu" && cpuWhisperModel is { Ready: true, Verified: true }
+            ? cpuWhisperModel.Key
+            : whisperModel.Key;
         logger.LogInformation("AudioTse /stt/finish completed: backend={Backend} model={Model} elapsedMs={ElapsedMs} samples={Samples} textLen={TextLen}",
-            result.Backend, whisperModel.Key, result.ElapsedMs, audio.Length, result.Text.Length);
+            result.Backend, usedModelKey, result.ElapsedMs, audio.Length, result.Text.Length);
 
         return Results.Json(new
         {
             text = result.Text,
             backend = result.Backend,
             elapsedMs = result.ElapsedMs,
-            model = whisperModel.Key
+            model = usedModelKey
         });
     }
     catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)

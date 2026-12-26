@@ -36,6 +36,7 @@ public sealed class VoicePrefill(TimeProvider? time=null)
     CancellationTokenSource? active;
     TaskCompletionSource<bool>? completion;
     string outcome="idle";
+    string? reason;
     int tokens;
     int transcribing;
 
@@ -60,14 +61,15 @@ public sealed class VoicePrefill(TimeProvider? time=null)
             active=CancellationTokenSource.CreateLinkedTokenSource(disconnected);
             active.CancelAfter(remaining);
             outcome="preparing";
+            reason=null;
             tokens=0;
             return active;
         }
     }
 
-    public void Finish(string result,int count,bool released) {
+    public void Finish(string result,int count,bool released,string? detail=null) {
         lock(gate) {
-            outcome=result; tokens=count;
+            outcome=result; reason=detail; tokens=count;
             active?.Dispose(); active=null;
             completion?.TrySetResult(released); completion=null;
         }
@@ -100,5 +102,5 @@ public sealed class VoicePrefill(TimeProvider? time=null)
 
     public void EndWhisper() { lock(gate) transcribing--; }
     public bool Running { get { lock(gate) return active!=null; } }
-    public object Status() { lock(gate) return new {outcome,tokens,active=active!=null}; }
+    public object Status() { lock(gate) return new {outcome,reason,tokens,active=active!=null}; }
 }

@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 
 namespace LocalFirstAiGateway.AudioTse;
 
+internal readonly record struct PreviewCoverageResult(bool Covered, string Reason, float MaxPeak, float MaxRms);
+
 // A previously decoded prefix is useful only if all remaining samples are quiet.
 // This is an additional guard after the gateway's VAD and end-of-turn checks.
 internal sealed record WhisperPreview(Guid Id, string Session, string Language, string Model,
@@ -10,27 +12,35 @@ internal sealed record WhisperPreview(Guid Id, string Session, string Language, 
     internal const long MaxAgeMs = 5000;
     internal const int MaxTrailingSamples = 16_000; // 1.0 s at 16 kHz (silence + Smart Turn + VoxLock flush tail)
     private const int FrameSamples = 320; // 20 ms at 16 kHz
-    private const float MaxTrailingFrameRms = 0.008f; // ~-42 dBFS (matches Silero min speech RMS floor)
-    private const float MaxTrailingPeak = 0.03f; // ~-30 dBFS (rejects speech plosives, tolerates room floor & STFT flush tail)
+    private const int VoxLockFlushTailSamples = 512; // 32 ms STFT overlap-add reflect-pad flush boundary
+    private const float MaxTrailingFrameRms = 0.020f; // ~-34 dBFS (rejects speech frames, tolerates room floor & post-consonant decay)
+    private const float MaxTrailingPeak = 0.10f; // ~-20 dBFS (rejects loud speech plosives, tolerates room clicks & breath transients)
 
     internal bool Covers(Guid id, string session, string language, string model, ReadOnlySpan<float> final)
         => EvaluateCoverage(id, session, language, model, final).Covered;
 
-    internal (bool Covered, string Reason) EvaluateCoverage(
+    internal PreviewCoverageResult EvaluateCoverage(
         Guid id, string session, string language, string model, ReadOnlySpan<float> final, long? nowTick = null)
     {
         if (id != Id || session != Session || language != Language || model != Model)
-            return (false, "meta_mismatch");
+            return new(false, "meta_mismatch", 0f, 0f);
         if ((nowTick ?? Environment.TickCount64) - Created > MaxAgeMs)
-            return (false, "expired");
+            return new(false, "expired", 0f, 0f);
         if (string.IsNullOrWhiteSpace(Text) || Samples.Length == 0)
-            return (false, "empty");
+            return new(false, "empty", 0f, 0f);
         if (!final.StartsWith(Samples))
-            return (false, "prefix_mismatch");
+            return new(false, "prefix_mismatch", 0f, 0f);
 
         var tail = final[Samples.Length..];
         if (tail.Length > MaxTrailingSamples)
-            return (false, "tail_too_long");
+            return new(false, "tail_too_long", 0f, 0f);
+
+        int peakCheckEnd = tail.Length > VoxLockFlushTailSamples * 2
+            ? tail.Length - VoxLockFlushTailSamples
+            : tail.Length;
+        float maxPeak = 0f;
+        float maxRms = 0f;
+        string? failReason = null;
 
         int offset = 0;
         while (offset < tail.Length)
@@ -39,18 +49,28 @@ internal sealed record WhisperPreview(Guid Id, string Session, string Language, 
             double sumSq = 0;
             for (int i = 0; i < count; i++)
             {
-                float sample = tail[offset + i];
+                int idx = offset + i;
+                float sample = tail[idx];
                 if (!float.IsFinite(sample))
-                    return (false, "non_finite");
-                if (MathF.Abs(sample) > MaxTrailingPeak)
-                    return (false, "tail_peak");
+                    return new(false, "non_finite", maxPeak, maxRms);
+                float abs = MathF.Abs(sample);
+                if (abs > maxPeak) maxPeak = abs;
+                if (idx < peakCheckEnd && abs > MaxTrailingPeak && failReason is null)
+                    failReason = "tail_peak";
                 sumSq += sample * sample;
             }
-            if (count >= 64 && Math.Sqrt(sumSq / count) > MaxTrailingFrameRms)
-                return (false, "tail_rms");
+            if (count >= 64)
+            {
+                float rms = (float)Math.Sqrt(sumSq / count);
+                if (rms > maxRms) maxRms = rms;
+                if (rms > MaxTrailingFrameRms && failReason is null)
+                    failReason = "tail_rms";
+            }
             offset += count;
         }
-        return (true, "ok");
+        return failReason is null
+            ? new(true, "ok", maxPeak, maxRms)
+            : new(false, failReason, maxPeak, maxRms);
     }
 }
 

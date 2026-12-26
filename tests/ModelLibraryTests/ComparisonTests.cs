@@ -217,6 +217,78 @@ internal static class ComparisonTests
         Check((await Run(interrupted,"incoming")).Error?.Contains("incoming work")==true && interrupted.Released.SequenceEqual([false]),"Yield to incoming work and clean up");
         var cancelled=new Engines();
         Check((await Run(cancelled,"cancel",cancel:true)).State=="cancelled" && cancelled.Released.SequenceEqual([false]),"Cancel still cleans up");
-        Console.WriteLine("Backend comparison metrics, protection, cleanup, cancellation and persistence passed.");
+
+        // Transient unidentified_busy (<= 2 distinct PDH samples while a fresh runner spawns) must NOT abort compare,
+        // whereas persistent unidentified_busy (> 2 distinct samples) MUST abort and clean up.
+        {
+            var transientEngines=new Engines();
+            using var tHttp=new HttpClient(transientEngines);
+            var tLib=new ModelLibrary(tHttp,new Uri("http://127.0.0.1:11434/"),Path.Combine(root,"transient-unid.json"));
+            var tCfg=new RuntimeSettings {NativeLlamaEnabled=true,WarmupContextTokens=2048,DesktopProtectionEnabled=true,ExternalGpuThresholdPercent=70};
+            var tJob=tLib.Running(tLib.Begin(Model,"compare","simple",default,out var tTok));
+            var tGpu=new DesktopProtection();
+            tGpu.Report(new(true,0,0,16000000,1000000,0,500,0,0,2,0),managedWorkActive:true);
+            int unidReported=0;
+            transientEngines.OnGenerate=() => {
+                if(Interlocked.Increment(ref unidReported)<=2)
+                    tGpu.Report(new(true,85,0,16000000,5000000,0,500,85,85,2,0),managedWorkActive:true);
+                else
+                    tGpu.Report(new(true,0,85,16000000,5000000,0,500,0,0,2,0),managedWorkActive:true);
+            };
+            var tRes=await tLib.CompareBackends(tJob,tCfg,tGpu,() => {
+                var st=tGpu.Status(true,70,8,15,true);
+                return !st.BlockLocal || st.State=="unidentified_busy";
+            },tTok);
+            tLib.Finish(tRes);
+            Check(tRes.State=="completed",$"Transient unidentified_busy (<=2 samples) should not abort compare, got {tRes.State}: {tRes.Error}");
+        }
+        {
+            var persistEngines=new Engines{Preempt=true};
+            using var pHttp=new HttpClient(persistEngines);
+            var pLib=new ModelLibrary(pHttp,new Uri("http://127.0.0.1:11434/"),Path.Combine(root,"persist-unid.json"));
+            var pCfg=new RuntimeSettings {NativeLlamaEnabled=true,WarmupContextTokens=2048,DesktopProtectionEnabled=true,ExternalGpuThresholdPercent=70};
+            var pJob=pLib.Running(pLib.Begin(Model,"compare","simple",default,out var pTok));
+            var pGpu=new DesktopProtection();
+            using var pStop=new CancellationTokenSource();
+            var pFeed=Task.Run(async () => {
+                while(!pStop.IsCancellationRequested) {
+                    pGpu.Report(new(true,90,0,16000000,5000000,0,500,90,90,2,0),managedWorkActive:true);
+                    await Task.Delay(220,pStop.Token);
+                }
+            });
+            string? cancelReason=null;
+            try {
+                var pRes=await pLib.CompareBackends(pJob,pCfg,pGpu,() => {
+                    var st=pGpu.Status(true,70,8,15,true);
+                    return !st.BlockLocal || st.State=="unidentified_busy";
+                },pTok,onCancelReason:r => cancelReason=r);
+                pLib.Finish(pRes);
+                Check(pRes.State=="failed" && cancelReason!=null && cancelReason.StartsWith("persistent_unidentified_gpu",StringComparison.Ordinal),
+                    $"Persistent unidentified_busy (>2 samples) must abort compare, got {pRes.State} reason={cancelReason}");
+            } finally { pStop.Cancel(); try { await pFeed; } catch {} }
+        }
+
+        // PrefillDetailed surfaces structured 409 rejection reason (already_warm / worker_mismatch) instead of opaque HTTP code.
+        {
+            using var handler=new PrefillRejectHandler();
+            using var http=new HttpClient(handler);
+            var lib=new ModelLibrary(http,new Uri("http://127.0.0.1:11434/"),Path.Combine(root,"prefill-detail.json"));
+            handler.Body="""{"reason":"already_warm"}""";
+            var warm=await lib.PrefillDetailed(new JsonObject {["model"]=Model},false,default);
+            Check(!warm.Ok && warm.StatusCode==409 && warm.Reason=="already_warm",$"Expected already_warm, got {warm}");
+            handler.Body="""{"reason":"worker_mismatch","expected":"gemma4:12b@16384","requested":"gemma4:12b@8192"}""";
+            var mismatch=await lib.PrefillDetailed(new JsonObject {["model"]=Model},false,default);
+            Check(!mismatch.Ok && mismatch.StatusCode==409 && mismatch.Reason=="worker_mismatch" && mismatch.Detail=="expected=gemma4:12b@16384 requested=gemma4:12b@8192",
+                $"Expected worker_mismatch detail, got {mismatch}");
+        }
+        Console.WriteLine("Backend comparison metrics, protection, cleanup, cancellation, unidentified streak, and prefill detail tests passed.");
+    }
+
+    sealed class PrefillRejectHandler : HttpMessageHandler {
+        public string Body { get; set; } = """{"reason":"already_warm"}""";
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.Conflict) {
+                Content=new StringContent(Body,System.Text.Encoding.UTF8,"application/json")
+            });
     }
 }

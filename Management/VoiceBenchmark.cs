@@ -63,12 +63,41 @@ public sealed class VoiceAudio(Guid job)
 public sealed partial class ModelLibrary
 {
     public static readonly HttpRequestOptionsKey<bool> NativePrefill=new("Gateway.NativePrefill");
+    public sealed record PrefillResult(bool Ok,int Tokens,int StatusCode,string? Reason=null,string? Detail=null);
+
+    public async Task<PrefillResult> PrefillDetailed(JsonObject body,bool benchmark,CancellationToken ct) {
+        using var request=new HttpRequestMessage(HttpMethod.Post,new Uri(upstream,"native/prefill")) {Content=JsonContent.Create(body)};
+        request.Options.Set(NativePrefill,benchmark);
+        using var response=await client.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ct);
+        int status=(int)response.StatusCode;
+        await using var source=await response.Content.ReadAsStreamAsync(ct);
+        using var buffer=new MemoryStream();
+        var chunk=new byte[4096];
+        int n;
+        while((n=await source.ReadAsync(chunk,ct))>0) {
+            if(buffer.Length+n>65536) throw new SettingsException("Prefill response too large.");
+            buffer.Write(chunk,0,n);
+        }
+        JsonNode? doc=null;
+        if(buffer.Length>0) {
+            try { doc=JsonNode.Parse(buffer.ToArray()); }
+            catch(System.Text.Json.JsonException) { if(response.IsSuccessStatusCode) throw new SettingsException("Invalid prefill response."); }
+        }
+        if(!response.IsSuccessStatusCode) {
+            var reason=Str(doc?["reason"]) ?? $"http_{status}";
+            var expected=Str(doc?["expected"]);
+            var requested=Str(doc?["requested"]);
+            string? detail=expected!=null || requested!=null ? $"expected={expected ?? "?"} requested={requested ?? "?"}" : null;
+            return new(false,0,status,reason,detail);
+        }
+        if(doc is null) throw new SettingsException("Invalid prefill response.");
+        return new(true,(int)(Long(doc["tokens"])??0),status);
+    }
 
     public async Task<int> Prefill(JsonObject body,bool benchmark,CancellationToken ct) {
-        var request=new HttpRequestMessage(HttpMethod.Post,new Uri(upstream,"native/prefill")) {Content=JsonContent.Create(body)};
-        request.Options.Set(NativePrefill,benchmark);
-        var reply=await Read(request,ct);
-        return (int)(Long(reply["tokens"])??0);
+        var result=await PrefillDetailed(body,benchmark,ct);
+        if(!result.Ok) throw new SettingsException($"Model endpoint returned HTTP {result.StatusCode}");
+        return result.Tokens;
     }
 
     public sealed record Timing(int Count,double? P50,double? P95);
