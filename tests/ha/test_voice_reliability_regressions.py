@@ -486,12 +486,16 @@ class VoiceReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bad_cond_missing_state["field"], "condition")
         self.assertIn("state", bad_cond_missing_state.get("hint", ""))
 
-        # German compound light colors normalize cleanly to valid CSS3 color names.
-        for german, expected_css in (("weihnachtsrot", "crimson"), ("weihnachtsgrün", "forestgreen"), ("warmweiß", "antiquewhite")):
+        # German compound light colors normalize cleanly to valid CSS3 color names or Kelvin.
+        for german, expected_css in (("weihnachtsrot", "crimson"), ("weihnachtsgrün", "forestgreen")):
             self.calls.clear()
             res = await self.call("control", entity_id="light.hue_go", action="turn_on", color_name=german)
             self.assertTrue(res["ok"], res)
             self.assertEqual(self.calls[-1][2].get("color_name"), expected_css)
+        self.calls.clear()
+        res = await self.call("control", entity_id="light.hue_go", action="turn_on", color_name="warmweiß")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.calls[-1][2].get("color_temp_kelvin"), 2700)
 
     async def test_phase3_condition_occurrence_and_after_time(self):
         # 1. occurrence=2 ("übernächstes Mal") starting closed, with unavailable blip + HA restart.
