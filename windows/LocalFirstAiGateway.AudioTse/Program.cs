@@ -396,7 +396,7 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
         {
             logger.LogInformation("Whisper preview reused after endpoint validation (tailSamples={TailSamples} tailPeak={TailPeak:F4} tailRms={TailRms:F4})",
                 audio.Length - entry!.Samples.Length, coverage.MaxPeak, coverage.MaxRms);
-            return Results.Json(new { text = entry!.Text, backend = "desktop_gpu", elapsedMs = 0, reused = true });
+            return Results.Json(new { text = entry!.Text, backend = "desktop_gpu", elapsedMs = 0, reused = true, previewReason = "ok" });
         }
         var cpuWhisperModel = !preview ? modelManager.ResolveCpuFallbackWhisper(whisperModel.Key) : null;
         string? cpuFallbackPath = cpuWhisperModel is { Ready: true, Verified: true } ? cpuWhisperModel.Path : null;
@@ -443,7 +443,8 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
             text = result.Text,
             backend = result.Backend,
             elapsedMs = result.ElapsedMs,
-            model = usedModelKey
+            model = usedModelKey,
+            previewReason = tagged ? coverage.Reason : null
         });
     }
     catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)

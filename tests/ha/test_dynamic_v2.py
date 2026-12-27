@@ -548,6 +548,32 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["field"], "entity_id", out)
         self.assertIn("Missing target", out["hint"])
 
+    async def test_control_missing_action_returns_actionable_hint(self):
+        out = await self.call(
+            scope="current_area",
+            params=dict(color_temp_kelvin=3000),
+        )
+        self.assertEqual(out["error"], "invalid_arguments", out)
+        self.assertEqual(out["field"], "action", out)
+        self.assertIn("turn_on", out["hint"])
+
+    async def test_warmweiss_color_name_converts_to_color_temp_kelvin_on_ct_light(self):
+        self.states["light.kitchen_lamp"].attributes.update(
+            supported_color_modes=["color_temp", "xy"],
+            min_color_temp_kelvin=2000,
+            max_color_temp_kelvin=6500,
+        )
+        out = await self.call(
+            action="turn_on",
+            entity_id="light.kitchen_lamp",
+            color_name="warmweiß",
+        )
+        self.assertTrue(out["ok"], out)
+        domain, action, entity_id, params = self.executor.calls[-1]
+        self.assertEqual((domain, action, entity_id), ("light", "turn_on", "light.kitchen_lamp"))
+        self.assertEqual(params.get("color_temp_kelvin"), 2700, params)
+        self.assertNotIn("color_name", params)
+
     async def test_expired_consent_and_revoked_dispatch(self):
         args = dict(entity_id="light.guard", action="turn_off")
         await self.call(**args, turn=("0", "Turn it off", None))

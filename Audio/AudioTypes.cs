@@ -43,6 +43,13 @@ public sealed record SttSelection(bool DesktopReady, bool DesktopAttempted, doub
 
 public sealed record PauseDiagnostics(int Holds, int Resumes, int Timeouts, int DesktopMisses);
 
+public sealed record AudioPreviewDiagnostics(
+    double? StartOffsetMs = null,
+    double? ElapsedMs = null,
+    int Attempts = 0,
+    bool Reused = false,
+    string? Reason = null);
+
 public sealed record AudioPipelineResult(
     string Text,
     string EndpointReason,
@@ -60,7 +67,7 @@ public sealed record AudioPipelineResult(
     string? SmartTurnBackend = null,
     double? SmartTurnProbability = null,
     int? SmartTurnEvaluations = null, PauseDiagnostics? Pauses = null, SttSelection? Selection = null,
-    double? LastSpeechOffsetMs = null);
+    double? LastSpeechOffsetMs = null, AudioPreviewDiagnostics? Preview = null);
 
 public sealed record AudioModelFileStatus(
     string Key,
@@ -113,7 +120,7 @@ public sealed record AudioTelemetryRecord(
     string? SttBackend = null,
     string? SmartTurnBackend = null,
     double? SmartTurnProbability = null,
-    int? SmartTurnEvaluations = null, long CaptureGeneration = 0, PauseDiagnostics? Pauses = null, SttSelection? Selection = null);
+    int? SmartTurnEvaluations = null, long CaptureGeneration = 0, PauseDiagnostics? Pauses = null, SttSelection? Selection = null, AudioPreviewDiagnostics? Preview = null);
 
 public static class AudioDsp
 {

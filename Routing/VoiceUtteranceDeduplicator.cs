@@ -21,6 +21,7 @@ public sealed class VoiceUtteranceDeduplicator(TimeProvider? timeProvider = null
         string ConversationKey,
         string FullDigest,
         HashSet<string> TokenDigests,
+        HashSet<string> BigramDigests,
         long Timestamp,
         Guid? RequestId,
         string? Satellite);
@@ -77,6 +78,7 @@ public sealed class VoiceUtteranceDeduplicator(TimeProvider? timeProvider = null
         var tokenDigests = new HashSet<string>(StringComparer.Ordinal);
         foreach (var tok in tokens)
             tokenDigests.Add(Hash("t:" + tok));
+        var bigramDigests = BuildBigrams(tokens);
 
         var now = clock.GetTimestamp();
         lock (gate)
@@ -84,7 +86,7 @@ public sealed class VoiceUtteranceDeduplicator(TimeProvider? timeProvider = null
             PruneListLocked(recentResponses, now, TimeSpan.FromMilliseconds(DefaultEchoWindowMs));
             if (recentResponses.Count >= Capacity)
                 recentResponses.RemoveAt(0);
-            recentResponses.Add(new Entry(conversationKey ?? "", fullDigest, tokenDigests, now, requestId, satellite));
+            recentResponses.Add(new Entry(conversationKey ?? "", fullDigest, tokenDigests, bigramDigests, now, requestId, satellite));
         }
     }
 
@@ -106,6 +108,7 @@ public sealed class VoiceUtteranceDeduplicator(TimeProvider? timeProvider = null
         var tokenDigests = new HashSet<string>(StringComparer.Ordinal);
         foreach (var tok in tokens)
             tokenDigests.Add(Hash("t:" + tok));
+        var bigramDigests = BuildBigrams(tokens);
 
         var now = clock.GetTimestamp();
         var window = TimeSpan.FromMilliseconds(windowMilliseconds);
@@ -123,7 +126,7 @@ public sealed class VoiceUtteranceDeduplicator(TimeProvider? timeProvider = null
                 for (int i = recentResponses.Count - 1; i >= 0; i--)
                 {
                     var resp = recentResponses[i];
-                    var echoReason = Match(resp, fullDigest, tokenDigests);
+                    var echoReason = MatchEcho(resp, fullDigest, tokenDigests, bigramDigests);
                     if (echoReason is null) continue;
                     matchReason = "tts_echo";
                     original = resp.RequestId;
@@ -148,9 +151,32 @@ public sealed class VoiceUtteranceDeduplicator(TimeProvider? timeProvider = null
 
             if (recent.Count >= Capacity)
                 recent.RemoveAt(0);
-            recent.Add(new Entry(conversationKey, fullDigest, tokenDigests, now, requestId, satellite));
+            recent.Add(new Entry(conversationKey, fullDigest, tokenDigests, bigramDigests, now, requestId, satellite));
             return false;
         }
+    }
+
+    private HashSet<string> BuildBigrams(List<string> tokens)
+    {
+        var bigrams = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i + 1 < tokens.Count; i++)
+            bigrams.Add(Hash("b:" + tokens[i] + " " + tokens[i + 1]));
+        return bigrams;
+    }
+
+    private static string? MatchEcho(Entry entry, string fullDigest, HashSet<string> tokens, HashSet<string> bigrams)
+    {
+        if (Match(entry, fullDigest, tokens) is not null) return "tts_echo";
+        // Tolerate 1-2 ASR glitches in a longer cross-satellite TTS echo (e.g. "Treppenhaus" -> "Treffenhaus")
+        // by requiring both strong unigram containment (>= 0.70) and symmetric ordered bigram overlap (>= 0.40),
+        // preventing false suppression of genuine follow-up user commands.
+        int shorter = Math.Min(tokens.Count, entry.TokenDigests.Count);
+        if (shorter < 6 || bigrams.Count < 5 || entry.BigramDigests.Count < 5) return null;
+        int uniInter = tokens.Count(entry.TokenDigests.Contains);
+        if (uniInter < 6 || (double)uniInter / shorter < 0.70) return null;
+        int biInter = bigrams.Count(entry.BigramDigests.Contains);
+        int longerBi = Math.Max(bigrams.Count, entry.BigramDigests.Count);
+        return (double)biInter / longerBi >= 0.40 ? "tts_echo" : null;
     }
 
     private static string? Match(Entry entry, string fullDigest, HashSet<string> tokens)

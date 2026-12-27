@@ -271,6 +271,8 @@ class GatewayApi:
                     "audioHasUnprocessedClip", "audioHasProcessedClip",
                     "audioSttBackend", "audioSmartTurnBackend",
                     "audioSmartTurnProbability", "audioSmartTurnEvaluations",
+                    "audioPreviewStartOffsetMs", "audioPreviewElapsedMs", "audioPreviewAttempts",
+                    "audioPreviewReused", "audioPreviewReason",
                 ) if isinstance(playback.get(k), (str, bool, int, float))}
                 safe_playback.update({k: playback[k] for k in _VOICE_TIMINGS if type(playback.get(k)) in (float, int)})
                 safe_playback.update(_stt_selection(playback))
@@ -430,7 +432,9 @@ class GatewayApi:
                       "audioSpeakerGateMs", "audioGpuTseUsed", "audioGpuTseSkipReason", "audioUpstreamSttMs",
                       "audioHasUnprocessedClip", "audioHasProcessedClip",
                       "audioSttBackend", "audioSmartTurnBackend",
-                      "audioSmartTurnProbability", "audioSmartTurnEvaluations")
+                      "audioSmartTurnProbability", "audioSmartTurnEvaluations",
+                      "audioPreviewStartOffsetMs", "audioPreviewElapsedMs", "audioPreviewAttempts",
+                      "audioPreviewReused", "audioPreviewReason")
         safe_runs = [{k: row[k] for k in run_fields if k in row and isinstance(row[k], (str, bool, int, float, type(None)))}
                      | _stt_selection(row) for row in result["runs"] if isinstance(row, dict)]
         summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}

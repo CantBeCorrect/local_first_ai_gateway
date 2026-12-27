@@ -19,4 +19,7 @@ async def async_get_config_entry_diagnostics(hass, config_entry):
     dyn = getattr(runtime, "dynamic_entities", None)
     if dyn is not None:
         result["dynamic_entities"] = dyn.diagnostics_snapshot()
+    learned = getattr(runtime, "learned_sentences", None)
+    if learned is not None:
+        result["learned_sentences"] = learned.diagnostics_snapshot()
     return result

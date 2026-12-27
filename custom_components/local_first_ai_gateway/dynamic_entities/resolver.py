@@ -6,7 +6,7 @@ import hashlib
 import json
 from enum import IntEnum
 
-from .actions import validate_action_params
+from .actions import resolve_white_color_temp_kelvin, validate_action_params
 from .contract import Rejected, require
 from .ranking import normalize_text, rank_entities, resolve_entity_id_relaxed
 from .state_query import _capabilities, read_states
@@ -160,8 +160,24 @@ class View:
     def checked_params(self, rec, action, params):
         if not self.can_control(rec):
             raise Rejected()
-        clean, error = validate_action_params(rec.domain, action, params)
         caps = self.capabilities(rec)
+        if (
+            rec.domain == "light"
+            and action == "turn_on"
+            and isinstance(params, dict)
+            and "color_name" in params
+            and "color_temp_kelvin" not in params
+        ):
+            ct_kelvin = resolve_white_color_temp_kelvin(
+                params.get("color_name"),
+                caps.get("supported_color_modes"),
+                caps.get("min_color_temp_kelvin"),
+                caps.get("max_color_temp_kelvin"),
+            )
+            if ct_kelvin is not None:
+                params = {k: v for k, v in params.items() if k != "color_name"}
+                params["color_temp_kelvin"] = ct_kelvin
+        clean, error = validate_action_params(rec.domain, action, params)
         allowed = caps["actions"].get(action)
         if error or allowed is None or clean.keys() - set(allowed):
             raise Rejected(

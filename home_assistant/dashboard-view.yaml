@@ -315,9 +315,22 @@ views:
       grid_options:
         columns: full
         rows: auto
+    - type: custom:local-first-ai-gateway-learned-sentences
+      title: Learned Assist Sentences
+      grid_options:
+        columns: full
+        rows: auto
   - type: grid
     column_span: 1
     cards:
+    - type: tile
+      entity: sensor.local_first_ai_gateway_learned_sentence_recommendations
+      name: Pending learned sentences
+      icon: mdi:lightbulb-auto-outline
+      color: amber
+      grid_options:
+        columns: 12
+        rows: 1
     - type: heading
       heading: Retention & privacy
       heading_style: subtitle
@@ -966,6 +979,30 @@ views:
         - switch.local_first_ai_gateway_dynamic_broad_off_input_boolean
         - switch.local_first_ai_gateway_dynamic_broad_off_climate
         - switch.local_first_ai_gateway_dynamic_broad_off_remote
+        - switch.local_first_ai_gateway_learned_sentences_enabled
+        - number.local_first_ai_gateway_learned_sentences_min_observations
+        - switch.local_first_ai_gateway_learned_sentences_allow_scenes_scripts
+        - switch.local_first_ai_gateway_learned_sentences_allow_parameterized
+        - switch.local_first_ai_gateway_learned_sentences_allow_aliases
+        - number.local_first_ai_gateway_learned_sentences_max_alias_length
+        - number.local_first_ai_gateway_learned_sentences_dismiss_snooze_days
+        - number.local_first_ai_gateway_learned_sentences_observation_retention_days
+        - number.local_first_ai_gateway_learned_sentences_max_observations
+        - number.local_first_ai_gateway_learned_sentences_max_approved_rules
+        - number.local_first_ai_gateway_learned_sentences_max_steps_per_rule
+        - number.local_first_ai_gateway_learned_sentences_min_content_words
+        - number.local_first_ai_gateway_learned_sentences_min_utterance_chars
+        - number.local_first_ai_gateway_learned_sentences_max_utterance_chars
+        - number.local_first_ai_gateway_learned_sentences_turn_commit_delay_ms
+        - number.local_first_ai_gateway_learned_sentences_temp_min
+        - number.local_first_ai_gateway_learned_sentences_temp_max
+        - switch.local_first_ai_gateway_learned_sentences_advisor_enabled
+        - number.local_first_ai_gateway_learned_sentences_advisor_hour
+        - number.local_first_ai_gateway_learned_sentences_advisor_lookback_days
+        - number.local_first_ai_gateway_learned_sentences_advisor_max_phrases
+        - number.local_first_ai_gateway_learned_sentences_advisor_max_tips
+        - number.local_first_ai_gateway_learned_sentences_advisor_wait_seconds
+        - switch.local_first_ai_gateway_learned_sentences_advisor_wake_at_deadline
         polling:
         - number.local_first_ai_gateway_queue_polling_interval
         - number.local_first_ai_gateway_settings_polling_interval

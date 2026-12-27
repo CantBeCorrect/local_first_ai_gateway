@@ -70,7 +70,7 @@ def inventory():
             add(domain, key, name)
         def button_factory(entry, key, name, *_args, **_kwargs):
             add(domain, key, name)
-        scope = {'GatewaySensor':sensor_factory, 'GatewayBinarySensor':sensor_factory, 'GatewayConnectivity':sensor_factory, 'GatewayButton':button_factory,
+        scope = {'GatewaySensor':sensor_factory, 'GatewayLocalSensor':button_factory, 'GatewayBinarySensor':sensor_factory, 'GatewayConnectivity':sensor_factory, 'GatewayButton':button_factory,
                  'BinarySensorDeviceClass': SimpleNamespace(CONNECTIVITY='connectivity'),
                  'queue_attributes':None, 'provider_attributes':None, 'usage_attributes':None, 'usage_value':lambda *args:None}
         fn = next(node for node in nodes(domain+'.py') if isinstance(node, ast.AsyncFunctionDef) and node.name == 'async_setup_entry')

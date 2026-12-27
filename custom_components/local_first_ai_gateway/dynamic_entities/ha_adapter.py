@@ -1146,8 +1146,21 @@ if HA_AVAILABLE:
             self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
         ) -> Any:
             caller = inspect_ollama_caller(hass, llm_context)
+            learned = getattr(self._suite, "learned_sentences", None)
+            if learned is not None and (turn := _user_turn()) is not None:
+                try:
+                    learned.observe_tool_call(
+                        conversation_id=caller.conversation_id,
+                        turn_id=turn[0],
+                        utterance=turn[1],
+                        language=caller.language or getattr(hass.config, "language", "en"),
+                        tool_name=self.name,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             if hasattr(self._suite.state_reader, "async_warm_user"):
                 await self._suite.state_reader.async_warm_user(caller.user_id)
+            turn = _user_turn()
             marks = _voice_action_marks(hass, caller) if self.name in ("control", "control_entities") else None
             token = _action_marks.set(marks)
             try:
@@ -1156,15 +1169,31 @@ if HA_AVAILABLE:
                     tool_input.tool_args,
                     caller,
                     invocation_id=getattr(tool_input, "id", None),
-                    turn=_user_turn() if self._suite.v2 else None,
+                    turn=turn if self._suite.v2 else None,
                 )
             finally:
                 _action_marks.reset(token)
+            learned = getattr(self._suite, "learned_sentences", None)
+            if learned is not None and turn is not None:
+                try:
+                    learned.observe_tool_call(
+                        conversation_id=caller.conversation_id,
+                        turn_id=turn[0],
+                        utterance=turn[1],
+                        language=caller.language or getattr(hass.config, "language", "en"),
+                        tool_name=self.name,
+                        tool_args=tool_input.tool_args,
+                        result=result,
+                        snapshot=self._suite.index.snapshot,
+                        scope_policy=self._suite.policy,
+                        suite=self._suite,
+                    )
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("Learned sentences observation skipped", exc_info=True)
             if self.name in ("control", "control_entities") and caller.agent_model in (
                 "gateway-voice:latest", "gateway-voice-private:latest", "gateway-voice", "gateway-voice-private"
             ):
                 try:
-                    turn = _user_turn()
                     reply = turn and verified_reply(self._suite, self.name, tool_input.tool_args, result,
                                                     turn[1], caller.language or "")
                     if reply and (tag := _history_tag(hass, caller, acknowledgement=True)):
@@ -1206,6 +1235,18 @@ if HA_AVAILABLE:
             from ..web_lookup import async_search_web
 
             caller = inspect_ollama_caller(hass, llm_context)
+            learned = getattr(self._suite, "learned_sentences", None)
+            if learned is not None and (turn := _user_turn()) is not None:
+                try:
+                    learned.observe_tool_call(
+                        conversation_id=caller.conversation_id,
+                        turn_id=turn[0],
+                        utterance=turn[1],
+                        language=caller.language or getattr(hass.config, "language", "en"),
+                        tool_name=self.name,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             verification = self._suite.policy.verify_caller(self._suite.scope, caller)
             key = _brave_search_key(hass, self._suite, caller) if verification.allowed else None
             if key and self._suite.active:

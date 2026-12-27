@@ -39,10 +39,11 @@ DATA_DYNAMIC_RUNTIME = "local_first_ai_gateway_dynamic_runtime"
 class DynamicEntityRuntime:
     """Singleton per HA instance owning API registration, index lifecycle, and cleanup."""
 
-    def __init__(self, hass: Any, config: DynamicEntitiesConfig, api: Any = None) -> None:
+    def __init__(self, hass: Any, config: DynamicEntitiesConfig, api: Any = None, learned_sentences: Any = None) -> None:
         self.hass = hass
         self.config = config
         self.api = api
+        self.learned_sentences = learned_sentences
         self._route_checker = HaToolRouteChecker(api) if api is not None else None
         self.owner_entry_ids: set[str] = set()
         self.entries = {}
@@ -73,16 +74,21 @@ class DynamicEntityRuntime:
         config: DynamicEntitiesConfig,
         *,
         api: Any = None,
+        learned_sentences: Any = None,
     ) -> "DynamicEntityRuntime":
         """Attach or reconfigure the singleton runtime safely across multiple config entries."""
         runtime: DynamicEntityRuntime | None = hass.data.get(DATA_DYNAMIC_RUNTIME)
         if runtime is None:
-            runtime = cls(hass, config, api=api)
+            runtime = cls(hass, config, api=api, learned_sentences=learned_sentences)
             hass.data[DATA_DYNAMIC_RUNTIME] = runtime
+        elif learned_sentences is not None and (runtime.entry_id is None or runtime.entry_id == entry_id):
+            runtime.learned_sentences = learned_sentences
         runtime.owner_entry_ids.add(entry_id)
         runtime.entries[entry_id] = (config, api)
         if runtime.entry_id is None or not runtime.config.v2:
             runtime.entry_id = entry_id
+            if learned_sentences is not None:
+                runtime.learned_sentences = learned_sentences
             await runtime.async_reconfigure(config, api=api, entry_id=entry_id)
         return runtime
 
@@ -179,6 +185,7 @@ class DynamicEntityRuntime:
             route_checker=self._route_checker,
             taint_tracker=self.taint_tracker,
         )
+        self._public_suite.learned_sentences = self.learned_sentences
         if self.config.v2:
             from .v2 import EntityAPI
             self.v2 = EntityAPI(self._public_suite, self.hass, self.entry_id)
@@ -186,6 +193,11 @@ class DynamicEntityRuntime:
         self.idle_reset.on_expire = self.v2.expire if self.v2 else None
         intent.async_register(self.hass, GatewayLightIntent(self._public_suite))
         self._unregisters.append(lambda: intent.async_remove(self.hass, GatewayLightIntent.intent_type))
+        if self.learned_sentences is not None:
+            from ..learned_sentences.intent_handler import GatewayLearnedActionIntent
+
+            intent.async_register(self.hass, GatewayLearnedActionIntent(self._public_suite, self.learned_sentences))
+            self._unregisters.append(lambda: intent.async_remove(self.hass, GatewayLearnedActionIntent.intent_type))
         pub_api = DynamicHomeControlAPI(
             self.hass,
             api_id=PUBLIC_API_ID,

@@ -200,6 +200,51 @@ _GERMAN_LIGHT_COLORS = {
     "goldfarben": "gold",
     "golden": "gold",
 }
+WHITE_COLOR_TEMP_KELVIN: dict[str, int] = {
+    "warmweiss": 2700,
+    "warm weiss": 2700,
+    "warmwhite": 2700,
+    "warm white": 2700,
+    "neutralweiss": 4000,
+    "neutral weiss": 4000,
+    "neutralwhite": 4000,
+    "neutral white": 4000,
+    "tageslicht": 5000,
+    "tageslichtweiss": 5000,
+    "daylight": 5000,
+    "kaltweiss": 6000,
+    "kalt weiss": 6000,
+    "coolwhite": 6000,
+    "cool white": 6000,
+    "coldwhite": 6000,
+    "cold white": 6000,
+}
+
+
+def resolve_white_color_temp_kelvin(
+    raw_color_name: Any,
+    supported_color_modes: Any,
+    min_kelvin: int | float | None = None,
+    max_kelvin: int | float | None = None,
+) -> int | None:
+    """Map white-temperature color names (e.g. warmweiß/kaltweiß) to color_temp_kelvin on CT-capable lights."""
+    if not isinstance(raw_color_name, str) or not raw_color_name.strip():
+        return None
+    modes = (
+        set(supported_color_modes)
+        if isinstance(supported_color_modes, (list, tuple, set, frozenset))
+        else set()
+    )
+    if "color_temp" not in modes:
+        return None
+    kelvin = WHITE_COLOR_TEMP_KELVIN.get(normalize_text(raw_color_name))
+    if kelvin is None:
+        return None
+    if isinstance(min_kelvin, (int, float)):
+        kelvin = max(int(round(min_kelvin)), kelvin)
+    if isinstance(max_kelvin, (int, float)):
+        kelvin = min(int(round(max_kelvin)), kelvin)
+    return kelvin
 
 ALLOWED_PARAMS: dict[tuple[str, str], frozenset[str]] = {
     ("light", "turn_on"): LIGHT_COLORS | LIGHT_BRIGHTNESS | {"effect", "flash", "transition", "delay_seconds", "off_after_seconds"},

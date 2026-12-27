@@ -47,6 +47,7 @@ internal sealed record WhisperPreview(Guid Id, string Session, string Language, 
         {
             int count = Math.Min(FrameSamples, tail.Length - offset);
             double sumSq = 0;
+            int checkedCount = 0;
             for (int i = 0; i < count; i++)
             {
                 int idx = offset + i;
@@ -55,13 +56,17 @@ internal sealed record WhisperPreview(Guid Id, string Session, string Language, 
                     return new(false, "non_finite", maxPeak, maxRms);
                 float abs = MathF.Abs(sample);
                 if (abs > maxPeak) maxPeak = abs;
-                if (idx < peakCheckEnd && abs > MaxTrailingPeak && failReason is null)
-                    failReason = "tail_peak";
-                sumSq += sample * sample;
+                if (idx < peakCheckEnd)
+                {
+                    if (abs > MaxTrailingPeak && failReason is null)
+                        failReason = "tail_peak";
+                    sumSq += sample * sample;
+                    checkedCount++;
+                }
             }
-            if (count >= 64)
+            if (checkedCount >= 64)
             {
-                float rms = (float)Math.Sqrt(sumSq / count);
+                float rms = (float)Math.Sqrt(sumSq / checkedCount);
                 if (rms > maxRms) maxRms = rms;
                 if (rms > MaxTrailingFrameRms && failReason is null)
                     failReason = "tail_rms";

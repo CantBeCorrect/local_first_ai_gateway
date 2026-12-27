@@ -290,6 +290,7 @@ async def validate_frontend_registration():
         assert (ROOT / "custom_components/local_first_ai_gateway/frontend/dynamic-entities-card.js").is_file()
         assert (ROOT / "custom_components/local_first_ai_gateway/frontend/overview-card.js").is_file()
         assert (ROOT / "custom_components/local_first_ai_gateway/frontend/pipeline-card.js").is_file()
+        assert (ROOT / "custom_components/local_first_ai_gateway/frontend/learned-sentences-card.js").is_file()
 
 asyncio.run(validate_frontend_registration())
 
@@ -342,6 +343,48 @@ assert fields["delay_amount"] * fields["delay_unit"] == 600
 assert fields["minutes"] == 30
 assert fields["rainbow_delay_amount"] * fields["rainbow_delay_unit"] == 300
 assert fields["rainbow_amount"] * fields["rainbow_unit"] == 1620
+
+# Check learned-sentences generated YAML parses cleanly with real hassil across EN & DE.
+ls_models = importlib.import_module(PREFIX + ".learned_sentences.models")
+ls_gen = importlib.import_module(PREFIX + ".learned_sentences.generalizer")
+ls_yaml = importlib.import_module(PREFIX + ".learned_sentences.yaml_writer")
+
+_demo_obs = [
+    ls_models.ObservationRecord(
+        obs_id="o1", language="en", normalized="dim desk lamp to 20 percent",
+        sample_utterances=["dim desk lamp to 20 percent"], action_signature="s1",
+        steps=[ls_models.LearnedActionStep("light.desk", "id1", "Desk Lamp", "light", "turn_on", {"brightness_pct": 20})],
+        count=1, last_seen=100.0,
+    ),
+    ls_models.ObservationRecord(
+        obs_id="o2", language="en", normalized="dim desk lamp to 50 percent",
+        sample_utterances=["dim desk lamp to 50 percent"], action_signature="s2",
+        steps=[ls_models.LearnedActionStep("light.desk", "id1", "Desk Lamp", "light", "turn_on", {"brightness_pct": 50})],
+        count=1, last_seen=101.0,
+    ),
+    ls_models.ObservationRecord(
+        obs_id="o3", language="de", normalized="heizung im büro auf 21,5 grad",
+        sample_utterances=["heizung im büro auf 21,5 grad"], action_signature="s3",
+        steps=[ls_models.LearnedActionStep("climate.office", "id2", "Office Heater", "climate", "set_temperature", {"temperature": 21.5})],
+        count=1, last_seen=102.0,
+    ),
+    ls_models.ObservationRecord(
+        obs_id="o4", language="de", normalized="heizung im büro auf 23 grad",
+        sample_utterances=["heizung im büro auf 23 grad"], action_signature="s4",
+        steps=[ls_models.LearnedActionStep("climate.office", "id2", "Office Heater", "climate", "set_temperature", {"temperature": 23})],
+        count=1, last_seen=103.0,
+    ),
+]
+_demo_recs = ls_gen.build_recommendations(_demo_obs, [], set(), min_observations=2)
+assert len(_demo_recs) == 2 and all(r.kind == "template" for r in _demo_recs), _demo_recs
+for _rec in _demo_recs:
+    _rendered = ls_yaml.render_yaml(_rec.language, [_rec])
+    _parsed = yaml.safe_load(_rendered)
+    _compiled = Intents.from_dict(_parsed)
+    _probe = "dim desk lamp to 65%" if _rec.language == "en" else "heizung im büro auf 22,5 grad"
+    _hit = recognize_best(_probe, _compiled, language=_rec.language)
+    assert _hit and _hit.intent.name == ls_yaml.INTENT_TYPE, (_rec.language, _probe, _rendered)
+    assert _hit.entities["rule_id"].value == _rec.id
 
 async def validate_web_lookup():
     from types import SimpleNamespace

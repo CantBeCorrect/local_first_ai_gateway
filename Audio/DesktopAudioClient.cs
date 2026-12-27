@@ -30,7 +30,7 @@ public sealed record DesktopSttResult(
     string Text,
     string Backend,
     double ElapsedMs,
-    string? Error = null, bool Reused = false);
+    string? Error = null, bool Reused = false, string? PreviewReason = null);
 
 public interface IDesktopAudioClient
 {
@@ -319,7 +319,8 @@ public sealed class HttpDesktopAudioClient(HttpClient http) : IDesktopAudioClien
             string backend = root.TryGetProperty("backend", out var bEl) && bEl.ValueKind == JsonValueKind.String ? bEl.GetString() ?? "desktop_cpu" : "desktop_cpu";
             double elapsedMs = root.TryGetProperty("elapsedMs", out var emEl) && emEl.TryGetDouble(out var em) ? em : 0;
             bool reused = root.TryGetProperty("reused", out var hit) && hit.ValueKind == JsonValueKind.True;
-            return new DesktopSttResult(text, backend, elapsedMs, Reused: reused);
+            string? previewReason = root.TryGetProperty("previewReason", out var prEl) && prEl.ValueKind == JsonValueKind.String ? prEl.GetString() : null;
+            return new DesktopSttResult(text, backend, elapsedMs, Reused: reused, PreviewReason: previewReason);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

@@ -22,6 +22,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
     readonly SemaphoreSlim gate = new(1,1);
     readonly Timer expiry;
     readonly CancellationTokenSource stopping = new();
+    sealed class NativeRequestRejectedException(string message) : Exception(message);
     sealed record Load(NativeModel Model,int Context,int Layers,int Threads,string Mode="chat",string? CudaDir=null);
     volatile Load? resident;
     Process? worker;
@@ -304,13 +305,21 @@ internal sealed class NativeDesktop : IAsyncDisposable
                     if (keep==0) Stop();
                     else idleUntil=Environment.TickCount64+keep*1000L;
                 }
-            } catch { Stop(); throw; } // A partial frame must never reach the next client.
-            finally { gate.Release(); }
+            } catch (NativeRequestRejectedException) {
+                throw; // Clean pre-stream worker ERROR: stdio remains aligned, keep the resident worker alive.
+            } catch (Exception ex) {
+                log?.Invoke($"Native llama.cpp worker stopped after {ex.GetType().Name} during {path}.");
+                Stop();
+                throw; // A partial frame must never reach the next client.
+            } finally { gate.Release(); }
         } catch (OperationCanceledException) when (ct.IsCancellationRequested) { http.Abort(); }
         catch (Exception ex) {
             if (res.HasStarted) { http.Abort(); return; }
-            res.StatusCode=ex is InvalidDataException or JsonException or InvalidOperationException or FileNotFoundException or DirectoryNotFoundException ? 400 : 502;
-            await res.WriteAsJsonAsync(new {error=res.StatusCode==400 ?
+            bool clientError = ex is NativeRequestRejectedException or InvalidDataException or JsonException or InvalidOperationException or FileNotFoundException or DirectoryNotFoundException;
+            res.StatusCode = clientError ? 400 : 502;
+            if (ex is NativeRequestRejectedException)
+                log?.Invoke($"Native llama.cpp rejected {req.Path.Value} (HTTP 400, worker preserved): {ex.Message}");
+            await res.WriteAsJsonAsync(new {error=clientError ?
                 "Unsupported native request or model. Use a local text GGUF and compatible chat template." :
                 "Native llama.cpp worker failed to load or generate."});
         }
@@ -366,7 +375,8 @@ internal sealed class NativeDesktop : IAsyncDisposable
         using var interrupt=Interrupt(proc,ct);
         await proc.StandardInput.WriteLineAsync(command.AsMemory(),ct);
         var line=await proc.StandardOutput.ReadLineAsync(ct);
-        if (line is null or "ERROR") throw new InvalidDataException();
+        if (line is null) throw new IOException("Native worker closed stdout during embedding.");
+        if (line=="ERROR") throw new NativeRequestRejectedException("Worker returned ERROR for embedding request.");
         var result=JsonNode.Parse(line);
         if (result?["data"] is not JsonArray {Count:>0} data) throw new InvalidDataException();
         string? end;
@@ -383,16 +393,21 @@ internal sealed class NativeDesktop : IAsyncDisposable
         using var interrupt=Interrupt(proc,ct);
         await proc.StandardInput.WriteLineAsync(command.AsMemory(),ct);
         res.ContentType=!chat.Stream ? "application/json" : chat.Ollama ? "application/x-ndjson" : "text/event-stream";
-        bool done=false;
+        bool done=false, emitted=false;
         while (true) {
             var line=await proc.StandardOutput.ReadLineAsync(ct) ?? throw new IOException();
             if (line.Length==0) continue;
             if (line=="END") break;
-            if (line=="ERROR") throw new InvalidDataException();
+            if (line=="ERROR") {
+                if (!emitted && !res.HasStarted)
+                    throw new NativeRequestRejectedException("Worker returned ERROR before generating output.");
+                throw new IOException("Native worker returned ERROR mid-stream.");
+            }
             if (line=="data: [DONE]") { done=true; continue; }
             var data=line.StartsWith("data: ",StringComparison.Ordinal) ? line[6..] : line;
             var chunk=JsonNode.Parse(data) ?? throw new InvalidDataException();
             if (chunk["error"]!=null) throw new InvalidDataException();
+            emitted=true;
             if (chat.Ollama) {
                 if (chat.Accept(chunk) is {} frame) await res.WriteAsync(frame.ToJsonString()+"\n",ct);
             } else {

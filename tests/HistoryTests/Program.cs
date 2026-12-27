@@ -433,6 +433,29 @@ try {
     var kvNoTs=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Answer in German. Never mention the current time unless asked."},{"role":"user","content":"Hallo"}]}""")!.AsObject();
     if(PromptCacheNormalizer.StabilizeSystemTimestamp(kvNoTs))
         throw new Exception("PromptCacheNormalizer falsely modified non-timestamp system prompt");
+    // Inline, dotted (German date / a.m.), and German clock/date formats must also stabilize cleanly.
+    var kvInline=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Acknowledge briefly and stop. Current time is 3:04 a.m. Today's date is 27.12.2026.\nUse tools."},{"role":"user","content":"Hallo"}]}""")!.AsObject();
+    if(!PromptCacheNormalizer.StabilizeSystemTimestamp(kvInline) ||
+       kvInline["messages"]![0]!["content"]!.GetValue<string>() != "Acknowledge briefly and stop.\nUse tools." ||
+       !kvInline["messages"]![1]!["content"]!.GetValue<string>().StartsWith("[Current time is 3:04 a.m. Today's date is 27.12.2026.]\n", StringComparison.Ordinal))
+        throw new Exception("PromptCacheNormalizer failed on inline dotted timestamp: " + kvInline.ToJsonString());
+    var kvGerman=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Du bist ein Assistent.\nAktuelle Uhrzeit: 03:04:46. Heutiges Datum: 27.12.2026.\nNutze Tools."},{"role":"user","content":"Hallo"}]}""")!.AsObject();
+    if(!PromptCacheNormalizer.StabilizeSystemTimestamp(kvGerman) ||
+       kvGerman["messages"]![0]!["content"]!.GetValue<string>() != "Du bist ein Assistent.\nNutze Tools.")
+        throw new Exception("PromptCacheNormalizer failed on German timestamp: " + kvGerman.ToJsonString());
+    var kvClockDetect=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Custom header 03:04:46 remaining"},{"role":"user","content":"Hallo"}]}""")!.AsObject();
+    if(PromptCacheNormalizer.FindUnstabilizedTimeOffset(kvClockDetect) != 14)
+        throw new Exception("FindUnstabilizedTimeOffset missed unstripped clock pattern");
+    // Cross-satellite TTS echo with 1-2 ASR glitches must be suppressed via bigram echo matching,
+    // without falsely suppressing genuine user follow-up requests.
+    var echoDedup=new VoiceUtteranceDeduplicator();
+    echoDedup.RecordAssistantSpeechText("conv-a","Ich habe die Lichter im Treppenhaus ein kleines bisschen wärmer eingestellt.");
+    var echoReq=JsonNode.Parse("""{"messages":[{"role":"user","content":"Ich habe dich da im Treffenhaus ein kleines bisschen wärmer eingestellt."}]}""")!.AsObject();
+    if(!echoDedup.TryCheckAndRecord(echoReq,"conv-b",4000,out var echoMatch) || echoMatch!="tts_echo")
+        throw new Exception("Bigram TTS echo detection missed slightly garbled cross-satellite echo");
+    var followUpReq=JsonNode.Parse("""{"messages":[{"role":"user","content":"Ich bin bereit. Ich hätte dich gebeten, die Lichter noch ein kleines bisschen wärmer zu machen."}]}""")!.AsObject();
+    if(echoDedup.TryCheckAndRecord(followUpReq,"conv-c",4000,out var falseEcho))
+        throw new Exception($"Bigram TTS echo falsely suppressed genuine user follow-up: {falseEcho}");
 
     // Exercise the same ordering as the gateway. HA keeps its original unmodified
     // messages, including the same system clock for some multi-turn conversations.

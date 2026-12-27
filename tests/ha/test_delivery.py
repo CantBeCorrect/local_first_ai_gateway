@@ -82,9 +82,9 @@ other_top_level: keep
         self.assertFalse(views[0].get('subview', False))
         self.assertTrue(all(v.get('subview') for v in views[1:]))
         ids = set(inventory())
-        self.assertEqual(len(ids), 429)
+        self.assertEqual(len(ids), 454)
         options = option_specs()
-        self.assertEqual(len(options), 64)
+        self.assertEqual(len(options), 88)
         self.assertEqual(len({s.key for s in options}), len(options))
         self.assertEqual(len({(s.option_key, s.member) for s in options}), len(options))
         rows = re.findall(ENTITY_PATTERN, VIEW)
@@ -98,7 +98,7 @@ other_top_level: keep
         self.assertNotIn('optional YAML package', VIEW)
         self.assertNotIn('/config/integrations', VIEW)
         actions = set(yaml.safe_load((ROOT/'custom_components/local_first_ai_gateway/services.yaml').read_text()))
-        self.assertEqual(len(actions), 31)
+        self.assertEqual(len(actions), 33)
         self.assertTrue(set(re.findall(r'local_first_ai_gateway\.([a-z_]+)', VIEW)) <= actions)
         for view in views:
             nav = view['sections'][0]['cards'][0]

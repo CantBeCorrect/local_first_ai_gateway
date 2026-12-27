@@ -399,16 +399,24 @@ public sealed class AudioPipelineCoordinator : IDisposable
         Guid? candidate = null;
         double previewAt = -1000;
         double pauseAt = -1;
+        double? firstPreviewStartOffsetMs = null;
+        double? lastPreviewElapsedMs = null;
+        int previewAttempts = 0;
 
         async Task PreviewAsync(Guid id, string? session, byte[] snapshot)
         {
             if (prefill != null && !prefill.TryBeginWhisperPreview()) return;
+            var previewStarted = Stopwatch.GetTimestamp();
+            previewAttempts++;
+            firstPreviewStartOffsetMs ??= Math.Round(Stopwatch.GetElapsedTime(turnStarted, previewStarted).TotalMilliseconds, 2);
             try
             {
                 using var lease = enterGpuWork?.Invoke();
-                await tseClient.FinishDesktopSttAsync(desktopEndpoint!, desktopToken, session, snapshot,
+                var res = await tseClient.FinishDesktopSttAsync(desktopEndpoint!, desktopToken, session, snapshot,
                     request.Language, "gpu_then_cpu", cfg.AudioDesktopSttModel, cfg.AudioDesktopSttMinFreeVramMiB,
                     TimeSpan.FromMilliseconds(cfg.AudioDesktopSttTimeoutMs), previewStop.Token, new(id, true));
+                if (res is { Error: null })
+                    lastPreviewElapsedMs = Math.Round(res.ElapsedMs > 0 ? res.ElapsedMs : Stopwatch.GetElapsedTime(previewStarted).TotalMilliseconds, 2);
             }
             catch (Exception ex) { log.LogDebug("Preview skipped ({Type})", ex.GetType().Name); }
             finally { prefill?.EndWhisper(); }
@@ -928,10 +936,12 @@ public sealed class AudioPipelineCoordinator : IDisposable
             string transcript;
             string sttBackend;
             SttSelection selection;
+            bool previewReused = false;
+            string? previewReason = null;
 
             if (desktopSttEligible && (bytesSentToStt > 0 || (tseSessionId is not null && tseCleanBufferIntact)))
             {
-                (transcript, sttBackend, selection) = await RaceDesktopAndN100SttAsync(
+                (transcript, sttBackend, selection, previewReused, previewReason) = await RaceDesktopAndN100SttAsync(
                     desktopEndpoint!,
                     desktopToken,
                     useSessionBuffer: tseSessionId is not null && tseCleanBufferIntact && !discardTailOnFinish,
@@ -958,6 +968,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
             }
 
             double upstreamSttMs = Math.Round(Stopwatch.GetElapsedTime(sttFinishStarted).TotalMilliseconds, 2);
+            AudioPreviewDiagnostics? previewDiag = previewAttempts > 0 || previewReused || previewReason is not null
+                ? new(firstPreviewStartOffsetMs, lastPreviewElapsedMs, previewAttempts, previewReused, previewReason)
+                : null;
 
             double? speakerGateMs = speakerGateInvoked && speakerStage is not null
                 ? speakerStage.TotalInferenceMs
@@ -983,7 +996,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 SmartTurnEvaluations: smartTurnEvaluations > 0 ? smartTurnEvaluations : null,
                 LastSpeechOffsetMs: vadStage is { IsAvailable: true, HasDetectedSpeech: true }
                     && !discardTailOnFinish ? lastSpeechAudioMs : null,
-                Pauses: smartTurnInvoked || desktopMisses > 0 ? new(holds, resumes, timeouts, desktopMisses) : null);
+                Pauses: smartTurnInvoked || desktopMisses > 0 ? new(holds, resumes, timeouts, desktopMisses) : null,
+                Preview: previewDiag);
 
             byte[]? unprocessedClip = captureAudio && retainedUnprocessed is { Length: > 0 } ? retainedUnprocessed.ToArray() : null;
             byte[]? processedClip = captureAudio && tseUsed && retainedProcessed is { Length: > 0 } ? retainedProcessed.ToArray() : null;
@@ -998,7 +1012,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         }
     }
 
-    private async Task<(string Text, string Backend, SttSelection Selection)> RaceDesktopAndN100SttAsync(
+    private async Task<(string Text, string Backend, SttSelection Selection, bool PreviewReused, string? PreviewReason)> RaceDesktopAndN100SttAsync(
         string desktopEndpoint,
         string? desktopToken,
         bool useSessionBuffer,
@@ -1093,7 +1107,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     ObserveBackgroundTask(desktopTask);
                     ct.ThrowIfCancellationRequested();
                     var elapsed = Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds, 2);
-                    return (n100Text.Trim(), "proxmox_n100", Selection(elapsed, graceMs == 0 ? "n100_first" : "desktop_grace_expired"));
+                    return (n100Text.Trim(), "proxmox_n100", Selection(elapsed, graceMs == 0 ? "n100_first" : "desktop_grace_expired"), false, null);
                 }
             }
         }
@@ -1111,7 +1125,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             string reason = desktop.Reused ? "desktop_preview_reused"
                 : waitingForDesktop ? "desktop_within_grace"
                 : first == desktopTask ? "desktop_first" : "n100_unavailable";
-            return (desktop.Text.Trim(), backend, Selection(desktopMs, reason));
+            return (desktop.Text.Trim(), backend, Selection(desktopMs, reason), desktop.Reused, desktop.PreviewReason);
         }
 
         n100Text ??= await n100Task;
@@ -1120,7 +1134,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             : desktop is null || desktop.Error is not null ? "desktop_error" : "desktop_empty";
         string fallback = cfg.AudioDesktopSttGpuEnabled ? "desktop_gpu_fallback_n100" : "desktop_cpu_fallback_n100";
         return (n100Text?.Trim() ?? "", string.IsNullOrWhiteSpace(n100Text) ? "proxmox_n100" : fallback,
-            Selection(desktopMs, failure));
+            Selection(desktopMs, failure), false, desktop?.PreviewReason);
     }
 
     private static void ObserveBackgroundTask(Task task)
@@ -1198,7 +1212,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             result.SttBackend,
             result.SmartTurnBackend,
             result.SmartTurnProbability,
-            result.SmartTurnEvaluations, request.CaptureGeneration, result.Pauses, result.Selection));
+            result.SmartTurnEvaluations, request.CaptureGeneration, result.Pauses, result.Selection, result.Preview));
     }
 
     private IVadInferenceEngine CreateDefaultVadEngine()

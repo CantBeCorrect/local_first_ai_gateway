@@ -281,6 +281,12 @@ def _diagnose_argument_error(name: str, args: dict) -> tuple[str | None, str | N
                 "entity_id",
                 "Missing target device(s): pass entity_id, entity_ids, area (+ domain), scope, reference, or actions[].",
             )
+        if not args.get("action"):
+            return (
+                "action",
+                "Missing required action (e.g. action='turn_on', 'turn_off', 'toggle'). "
+                "To adjust light brightness, color, or color_temp_kelvin, pass action='turn_on'.",
+            )
     selectors = [k for k in ("entity_id", "entity_ids", "query", "reference") if k in args]
     if len(selectors) > 1:
         return selectors[0], "Pass only one of entity_id, entity_ids, query, or reference."

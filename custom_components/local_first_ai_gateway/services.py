@@ -128,6 +128,84 @@ def register_services(hass):
                 return {"count": len(members(updated, list_key))}
             if call.service == "get_dynamic_entity_lists":
                 return _dynamic_lists_snapshot(entry, runtime)
+            if call.service == "list_learned_sentences":
+                if not call.context.user_id:
+                    raise HomeAssistantError("Only signed-in administrators can view learned sentences.")
+                learned = getattr(runtime, "learned_sentences", None)
+                if learned is None:
+                    raise HomeAssistantError("Learned sentences manager is unavailable.")
+                dyn = getattr(runtime, "dynamic_entities", None)
+                suite = getattr(dyn, "_public_suite", None)
+                return learned.snapshot(suite)
+            if call.service == "manage_learned_sentence":
+                if not call.context.user_id:
+                    raise HomeAssistantError("Only signed-in administrators can manage learned sentences.")
+                learned = getattr(runtime, "learned_sentences", None)
+                if learned is None:
+                    raise HomeAssistantError("Learned sentences manager is unavailable.")
+                dyn = getattr(runtime, "dynamic_entities", None)
+                suite = getattr(dyn, "_public_suite", None)
+                op = call.data["operation"]
+                try:
+                    if op == "approve":
+                        if not call.data.get("id"):
+                            raise ValueError("Provide a recommendation id to approve.")
+                        return await learned.async_approve(
+                            call.data["id"],
+                            custom_sentences=call.data.get("sentences"),
+                            suite=suite,
+                        )
+                    if op == "approve_alias":
+                        if not call.data.get("id"):
+                            raise ValueError("Provide an alias recommendation id to approve.")
+                        return await learned.async_approve_alias(call.data["id"], suite=suite)
+                    if op == "undo_alias":
+                        if not call.data.get("id"):
+                            raise ValueError("Provide an applied alias id to undo.")
+                        return await learned.async_undo_alias(call.data["id"], suite=suite)
+                    if op == "dismiss":
+                        if not call.data.get("id"):
+                            raise ValueError("Provide a recommendation id to dismiss.")
+                        return await learned.async_dismiss(call.data["id"], permanent=False, suite=suite)
+                    if op == "never_again":
+                        if not call.data.get("id"):
+                            raise ValueError("Provide a recommendation id to block permanently.")
+                        return await learned.async_dismiss(call.data["id"], permanent=True, suite=suite)
+                    if op == "restore":
+                        if not call.data.get("id"):
+                            raise ValueError("Provide a dismissed or blocked recommendation id to restore.")
+                        return await learned.async_restore(call.data["id"], suite=suite)
+                    if op == "run_advisor":
+                        return await learned.async_run_advisor(api, suite=suite)
+                    if op == "collect_advisor":
+                        return await learned.async_collect_advisor_job(api, suite=suite)
+                    if op in ("pause", "resume"):
+                        if not call.data.get("id"):
+                            raise ValueError("Provide a rule id.")
+                        return await learned.async_set_rule_enabled(call.data["id"], op == "resume", suite=suite)
+                    if op == "delete":
+                        if not call.data.get("id"):
+                            raise ValueError("Provide a rule id to delete.")
+                        return await learned.async_delete_rule(call.data["id"], suite=suite)
+                    if op == "test":
+                        utterance = str(call.data.get("utterance") or "").strip()
+                        if not utterance:
+                            raise ValueError("Provide an utterance to test.")
+                        lang = str(call.data.get("language") or getattr(hass.config, "language", "en"))
+                        return learned.dry_run_test(utterance, lang, suite=suite)
+                    if op == "sync":
+                        sync_res = await learned.async_sync_yaml(reload_conversation=True)
+                        snap = learned.snapshot(suite)
+                        snap["sync"] = sync_res
+                        return snap
+                    if op == "preview_yaml":
+                        lang = str(call.data.get("language") or getattr(hass.config, "language", "en"))
+                        return learned.preview_managed_yaml(lang)
+                    if op == "clear_observations":
+                        return await learned.async_clear_observations(suite=suite)
+                    raise ValueError("Unknown learned sentence operation.")
+                except ValueError as exc:
+                    raise HomeAssistantError(str(exc)) from None
             if call.service == "set_dynamic_entity_lists":
                 if "cancel_entity_job" in call.data:
                     dyn = getattr(runtime, "dynamic_entities", None)
@@ -539,6 +617,20 @@ def register_services(hass):
         "list_deferred": vol.Schema(base), "get_deferred_result": by_id,
         "cancel_deferred": by_id, "delete_deferred": by_id,
         "get_dynamic_entity_lists": vol.Schema(base),
+        "list_learned_sentences": vol.Schema(base),
+        "manage_learned_sentence": vol.Schema(base | {
+            vol.Required("operation"): vol.In((
+                "approve", "approve_alias", "undo_alias",
+                "dismiss", "never_again", "restore",
+                "pause", "resume", "delete",
+                "run_advisor", "collect_advisor",
+                "test", "sync", "preview_yaml", "clear_observations",
+            )),
+            vol.Optional("id"): cv.string,
+            vol.Optional("sentences"): [cv.string],
+            vol.Optional("utterance"): cv.string,
+            vol.Optional("language"): cv.string,
+        }),
         "set_dynamic_entity_lists": vol.Schema(base | {
             vol.Optional("cancel_entity_job"): cv.string,
             vol.Optional("private_entities"): [cv.string],
@@ -552,4 +644,4 @@ def register_services(hass):
         }),
     }
     for name, schema in schemas.items():
-        hass.services.async_register(DOMAIN, name, handler, schema=schema, supports_response=SupportsResponse.OPTIONAL if name in ("manage_cloud_target", "manage_entity_list", "manage_waiting_request", "clear_waiting_queue", "delete_history", "desktop_power", "set_cloud_target_enabled", "set_profile_model_order", "revalidate_metadata", "load_model", "unload_model", "set_dynamic_entity_lists") else SupportsResponse.ONLY)
+        hass.services.async_register(DOMAIN, name, handler, schema=schema, supports_response=SupportsResponse.OPTIONAL if name in ("manage_cloud_target", "manage_entity_list", "manage_waiting_request", "clear_waiting_queue", "delete_history", "desktop_power", "set_cloud_target_enabled", "set_profile_model_order", "revalidate_metadata", "load_model", "unload_model", "set_dynamic_entity_lists", "manage_learned_sentence") else SupportsResponse.ONLY)

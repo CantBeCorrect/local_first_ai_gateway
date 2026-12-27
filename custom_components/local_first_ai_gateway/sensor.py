@@ -1,8 +1,49 @@
 from .health import assess
 from homeassistant.components.sensor import SensorEntity
+from homeassistant.helpers.device_registry import DeviceInfo
 from .entities import GatewayEntity
-from .const import PROFILE_NAMES
+from .const import DOMAIN, PROFILE_NAMES
 from . import frontend
+
+class GatewayLocalSensor(SensorEntity):
+    """HA-local sensor backed by integration runtime state without gateway polling."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _unrecorded_attributes = frozenset({"languages", "sync_error", "prefer_local_intents_ok"})
+
+    def __init__(self, entry, key, name, getter, attributes=None, precision=None, icon=None):
+        self._entry = entry
+        self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self._attr_name = name
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name="Local First AI Gateway",
+            manufacturer="Local First AI Gateway",
+        )
+        if precision is not None:
+            self._attr_suggested_display_precision = precision
+        if icon is not None:
+            self._attr_icon = icon
+        self._getter = getter
+        self._attribute_getter = attributes
+
+    async def async_added_to_hass(self):
+        runtime = getattr(self._entry, "runtime_data", None)
+        manager = getattr(runtime, "learned_sentences", None)
+        if manager is not None:
+            self.async_on_remove(manager.add_listener(self.async_write_ha_state))
+
+    @property
+    def native_value(self):
+        runtime = getattr(self._entry, "runtime_data", None)
+        return self._getter(runtime)
+
+    @property
+    def extra_state_attributes(self):
+        runtime = getattr(self._entry, "runtime_data", None)
+        return self._attribute_getter(runtime) if self._attribute_getter else None
+
 
 class GatewaySensor(GatewayEntity, SensorEntity):
     # Queue changes can be frequent; never write request lists to recorder history.
@@ -156,4 +197,13 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "status", "power_last_action", "Power last action", lambda d: d.get("power", {}).get("lastAction")),
         GatewaySensor(entry, "status", "agent_last_seen_seconds", "Agent last seen seconds", lambda d: d.get("power", {}).get("agentLastSeenSeconds"), precision=0),
         GatewaySensor(entry, "status", "power_observed_idle_seconds", "Power observed idle seconds", lambda d: d.get("power", {}).get("idleSeconds"), precision=0),
+        GatewayLocalSensor(
+            entry,
+            "learned_sentence_recommendations",
+            "Learned sentence recommendations",
+            lambda rt: rt.learned_sentences.sensor_value() if getattr(rt, "learned_sentences", None) else 0,
+            lambda rt: rt.learned_sentences.sensor_attributes() if getattr(rt, "learned_sentences", None) else {},
+            precision=0,
+            icon="mdi:lightbulb-auto-outline",
+        ),
     ])

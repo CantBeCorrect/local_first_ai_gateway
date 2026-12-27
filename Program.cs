@@ -236,7 +236,7 @@ audioPipeline = new AudioPipelineCoordinator(
             telemetry.SttBackend,
             telemetry.SmartTurnBackend,
             telemetry.SmartTurnProbability,
-            telemetry.SmartTurnEvaluations, telemetry.Pauses, telemetry.Selection);
+            telemetry.SmartTurnEvaluations, telemetry.Pauses, telemetry.Selection, telemetry.Preview);
         if (cfg.AudioClipRetentionEnabled && !string.IsNullOrWhiteSpace(runKey) && (hasUnprocessed || hasProcessed))
             clipWriter.TryQueue(runKey,telemetry,cfg);
     },
@@ -385,8 +385,8 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
         var outcome = scheduler.ReportVoiceSession(report.Satellite, report.Session, report.Phase, report.Sequence, report.RunId, report.Profile, report.GroupKey, report.ArbitrationOutcome);
         if(!outcome.Accepted) return Results.BadRequest(new {error="Invalid voice session report or session limit reached."});
         deduplicated = outcome.Deduplicated;
-        if(!deduplicated && (report.Phase!="listening" || scheduler.ActiveListeningCount()!=1)) prefill.Cancel();
-        if(outcome.TriggerPreparation && !deduplicated && report.Phase=="listening" && scheduler.ActiveListeningCount()==1 &&
+        if(!deduplicated && (report.Phase is "processing" or "responding" || scheduler.ActiveListeningCount()==0)) prefill.Cancel();
+        if(outcome.TriggerPreparation && !deduplicated && report.Phase=="listening" && scheduler.ActiveListeningCount()>=1 &&
            report.IsAnnouncement!=true && report.ContinuousListening!=true && report.IsWakeWordStartup!=true &&
            report.ArbitrationOutcome is not ("rejected" or "expired") && !switchingBackend && !operations.Blocked &&
            !power.Pending && inferenceAdmitted==0 && !ProtectionStatus().BlockLocal)
@@ -470,7 +470,7 @@ app.MapPost("/gateway/manage/voice/prefill", async (PrefillInput input,Cancellat
     bool Allowed() {
         var session=scheduler.VoiceSessionFor(input.Satellite);
         return ReferenceEquals(settings,cfg) && session is {Phase:"listening"} && session.Id==input.Session &&
-            scheduler.ActiveListeningCount()==1 && !scheduler.Snapshot().Active && inferenceAdmitted==0 &&
+            scheduler.ActiveListeningCount()>=1 && !scheduler.Snapshot().Active && inferenceAdmitted==0 &&
             !operations.Blocked && !power.Pending && !switchingBackend && !ProtectionStatus().BlockLocal;
     }
     try {
@@ -499,10 +499,24 @@ app.MapPost("/gateway/manage/voice/prefill", async (PrefillInput input,Cancellat
         }
         using var tracked=gpuWork.Enter();
         dispatched=true;
-        var res=await models.PrefillDetailed(body,false,work.Token);
+        using var dispatchCts=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var yieldSignal=work.Token.Register(() => {
+            dispatchCts.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(50,cfg.VoicePrefillYieldMs)));
+            _ = Task.Run(async () => {
+                using var drainTimeout=new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Max(50,cfg.VoicePrefillYieldMs)));
+                try { await nativeTransport.DrainAsync(drainTimeout.Token); } catch {}
+            });
+        });
+        var res=await models.PrefillDetailed(body,false,dispatchCts.Token);
         if(res.Ok) {
             count=res.Tokens;
-            outcome=count>0?"prepared":"no_prefix";
+            if(work.IsCancellationRequested) {
+                outcome="yielded";
+                reason=count>0 ? "yielded_partial" : "cancelled_or_timeout";
+            } else {
+                outcome=count>0?"prepared":"no_prefix";
+            }
+            dispatched=false; // Already cleanly completed on the worker.
         } else if(res.StatusCode==409 && res.Reason=="already_warm") {
             outcome="already_warm";
             reason=res.Reason;
@@ -1639,9 +1653,13 @@ app.MapFallback("{**path}", async ctx => {
         // Stabilize the KV-cache prefix after history capture, conversation correlation, and
         // duplicate utterance suppression so per-second HA timestamps in the system prompt
         // do not invalidate Ollama/cloud caching of the static instructions and tool schemas.
-        if (input is not null && path == "/api/chat" &&
-            (observation?.StabilizeSystemTimestamp(input) ?? PromptCacheNormalizer.StabilizeSystemTimestamp(input))) {
-            body = JsonSerializer.SerializeToUtf8Bytes(input);
+        if (input is not null && path == "/api/chat") {
+            bool stabilized = observation?.StabilizeSystemTimestamp(input) ?? PromptCacheNormalizer.StabilizeSystemTimestamp(input);
+            if (stabilized) {
+                body = JsonSerializer.SerializeToUtf8Bytes(input);
+            } else if (profile?.Name is "voice" or "voice-private" && PromptCacheNormalizer.FindUnstabilizedTimeOffset(input) is int timeOffset) {
+                log.LogInformation("PromptCacheNormalizer found unstabilized clock-like pattern in voice system prompt at charOffset={Offset}", timeOffset);
+            }
         }
         // Classify before deciding to interrupt a detached local attempt. The
         // current request still has its own admission, consent and deadline.

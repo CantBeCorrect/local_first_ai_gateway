@@ -683,3 +683,40 @@ rate_request:
     intended:
       selector:
         entity:
+
+list_learned_sentences:
+  name: List learned Assist sentences
+  description: Return pending learned sentence recommendations, active shortcuts, dismissed candidates, and sync status. Administrator only.
+  fields:
+    config_entry_id:
+      selector:
+        text:
+
+manage_learned_sentence:
+  name: Manage learned Assist sentence
+  description: Approve, dismiss (snooze), permanently block, restore, apply or undo entity aliases, run the local deferred Advisor, pause, resume, delete, dry-run test, preview, or sync learned Home Assistant custom sentences. Administrator only.
+  fields:
+    operation:
+      required: true
+      selector:
+        select:
+          options: [approve, approve_alias, undo_alias, dismiss, never_again, restore, pause, resume, delete, run_advisor, collect_advisor, test, sync, preview_yaml, clear_observations]
+    id:
+      description: Pending recommendation ID or approved rule ID.
+      selector:
+        text:
+    sentences:
+      description: Optional list of custom Hassil sentence patterns when approving.
+      selector:
+        object:
+    utterance:
+      description: Spoken phrase to dry-run test against active learned sentences.
+      selector:
+        text:
+    language:
+      description: Optional language code (e.g. en, de) for test or preview_yaml.
+      selector:
+        text:
+    config_entry_id:
+      selector:
+        text:

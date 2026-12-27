@@ -18,6 +18,7 @@
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/NvmlGpuReader.cs" Link="NvmlGpuReader.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/NativeCudaProvisioner.cs" Link="NativeCudaProvisioner.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/NativeModel.cs" Link="NativeModel.cs" />
+    <Compile Include="../../windows/LocalFirstAiGateway.Agent/NativeChat.cs" Link="NativeChat.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.Agent/ResumeEventPolicy.cs" Link="ResumeEventPolicy.cs" />
     <Compile Include="../../windows/LocalFirstAiGateway.AudioTse/WhisperPreview.cs" Link="WhisperPreview.cs" />
   </ItemGroup>

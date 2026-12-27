@@ -231,7 +231,7 @@ public sealed class TseEngine : IDisposable
                 RunChunksLocked(sess, output);
                 int tailCount = Math.Min(nFft, sess.OverlapAdd.Count);
                 for (int i = 0; i < tailCount; i++)
-                    output.Add(Normalize(sess, i) * outputGain);
+                    output.Add(NormalizedSample(sess, i));
                 sess.Started = false;
                 sess.Buffer.Clear();
                 sess.OverlapAdd.Clear();
@@ -289,7 +289,7 @@ public sealed class TseEngine : IDisposable
                 RunChunksLocked(sess, tailOutput);
                 int tailCount = Math.Min(nFft, sess.OverlapAdd.Count);
                 for (int i = 0; i < tailCount; i++)
-                    tailOutput.Add(Normalize(sess, i) * outputGain);
+                    tailOutput.Add(NormalizedSample(sess, i));
                 sess.Started = false;
                 sess.Buffer.Clear();
                 sess.OverlapAdd.Clear();
@@ -443,7 +443,7 @@ public sealed class TseEngine : IDisposable
             int cut = Math.Min(sess.NumToDrop, done);
             sess.NumToDrop -= cut;
             for (int i = cut; i < done; i++)
-                output.Add(Normalize(sess, i) * outputGain);
+                output.Add(NormalizedSample(sess, i));
 
             sess.OverlapAdd.RemoveRange(0, done);
             sess.WindowSum.RemoveRange(0, done);
@@ -473,10 +473,12 @@ public sealed class TseEngine : IDisposable
         }
     }
 
-    private static float Normalize(VoxLockSessionState sess, int i)
+    private float NormalizedSample(VoxLockSessionState sess, int i)
     {
         float w = sess.WindowSum[i];
-        return sess.OverlapAdd[i] / (w > 1e-11f ? w : 1f);
+        if (w < 1e-4f) return 0f;
+        float sample = (sess.OverlapAdd[i] / w) * outputGain;
+        return float.IsFinite(sample) ? Math.Clamp(sample, -1f, 1f) : 0f;
     }
 
     private static int ParseIntMeta(IReadOnlyDictionary<string, string> meta, string key, int fallback) =>

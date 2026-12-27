@@ -172,12 +172,14 @@ def build_static_instructions(
             if german:
                 static_parts.append(
                     "Licht/Timer via control (Sekunden): „in/nach“=delay_seconds, „über/innerhalb“=transition, "
-                    "„für X anlassen“=off_after_seconds, „pro Durchlauf“=cycle_seconds; relative_brightness_pct (±) vs brightness_pct."
+                    "„für X anlassen“=off_after_seconds, „pro Durchlauf“=cycle_seconds; relative_brightness_pct (±) vs brightness_pct. "
+                    "Für Farbtemperatur (warmweiß/kaltweiß/wärmer/kälter) nutze action='turn_on' mit params.color_temp_kelvin (z. B. 2200–2700 warm, 4000 neutral, 5500–6500 kalt; niedriger=wärmer), nicht color_name."
                 )
             else:
                 static_parts.append(
                     "Lights/timers via control (seconds): 'in/after'=delay_seconds, 'over'=transition, 'for X'=off_after_seconds; "
-                    "relative_brightness_pct (±) vs brightness_pct."
+                    "relative_brightness_pct (±) vs brightness_pct. "
+                    "For white warmth/coolness (warm white/warmer/cooler), use action='turn_on' with params.color_temp_kelvin (lower=warmer, e.g. 2200–2700 warm, 4000 neutral, 5500–6500 cool), not color_name."
                 )
         elif german:
             static_parts.append(

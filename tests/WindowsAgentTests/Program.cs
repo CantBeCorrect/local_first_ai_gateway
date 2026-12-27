@@ -478,6 +478,39 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
     var longEval = takenA.EvaluateCoverage(idA, "sess-a", "de", "model.bin", longFinal, now + 400);
     Check(!longEval.Covered && longEval.Reason == "tail_too_long",
         $"Overlong tail must be rejected, got {longEval.Reason}");
+
+    // High-energy VoxLock STFT reflect-pad flush artifact inside the final 512 samples must NOT trip tail_rms.
+    var flushSpikeFinal = (float[])quietFinal.Clone();
+    for (int i = flushSpikeFinal.Length - 256; i < flushSpikeFinal.Length; i++)
+        flushSpikeFinal[i] = 5.0f;
+    var flushSpikeEval = takenA.EvaluateCoverage(idA, "sess-a", "de", "model.bin", flushSpikeFinal, now + 400);
+    Check(flushSpikeEval.Covered && flushSpikeEval.Reason == "ok",
+        $"VoxLock flush boundary spike in last 512 samples must not fail tail_rms, got covered={flushSpikeEval.Covered} reason={flushSpikeEval.Reason} rms={flushSpikeEval.MaxRms:F4}");
+
+    // NativeChat must strip empty assistant placeholders (e.g. duplicate_utterance_suppressed) and coalesce
+    // consecutive user turns so strict alternating templates like Gemma4 never fail with HTTP 400.
+    var suppressedHistory = System.Text.Json.Nodes.JsonNode.Parse("""
+        {
+          "model": "gemma4:12b",
+          "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "echo"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "real next"}
+          ]
+        }
+        """)!.AsObject();
+    var normalizedCmd = System.Text.Json.Nodes.JsonNode.Parse(new NativeChat("/api/chat", suppressedHistory).Command()[1..])!;
+    var normMsgs = normalizedCmd["messages"]!.AsArray();
+    Check(normMsgs.Count == 4
+        && normMsgs[0]!["role"]!.GetValue<string>() == "system"
+        && normMsgs[1]!["role"]!.GetValue<string>() == "user"
+        && normMsgs[2]!["role"]!.GetValue<string>() == "assistant"
+        && normMsgs[3]!["role"]!.GetValue<string>() == "user"
+        && normMsgs[3]!["content"]!.GetValue<string>() == "echo\n\nreal next",
+        $"NativeChat did not sanitize empty assistant placeholder + consecutive user turns: {normMsgs.ToJsonString()}");
 }
 
 // 9. NativeModel manifests-v2 multi-variant digest resolution matches Ollama's resolved variant digest & collects all verified digests.

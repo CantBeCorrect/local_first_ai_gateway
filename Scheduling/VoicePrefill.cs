@@ -104,7 +104,7 @@ public sealed class VoicePrefill(TimeProvider? time=null)
     }
     public bool TryBeginWhisperPreview() {
         lock(gate) {
-            if(active!=null || transcribing!=0) return false;
+            if(active!=null) return false;
             transcribing++;
             return true;
         }

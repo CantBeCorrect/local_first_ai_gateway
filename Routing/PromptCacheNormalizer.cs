@@ -8,10 +8,32 @@ namespace LocalFirstAiGateway.Routing;
 /// can reuse the KV cache across the static system prompt and tool definitions.</summary>
 public static partial class PromptCacheNormalizer
 {
+    private const string Val = @"(?:[^\r\n.!?]|\.(?=\S)){1,80}(?:\.(?=\s|$)|(?=\r?\n|$))";
+    private const string TimeClause = @"(?:(?:The )?Current time|(?:Die )?(?:aktuelle|jetzige) (?:Uhr)?zeit)(?: is| ist|:)[ \t]+" + Val;
+    private const string DateClause = @"(?:(?:Today's|Current|The current) date|(?:Das )?(?:heutige|aktuelle)s? Datum)(?: is| ist|:)[ \t]+" + Val;
+    private const string CombinedClause = @"(?:(?:The )?Current date and time|(?:Das )?aktuelle(?:s)? Datum und (?:die )?(?:Uhr)?zeit)(?: is| ist|:)[ \t]+" + Val;
+    private const string TodayIsClause = @"(?:Today is|Heute ist)[ \t]+(?:[^\r\n.!?]|\.(?=\S)){0,40}\d(?:[^\r\n.!?]|\.(?=\S)){0,40}(?:\.(?=\s|$)|(?=\r?\n|$))";
+
     [GeneratedRegex(
-        @"(?:^|(?<=\n))[ \t]*((?:(?:The )?Current time(?: is|:)[ \t]+[^\r\n.!?]{1,64}(?:\.|(?=\r?\n|$)))(?:[ \t]+(?:Today's date|Current date|The current date)(?: is|:)[ \t]+[^\r\n.!?]{1,64}(?:\.|(?=\r?\n|$)))?|(?:(?:Today's date|Current date|The current date)(?: is|:)[ \t]+[^\r\n.!?]{1,64}(?:\.|(?=\r?\n|$)))(?:[ \t]+(?:The )?Current time(?: is|:)[ \t]+[^\r\n.!?]{1,64}(?:\.|(?=\r?\n|$)))?)[ \t]*(?:\r?\n)?",
+        @"(?:(?:^|(?<=\n))[ \t]*|(?<=[.!?])[ \t]+)(" +
+        CombinedClause +
+        @"|" + TimeClause + @"(?:[ \t]+(?:" + DateClause + @"|" + TodayIsClause + @"))?" +
+        @"|(?:" + DateClause + @"|" + TodayIsClause + @")(?:" + @"[ \t]+" + TimeClause + @")?" +
+        @")[ \t]*(?:\r?\n)?",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex VolatileTimeDate();
+
+    [GeneratedRegex(@"\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\b", RegexOptions.CultureInvariant)]
+    private static partial Regex ClockLikePattern();
+
+    public static int? FindUnstabilizedTimeOffset(JsonObject input)
+    {
+        if (input["messages"] is not JsonArray { Count: > 0 } messages) return null;
+        if (messages[0] is not JsonObject first || first["role"]?.ToString() != "system") return null;
+        if (first["content"] is not JsonValue v || !v.TryGetValue<string>(out var text) || string.IsNullOrEmpty(text)) return null;
+        var m = ClockLikePattern().Match(text);
+        return m.Success ? m.Index : null;
+    }
 
     public static bool StabilizeSystemTimestamp(JsonObject input) => StabilizeSystemTimestamp(input, null);
 
@@ -47,7 +69,13 @@ public static partial class PromptCacheNormalizer
                 if (!string.IsNullOrEmpty(clause)) extracted.Add(clause);
             }
 
-            var cleaned = VolatileTimeDate().Replace(sysText, "").TrimStart('\r', '\n');
+            var cleaned = VolatileTimeDate().Replace(sysText, m =>
+            {
+                bool inlineStart = m.Index > 0 && sysText[m.Index - 1] != '\n';
+                if (!inlineStart) return "";
+                if (m.Value.EndsWith('\n')) return "\n";
+                return m.Index + m.Length < sysText.Length ? " " : "";
+            }).Trim();
             if (string.IsNullOrWhiteSpace(cleaned) && !hasTools) return false;
             pendingSystemUpdates.Add((msg, cleaned));
         }

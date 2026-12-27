@@ -29,7 +29,8 @@ public sealed record PlaybackDiagnostics(string Phase, string Quality, string? A
     string? AudioSttBackend = null, string? AudioSmartTurnBackend = null,
     double? AudioSmartTurnProbability = null, int? AudioSmartTurnEvaluations = null, PauseDiagnostics? Pauses = null, SttSelection? AudioSttSelection = null,
     double? LastSpeechToDeviceActionMs = null, double? LastSpeechToFirstAudioMs = null,
-    double? LastSpeechToPlaybackStartMs = null);
+    double? LastSpeechToPlaybackStartMs = null,
+    double? AudioPreviewStartOffsetMs = null, double? AudioPreviewElapsedMs = null, int? AudioPreviewAttempts = null, bool? AudioPreviewReused = null, string? AudioPreviewReason = null);
 
 public sealed record VoiceRunEventInput(
     string Satellite,
@@ -188,6 +189,11 @@ public sealed record VoiceRunRecord
     public double? AudioSmartTurnProbability { get; init; }
     public int? AudioSmartTurnEvaluations { get; init; }
     public PauseDiagnostics? Pauses { get; init; }
+    public double? AudioPreviewStartOffsetMs { get; init; }
+    public double? AudioPreviewElapsedMs { get; init; }
+    public int? AudioPreviewAttempts { get; init; }
+    public bool? AudioPreviewReused { get; init; }
+    public string? AudioPreviewReason { get; init; }
 
     private static double? DeltaMs(double? start, double? end)
     {
@@ -464,7 +470,7 @@ public sealed class VoiceRunTelemetryStore
         string? sttBackend = null,
         string? smartTurnBackend = null,
         double? smartTurnProbability = null,
-        int? smartTurnEvaluations = null, PauseDiagnostics? pauses = null, SttSelection? selection = null)
+        int? smartTurnEvaluations = null, PauseDiagnostics? pauses = null, SttSelection? selection = null, AudioPreviewDiagnostics? preview = null)
     {
         var now = clock.GetUtcNow();
         lock (gate) try
@@ -526,7 +532,12 @@ public sealed class VoiceRunTelemetryStore
                     ? Math.Round(smartTurnProbability.Value, 4)
                     : existing?.AudioSmartTurnProbability,
                 AudioSmartTurnEvaluations = smartTurnEvaluations ?? existing?.AudioSmartTurnEvaluations,
-                Pauses = pauses ?? existing?.Pauses
+                Pauses = pauses ?? existing?.Pauses,
+                AudioPreviewStartOffsetMs = preview?.StartOffsetMs is double ps && double.IsFinite(ps) && ps >= 0 ? Math.Round(ps, 2) : existing?.AudioPreviewStartOffsetMs,
+                AudioPreviewElapsedMs = preview?.ElapsedMs is double pe && double.IsFinite(pe) && pe >= 0 ? Math.Round(pe, 2) : existing?.AudioPreviewElapsedMs,
+                AudioPreviewAttempts = preview is { Attempts: > 0 } ? preview.Attempts : existing?.AudioPreviewAttempts,
+                AudioPreviewReused = preview is not null ? preview.Reused : existing?.AudioPreviewReused,
+                AudioPreviewReason = preview?.Reason ?? existing?.AudioPreviewReason
             };
             Upsert(connection, record);
             Prune(connection, days, maxRows);
@@ -659,7 +670,9 @@ public sealed class VoiceRunTelemetryStore
                     hasUnprocessedClip, hasProcessedClip,
                     run.AudioSttBackend, run.AudioSmartTurnBackend,
                     run.AudioSmartTurnProbability, run.AudioSmartTurnEvaluations, run.Pauses, run.AudioSttSelection,
-                    run.LastSpeechToDeviceActionMs, run.LastSpeechToFirstAudioMs, run.LastSpeechToPlaybackStartMs);
+                    run.LastSpeechToDeviceActionMs, run.LastSpeechToFirstAudioMs, run.LastSpeechToPlaybackStartMs,
+                    run.AudioPreviewStartOffsetMs, run.AudioPreviewElapsedMs, run.AudioPreviewAttempts,
+                    run.AudioPreviewReused, run.AudioPreviewReason);
                 foreach (var (row, i) in group)
                 {
                     if (row.SatelliteKey != null && row.SatelliteKey != run.SatelliteKey) continue;

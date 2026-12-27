@@ -39,6 +39,7 @@ class RuntimeData:
     status: GatewayCoordinator
     arbitration: Any = None
     dynamic_entities: Any = None
+    learned_sentences: Any = None
     progress_cue: Any = None
     voice_sessions: Any = None
     voice_options_snapshot: tuple[Any, ...] = ()
@@ -113,6 +114,16 @@ async def async_setup_entry(hass, entry):
         if runtime.status.last_update_success:
             for event in tracker.observe(runtime.status.data):
                 hass.bus.async_fire("local_first_ai_gateway_deferred_finished", event)
+                learned = getattr(runtime, "learned_sentences", None)
+                if learned is not None and event.get("job_id") and event.get("job_id") == learned._advisor_job_id:
+                    dyn = getattr(runtime, "dynamic_entities", None)
+                    hass.async_create_task(
+                        learned.async_collect_advisor_job(
+                            api,
+                            job_id=event["job_id"],
+                            suite=getattr(dyn, "_public_suite", None),
+                        )
+                    )
 
     entry.async_on_unload(runtime.status.async_add_listener(deferred_status_updated))
     from .voice_sessions import VoiceSessionBridge
@@ -208,6 +219,11 @@ async def async_setup_entry(hass, entry):
     progress_cue.start()
     entry.async_on_unload(progress_cue.close)
     runtime.progress_cue = progress_cue
+    from .learned_sentences import LearnedSentencesManager
+
+    learned_mgr = LearnedSentencesManager(hass, entry.entry_id, options=entry.options)
+    await learned_mgr.async_load()
+    runtime.learned_sentences = learned_mgr
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     from .dynamic_entities import DynamicEntityRuntime
     from .dynamic_entities.scope import DynamicEntitiesConfig
@@ -215,7 +231,17 @@ async def async_setup_entry(hass, entry):
     dyn_cfg = DynamicEntitiesConfig.from_options(
         {**entry.options, "dynamic_gateway_local_url": entry.data[CONF_URL]}
     )
-    runtime.dynamic_entities = await DynamicEntityRuntime.async_attach(hass, entry.entry_id, dyn_cfg, api=api)
+    runtime.dynamic_entities = await DynamicEntityRuntime.async_attach(
+        hass,
+        entry.entry_id,
+        dyn_cfg,
+        api=api,
+        learned_sentences=learned_mgr,
+    )
+    learned_mgr.start_advisor_scheduler(
+        api,
+        lambda: getattr(getattr(runtime, "dynamic_entities", None), "_public_suite", None),
+    )
 
     async def _async_options_updated(hass_inner, updated_entry):
         update_headers(updated_entry.options)
@@ -238,6 +264,8 @@ async def async_setup_entry(hass, entry):
                 sound=str(updated_entry.options.get(CONF_VOICE_PROGRESS_CUE_SOUND, DEFAULT_VOICE_PROGRESS_CUE_SOUND)),
                 satellites=new_satellites or None,
             )
+        if rt.learned_sentences is not None:
+            rt.learned_sentences.configure(updated_entry.options)
         if rt.dynamic_entities is not None:
             new_dyn_cfg = DynamicEntitiesConfig.from_options(
                 {**updated_entry.options, "dynamic_gateway_local_url": updated_entry.data[CONF_URL]}
@@ -256,11 +284,16 @@ async def async_unload_entry(hass, entry):
     dyn = getattr(runtime, "dynamic_entities", None)
     if dyn is not None:
         await dyn.async_detach(entry.entry_id)
+    learned = getattr(runtime, "learned_sentences", None)
+    if learned is not None:
+        await learned.async_shutdown()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
 async def async_remove_entry(hass, entry):
     from .snapshots import snapshot_store
     from .dynamic_entities.durable import ha_store
+    from .learned_sentences import LearnedSentencesManager
     await ha_store(hass, entry.entry_id).async_remove()
     await snapshot_store(hass, entry.entry_id).async_remove()
+    await LearnedSentencesManager(hass, entry.entry_id).async_remove_all()

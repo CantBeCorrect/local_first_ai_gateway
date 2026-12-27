@@ -205,6 +205,8 @@ function buildVoiceWaterfall(row) {
   const smartTurn = ms(p.audioSmartTurnMs);
   const speakerGate = ms(p.audioSpeakerGateMs);
   const whisperStt = ms(p.audioUpstreamSttMs);
+  const previewStartOff = ms(p.audioPreviewStartOffsetMs);
+  const previewElapsed = ms(p.audioPreviewElapsedMs);
   const sttFinalGap = ms(p.speechEndToSttFinalMs);
   const sttToIntent = ms(p.sttFinalToIntentStartMs);
   const haLocal = ms(p.haLocalIntentMs);
@@ -294,12 +296,32 @@ function buildVoiceWaterfall(row) {
         durationLabel: elapsed(smartTurn),
       });
     }
+    if (previewStartOff !== null) {
+      const pStart = Math.min(captureEnd, capStart + previewStartOff);
+      const pEnd = p.audioPreviewAttempts > 1
+        ? captureEnd
+        : (previewElapsed !== null && previewElapsed > 0 ? Math.min(sttEnd, pStart + previewElapsed) : captureEnd);
+      const pTags = [
+        'Desktop GPU',
+        p.audioPreviewReused === true ? 'reused' : (p.audioPreviewAttempts > 1 ? `×${p.audioPreviewAttempts}` : 'preview'),
+      ];
+      addBar('Whisper STT · early preview', pStart, Math.max(pStart, pEnd), 'stt', {
+        indent: true,
+        tag: pTags.join(' · '),
+        durationLabel: previewElapsed !== null && previewElapsed > 0 ? elapsed(previewElapsed) : undefined,
+        note: 'Started while speech was still in progress',
+      });
+    }
   }
 
   // Whisper STT finalization (right before processingStart)
   if (sttLen !== null && sttLen > 0) {
-    addBar('Whisper STT', sttStart, sttEnd, 'stt', {
-      tag: fmtBackendLabel(p.audioSttBackend) || undefined,
+    const finTags = [
+      fmtBackendLabel(p.audioSttBackend),
+      p.audioPreviewReused === true ? 'reused' : '',
+    ].filter(Boolean);
+    addBar(previewStartOff !== null ? 'Whisper STT · finalize' : 'Whisper STT', sttStart, sttEnd, 'stt', {
+      tag: finTags.length ? finTags.join(' · ') : undefined,
     });
   }
 
@@ -744,8 +766,9 @@ function buildTurnSummary(row, costText) {
       if (p.audioUpstreamSttMs != null || p.audioSttBackend) {
         const sttLbl = fmtBackendLabel(p.audioSttBackend);
         const sttDur = p.audioUpstreamSttMs != null ? ' · ' + fmtSec(p.audioUpstreamSttMs / 1000) : '';
+        const sttReused = p.audioPreviewReused === true ? ' · reused' : '';
         const sttCls = p.audioSttBackend === 'desktop_gpu' ? 'stt-gpu' : 'stt';
-        addPill('Whisper' + (sttLbl ? ' ' + sttLbl : '') + sttDur, sttCls);
+        addPill('Whisper' + (sttLbl ? ' ' + sttLbl : '') + sttDur + sttReused, sttCls);
       }
       if (p.speechEndToSttFinalMs != null) {
         addPill('STT tail ' + fmtSec(p.speechEndToSttFinalMs / 1000), 'muted-chip');
@@ -1068,9 +1091,19 @@ class GatewayHistoryCard extends HTMLElement {
     this.insights = this._insightPanel();
     const dashboard = this.dashboard = element('div');
     modes.append(this.button('Performance', () => {
-      if (dashboard.childElementCount) { dashboard.replaceChildren(); return; }
+      if (dashboard.firstElementChild?.tagName === 'LOCAL-FIRST-AI-GATEWAY-PERFORMANCE') { dashboard.replaceChildren(); return; }
+      dashboard.replaceChildren();
       const panel = element('local-first-ai-gateway-performance');
       if (!panel.setConfig) { this.status.textContent = 'Reload Home Assistant to load the Performance card.'; return; }
+      panel.setConfig({config_entry_id:this.config.config_entry_id});
+      panel.hass = this._hass;
+      dashboard.append(panel);
+    }));
+    modes.append(this.button('Learned sentences', () => {
+      if (dashboard.firstElementChild?.tagName === 'LOCAL-FIRST-AI-GATEWAY-LEARNED-SENTENCES') { dashboard.replaceChildren(); return; }
+      dashboard.replaceChildren();
+      const panel = element('local-first-ai-gateway-learned-sentences');
+      if (!panel.setConfig) { this.status.textContent = 'Reload Home Assistant to load the Learned sentences card.'; return; }
       panel.setConfig({config_entry_id:this.config.config_entry_id});
       panel.hass = this._hass;
       dashboard.append(panel);
@@ -1290,6 +1323,13 @@ class GatewayHistoryCard extends HTMLElement {
             add('Stage 4 VoxLock TSE skip reason',p.audioGpuTseSkipReason);
             add('STT backend',p.audioSttBackend);
             timing('Whisper STT',p.audioUpstreamSttMs);
+            if (p.audioPreviewStartOffsetMs != null || p.audioPreviewAttempts != null || p.audioPreviewReused != null || p.audioPreviewReason != null) {
+              timing('Early STT preview start offset', p.audioPreviewStartOffsetMs);
+              timing('Early STT preview decode', p.audioPreviewElapsedMs);
+              add('Early STT preview attempts', p.audioPreviewAttempts);
+              if (p.audioPreviewReused != null) add('Early STT preview reused', p.audioPreviewReused ? 'Yes' : 'No');
+              add('Early STT preview status', p.audioPreviewReason);
+            }
             const selection = p.audioSttSelection;
             if (selection) {
               add('STT selection',selection.reason?.replaceAll('_',' '));

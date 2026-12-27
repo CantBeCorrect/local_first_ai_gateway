@@ -20,6 +20,14 @@ internal sealed class NativeChat(string path, JsonObject body)
     {
         int sequence = 0;
         var pending = new List<(string Name,string Id)>();
+        var normalized = new JsonArray();
+        static bool HasToolCalls(JsonObject msg) => msg["tool_calls"] is JsonArray { Count: >0 };
+        static string TextOf(JsonObject msg, string key = "content") => msg[key]?.GetValue<string>() ?? "";
+        static void MergeText(JsonObject target, JsonObject incoming, string key) {
+            string a = TextOf(target, key), b = TextOf(incoming, key);
+            if (b.Length == 0) return;
+            target[key] = a.Length == 0 ? b : a + "\n\n" + b;
+        }
         foreach (var item in messages) {
             var message = item as JsonObject ?? throw new InvalidDataException();
             if (message["images"] is JsonArray { Count: >0 }) throw new InvalidDataException();
@@ -42,7 +50,8 @@ internal sealed class NativeChat(string path, JsonObject body)
                     pending.Add((fn["name"]!.GetValue<string>(), id));
                 }
             }
-            if (message["role"]?.GetValue<string>() == "tool") {
+            var role = message["role"]?.GetValue<string>();
+            if (role == "tool") {
                 var name = message["tool_name"]?.GetValue<string>();
                 var existing = message["tool_call_id"]?.GetValue<string>();
                 int index = pending.FindIndex(p => existing != null ? existing == p.Id : name == null || name == p.Name);
@@ -50,10 +59,33 @@ internal sealed class NativeChat(string path, JsonObject body)
                     message["tool_call_id"] = pending[index].Id;
                     message["name"] = pending[index].Name;
                     pending.RemoveAt(index);
+                } else if (existing is null) {
+                    // Orphaned tool result without any matching preceding tool call.
+                    continue;
+                }
+            } else if (role == "assistant") {
+                // Drop empty assistant placeholders (e.g. left behind by duplicate_utterance_suppressed
+                // or aborted turns) that break strict alternating-role Jinja templates like Gemma4.
+                if (!HasToolCalls(message) && TextOf(message).Length == 0 && TextOf(message, "reasoning_content").Length == 0)
+                    continue;
+                if (normalized.Count > 0 && normalized[^1] is JsonObject prev &&
+                    prev["role"]?.GetValue<string>() == "assistant" && !HasToolCalls(prev) && !HasToolCalls(message)) {
+                    MergeText(prev, message, "content");
+                    MergeText(prev, message, "reasoning_content");
+                    continue;
+                }
+            } else if (role == "user") {
+                // Coalesce consecutive user turns (e.g. after dropping an empty assistant placeholder)
+                // so strict user/assistant alternating templates never fail with HTTP 400.
+                if (normalized.Count > 0 && normalized[^1] is JsonObject prev &&
+                    prev["role"]?.GetValue<string>() == "user") {
+                    MergeText(prev, message, "content");
+                    continue;
                 }
             }
+            normalized.Add(message.DeepClone());
         }
-        return messages;
+        return normalized;
     }
 
     public string Command()

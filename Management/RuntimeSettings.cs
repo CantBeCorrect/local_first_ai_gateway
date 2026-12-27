@@ -36,7 +36,7 @@ public sealed record RuntimeSettings
     public bool VoiceGpuConcurrentWhisper { get; init; } = false;
     public bool VoicePrefillEnabled { get; init; } = false;
     public bool VoicePrefillColdOnly { get; init; } = true;
-    public int VoicePrefillMaxTokens { get; init; } = 4096;
+    public int VoicePrefillMaxTokens { get; init; } = 8192;
     public int VoicePrefillBatchTokens { get; init; } = 256;
     public int VoicePrefillYieldMs { get; init; } = 150;
     public int VoicePrefillTimeoutMs { get; init; } = 3000;
@@ -240,7 +240,7 @@ public sealed record RuntimeSettings
             VoiceGpuConcurrentWhisper = r.GetValue("VoiceGpuConcurrentWhisper",false),
             VoicePrefillYieldMs = r.GetValue("VoicePrefillYieldMs",150),
             VoicePrefillColdOnly = r.GetValue("VoicePrefillColdOnly",true),
-            VoicePrefillEnabled = r.GetValue("VoicePrefillEnabled",false), VoicePrefillMaxTokens = r.GetValue("VoicePrefillMaxTokens",4096),
+            VoicePrefillEnabled = r.GetValue("VoicePrefillEnabled",false), VoicePrefillMaxTokens = r.GetValue("VoicePrefillMaxTokens",8192),
             VoicePrefillBatchTokens = r.GetValue("VoicePrefillBatchTokens",256), VoicePrefillTimeoutMs = r.GetValue("VoicePrefillTimeoutMs",3000),
             NativeLlamaEnabled = r.GetValue("NativeLlamaEnabled",false),
             NativeLlamaGpuLayers = r.GetValue("NativeLlamaGpuLayers",-1),
