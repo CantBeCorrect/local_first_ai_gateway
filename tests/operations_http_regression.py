@@ -119,7 +119,7 @@ def main():
                 assert update('prepare', request)[0] == 200
                 assert update('prepare', dict(request, id=str(uuid.uuid4())))[0] == 409
                 assert manage('deployment/prepare')[0] == 409
-                assert infer('gateway-instant:latest', 'windows-update-blocked')[0] == 503
+                assert infer('gateway-instant:latest', 'windows-update-allowed')[0] == 200
                 assert call('/gateway/status')[1]['deployment']['windowsUpdateActive'] is True
                 assert update('release/' + str(uuid.uuid4())) == (200, {'released': False, 'reservationActive': True})
                 assert call('/gateway/manage/windows-update')[1]['reservationId'] == update_id

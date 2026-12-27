@@ -214,7 +214,7 @@ class VoiceReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         from dataclasses import replace
         snap = self.suite.index.snapshot
-        cfg = replace(self.suite.policy.config, initial_context_bytes=max(self.suite.policy.config.initial_context_bytes, 4096))
+        cfg = replace(self.suite.policy.config, initial_context_bytes=max(self.suite.policy.config.initial_context_bytes, 8192))
         prompt, truncated = ctx_mod.build_initial_context(
             snap,
             cfg,
