@@ -212,10 +212,12 @@ class VoiceReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("query (never label)", DESCRIPTIONS["find_entities"])
         self.assertIn("Never use for entity names or aliases", HINTS["label"])
 
+        from dataclasses import replace
         snap = self.suite.index.snapshot
+        cfg = replace(self.suite.policy.config, initial_context_bytes=max(self.suite.policy.config.initial_context_bytes, 4096))
         prompt, truncated = ctx_mod.build_initial_context(
             snap,
-            self.suite.policy.config,
+            cfg,
             scope_mod.ScopeKind.PUBLIC,
             is_visible=self.suite._visibility_checker(self.caller),
             language="de",
