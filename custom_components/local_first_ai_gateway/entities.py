@@ -434,11 +434,11 @@ OPTION_SETTINGS = [
     OptionSetting("dynamic_tool_schema", "Dynamic tool schema", CONF_DYNAMIC_TOOL_SCHEMA, "select", DEFAULT_DYNAMIC_TOOL_SCHEMA, choices=DYNAMIC_TOOL_SCHEMAS),
     OptionSetting("dynamic_reference_minutes", "Dynamic reference minutes", "dynamic_reference_minutes", "number", 20, 15, 30, "min"),
     OptionSetting("dynamic_presence_entity", "Dynamic presence entity", CONF_DYNAMIC_PRESENCE_ENTITY, "text", "", 0, 255),
-    OptionSetting("electricity_price_entity", "Electricity price per kWh entity", CONF_ELECTRICITY_PRICE_ENTITY, "text", "", 0, 255),
-    OptionSetting("electricity_base_price_entity", "Electricity monthly base price entity", CONF_ELECTRICITY_BASE_PRICE_ENTITY, "text", "", 0, 255),
-    OptionSetting("electricity_desktop_power_entity", "Desktop power sensor entity", CONF_ELECTRICITY_DESKTOP_POWER_ENTITY, "text", "", 0, 255),
-    OptionSetting("electricity_desktop_energy_entity", "Desktop cumulative energy sensor entity", CONF_ELECTRICITY_DESKTOP_ENERGY_ENTITY, "text", "", 0, 255),
-    OptionSetting("electricity_house_daily_energy_entity", "House daily energy sensor entity", CONF_ELECTRICITY_HOUSE_DAILY_ENERGY_ENTITY, "text", "", 0, 255),
+    OptionSetting("electricity_price_entity", "Electricity price entity", CONF_ELECTRICITY_PRICE_ENTITY, "text", "", 0, 255),
+    OptionSetting("electricity_base_price_entity", "Electricity base price entity", CONF_ELECTRICITY_BASE_PRICE_ENTITY, "text", "", 0, 255),
+    OptionSetting("electricity_desktop_power_entity", "Electricity desktop power entity", CONF_ELECTRICITY_DESKTOP_POWER_ENTITY, "text", "", 0, 255),
+    OptionSetting("electricity_desktop_energy_entity", "Electricity desktop energy entity", CONF_ELECTRICITY_DESKTOP_ENERGY_ENTITY, "text", "", 0, 255),
+    OptionSetting("electricity_house_daily_energy_entity", "Electricity house daily energy entity", CONF_ELECTRICITY_HOUSE_DAILY_ENERGY_ENTITY, "text", "", 0, 255),
     *[
         OptionSetting(f"dynamic_label_{label}", "Dynamic label " + label.replace("_", " "),
                       f"dynamic_label_{label}", "text", "ai_gateway_" + label, 1, 255)

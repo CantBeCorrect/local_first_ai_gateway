@@ -18,6 +18,12 @@ const previousAudioIds = new Map([
   [`number.${PFX}audio_voxlock_timeout_ms`, `number.${PFX}audio_gpu_tse_timeout_ms`],
   [`binary_sensor.${PFX}audio_voxlock_active`, `binary_sensor.${PFX}audio_gpu_tse_active`],
   [`number.${PFX}audio_legacy_sidecar_min_free_vram_mib`, `number.${PFX}audio_gpu_tse_min_free_vram_mib`],
+  [`text.${PFX}electricity_price_entity`, `text.${PFX}electricity_price_per_kwh_entity`],
+  [`text.${PFX}electricity_base_price_entity`, `text.${PFX}electricity_monthly_base_price_entity`],
+  [`text.${PFX}electricity_desktop_power_entity`, `text.${PFX}desktop_power_sensor_entity`],
+  [`text.${PFX}electricity_desktop_energy_entity`, `text.${PFX}desktop_cumulative_energy_sensor_entity`],
+  [`text.${PFX}electricity_house_daily_energy_entity`, `text.${PFX}house_daily_energy_sensor_entity`],
+  [`sensor.${PFX}electricity_status`, `sensor.${PFX}local_electricity_tracking`],
 ]);
 function registeredId(hass, eid) {
   const prior = previousAudioIds.get(eid);
