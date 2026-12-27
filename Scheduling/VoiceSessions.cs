@@ -15,6 +15,9 @@ public sealed class VoiceSessions(TimeProvider clock, TimeSpan followUp, int max
     public TimeSpan Remaining(long now)=>followUp<=TimeSpan.Zero?TimeSpan.Zero:sessions.Values.Select(s=>Left(s,now)).DefaultIfEmpty().Max();
     public int ActiveCount(long now)=>sessions.Values.Count(s=>Left(s,now)>TimeSpan.Zero);
     public int ActiveListeningCount(long now)=>sessions.Values.Count(s=>s.Phase is "listening" or "wake_detected" && Left(s,now)>TimeSpan.Zero);
+    private bool HasActiveVoiceDemand(long now)=>
+        sessions.Values.Any(s=>s.Phase is "wake_detected" or "listening" or "processing" or "responding" && Left(s,now)>TimeSpan.Zero)
+        || Remaining(now)>TimeSpan.Zero;
     public bool Report(string satellite,string id,string phase)=>ReportDetailed(satellite,id,phase).Accepted;
     public VoiceReportOutcome ReportDetailed(string satellite,string id,string phase,long? sequence=null,string? runId=null,string? profile=null,string? groupKey=null,string? arbitrationOutcome=null) {
         if(!ValidId(satellite)||!ValidId(id)||phase is not ("wake_detected" or "listening" or "processing" or "responding" or "idle" or "idle_estimated" or "release" or "rejected" or "expired" or "cancelled" or "error"))
@@ -28,7 +31,7 @@ public sealed class VoiceSessions(TimeProvider clock, TimeSpan followUp, int max
                 if(phase=="release") sessions.Remove(satellite);
                 else sessions[satellite]=old with {Phase=phase,Updated=now,Duration=TimeSpan.Zero,LastSequence=sequence??old.LastSequence,RunId=runId??old.RunId,Profile=profile??old.Profile,GroupKey=groupKey??old.GroupKey};
             }
-            return new(true,false,false,ActiveListeningCount(now)==0);
+            return new(true,false,false,!HasActiveVoiceDemand(now));
         }
         if(phase is "idle" or "idle_estimated") {
             if(old?.Id!=id || old.Phase is "idle" or "idle_estimated") return new(true,false,false,false);
@@ -38,7 +41,7 @@ public sealed class VoiceSessions(TimeProvider clock, TimeSpan followUp, int max
                 ? TimeSpan.Zero
                 : (confirmed ? followUp : TimeSpan.FromSeconds(Math.Max(followUp.TotalSeconds,Left(old,now).TotalSeconds)));
             sessions[satellite]=old with {Phase=confirmed?"idle":"idle_estimated",Updated=now,Duration=holdDuration,LastSequence=sequence??old.LastSequence,RunId=runId??old.RunId,Profile=profile??old.Profile,GroupKey=groupKey??old.GroupKey};
-            return new(true,false,false,ActiveListeningCount(now)==0);
+            return new(true,false,false,!HasActiveVoiceDemand(now));
         }
         if(old?.Id!=id) {
             if(sessions.Count>=64 && old is null) {

@@ -855,7 +855,27 @@ static void VoiceSessionHoldZeroAndPreparationPolicy() {
     var proc=sessions.ReportDetailed("sat-1","sess-1","processing",sequence:3,runId:"run-1");
     Check(proc.Accepted && sessions.UniqueProcessing()==("sat-1","sess-1") && sessions.UniqueActiveForCorrelation()?.RunId=="run-1","hold=0 supports processing correlation");
     var idle=sessions.ReportDetailed("sat-1","sess-1","idle",sequence:4,runId:"run-1");
-    Check(idle.Accepted && sessions.ActiveCount(clock.GetTimestamp())==0 && sessions.Remaining(clock.GetTimestamp())==TimeSpan.Zero,"idle releases hold=0 session immediately");
+    Check(idle.Accepted && idle.CancelPreparation && sessions.ActiveCount(clock.GetTimestamp())==0 && sessions.Remaining(clock.GetTimestamp())==TimeSpan.Zero,"idle releases hold=0 session immediately and cancels prep");
+    // Multi-satellite duplicate rejection must not cancel proactive warmup while winner is processing.
+    var satA=sessions.ReportDetailed("sat-a","s-a","listening",sequence:1,runId:"r-a");
+    var satB=sessions.ReportDetailed("sat-b","s-b","listening",sequence:1,runId:"r-b");
+    var winnerProc=sessions.ReportDetailed("sat-b","s-b","processing",sequence:2,runId:"r-b");
+    var loserRej=sessions.ReportDetailed("sat-a","s-a","rejected",sequence:2,runId:"r-a",arbitrationOutcome:"rejected");
+    Check(satA.TriggerPreparation && satB.TriggerPreparation && winnerProc.Accepted && loserRej.Accepted && !loserRej.CancelPreparation,"duplicate rejection does not cancel warmup while winner is processing");
+    var winnerIdle=sessions.ReportDetailed("sat-b","s-b","idle",sequence:3,runId:"r-b");
+    Check(winnerIdle.CancelPreparation,"idle with hold=0 cancels unused warmup once no satellite is active");
+    // Active conversation hold preserves warmup across fast local-intent turns so follow-ups run locally.
+    var holdSessions=new VoiceSessions(clock,TimeSpan.FromSeconds(60),180);
+    Check(holdSessions.ReportDetailed("sat-1","h1","listening",sequence:1,runId:"rh1").TriggerPreparation,"hold>0 triggers prep");
+    Check(holdSessions.ReportDetailed("sat-1","h1","processing",sequence:2,runId:"rh1").Accepted,"hold>0 processing");
+    Check(holdSessions.ReportDetailed("sat-1","h1","responding",sequence:3,runId:"rh1").Accepted,"hold>0 responding");
+    var holdIdle=holdSessions.ReportDetailed("sat-1","h1","idle",sequence:4,runId:"rh1");
+    Check(holdIdle.Accepted && !holdIdle.CancelPreparation,"idle with active conversation hold does not kill in-flight warmup");
+    // Lone false wake with no hold still cancels preparation.
+    var loneSessions=new VoiceSessions(clock,TimeSpan.FromSeconds(60),180);
+    Check(loneSessions.ReportDetailed("sat-lone","l1","listening",sequence:1,runId:"rl1").TriggerPreparation,"lone wake triggers prep");
+    var loneReject=loneSessions.ReportDetailed("sat-lone","l1","rejected",sequence:2,runId:"rl1",arbitrationOutcome:"rejected");
+    Check(loneReject.Accepted && loneReject.CancelPreparation,"lone false wake cancellation cancels unused warmup");
     var prep=new VoicePreparationCoordinator(clock);
     var cfg=new LocalFirstAiGateway.Management.RuntimeSettings { VoicePreparationMode="off" };
     Check(prep.Evaluate(cfg,"sat-1","s1","listening",false,false,false,false,false,false,false).Outcome=="skipped_off","off never prepares");

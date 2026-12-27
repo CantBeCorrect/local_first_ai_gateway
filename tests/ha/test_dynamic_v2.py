@@ -1178,6 +1178,183 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["entity_id"] for r in res["results"]], eids)
         await engine.close()
 
+    async def test_window_history_redundant_german_query_and_capability_recovery(self):
+        self.now = datetime(2026, 12, 27, 17, 0, tzinfo=timezone.utc)
+        windows = [
+            idx_mod.EntityRecord(
+                entity_id="binary_sensor.window_kitchen_contact",
+                domain="binary_sensor",
+                name="Window Kitchen",
+                device_class="window",
+                area_id="kitchen",
+                area_name="Kitchen",
+                registry_id="binary_sensor.window_kitchen_contact",
+            ),
+            idx_mod.EntityRecord(
+                entity_id="binary_sensor.window_bedroom_contact",
+                domain="binary_sensor",
+                name="Window Bedroom",
+                device_class="window",
+                area_id="bedroom",
+                area_name="Bedroom",
+                registry_id="binary_sensor.window_bedroom_contact",
+            ),
+            idx_mod.EntityRecord(
+                entity_id="binary_sensor.door_balcony_contact",
+                domain="binary_sensor",
+                name="Door Balcony",
+                device_class="door",
+                area_id="living",
+                area_name="Livingroom",
+                registry_id="binary_sensor.door_balcony_contact",
+            ),
+        ]
+        self.s.index = idx_mod.EntityMetadataIndex(lambda: windows)
+        self.s.index.rebuild_sync()
+        for r in windows:
+            self.set(r.entity_id, "off", friendly_name=r.name, device_class=r.device_class)
+            self.reader.exposed.add(r.entity_id)
+        provider = FakeHistoryProvider({
+            "binary_sensor.window_kitchen_contact": [
+                hist_mod.HistorySample("2026-12-27T08:00:00Z", "off"),
+                hist_mod.HistorySample("2026-12-27T09:00:00Z", "on"),
+                hist_mod.HistorySample("2026-12-27T09:15:00Z", "off"),
+            ],
+            "binary_sensor.window_bedroom_contact": [
+                hist_mod.HistorySample("2026-12-27T08:00:00Z", "off"),
+            ],
+        })
+        self.s.history_service = hist_mod.BoundedHistoryService(
+            provider, self.s.policy.config, timezone_name="Europe/Berlin"
+        )
+        # 1. Redundant German category query alongside device_class="window" resolves all window sensors in 1 round.
+        out = await self.call(
+            "get_history",
+            device_class="window",
+            query="Fenster",
+            period="today",
+            aggregation="count",
+            state="on",
+        )
+        self.assertTrue(out["ok"], out)
+        returned_ids = {e["entity_id"] for e in out["entities"]}
+        self.assertEqual(
+            returned_ids,
+            {"binary_sensor.window_kitchen_contact", "binary_sensor.window_bedroom_contact"},
+        )
+        # 2. Pure German category query without device_class also resolves window sensors for reads.
+        out_bare = await self.call(
+            "get_history",
+            query="Fenster",
+            period="today",
+            aggregation="count",
+            state="on",
+        )
+        self.assertTrue(out_bare["ok"], out_bare)
+        self.assertEqual({e["entity_id"] for e in out_bare["entities"]}, returned_ids)
+        # 3. find_entities with action capability='open' on read-only sensors surfaces capability recovery suggestions.
+        found = await self.call(
+            "find_entities",
+            capability="open",
+            device_class="window",
+            query="Fenster",
+            scope="home",
+        )
+        self.assertTrue(found["ok"], found)
+        self.assertEqual(found["entities"], [])
+        self.assertIn("omit 'capability'", found.get("hint", ""))
+        suggestion_ids = {e["entity_id"] for e in found.get("suggestions", [])}
+        self.assertEqual(suggestion_ids, returned_ids)
+
+    async def test_history_count_groups_simultaneous_multi_bulb_events(self):
+        self.now = datetime(2026, 12, 27, 17, 0, tzinfo=timezone.utc)
+        bulbs = [
+            idx_mod.EntityRecord(
+                entity_id=f"light.kitchen_ceiling_{i}",
+                domain="light",
+                name=f"Kitchen Ceiling {i}",
+                capabilities=("turn_on", "turn_off"),
+                area_id="kitchen",
+                area_name="Kitchen",
+                registry_id=f"light.kitchen_ceiling_{i}",
+            )
+            for i in range(1, 5)
+        ]
+        self.s.index = idx_mod.EntityMetadataIndex(lambda: bulbs)
+        self.s.index.rebuild_sync()
+        for r in bulbs:
+            self.set(r.entity_id, "off", friendly_name=r.name)
+            self.reader.exposed.add(r.entity_id)
+        # All 4 bulbs turned on together once at 16:59:41 (within 0.3s) and again at 16:59:55.
+        provider = FakeHistoryProvider({
+            "light.kitchen_ceiling_1": [
+                hist_mod.HistorySample("2026-12-27T08:00:00Z", "off"),
+                hist_mod.HistorySample("2026-12-27T16:59:41.100000Z", "on"),
+                hist_mod.HistorySample("2026-12-27T16:59:48.000000Z", "off"),
+                hist_mod.HistorySample("2026-12-27T16:59:55.000000Z", "on"),
+            ],
+            "light.kitchen_ceiling_2": [
+                hist_mod.HistorySample("2026-12-27T08:00:00Z", "off"),
+                hist_mod.HistorySample("2026-12-27T16:59:41.200000Z", "on"),
+                hist_mod.HistorySample("2026-12-27T16:59:48.100000Z", "off"),
+                hist_mod.HistorySample("2026-12-27T16:59:55.200000Z", "on"),
+            ],
+            "light.kitchen_ceiling_3": [
+                hist_mod.HistorySample("2026-12-27T08:00:00Z", "off"),
+                hist_mod.HistorySample("2026-12-27T16:59:41.250000Z", "on"),
+                hist_mod.HistorySample("2026-12-27T16:59:48.200000Z", "off"),
+                hist_mod.HistorySample("2026-12-27T16:59:55.300000Z", "on"),
+            ],
+            "light.kitchen_ceiling_4": [
+                hist_mod.HistorySample("2026-12-27T08:00:00Z", "off"),
+                hist_mod.HistorySample("2026-12-27T16:59:41.350000Z", "on"),
+                hist_mod.HistorySample("2026-12-27T16:59:48.300000Z", "off"),
+                hist_mod.HistorySample("2026-12-27T16:59:55.400000Z", "on"),
+            ],
+        })
+        self.s.history_service = hist_mod.BoundedHistoryService(
+            provider, self.s.policy.config, timezone_name="Europe/Berlin"
+        )
+        out = await self.call(
+            "get_history",
+            area="Kitchen",
+            domain="light",
+            period="today",
+            aggregation="count",
+            state="on",
+        )
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["grouped_count"], 2, out)
+        self.assertEqual(out["grouped_window_seconds"], 5)
+        self.assertIn("do not sum", out.get("note", ""))
+
+    async def test_hybrid_context_order_stays_stable_after_usage_bumps(self):
+        snap = self.s.index.snapshot
+        visible = lambda _r: True
+        p1, _ = self.engine.context(self.caller, "office", False, visible)
+        prompt_before, _ = ctx_mod.build_initial_context(
+            snap,
+            self.s.policy.config,
+            self.s.scope,
+            is_visible=visible,
+            satellite_area_name="Office",
+            satellite_area_id="office",
+            priority=p1,
+        )
+        # Controlling an entity bumps its usage score and last_selection, but must not shuffle the directory.
+        await self.call(action="turn_on", entity_id="switch.plug")
+        p2, _ = self.engine.context(self.caller, "office", False, visible)
+        prompt_after, _ = ctx_mod.build_initial_context(
+            snap,
+            self.s.policy.config,
+            self.s.scope,
+            is_visible=visible,
+            satellite_area_name="Office",
+            satellite_area_id="office",
+            priority=p2,
+        )
+        self.assertEqual(prompt_before, prompt_after)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

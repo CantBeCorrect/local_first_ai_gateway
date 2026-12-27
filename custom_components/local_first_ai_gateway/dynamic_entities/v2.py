@@ -241,7 +241,10 @@ class EntityAPI:
             recent = {}
 
         def priority(r):
-            return (not (area and area == r.area_id), r.entity_id not in recent, -self.score(actor, r))
+            # Omit volatile per-turn `recent` from entity selection order so the static
+            # hybrid entity directory preserves LLM KV prompt caching across turns;
+            # recent entities are already surfaced at the end via `reference=last_selection`.
+            return (not (area and area == r.area_id), -self.score(actor, r), r.name.casefold(), r.entity_id)
 
         hint_parts = []
         if recent:

@@ -29,6 +29,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
     volatile Load? resident;
     Process? worker;
     bool supportsTools,generated;
+    string? lastPrefixHash;
     long activeMoeCacheMiB;
     long idleUntil;
 
@@ -92,6 +93,8 @@ internal sealed class NativeDesktop : IAsyncDisposable
     bool Stop() {
         resident=null;
         activeMoeCacheMiB=0;
+        generated=false;
+        lastPrefixHash=null;
         if (worker is null) return true;
         try {
             if (!worker.HasExited) {
@@ -153,6 +156,25 @@ internal sealed class NativeDesktop : IAsyncDisposable
         return Number(req,"Keep",1,3600);
     }
 
+    internal static string PrefixHash(JsonObject body) {
+        using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        void Add(string value) {
+            hash.AppendData(Encoding.UTF8.GetBytes(value));
+            hash.AppendData([0]);
+        }
+        if (body["messages"] is JsonArray messages) {
+            foreach (var message in messages) {
+                if (message is not JsonObject obj || obj["role"]?.ToString()!="system") break;
+                Add(obj["content"]?.ToString() ?? "");
+            }
+        } else if (body["system"] is JsonValue sys) {
+            Add(sys.ToString());
+        }
+        Add(body["tools"]?.ToJsonString() ?? "");
+        Add(body["think"]?.ToJsonString() ?? "");
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
     // Work only on the already selected chat context. Never start, replace or
     // extend a worker because of speculation. A cancelled client must leave
     // stdio aligned for the next (authoritative) request.
@@ -187,7 +209,8 @@ internal sealed class NativeDesktop : IAsyncDisposable
                 await Reject(409,"worker_mismatch",exp,reqSpec);
                 return;
             }
-            if(freshOnly && generated) {await Reject(409,"already_warm");return;}
+            var prefixHash=PrefixHash(body);
+            if(freshOnly && generated && string.Equals(lastPrefixHash,prefixHash,StringComparison.Ordinal)) {await Reject(409,"already_warm");return;}
             if(chat.RequiresTools && !supportsTools) {await Reject(409,"tools_unsupported");return;}
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(60));
@@ -205,6 +228,10 @@ internal sealed class NativeDesktop : IAsyncDisposable
                 if(!response.StartsWith("PREFILLED ",StringComparison.Ordinal) ||
                    !int.TryParse(response.AsSpan(10),out count) || count<0) throw new IOException();
                 break;
+            }
+            if(count>0) {
+                lastPrefixHash=prefixHash;
+                generated=false;
             }
         } catch {Stop();throw;}
         finally {gate.Release();}
@@ -334,7 +361,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
                         return;
                     }
                     if (embed) await Embed(path,chat.Model,command,res,ct);
-                    else { generated=true; await Generate(chat,command,res,ct); }
+                    else { generated=true; lastPrefixHash=PrefixHash(body); await Generate(chat,command,res,ct); }
                     if (keep==0) Stop();
                     else idleUntil=Environment.TickCount64+keep*1000L;
                 }
@@ -399,6 +426,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
         var mtp=fields.Length>=4 ? fields[3] : (useDraft ? "external" : "none");
         activeMoeCacheMiB=fields.Length>=5 && long.TryParse(fields[4],out var moeMiB) && moeMiB>=0 ? moeMiB : 0;
         generated=false;
+        lastPrefixHash=null;
         resident=target;
         log?.Invoke($"Native llama.cpp worker ready (model={target.Model.Tag}, ctx={target.Context}, backend={(string.IsNullOrEmpty(target.CudaDir) ? "Vulkan" : "CUDA")}, mtp={mtp}, moe_cache_mib={activeMoeCacheMiB}).");
     }

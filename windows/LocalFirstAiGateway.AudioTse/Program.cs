@@ -388,9 +388,13 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
 
     try
     {
-        var entry = tagged && !preview && previewCache.TryTake(id, out var cached) ? cached : null;
+        var entry = tagged && !preview && previewCache.TryTake(id, sessionId, out var cached) ? cached : null;
+        var evalId = entry is not null && !string.IsNullOrEmpty(sessionId)
+            && string.Equals(entry.Session, sessionId, StringComparison.Ordinal)
+            ? entry.Id
+            : id;
         var coverage = entry != null && allowGpu
-            ? entry.EvaluateCoverage(id, sessionId, language, whisperModel.Path, audio)
+            ? entry.EvaluateCoverage(evalId, sessionId, language, whisperModel.Path, audio)
             : new PreviewCoverageResult(false, entry is null ? "missing" : "gpu_disallowed", 0f, 0f);
         if (coverage.Covered && ctx.Request.Headers["X-Stt-Reuse"] == "1")
         {

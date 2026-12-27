@@ -59,6 +59,12 @@ Check(frames.Count==2 && frames[0]["message"]!["tool_calls"]![0]!["function"]!["
     Check(captured.Headers.GetValues("X-Native-Moe-Reserve-MiB").Single() == "3072", "Expected headroom(2048)+whisper(1024)=3072 reserve");
     Check(captured.Headers.GetValues("X-Native-Moe-Warmup").Single() == "0", "Missing X-Native-Moe-Warmup");
     Check(captured.Headers.GetValues("X-Native-Moe-Direct-Io").Single() == "on", "Missing X-Native-Moe-Direct-Io");
+    // PrefixHash matches identical system+tools prefixes across different user turns, and diverges on system/tool changes.
+    var pA = JsonNode.Parse("""{"messages":[{"role":"system","content":"Area: Livingroom"},{"role":"user","content":"turn on tv"}],"tools":[{"type":"function","function":{"name":"control"}}]}""")!.AsObject();
+    var pB = JsonNode.Parse("""{"messages":[{"role":"system","content":"Area: Livingroom"},{"role":"user","content":""}],"tools":[{"type":"function","function":{"name":"control"}}]}""")!.AsObject();
+    var pC = JsonNode.Parse("""{"messages":[{"role":"system","content":"Area: Office"},{"role":"user","content":""}],"tools":[{"type":"function","function":{"name":"control"}}]}""")!.AsObject();
+    Check(NativeDesktop.PrefixHash(pA) == NativeDesktop.PrefixHash(pB), "PrefixHash should ignore user text");
+    Check(NativeDesktop.PrefixHash(pA) != NativeDesktop.PrefixHash(pC), "PrefixHash should detect different system prompt");
 }
 static JsonNode JsonContentNode(object data) => System.Text.Json.JsonSerializer.SerializeToNode(data)!;
 
@@ -138,6 +144,8 @@ try {
     var withTools=await Send("api/chat",new {model="tools",messages=turns,options,stream=false,tools});
     Check((int)withTools["prompt_eval_cached_count"]!>=count-1,"Real request lost prefilled tool prefix");
     try { await library.Prefill(prefix,false,default); throw new Exception("Overwrote conversation KV"); } catch(SettingsException) {}
+    var otherPrefix=JsonContentNode(new {model="tools",messages=new[]{new {role="system",content="A different satellite system prompt."},new {role="user",content=""}},tools,options=new {num_ctx=1024}}).AsObject();
+    Check(await library.Prefill(otherPrefix,false,default)>0,"ColdOnly should allow prefill when system prefix changed");
     cfg=cfg with {VoicePrefillColdOnly=false};
     await library.Prefill(prefix,false,default);
     var withoutTools=await Send("api/chat",new {model="tools",messages=turns,options,stream=false});

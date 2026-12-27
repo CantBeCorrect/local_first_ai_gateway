@@ -146,11 +146,12 @@ async def query(view, name, args):
             entities=[dict(describe(r), match_kind=view.matches.get(r.entity_id, "exact_id")) for r in rows],
             ambiguous=getattr(view, "ambiguous", False),
         )
-        if getattr(view, "label_recovery", None):
-            out["hint"] = view.label_recovery["hint"]
-            out["suggested_parameter"] = view.label_recovery["suggested_parameter"]
-            if view.label_recovery.get("suggestions"):
-                out["suggestions"] = list(view.label_recovery["suggestions"])
+        recovery = getattr(view, "label_recovery", None) or getattr(view, "capability_recovery", None)
+        if recovery:
+            out["hint"] = recovery["hint"]
+            out["suggested_parameter"] = recovery["suggested_parameter"]
+            if recovery.get("suggestions"):
+                out["suggestions"] = list(recovery["suggestions"])
     else:
         if args.get("aggregation") in ("min", "max", "average", "sum") and not args.get("attribute"):
             classes = {r.device_class for r in rows if r.device_class}

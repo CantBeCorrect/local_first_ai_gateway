@@ -27,6 +27,7 @@ _AGGREGATION_ALIASES = {
 }
 CUMULATIVE_STATE_CLASSES = frozenset({"total", "total_increasing"})
 RAW_MAX_HOURS = 168
+GROUPED_COUNT_WINDOW_SECONDS = 5.0
 
 
 class RecorderUnavailableError(RuntimeError):
@@ -152,6 +153,41 @@ def _calculate(
         if len(numeric) != len(rows):
             result["coverage"] = "partial"
     return result
+
+
+def _count_event_timestamps(
+    samples: list[HistorySample], window: Window, state: str | None,
+) -> list[datetime]:
+    """Return timestamps of qualifying state entries matching `_calculate(..., agg='count')`."""
+    rows = _timeline(samples, window)
+    if not rows:
+        return []
+    missing = ("unknown", "unavailable")
+    events: list[datetime] = []
+    for i, (when, sample) in enumerate(rows):
+        if sample.state in missing and state != sample.state:
+            continue
+        if i:
+            previous = rows[i - 1][1].state
+            if previous not in missing and previous != sample.state and state in (None, sample.state):
+                events.append(when)
+    return events
+
+
+def _cluster_event_count(
+    timestamps: list[datetime], window_seconds: float = GROUPED_COUNT_WINDOW_SECONDS,
+) -> int:
+    """Count distinct coordinated events across entities, coalescing transitions within `window_seconds`."""
+    if not timestamps:
+        return 0
+    ordered = sorted(timestamps)
+    clusters = 1
+    anchor = ordered[0]
+    for when in ordered[1:]:
+        if (when - anchor).total_seconds() > window_seconds:
+            clusters += 1
+            anchor = when
+    return clusters
 
 
 def _compare(current: dict, previous: dict) -> dict:
@@ -305,6 +341,34 @@ class BoundedHistoryService:
             result["partial"] = True
         if attribute:
             result["attribute"] = attribute
+        if agg == "count" and not use_stats and len(records) > 1 and result["ok"]:
+            valid_ids = [item["entity_id"] for item in items if "error" not in item]
+            if len(valid_ids) > 1:
+                curr_ts = [
+                    ts
+                    for eid in valid_ids
+                    for ts in _count_event_timestamps(responses[0].get(eid, []), windows[0], state)
+                ]
+                grouped_count = _cluster_event_count(curr_ts)
+                result["grouped_count"] = grouped_count
+                result["grouped_window_seconds"] = int(GROUPED_COUNT_WINDOW_SECONDS)
+                total_entity_counts = sum(int(item.get("count", 0)) for item in items if "error" not in item)
+                if grouped_count < total_entity_counts:
+                    result["note"] = (
+                        f"Multiple entities changed simultaneously within {int(GROUPED_COUNT_WINDOW_SECONDS)}s; "
+                        "grouped_count counts each coordinated event once (do not sum individual bulb counts for a room)."
+                    )
+                if len(windows) == 2:
+                    prev_ts = [
+                        ts
+                        for eid in valid_ids
+                        for ts in _count_event_timestamps(responses[1].get(eid, []), windows[1], state)
+                    ]
+                    prev_grouped = _cluster_event_count(prev_ts)
+                    result["grouped_comparison"] = {
+                        "previous": prev_grouped,
+                        "difference": grouped_count - prev_grouped,
+                    }
         if len(windows) == 2:
             result["comparison_window"] = windows[1].describe()
         return result

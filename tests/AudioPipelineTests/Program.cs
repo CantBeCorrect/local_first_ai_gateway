@@ -83,6 +83,11 @@ try
         Check(!preview.Covers(id, "speaker", "en", "m", [.1f,.4f]), "Changed prefix");
         Check(!preview.Covers(id, "other", "en", "m", [.2f,.4f]), "Different speaker");
         Check(!preview.Covers(Guid.NewGuid(), "speaker", "en", "m", [.2f,.4f]), "Different turn");
+        var cache = new LocalFirstAiGateway.AudioTse.WhisperPreviewCache();
+        cache.Store(preview);
+        Check(cache.TryTake(Guid.NewGuid(), "speaker", out var bySession) && bySession?.Id == id,
+            "Session fallback recovers completed preview when a newer preview id was cancelled");
+        Check(!cache.TryTake(Guid.NewGuid(), "other", out _), "Session fallback never crosses sessions");
     }
 
     Check(new RuntimeSettings().AudioVoxLockChunkMs == 100, "Default batch");
@@ -103,6 +108,24 @@ try
         Check(desktop.FirstBatch == ms*32, "Configured PCM batch");
         Check(desktop.Previews >= 2 && desktop.FinalReuse && res.Text == "desktop transcript",
               "Capture continues through previews until a single final result");
+    }
+
+    // In-flight pause preview that completes shortly after Smart Turn is awaited and reused instead of cancelled.
+    {
+        var desktop = new FakeDesktopAudioClient(previewDelayMs: 60);
+        using var coord = new AudioPipelineCoordinator(modelMgr, new DelayableUpstreamStt("backup", 400),
+            desktop, _ => new VoxLockEligibility(true, null, "http://localhost:11435", "tok", 6144),
+            NullLogger.Instance, vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([.99f]));
+        coord.ReportAgentTseStatus(new AgentAudioTseReport(true,11435,true,true,WhisperReady:true,
+            WhisperGpuLoaded:true, WhisperPreview:true),"http://localhost:11435");
+        var pcm = Concat(MakeTonePcm(1500,.4f,300),MakeSilencePcm(1200));
+        var cfg = DefaultAudioSettings() with { AudioVoxLockChunkMs=100, AudioGpuTseEnabled=true,
+            AudioEarlySttEnabled=true, AudioEarlySttReuse=true };
+        var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm),
+            new AudioStreamRequest("en",16000,null,null,null,null), cfg, CancellationToken.None);
+        Check(desktop.Previews >= 1 && desktop.FinalReuse && desktop.LastFinalPreviewId == desktop.LastCompletedPreviewId,
+            $"Expected final to reference completed pause preview (final={desktop.LastFinalPreviewId}, completed={desktop.LastCompletedPreviewId})");
     }
 
     // 1. Addendum 1 (a): Live chunk streaming with rolling tail flush on smart_turn.
@@ -1571,10 +1594,13 @@ sealed class FakeDesktopAudioClient(
     string sttText = "desktop transcript",
     string sttBackend = "desktop_gpu",
     int sttDelayMs = 0,
-    string? sttError = null) : IDesktopAudioClient
+    string? sttError = null,
+    int previewDelayMs = 0) : IDesktopAudioClient
 {
     public int FirstBatch, Previews;
     public bool FinalReuse;
+    public Guid? LastCompletedPreviewId;
+    public Guid? LastFinalPreviewId;
     public int ChunkCalls { get; private set; }
     public int SmartTurnCalls { get; private set; }
     public int SttFinishCalls { get; private set; }
@@ -1609,9 +1635,12 @@ sealed class FakeDesktopAudioClient(
         if (early?.Preview == true)
         {
             Previews++;
-            return new DesktopSttResult("never deliver partial text", "desktop_gpu", 1);
+            if (previewDelayMs > 0) await Task.Delay(previewDelayMs, ct);
+            LastCompletedPreviewId = early.Id;
+            return new DesktopSttResult("never deliver partial text", "desktop_gpu", Math.Max(1, previewDelayMs));
         }
         FinalReuse = early?.Reuse == true;
+        LastFinalPreviewId = early?.Id;
         SttFinishCalls++;
         LastSttMode = mode;
         if (sttDelayMs > 0)

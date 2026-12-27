@@ -106,6 +106,19 @@ internal sealed class WhisperPreviewCache
 
     internal bool TryTake(Guid id, out WhisperPreview? preview) => byId.TryRemove(id, out preview);
 
+    internal bool TryTake(Guid id, string? session, out WhisperPreview? preview)
+    {
+        if (byId.TryRemove(id, out preview)) return true;
+        if (string.IsNullOrEmpty(session)) return false;
+        var match = byId
+            .Where(kv => string.Equals(kv.Value.Session, session, StringComparison.Ordinal))
+            .OrderByDescending(kv => kv.Value.Created)
+            .FirstOrDefault();
+        if (match.Key != Guid.Empty && byId.TryRemove(match.Key, out preview)) return true;
+        preview = null;
+        return false;
+    }
+
     internal void PruneExpired(long nowTick)
     {
         foreach (var kv in byId)

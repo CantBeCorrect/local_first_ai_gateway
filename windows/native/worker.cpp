@@ -304,7 +304,9 @@ int main(int argc, char ** argv) {
     };
     pad_tbo();
     params.n_parallel = 1;
-    params.cache_ram_mib = 0;
+    // Retain bounded host-RAM prompt checkpoints for chat workers so SWA models
+    // (e.g. Gemma) can reuse static system/tool prefixes across conversations.
+    params.cache_ram_mib = params.embedding ? 0 : env_int("LFAG_CACHE_RAM_MIB", 1024, 0, 16384);
     params.cache_idle_slots = false;
     params.offline = true;
     params.use_jinja = true;

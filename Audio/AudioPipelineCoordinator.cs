@@ -394,17 +394,27 @@ public sealed class AudioPipelineCoordinator : IDisposable
         bool canPreview = cfg.AudioEarlySttEnabled && desktopSttEligible && cfg.AudioDesktopSttGpuEnabled
             && agentReport is { WhisperPreview: true, WhisperGpuLoaded: true, SidecarRunning: true };
         using var previewStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        CancellationTokenSource? inFlightPreviewCts = null;
         Task? previewJob = null;
         Task<bool>? prefillDrain = null;
-        Guid? candidate = null;
+        Guid? completedCandidate = null;
+        double completedPreviewAt = -1000;
+        double inFlightPreviewAt = -1000;
+        bool inFlightIsPause = false;
         double previewAt = -1000;
         double pauseAt = -1;
         double? firstPreviewStartOffsetMs = null;
         double? lastPreviewElapsedMs = null;
         int previewAttempts = 0;
 
-        async Task PreviewAsync(Guid id, string? session, byte[] snapshot)
+        async Task PreviewAsync(Guid id, string? session, byte[] snapshot, double capturedAudioMs, CancellationToken previewCt, Task? superseded = null)
         {
+            if (superseded is not null)
+            {
+                try { await superseded; }
+                catch { }
+                if (previewCt.IsCancellationRequested) return;
+            }
             if (prefill != null && !prefill.TryBeginWhisperPreview()) return;
             var previewStarted = Stopwatch.GetTimestamp();
             previewAttempts++;
@@ -414,9 +424,13 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 using var lease = enterGpuWork?.Invoke();
                 var res = await tseClient.FinishDesktopSttAsync(desktopEndpoint!, desktopToken, session, snapshot,
                     request.Language, "gpu_then_cpu", cfg.AudioDesktopSttModel, cfg.AudioDesktopSttMinFreeVramMiB,
-                    TimeSpan.FromMilliseconds(cfg.AudioDesktopSttTimeoutMs), previewStop.Token, new(id, true));
+                    TimeSpan.FromMilliseconds(cfg.AudioDesktopSttTimeoutMs), previewCt, new(id, true));
                 if (res is { Error: null })
+                {
                     lastPreviewElapsedMs = Math.Round(res.ElapsedMs > 0 ? res.ElapsedMs : Stopwatch.GetElapsedTime(previewStarted).TotalMilliseconds, 2);
+                    completedCandidate = id;
+                    completedPreviewAt = capturedAudioMs;
+                }
             }
             catch (Exception ex) { log.LogDebug("Preview skipped ({Type})", ex.GetType().Name); }
             finally { prefill?.EndWhisper(); }
@@ -425,18 +439,34 @@ public sealed class AudioPipelineCoordinator : IDisposable
         void ConsiderPreview(VadUpdate vad)
         {
             if (!canPreview || !vad.HasDetectedSpeech) return;
-            if (vad.SpeechResumed || vad.LastSpeechAudioMs > previewAt) candidate = null;
+            if (vad.SpeechResumed || vad.LastSpeechAudioMs > completedPreviewAt) completedCandidate = null;
             bool pause = !vad.InSpeech && vad.SilenceDurationMs >= 96 && pauseAt != vad.LastSpeechAudioMs;
-            if (previewJob is { IsCompleted: false } ||
-                (!pause && (!vad.InSpeech || vad.TotalAudioMs < 1000 || vad.TotalAudioMs - previewAt < 500))) return;
+            Task? superseded = null;
+            if (previewJob is { IsCompleted: false })
+            {
+                // Only pause previews can pass quiet-tail validation at end-of-turn; preempt a stale
+                // mid-speech preview so pause capture starts promptly instead of racing Smart Turn.
+                if (!pause || inFlightIsPause) return;
+                superseded = previewJob;
+                inFlightPreviewCts?.Cancel();
+            }
+            else if (!pause && (!vad.InSpeech || vad.TotalAudioMs < 1000 || vad.TotalAudioMs - previewAt < 500))
+            {
+                return;
+            }
 
             var session = tseCleanBufferIntact ? tseSessionId : null;
             if (session is null && desktopSttAccumulator!.Length < AudioConstants.BytesPerSecond / 4) return;
             previewAt = vad.TotalAudioMs;
             var id = Guid.NewGuid();
             if (pause) pauseAt = vad.LastSpeechAudioMs;
-            candidate = id;
-            previewJob = PreviewAsync(id, session, session is null ? desktopSttAccumulator!.ToArray() : []);
+            inFlightPreviewAt = vad.TotalAudioMs;
+            inFlightIsPause = pause;
+            var prevCts = inFlightPreviewCts;
+            inFlightPreviewCts = CancellationTokenSource.CreateLinkedTokenSource(previewStop.Token);
+            if (superseded is null) prevCts?.Dispose();
+            else _ = superseded.ContinueWith(_ => prevCts?.Dispose(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            previewJob = PreviewAsync(id, session, session is null ? desktopSttAccumulator!.ToArray() : [], vad.TotalAudioMs, inFlightPreviewCts.Token, superseded);
         }
 
         async Task EnsureSttOpenAsync()
@@ -941,15 +971,30 @@ public sealed class AudioPipelineCoordinator : IDisposable
 
             if (desktopSttEligible && (bytesSentToStt > 0 || (tseSessionId is not null && tseCleanBufferIntact)))
             {
+                bool previewEligibleEndpoint = !discardTailOnFinish && endpointReason is
+                    (EndpointReasons.SmartTurn or EndpointReasons.SileroSilence or EndpointReasons.SmartTurnMaxWait);
+                async Task<EarlyDecode?> ResolveEarlyDecodeAsync(CancellationToken raceCt)
+                {
+                    if (!previewEligibleEndpoint) return null;
+                    // If a pause preview covering the final speech is already almost done on GPU,
+                    // wait briefly instead of cancelling it at 90% and re-decoding from scratch.
+                    if (previewJob is { IsCompleted: false } pending && inFlightPreviewAt >= lastSpeechAudioMs)
+                    {
+                        try { await Task.WhenAny(pending, Task.Delay(200, raceCt)); }
+                        catch (OperationCanceledException) { }
+                    }
+                    return completedCandidate is Guid id && completedPreviewAt >= lastSpeechAudioMs
+                        ? new EarlyDecode(id, false, cfg.AudioEarlySttReuse)
+                        : null;
+                }
+
                 (transcript, sttBackend, selection, previewReused, previewReason) = await RaceDesktopAndN100SttAsync(
                     desktopEndpoint!,
                     desktopToken,
                     useSessionBuffer: tseSessionId is not null && tseCleanBufferIntact && !discardTailOnFinish,
                     sessionId: tseSessionId,
                     fallbackPcm: desktopSttAccumulator is { Length: > 0 } ? desktopSttAccumulator.ToArray() : [],
-                    early: candidate is Guid id && !discardTailOnFinish && endpointReason is
-                        (EndpointReasons.SmartTurn or EndpointReasons.SileroSilence or EndpointReasons.SmartTurnMaxWait)
-                        ? new EarlyDecode(id, false, cfg.AudioEarlySttReuse) : null,
+                    resolveEarly: ResolveEarlyDecodeAsync,
                     sttSession: sttSession,
                     prefillDrain: prefillDrain,
                     language: request.Language,
@@ -1007,6 +1052,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         finally
         {
             previewStop.Cancel();
+            inFlightPreviewCts?.Dispose();
             if (sttSession is not null)
                 await sttSession.DisposeAsync();
         }
@@ -1018,7 +1064,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         bool useSessionBuffer,
         string? sessionId,
         byte[] fallbackPcm,
-        EarlyDecode? early,
+        Func<CancellationToken, Task<EarlyDecode?>> resolveEarly,
         IUpstreamSttSession? sttSession,
         Task<bool>? prefillDrain,
         string? language,
@@ -1036,6 +1082,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             {
                 if(prefill!=null && !await prefill.YieldToWhisper(cfg.VoicePrefillYieldMs,raceCts.Token,prefillDrain))
                     mode="cpu_only";
+                var early = await resolveEarly(raceCts.Token);
                 return await tseClient.FinishDesktopSttAsync(
                     desktopEndpoint,
                     desktopToken,

@@ -311,6 +311,7 @@ def build_initial_context(
                     pin_reserve = min(256, max(0, max_bytes - cur_bytes) // 3)
                 room_budget = max_bytes - pin_reserve
                 alias_budget_limit = cur_bytes + max(512, (room_budget - cur_bytes) // 2)
+                selected_area_entries: list[tuple[tuple[str, str], str]] = []
                 for rec in current_area_records:
                     if rec.entity_id in pinned_set:
                         continue
@@ -323,16 +324,18 @@ def build_initial_context(
                             short_entry = _format_entity_lines(rec, omit_area=True, include_aliases=False)
                             short_bytes = len(short_entry.encode("utf-8")) + 1
                             if cur_bytes + short_bytes <= room_budget:
-                                area_block_lines.append(short_entry)
+                                selected_area_entries.append(((rec.name.casefold(), rec.entity_id), short_entry))
                                 emitted_ids.add(rec.entity_id)
                                 cur_bytes += short_bytes
                                 truncated_any = True
                                 continue
                         truncated_any = True
                         break
-                    area_block_lines.append(entry)
+                    selected_area_entries.append(((rec.name.casefold(), rec.entity_id), entry))
                     emitted_ids.add(rec.entity_id)
                     cur_bytes += entry_bytes
+                selected_area_entries.sort(key=lambda pair: pair[0])
+                area_block_lines.extend(entry for _, entry in selected_area_entries)
                 sections.append("\n".join(area_block_lines))
 
         # Priority 3: Explicitly pinned entities (with aliases when budget allows).
@@ -394,7 +397,7 @@ def build_initial_context(
             header_overhead = max(len(partial_header.encode("utf-8")), len(complete_header.encode("utf-8")))
             cur_bytes = used_bytes() + 2 + header_overhead
             if cur_bytes < max_bytes:
-                catalog_lines: list[str] = []
+                selected_catalog_entries: list[tuple[tuple[str, str], str]] = []
                 truncated_catalog = False
                 include_catalog_aliases = len(remaining_records) <= 40
                 for rec in remaining_records:
@@ -409,16 +412,18 @@ def build_initial_context(
                             short_entry = _format_entity_lines(rec, omit_area=False, include_aliases=False)
                             short_bytes = len(short_entry.encode("utf-8")) + 1
                             if cur_bytes + short_bytes <= max_bytes:
-                                catalog_lines.append(short_entry)
+                                selected_catalog_entries.append(((rec.name.casefold(), rec.entity_id), short_entry))
                                 cur_bytes += short_bytes
                                 truncated_any = True
                                 continue
                         truncated_catalog = True
                         truncated_any = True
                         break
-                    catalog_lines.append(entry)
+                    selected_catalog_entries.append(((rec.name.casefold(), rec.entity_id), entry))
                     cur_bytes += entry_bytes
-                if catalog_lines:
+                if selected_catalog_entries:
+                    selected_catalog_entries.sort(key=lambda pair: pair[0])
+                    catalog_lines = [entry for _, entry in selected_catalog_entries]
                     header = partial_header if truncated_catalog else complete_header
                     sections.append(header + "\n" + "\n".join(catalog_lines))
             else:

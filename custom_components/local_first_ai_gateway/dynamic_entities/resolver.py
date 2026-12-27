@@ -8,7 +8,8 @@ from enum import IntEnum
 
 from .actions import resolve_white_color_temp_kelvin, validate_action_params
 from .contract import Rejected, require
-from .ranking import normalize_text, rank_entities, resolve_entity_id_relaxed
+from .index import _TOKEN_TO_CANONICAL
+from .ranking import normalize_text, rank_entities, resolve_entity_id_relaxed, tokenize
 from .state_query import _capabilities, read_states
 
 LIVE = ("state", "unit", "above", "below", "attribute", "attribute_value")
@@ -101,6 +102,7 @@ class View:
         self.area = None
         self.matches = {}
         self.label_recovery = None
+        self.capability_recovery = None
         self.policies = inherited_policies(self.snap, self.cfg.protection_labels)
         self.public = suite._visibility_checker(caller)
         self.visible = suite._visibility_checker_all(caller) if local else self.public
@@ -300,7 +302,7 @@ class View:
         if "area" in args and not excluding:
             self.area = area
 
-        def structural(r, *, check_label=True):
+        def structural(r, *, check_label=True, check_capability=True):
             return (
                 (not area or r.area_id == area)
                 and (not floor or r.floor_id == floor)
@@ -311,7 +313,7 @@ class View:
                     or a["label"] in (r.labels if r.label_ids is None else r.label_ids)
                 )
                 and (not a.get("exclude_groups") or not r.is_group)
-                and (not a.get("capability") or a["capability"] in self.capabilities(r)["actions"])
+                and (not check_capability or not a.get("capability") or a["capability"] in self.capabilities(r)["actions"])
             )
 
         if ref:
@@ -360,10 +362,40 @@ class View:
                 rows = [m.record for m in ranked.matches]
             elif a.get("query"):
                 q = normalize_text(a["query"])
+                structural_rows = rows
+                matched_category = False
                 rows = [
-                    r for r in rows if any(normalize_text(s) == q for s in (r.name, r.entity_id, *r.aliases))
+                    r for r in structural_rows if any(normalize_text(s) == q for s in (r.name, r.entity_id, *r.aliases))
                 ]
-                if len(rows) > 1 and write and all(r.device_id and r.device_id == rows[0].device_id for r in rows):
+                if not rows and structural_rows:
+                    query_tokens = tokenize(a["query"], strip_stopwords=True)
+                    active_categories = {
+                        normalize_text(v) for v in (a.get("device_class"), a.get("domain")) if v
+                    }
+                    if (
+                        query_tokens
+                        and active_categories
+                        and all(_TOKEN_TO_CANONICAL.get(tok, tok) in active_categories for tok in query_tokens)
+                        and (not write or bool(area or floor or a.get("scope")))
+                    ):
+                        # Redundant category noun alongside an already-active device_class/domain filter
+                        # (e.g. device_class="window", query="Fenster"): keep all structurally matched entities.
+                        rows = structural_rows
+                        matched_category = True
+                    elif not write and not active_categories and query_tokens:
+                        canon_tokens = {_TOKEN_TO_CANONICAL.get(tok, tok) for tok in query_tokens}
+                        if len(canon_tokens) == 1:
+                            canon = next(iter(canon_tokens))
+                            cat_rows = [
+                                r
+                                for r in structural_rows
+                                if normalize_text(r.device_class or "") == canon
+                                or normalize_text(r.domain) == canon
+                            ]
+                            if cat_rows:
+                                rows = cat_rows
+                                matched_category = True
+                if not matched_category and len(rows) > 1 and write and all(r.device_id and r.device_id == rows[0].device_id for r in rows):
                     # Single physical device exposing both a primary controllable entity and a companion
                     # remote entity (e.g. media_player.google_tv_streamer + remote.google_tv_streamer):
                     # prefer the single non-remote primary entity over asking the user to disambiguate one TV.
@@ -376,7 +408,7 @@ class View:
                             if len(pref) == 1:
                                 rows = pref
                                 break
-                if len(rows) > 1:
+                if not matched_category and len(rows) > 1:
                     candidates = [describe(self.use(r)) for r in rows[: self.cfg.search_limit]]
                     raise Rejected("ambiguous_target", "ask_user", candidates=candidates)
                 if not rows:
@@ -406,7 +438,8 @@ class View:
                                 ),
                             )
                     raise Rejected()
-                self.explicit.add(rows[0].entity_id)
+                if not matched_category:
+                    self.explicit.add(rows[0].entity_id)
         if write:
             if not named and not a.get("domain"):
                 require(args.keys() & {"area", "floor", "scope", "reference"}, "location_required")
@@ -476,6 +509,45 @@ class View:
                         "Use 'query' instead of 'label' when searching by spoken name or alias."
                     ),
                     "suggested_parameter": "query",
+                    "suggestions": suggestions,
+                }
+        elif (
+            discovery
+            and not write
+            and not excluding
+            and not rows
+            and a.get("capability")
+            and not ids
+            and not ref
+        ):
+            raw_cap = str(a["capability"]).strip()
+            candidate_rows = [
+                r
+                for r in self.records.values()
+                if r.entity_id not in excluded_ids and structural(r, check_capability=False)
+            ]
+            recovery_pool = {r.entity_id for r in candidate_rows}
+            ranked = rank_entities(
+                self.snap,
+                is_visible=lambda r: r.entity_id in recovery_pool,
+                query=a.get("query", ""),
+                satellite_area_id=self.satellite,
+                presence_area_id=self.presence,
+            )
+            suggestions = []
+            for match in ranked.matches[: self.cfg.search_limit]:
+                rec = self.use(match.record)
+                suggestions.append(
+                    dict(describe(rec), match_kind=match.match_kind, is_suggestion=True)
+                )
+            if suggestions:
+                self.capability_recovery = {
+                    "hint": (
+                        f"No entities have controllable action capability '{raw_cap}'. "
+                        "Read-only sensors (such as window/door binary_sensors) have no action capabilities; "
+                        "omit 'capability' to discover them (use state='on'/'off' in get_states or get_history)."
+                    ),
+                    "suggested_parameter": "omit capability",
                     "suggestions": suggestions,
                 }
         return list({r.entity_id: self.use(r) for r in rows}.values())
