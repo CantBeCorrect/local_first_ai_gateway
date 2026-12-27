@@ -90,7 +90,7 @@ other_top_level: keep
         rows = re.findall(ENTITY_PATTERN, VIEW)
         for spec in options:
             self.assertEqual(rows.count(option_id(spec)), 1, spec.key)
-        self.assertEqual(len(setting_specs()), 241)
+        self.assertEqual(len(setting_specs()), 242)
         self.assertEqual(set(re.findall(ENTITY_PATTERN, VIEW)), ids)
         docs = (ROOT / 'docs/home-assistant-entities.md').read_text().split('## Complete default native entity ID index (v1.1)', 1)[1]
         self.assertEqual(set(re.findall(ENTITY_PATTERN, docs)), ids)
