@@ -1080,6 +1080,7 @@ views:
         - number.local_first_ai_gateway_dynamic_initial_context_bytes
         - number.local_first_ai_gateway_dynamic_result_bytes
         - number.local_first_ai_gateway_dynamic_action_target_limit
+        - switch.local_first_ai_gateway_dynamic_parallel_light_actions
         - switch.local_first_ai_gateway_dynamic_entity_history_enabled
         - number.local_first_ai_gateway_dynamic_history_max_hours
         - number.local_first_ai_gateway_dynamic_history_max_entities

@@ -660,6 +660,7 @@ Open the gateway device or the **AI Gateway → Configuration** dashboard. Chang
 - `number.local_first_ai_gateway_dynamic_initial_context_bytes`
 - `number.local_first_ai_gateway_dynamic_result_bytes`
 - `number.local_first_ai_gateway_dynamic_action_target_limit`
+- `switch.local_first_ai_gateway_dynamic_parallel_light_actions`
 - `switch.local_first_ai_gateway_dynamic_area_hints`
 - `number.local_first_ai_gateway_dynamic_presence_max_age_seconds`
 - `switch.local_first_ai_gateway_dynamic_entity_history_enabled`

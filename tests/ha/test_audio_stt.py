@@ -345,6 +345,43 @@ async def validate_smart_stt_and_audio_entities():
         assert "entry-audio_audio_download_models" in btn_uid
         assert btn_uid["entry-audio_audio_download_models"].available is True
 
+        # 3. A2 Smart STT binding: ambiguous multi-satellite listening stays unassigned (no recency guess),
+        # while HA _pipeline_task binding resolves concurrent reverse-order streams deterministically.
+        ambig_bridge = SimpleNamespace(
+            extended_events=True,
+            sessions={
+                "assist_satellite.kitchen": ("sess-k", "listening"),
+                "assist_satellite.living": ("sess-l", "listening"),
+            },
+            runs={
+                "assist_satellite.kitchen": {"run_id": "run-k", "session": "sess-k", "marks": {"listeningMonotonic": 100.0}, "meta": {}},
+                "assist_satellite.living": {"run_id": "run-l", "session": "sess-l", "marks": {"listeningMonotonic": 100.5}, "meta": {}},
+            },
+        )
+        # No _pipeline_task match -> ambiguous -> MUST stay unassigned!
+        bound = stt_mod._resolve_unique_stream_binding(SimpleNamespace(data={}), ambig_bridge, set())
+        assert bound == (None, None, None, None, None), f"Recency guess must not bind ambiguous streams: {bound}"
+
+        # Reverse-order concurrent tasks with HA _pipeline_task -> each binds to its exact satellite!
+        sat_entities = {}
+        comp = SimpleNamespace(get_entity=lambda eid: sat_entities.get(eid))
+        task_hass = SimpleNamespace(data={"entity_components": {"assist_satellite": comp}})
+        results_by_sat = {}
+
+        async def _stream_for(expected_sat, delay):
+            sat_entities[expected_sat] = SimpleNamespace(_pipeline_task=asyncio.current_task())
+            await asyncio.sleep(delay)
+            chosen, sess_id, run_id, _tok, _timed = stt_mod._resolve_unique_stream_binding(task_hass, ambig_bridge, set())
+            results_by_sat[expected_sat] = (chosen, sess_id, run_id)
+
+        # Kitchen started earlier (100.0) but its stream arrives AFTER living (reverse order!)
+        await asyncio.gather(
+            _stream_for("assist_satellite.kitchen", 0.03),
+            _stream_for("assist_satellite.living", 0.0),
+        )
+        assert results_by_sat["assist_satellite.kitchen"] == ("assist_satellite.kitchen", "sess-k", "run-k")
+        assert results_by_sat["assist_satellite.living"] == ("assist_satellite.living", "sess-l", "run-l")
+
 
 asyncio.run(validate_smart_stt_and_audio_entities())
 print("Home Assistant Smart STT and audio configuration/diagnostic entity tests passed.")

@@ -206,6 +206,7 @@ async def async_setup_entry(hass, entry):
                 arb_coordinator,
                 sat_list,
                 session_for=lambda entity: (voice_bridge.sessions.get(entity) or (None,))[0],
+                voice_bridge=voice_bridge,
                 presence_mode=arb_pres_mode,
                 presence_entity_id=arb_pres_entity or None,
                 presence_max_age_seconds=arb_pres_age,

@@ -645,6 +645,85 @@ def _finite_float(value: Any) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
+class _AsyncSlotPool:
+    """Bounded concurrency slot pool supporting dynamic limit updates (e.g. rollback to 1)."""
+
+    def __init__(self, limit: int = 4) -> None:
+        self._limit = max(1, int(limit))
+        self._active = 0
+        self._waiters: list[asyncio.Future[None]] = []
+
+    @property
+    def active(self) -> int:
+        return self._active
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    def set_limit(self, limit: int) -> None:
+        self._limit = max(1, int(limit))
+        self._wake_waiters()
+
+    def _wake_waiters(self) -> None:
+        while self._active < self._limit and self._waiters:
+            fut = self._waiters.pop(0)
+            if not fut.done():
+                fut.set_result(None)
+
+    async def acquire(self) -> None:
+        while self._active >= self._limit:
+            fut = asyncio.get_running_loop().create_future()
+            self._waiters.append(fut)
+            try:
+                await fut
+            except BaseException:
+                if fut in self._waiters:
+                    self._waiters.remove(fut)
+                raise
+        self._active += 1
+
+    def release(self) -> None:
+        self._active = max(0, self._active - 1)
+        self._wake_waiters()
+
+
+def _record_identity_key(rec: EntityRecord) -> tuple[Any, ...]:
+    return (rec.entity_id, rec.domain, rec.registry_id, rec.unique_id, rec.device_id, rec.is_group)
+
+
+def _is_parallel_light_batch_eligible(
+    preflighted: list[tuple[EntityRecord, dict[str, Any]]],
+    action: str,
+    config: DynamicEntitiesConfig,
+) -> bool:
+    """True only for opt-in immediate, absolute on/off commands across distinct light devices with known bridges."""
+    if not getattr(config, "parallel_light_actions", False):
+        return False
+    if int(getattr(config, "parallel_light_max_concurrent", 4)) <= 1:
+        return False
+    if len(preflighted) <= 1:
+        return False
+    if action not in ("turn_on", "turn_off"):
+        return False
+    seen_eids: set[str] = set()
+    seen_devices: set[str] = set()
+    for rec, clean in preflighted:
+        if rec.domain != "light" or rec.is_group or rec.group_member_ids:
+            return False
+        if rec.source != "registry" or not rec.device_id or not rec.bridge_id:
+            return False
+        if any(clean.get(k) for k in LIGHT_TIMING):
+            return False
+        if "relative_brightness_pct" in clean or "flash" in clean:
+            return False
+        if rec.entity_id in seen_eids or rec.device_id in seen_devices:
+            return False
+        seen_eids.add(rec.entity_id)
+        seen_devices.add(rec.device_id)
+    return True
+
+
 class ActionController:
     """Safely resolves, preflights, re-authorizes, and delegates smart-home actions."""
 
@@ -654,11 +733,50 @@ class ActionController:
         replay_guard: ActionReplayGuard | None = None,
         light_programs: LightPrograms | None = None,
         scheduled_actions: ScheduledActions | None = None,
+        *,
+        verification_timeout: float = 0.75,
     ) -> None:
         self._executor = executor
         self._guard = replay_guard or ActionReplayGuard()
         self._light_programs = light_programs
         self._scheduled_actions = scheduled_actions
+        self._verification_timeout = float(verification_timeout)
+        self._controller_slots = _AsyncSlotPool(4)
+        self._bridge_slots: dict[str, _AsyncSlotPool] = {}
+        self._target_tails: dict[str, asyncio.Future[None]] = {}
+
+    def set_parallel_limits(self, *, max_concurrent: int = 4, per_bridge: int = 1) -> None:
+        """Update concurrency bounds (setting max_concurrent=1 cleanly forces serial execution)."""
+        self._controller_slots.set_limit(max(1, min(4, int(max_concurrent))))
+        pb = max(1, min(4, int(per_bridge)))
+        for pool in self._bridge_slots.values():
+            pool.set_limit(pb)
+
+    def _bridge_pool(self, bridge_id: str, per_bridge: int) -> _AsyncSlotPool:
+        pool = self._bridge_slots.get(bridge_id)
+        if pool is None:
+            pool = _AsyncSlotPool(per_bridge)
+            self._bridge_slots[bridge_id] = pool
+        elif pool.limit != per_bridge:
+            pool.set_limit(per_bridge)
+        return pool
+
+    def _reserve_target_turns(self, entity_ids: list[str]) -> list[tuple[str, asyncio.Future[None] | None, asyncio.Future[None]]]:
+        """Synchronously reserve FIFO admission slots per target across both parallel and serial paths."""
+        loop = asyncio.get_running_loop()
+        reservations: list[tuple[str, asyncio.Future[None] | None, asyncio.Future[None]]] = []
+        for eid in entity_ids:
+            prev = self._target_tails.get(eid)
+            mine: asyncio.Future[None] = loop.create_future()
+            self._target_tails[eid] = mine
+            reservations.append((eid, prev, mine))
+        return reservations
+
+    def _release_target_turn(self, eid: str, mine: asyncio.Future[None]) -> None:
+        if not mine.done():
+            mine.set_result(None)
+        if self._target_tails.get(eid) is mine:
+            self._target_tails.pop(eid, None)
 
     async def execute_control(
         self,
@@ -684,6 +802,8 @@ class ActionController:
         user_id: str | None = None,
         authorize_light: Callable[[EntityRecord], Awaitable[bool]] | None = None,
         authorize_entity: Callable[[EntityRecord], Awaitable[bool]] | None = None,
+        snapshot_getter: Callable[[], IndexSnapshot | None] | None = None,
+        state_getter: Callable[[str], Any] | None = None,
     ) -> dict[str, Any]:
         if group_intent and not config.group_actions_enabled:
             return {"ok": False, "error": "group_actions_disabled"}
@@ -756,102 +876,235 @@ class ActionController:
                 "prior": cached,
             }
 
-        results: list[dict[str, Any]] = []
+        results_by_idx: list[dict[str, Any] | None] = [None] * len(preflighted)
         pending: list[tuple[EntityRecord, dict[str, Any], Callable[[], tuple[bool, str | None]]]] = []
         disclosed_side_effects = False
         dispatched_any = False
         had_unknown = False
         had_error = False
 
-        window = VerificationWindow()
-        try:
-            window.start(self._executor, {rec.entity_id for rec, _ in preflighted})
-            for rec, clean_params in preflighted:
-                # Re-check live visibility/authorization right before dispatch.
-                if not (is_visible(rec) and can_control(rec)):
+        use_parallel = _is_parallel_light_batch_eligible(preflighted, action, config)
+        max_concurrent = max(1, min(4, int(getattr(config, "parallel_light_max_concurrent", 4))))
+        per_bridge = max(1, min(4, int(getattr(config, "parallel_light_per_bridge", 1))))
+        if use_parallel:
+            self._controller_slots.set_limit(max_concurrent)
+
+        # Reserve per-target admission order synchronously BEFORE any await (covers both parallel & serial paths).
+        reservations = self._reserve_target_turns([rec.entity_id for rec, _ in preflighted])
+
+        async def _recheck_live(rec: EntityRecord) -> tuple[bool, str | None, EntityRecord]:
+            live_rec = rec
+            if snapshot_getter is not None:
+                live_snap = snapshot_getter()
+                if live_snap is None:
+                    return False, "not_authorized", rec
+                found = live_snap.records_by_id.get(rec.entity_id)
+                if found is None or _record_identity_key(found) != _record_identity_key(rec):
+                    return False, "not_authorized", rec
+                live_rec = found
+            if not live_rec.available:
+                return False, "target_unavailable", live_rec
+            if state_getter is not None:
+                live_st = state_getter(rec.entity_id)
+                if live_st is None or getattr(live_st, "state", None) == "unavailable":
+                    return False, "target_unavailable", live_rec
+            if not (is_visible(live_rec) and can_control(live_rec)):
+                return False, "not_authorized", live_rec
+            return True, None, live_rec
+
+        async def _dispatch_single(
+            idx: int,
+            rec: EntityRecord,
+            clean_params: dict[str, Any],
+            *,
+            check_authorize_light: bool = False,
+        ) -> None:
+            nonlocal disclosed_side_effects, dispatched_any, had_unknown, had_error
+            ok_live, fail_status, live_rec = await _recheck_live(rec)
+            if not ok_live:
+                had_error = True
+                results_by_idx[idx] = {
+                    "entity_id": rec.entity_id,
+                    "name": rec.name,
+                    "status": fail_status or "not_authorized",
+                    "service_accepted": False,
+                    "state_verified": False,
+                }
+                return
+
+            if check_authorize_light and authorize_light is not None and self._light_programs is None:
+                if not await authorize_light(live_rec):
                     had_error = True
-                    results.append({
+                    results_by_idx[idx] = {
                         "entity_id": rec.entity_id,
+                        "name": rec.name,
                         "status": "not_authorized",
                         "service_accepted": False,
                         "state_verified": False,
-                    })
-                    continue
+                    }
+                    return
 
-                if rec.domain in SIDE_EFFECT_DOMAINS:
-                    disclosed_side_effects = True
+            if live_rec.domain in SIDE_EFFECT_DOMAINS:
+                disclosed_side_effects = True
 
-                dispatched_any = True
-                try:
-                    if rec.domain == "light" and self._light_programs is not None:
-                        async def _authorize(target: EntityRecord = rec) -> bool:
-                            if authorize_light is not None:
-                                return await authorize_light(target)
-                            return is_visible(target) and can_control(target)
+            dispatched_any = True
+            try:
+                if live_rec.domain == "light" and self._light_programs is not None:
+                    async def _authorize(target: EntityRecord = live_rec) -> bool:
+                        if authorize_light is not None:
+                            return await authorize_light(target)
+                        return is_visible(target) and can_control(target)
 
-                        outcome = await self._light_programs.execute(
-                            rec.entity_id, action, clean_params, user_id=user_id, authorize=_authorize
-                        )
-                    elif rec.domain != "light" and self._scheduled_actions is not None and (
-                        action == "cancel_scheduled" or any(clean_params.get(k) for k in SCHEDULE_TIMING)
-                    ):
-                        async def _authorize_scheduled(target: EntityRecord = rec) -> bool:
-                            if authorize_entity is not None:
-                                return await authorize_entity(target)
-                            return is_visible(target) and can_control(target)
-
-                        outcome = await self._scheduled_actions.execute(
-                            rec.entity_id, rec.domain, action, clean_params, user_id=user_id, authorize=_authorize_scheduled
-                        )
-                    else:
-                        if rec.domain != "light" and self._scheduled_actions is not None:
-                            self._scheduled_actions._cancel(rec.entity_id)
-                        exec_params = (
-                            {k: v for k, v in clean_params.items() if k not in SCHEDULE_TIMING}
-                            if rec.domain != "light"
-                            else clean_params
-                        )
-                        outcome = await self._executor.execute(
-                            rec.entity_id, rec.domain, action, exec_params, user_id=user_id
-                        )
-                    status = outcome.status or (
-                        "completed"
-                        if (outcome.service_accepted and outcome.state_verified)
-                        else ("accepted_unverified" if outcome.service_accepted else "failed")
+                    outcome = await self._light_programs.execute(
+                        live_rec.entity_id, action, clean_params, user_id=user_id, authorize=_authorize
                     )
-                    if not outcome.service_accepted:
-                        had_error = True
-                    results.append({
-                        "entity_id": rec.entity_id,
-                        "name": rec.name,
-                        "status": status,
-                        "service_accepted": outcome.service_accepted,
-                        "state_verified": outcome.state_verified,
-                        "state": outcome.resulting_state,
-                        **({"error": outcome.error} if outcome.error else {}),
-                    })
-                    if status == "accepted_unverified" and outcome.recheck is not None:
-                        pending.append((rec, results[-1], outcome.recheck))
+                elif live_rec.domain != "light" and self._scheduled_actions is not None and (
+                    action == "cancel_scheduled" or any(clean_params.get(k) for k in SCHEDULE_TIMING)
+                ):
+                    async def _authorize_scheduled(target: EntityRecord = live_rec) -> bool:
+                        if authorize_entity is not None:
+                            return await authorize_entity(target)
+                        return is_visible(target) and can_control(target)
+
+                    outcome = await self._scheduled_actions.execute(
+                        live_rec.entity_id, live_rec.domain, action, clean_params, user_id=user_id, authorize=_authorize_scheduled
+                    )
+                else:
+                    if live_rec.domain != "light" and self._scheduled_actions is not None:
+                        self._scheduled_actions._cancel(live_rec.entity_id)
+                    exec_params = (
+                        {k: v for k, v in clean_params.items() if k not in SCHEDULE_TIMING}
+                        if live_rec.domain != "light"
+                        else clean_params
+                    )
+                    outcome = await self._executor.execute(
+                        live_rec.entity_id, live_rec.domain, action, exec_params, user_id=user_id
+                    )
+                status = outcome.status or (
+                    "completed"
+                    if (outcome.service_accepted and outcome.state_verified)
+                    else ("accepted_unverified" if outcome.service_accepted else "failed")
+                )
+                if not outcome.service_accepted:
+                    had_error = True
+                row = {
+                    "entity_id": live_rec.entity_id,
+                    "name": live_rec.name,
+                    "status": status,
+                    "service_accepted": outcome.service_accepted,
+                    "state_verified": outcome.state_verified,
+                    "state": outcome.resulting_state,
+                    **({"error": outcome.error} if outcome.error else {}),
+                }
+                results_by_idx[idx] = row
+                if status == "accepted_unverified" and outcome.recheck is not None:
+                    pending.append((live_rec, row, outcome.recheck))
+            except asyncio.CancelledError:
+                had_unknown = True
+                results_by_idx[idx] = {
+                    "entity_id": live_rec.entity_id,
+                    "name": live_rec.name,
+                    "status": "unknown",
+                    "service_accepted": False,
+                    "state_verified": False,
+                    "error": "CancelledError",
+                }
+                raise
+            except Exception as err:  # noqa: BLE001
+                had_unknown = True
+                had_error = True
+                results_by_idx[idx] = {
+                    "entity_id": live_rec.entity_id,
+                    "name": live_rec.name,
+                    "status": "unknown",
+                    "service_accepted": False,
+                    "state_verified": False,
+                    "error": type(err).__name__,
+                }
+
+        window = VerificationWindow()
+        try:
+            window.start(self._executor, {rec.entity_id for rec, _ in preflighted})
+            if use_parallel:
+                cancel_requested = False
+
+                async def _run_parallel_item(
+                    idx: int,
+                    rec: EntityRecord,
+                    clean_params: dict[str, Any],
+                    prev_fut: asyncio.Future[None] | None,
+                    my_fut: asyncio.Future[None],
+                ) -> None:
+                    bridge_pool = self._bridge_pool(rec.bridge_id or "", per_bridge)
+                    acquired_bridge = False
+                    acquired_ctrl = False
+                    try:
+                        if prev_fut is not None:
+                            await prev_fut
+                        if cancel_requested:
+                            return
+                        await bridge_pool.acquire()
+                        acquired_bridge = True
+                        if cancel_requested:
+                            return
+                        await self._controller_slots.acquire()
+                        acquired_ctrl = True
+                        if cancel_requested:
+                            return
+                        await _dispatch_single(idx, rec, clean_params, check_authorize_light=True)
+                    finally:
+                        if acquired_ctrl:
+                            self._controller_slots.release()
+                        if acquired_bridge:
+                            bridge_pool.release()
+                        self._release_target_turn(rec.entity_id, my_fut)
+
+                workers = [
+                    asyncio.create_task(
+                        _run_parallel_item(idx, rec, clean_params, reservations[idx][1], reservations[idx][2])
+                    )
+                    for idx, (rec, clean_params) in enumerate(preflighted)
+                ]
+                try:
+                    await asyncio.gather(*workers)
                 except asyncio.CancelledError:
-                    had_unknown = True
+                    cancel_requested = True
+                    for w in workers:
+                        if not w.done():
+                            w.cancel()
+                    await asyncio.gather(*workers, return_exceptions=True)
                     self._guard.finish(
                         scope_label,
                         conversation_id,
                         invocation_id,
-                        state="unknown",
-                        summary={"reason": "cancelled_during_execution", "completed": results},
+                        state="unknown" if dispatched_any else "completed",
+                        summary={
+                            "reason": "cancelled_during_execution",
+                            "completed": [r for r in results_by_idx if r is not None],
+                        },
                     )
                     raise
-                except Exception as err:  # noqa: BLE001
-                    had_unknown = True
-                    had_error = True
-                    results.append({
-                        "entity_id": rec.entity_id,
-                        "status": "unknown",
-                        "service_accepted": False,
-                        "state_verified": False,
-                        "error": type(err).__name__,
-                    })
+            else:
+                for idx, (rec, clean_params) in enumerate(preflighted):
+                    eid, prev_fut, my_fut = reservations[idx]
+                    try:
+                        if prev_fut is not None:
+                            await prev_fut
+                        await _dispatch_single(idx, rec, clean_params, check_authorize_light=False)
+                    except asyncio.CancelledError:
+                        self._guard.finish(
+                            scope_label,
+                            conversation_id,
+                            invocation_id,
+                            state="unknown" if dispatched_any else "completed",
+                            summary={
+                                "reason": "cancelled_during_execution",
+                                "completed": [r for r in results_by_idx if r is not None],
+                            },
+                        )
+                        raise
+                    finally:
+                        self._release_target_turn(eid, my_fut)
 
             def resolved(target, row, observe):
                 if not is_visible(target) or not can_control(target):
@@ -862,13 +1115,30 @@ class ActionController:
                     row.update(status="completed", state_verified=True)
                 return verified
 
-            await window.verify([
-                partial(resolved, target, row, observe)
-                for target, row, observe in pending
-            ])
+            await window.verify(
+                [partial(resolved, target, row, observe) for target, row, observe in pending],
+                timeout=self._verification_timeout,
+            )
+
+            results = [r for r in results_by_idx if r is not None]
+            accepted_count = sum(1 for r in results if r.get("service_accepted") is True)
+            verified_count = sum(1 for r in results if r.get("state_verified") is True)
+            if had_unknown and accepted_count == 0:
+                overall_status = "unknown"
+            elif had_error or had_unknown:
+                overall_status = "partial" if accepted_count > 0 else "failed"
+            elif results and all(r.get("status") == "scheduled" for r in results):
+                overall_status = "scheduled"
+            elif results and any(r.get("status") == "running" for r in results):
+                overall_status = "running"
+            elif results and verified_count == len(results):
+                overall_status = "completed"
+            else:
+                overall_status = "accepted_unverified"
 
             final_summary: dict[str, Any] = {
                 "ok": not had_error and not had_unknown,
+                "status": overall_status,
                 "action": action,
                 "target_count": len(results),
                 "results": results,
@@ -904,4 +1174,6 @@ class ActionController:
                 )
             raise
         finally:
+            for eid, _prev, mine in reservations:
+                self._release_target_turn(eid, mine)
             window.close()

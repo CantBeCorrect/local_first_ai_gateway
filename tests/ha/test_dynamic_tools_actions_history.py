@@ -1902,5 +1902,339 @@ class ToolSchemaModeTests(unittest.TestCase):
         asyncio.run(_run())
 
 
+class ParallelLightActionsPilotTests(unittest.IsolatedAsyncioTestCase):
+    def _make_lights(self, count: int, bridges: int):
+        recs = []
+        for i in range(count):
+            bridge = f"bridge-{i % bridges}" if bridges > 0 else None
+            recs.append(idx_mod.EntityRecord(
+                entity_id=f"light.room_{i}",
+                domain="light",
+                name=f"Room Light {i}",
+                area_id="room",
+                area_name="Room",
+                registry_id=f"reg-room-{i}",
+                device_id=f"dev-room-{i}",
+                bridge_id=bridge,
+                source="registry",
+                capabilities=("turn_on", "turn_off", "toggle"),
+            ))
+        return recs
+
+    async def test_d_opt_in_bounds_per_bridge_reverse_order_and_slow_bridge(self):
+        """D: opt-in parallel light writes respect max 4 total, 1 per bridge, input order, and slow-bridge isolation."""
+        recs = self._make_lights(8, bridges=4)
+        eids = [r.entity_id for r in recs]
+        bridge_of = {r.entity_id: r.bridge_id for r in recs}
+
+        # Controlled event-based executor (zero wall-clock flakiness)
+        active_total = 0
+        max_total = 0
+        active_by_bridge: dict[str, int] = {}
+        max_by_bridge: dict[str, int] = {}
+        gates = {eid: asyncio.Event() for eid in eids}
+        entered = {eid: asyncio.Event() for eid in eids}
+        listeners = []
+
+        class ControlledExecutor:
+            def __init__(self):
+                self.calls = []
+                self.unsubscribed = 0
+
+            def subscribe_updates(self, _ids, notify):
+                listeners.append(notify)
+                def _unsub():
+                    self.unsubscribed += 1
+                    if notify in listeners:
+                        listeners.remove(notify)
+                return _unsub
+
+            async def execute(self, entity_id, domain, action, params, *, user_id=None):
+                nonlocal active_total, max_total
+                self.calls.append((entity_id, action))
+                active_total += 1
+                max_total = max(max_total, active_total)
+                b = bridge_of[entity_id]
+                active_by_bridge[b] = active_by_bridge.get(b, 0) + 1
+                max_by_bridge[b] = max(max_by_bridge.get(b, 0), active_by_bridge[b])
+                entered[entity_id].set()
+                try:
+                    await gates[entity_id].wait()
+                finally:
+                    active_total -= 1
+                    active_by_bridge[b] -= 1
+                return act_mod.ActionInvocationOutcome(True, True, "off")
+
+        exec_obj = ControlledExecutor()
+        suite, reader, _, _, _ = make_fixture(
+            {
+                "dynamic_action_target_limit": 20,
+                "dynamic_parallel_light_actions": True,
+                "dynamic_parallel_light_max_concurrent": 4,
+                "dynamic_parallel_light_per_bridge": 1,
+            },
+            executor=exec_obj,
+            extra=recs,
+        )
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", user_id="u1")
+
+        task = asyncio.create_task(suite.call_tool(
+            "control_entities",
+            {"action": "turn_off", "entity_ids": eids, "group_intent": True},
+            caller,
+            invocation_id="inv-par-8",
+        ))
+
+        # Wave 1: first 4 lights (bridges 0..3) enter concurrently; bridges 0..3 second wave must wait.
+        await asyncio.wait_for(asyncio.gather(*(entered[e].wait() for e in eids[:4])), timeout=1.0)
+        await asyncio.sleep(0)
+        self.assertEqual(max_total, 4)
+        self.assertTrue(all(not entered[e].is_set() for e in eids[4:]))
+
+        # Slow bridge-0 stays blocked while bridges 1, 2, 3 finish in REVERSE order and run their 2nd wave!
+        for eid in ("light.room_3", "light.room_2", "light.room_1"):
+            gates[eid].set()
+        await asyncio.wait_for(asyncio.gather(*(entered[e].wait() for e in ("light.room_5", "light.room_6", "light.room_7"))), timeout=1.0)
+        # Bridge 0's second light (light.room_4) must STILL be blocked while light.room_0 holds bridge-0!
+        self.assertFalse(entered["light.room_4"].is_set())
+        for eid in ("light.room_7", "light.room_6", "light.room_5"):
+            gates[eid].set()
+
+        # Now release slow bridge-0 wave 1 -> wave 2 enters and finishes
+        gates["light.room_0"].set()
+        await asyncio.wait_for(entered["light.room_4"].wait(), timeout=1.0)
+        gates["light.room_4"].set()
+
+        res = await asyncio.wait_for(task, timeout=1.0)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(max_total, 4)
+        self.assertEqual(max(max_by_bridge.values()), 1)
+        # Input order strictly preserved despite reverse-order completion!
+        self.assertEqual([r["entity_id"] for r in res["results"]], eids)
+        self.assertEqual(len(exec_obj.calls), 8)
+        self.assertEqual(listeners, [])
+        self.assertEqual(exec_obj.unsubscribed, 1)
+
+    async def test_d_one_bridge_limit_one_unknown_topology_and_ineligible_stay_serial(self):
+        """1-bridge fixture caps concurrency at 1; default-off, unknown topology, toggle, schedule stay serial."""
+        for label, opts, bridge_count, action, extra_args in (
+            ("default_off", {"dynamic_parallel_light_actions": False}, 4, "turn_off", {}),
+            ("one_bridge_limit_1", {"dynamic_parallel_light_actions": True, "dynamic_parallel_light_per_bridge": 1}, 1, "turn_off", {}),
+            ("unknown_topology", {"dynamic_parallel_light_actions": True}, 0, "turn_off", {}),
+            ("toggle_serial", {"dynamic_parallel_light_actions": True}, 4, "toggle", {}),
+            ("relative_serial", {"dynamic_parallel_light_actions": True}, 4, "turn_on", {"relative_brightness_pct": -10}),
+        ):
+            with self.subTest(case=label):
+                recs = self._make_lights(4, bridges=bridge_count)
+                eids = [r.entity_id for r in recs]
+                active = 0
+                peak = 0
+
+                class CountingExec:
+                    async def execute(self, entity_id, domain, act, params, *, user_id=None):
+                        nonlocal active, peak
+                        active += 1
+                        peak = max(peak, active)
+                        await asyncio.sleep(0.005)
+                        active -= 1
+                        return act_mod.ActionInvocationOutcome(True, True, "off")
+
+                suite, *_ = make_fixture(
+                    {"dynamic_action_target_limit": 10, **opts},
+                    executor=CountingExec(),
+                    extra=recs,
+                )
+                caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", user_id="u1")
+                res = await suite.call_tool(
+                    "control_entities",
+                    {"action": action, "entity_ids": eids, "group_intent": True, **extra_args},
+                    caller,
+                )
+                self.assertTrue(res["ok"], (label, res))
+                self.assertEqual(peak, 1, f"Expected serial peak=1 for {label}, got {peak}")
+
+    async def test_d_overlapping_requests_admission_order_mid_queue_permission_loss_and_cancellation(self):
+        """Overlapping requests serialize per target in admission order; mid-queue revocation & cancellation fail safely."""
+        recs = self._make_lights(4, bridges=4)
+        eids = [r.entity_id for r in recs]
+        order = []
+        gate0 = asyncio.Event()
+        entered0 = asyncio.Event()
+
+        class OverlapExec:
+            async def execute(self, entity_id, domain, action, params, *, user_id=None):
+                order.append((entity_id, action))
+                if entity_id == "light.room_0" and action == "turn_on":
+                    entered0.set()
+                    await gate0.wait()
+                return act_mod.ActionInvocationOutcome(True, True, "on" if action == "turn_on" else "off")
+
+        suite, reader, _, _, _ = make_fixture(
+            {"dynamic_action_target_limit": 10, "dynamic_parallel_light_actions": True},
+            executor=OverlapExec(),
+            extra=recs,
+        )
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", user_id="u1")
+
+        # Request 1 (parallel turn_on) and Request 2 (serial single-target turn_off on light.room_0)
+        t1 = asyncio.create_task(suite.call_tool(
+            "control_entities", {"action": "turn_on", "entity_ids": eids[:2], "group_intent": True}, caller, invocation_id="ov-1"
+        ))
+        await asyncio.wait_for(entered0.wait(), timeout=1.0)
+        t2 = asyncio.create_task(suite.call_tool(
+            "control_entities", {"action": "turn_off", "entity_id": "light.room_0"}, caller, invocation_id="ov-2"
+        ))
+        await asyncio.sleep(0)
+        # Request 2 on light.room_0 must NOT run until Request 1 finishes light.room_0!
+        self.assertNotIn(("light.room_0", "turn_off"), order)
+        gate0.set()
+        r1, r2 = await asyncio.gather(t1, t2)
+        self.assertTrue(r1["ok"] and r2["ok"])
+        idx_on = order.index(("light.room_0", "turn_on"))
+        idx_off = order.index(("light.room_0", "turn_off"))
+        self.assertLess(idx_on, idx_off)
+
+        # Mid-queue permission loss on bridge-0 wave 2 (light.room_4 queued behind light.room_0)
+        recs8 = self._make_lights(8, bridges=4)
+        eids8 = [r.entity_id for r in recs8]
+        gate_perm = asyncio.Event()
+        entered_perm = asyncio.Event()
+        dispatched = []
+
+        class PermExec:
+            async def execute(self, entity_id, domain, action, params, *, user_id=None):
+                dispatched.append(entity_id)
+                if entity_id == "light.room_0":
+                    entered_perm.set()
+                    await gate_perm.wait()
+                return act_mod.ActionInvocationOutcome(True, True, "off")
+
+        suite_p, reader_p, _, _, _ = make_fixture(
+            {"dynamic_action_target_limit": 10, "dynamic_parallel_light_actions": True},
+            executor=PermExec(),
+            extra=recs8,
+        )
+        reader_p.controllable = set(eids8)
+        tp = asyncio.create_task(suite_p.call_tool(
+            "control_entities", {"action": "turn_off", "entity_ids": eids8, "group_intent": True}, caller, invocation_id="perm-1"
+        ))
+        await asyncio.wait_for(entered_perm.wait(), timeout=1.0)
+        # Revoke control on light.room_4 while it is queued behind light.room_0 on bridge-0!
+        reader_p.controllable.discard("light.room_4")
+        gate_perm.set()
+        rp = await asyncio.wait_for(tp, timeout=1.0)
+        self.assertFalse(rp["ok"])
+        self.assertEqual(rp["status"], "partial")
+        self.assertNotIn("light.room_4", dispatched)
+        row4 = next(r for r in rp["results"] if r["entity_id"] == "light.room_4")
+        self.assertEqual(row4["status"], "not_authorized")
+
+        # Cancellation mid-batch stops queued work, drains workers, releases locks, and marks guard unknown
+        gate_c = asyncio.Event()
+        entered_c = asyncio.Event()
+        dispatched_c = []
+        listeners_c = []
+
+        class CancelExec:
+            def subscribe_updates(self, _ids, notify):
+                listeners_c.append(notify)
+                return lambda: listeners_c.remove(notify) if notify in listeners_c else None
+
+            async def execute(self, entity_id, domain, action, params, *, user_id=None):
+                dispatched_c.append(entity_id)
+                entered_c.set()
+                await gate_c.wait()
+                return act_mod.ActionInvocationOutcome(True, True, "off")
+
+        suite_c, *_ = make_fixture(
+            {"dynamic_action_target_limit": 10, "dynamic_parallel_light_actions": True},
+            executor=CancelExec(),
+            extra=recs8,
+        )
+        tc = asyncio.create_task(suite_c.call_tool(
+            "control_entities", {"action": "turn_off", "entity_ids": eids8, "group_intent": True}, caller, invocation_id="cancel-1"
+        ))
+        await asyncio.wait_for(entered_c.wait(), timeout=1.0)
+        tc.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await tc
+        # Queued wave-2 lights never started, listeners & target locks cleaned up, replay guard blocks retry!
+        self.assertLessEqual(len(dispatched_c), 4)
+        self.assertEqual(listeners_c, [])
+        self.assertEqual(suite_c.action_controller._target_tails, {})
+        self.assertEqual(suite_c.action_controller._controller_slots.active, 0)
+        retry = await suite_c.call_tool(
+            "control_entities", {"action": "turn_off", "entity_ids": eids8, "group_intent": True}, caller, invocation_id="cancel-1"
+        )
+        self.assertFalse(retry["ok"])
+        self.assertEqual(retry["error"], "unknown_outcome_do_not_retry")
+
+    async def test_d_shared_verification_window_and_accepted_unverified(self):
+        """One shared 750ms window handles reverse-order events and preserves accepted_unverified for missing reports."""
+        recs = self._make_lights(4, bridges=4)
+        eids = [r.entity_id for r in recs]
+        verified_set: set[str] = set()
+        callbacks = []
+
+        class DelayedVerifyExec:
+            def subscribe_updates(self, _ids, notify):
+                callbacks.append(notify)
+                return lambda: callbacks.remove(notify) if notify in callbacks else None
+
+            async def execute(self, entity_id, domain, action, params, *, user_id=None):
+                def _recheck(eid=entity_id):
+                    return (eid in verified_set, "off" if eid in verified_set else "on")
+                return act_mod.ActionInvocationOutcome(True, False, "on", recheck=_recheck)
+
+        suite, *_ = make_fixture(
+            {"dynamic_action_target_limit": 10, "dynamic_parallel_light_actions": True},
+            executor=DelayedVerifyExec(),
+            extra=recs,
+        )
+        suite.action_controller._verification_timeout = 0.08
+        caller = scope_mod.CallerInfo(platform="ollama", assistant="conversation", user_id="u1")
+
+        async def _emit_partial():
+            await asyncio.sleep(0.01)
+            for eid in ("light.room_3", "light.room_2", "light.room_0"):
+                verified_set.add(eid)
+                for cb in list(callbacks):
+                    cb()
+
+        emitter = asyncio.create_task(_emit_partial())
+        res = await suite.call_tool(
+            "control_entities", {"action": "turn_off", "entity_ids": eids, "group_intent": True}, caller, invocation_id="ver-1"
+        )
+        await emitter
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "accepted_unverified")
+        by_id = {r["entity_id"]: r for r in res["results"]}
+        self.assertEqual(by_id["light.room_0"]["status"], "completed")
+        self.assertEqual(by_id["light.room_1"]["status"], "accepted_unverified")
+        self.assertEqual(by_id["light.room_2"]["status"], "completed")
+        self.assertEqual(by_id["light.room_3"]["status"], "completed")
+        self.assertEqual(callbacks, [])
+
+    def test_d_parallel_light_option_forced_off_on_extended_schema(self):
+        """Extended (v2) schema forces the v1 parallel_light_actions config off while simple/standard keep opt-in."""
+        cfg_std = scope_mod.DynamicEntitiesConfig.from_options(
+            {"dynamic_tool_schema": "standard", "dynamic_parallel_light_actions": True}
+        )
+        cfg_simple = scope_mod.DynamicEntitiesConfig.from_options(
+            {"dynamic_tool_schema": "simple", "dynamic_parallel_light_actions": True}
+        )
+        cfg_ext = scope_mod.DynamicEntitiesConfig.from_options(
+            {"dynamic_tool_schema": "extended", "dynamic_parallel_light_actions": True}
+        )
+        cfg_legacy_v2 = scope_mod.DynamicEntitiesConfig.from_options(
+            {"dynamic_api_v2": True, "dynamic_parallel_light_actions": True}
+        )
+        self.assertTrue(cfg_std.parallel_light_actions)
+        self.assertTrue(cfg_simple.parallel_light_actions)
+        self.assertFalse(cfg_ext.parallel_light_actions)
+        self.assertFalse(cfg_legacy_v2.parallel_light_actions)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2284,6 +2284,131 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual(adapter.cancelled_runs, [])
 
+    async def test_a2_shared_wake_evidence_complete_command_and_conflict_handling(self) -> None:
+        """A2: require trusted capture ID or confirmed matching commands; prefer complete command; handle conflicts."""
+        clock = VirtualClock(14000.0)
+        adapter = adapters.SimulatedNativeGateAdapter()
+        cfg = adapters.build_arbitration_config(
+            "entry-a2",
+            ["assist_satellite.sat_a", "assist_satellite.sat_b"],
+            mode="active",
+            collection_window_ms=200,
+        )
+        coord = arb.SatelliteArbitrationCoordinator(cfg, adapter, clock=clock, sleep_fn=clock.sleep)
+
+        # 1. Time/room/volume alone (no shared_capture_id and no final commands) -> inconclusive!
+        t_a = asyncio.create_task(coord.submit_and_wait(arb.ArbitrationCandidate(
+            "r-inc-a", "assist_satellite.sat_a", clock(), 1, entity_id="assist_satellite.sat_a",
+            audio_metric=arb.AudioQualitySignal(-10.0, "stt_snr_composite", True, "pcm16_16k_v1"),
+        )))
+        t_b = asyncio.create_task(coord.submit_and_wait(arb.ArbitrationCandidate(
+            "r-inc-b", "assist_satellite.sat_b", clock() + 0.05, 1, entity_id="assist_satellite.sat_b",
+            audio_metric=arb.AudioQualitySignal(-25.0, "stt_snr_composite", True, "pcm16_16k_v1"),
+        )))
+        d_inc_a, d_inc_b = await asyncio.gather(t_a, t_b)
+        self.assertFalse(d_inc_a.shared_wake_confirmed)
+        self.assertIsNone(coord.confirmed_wake_evidence_for("r-inc-a"))
+        self.assertIsNone(coord.confirmed_wake_evidence_for("r-inc-b"))
+
+        # 2. Clipped copy arriving first vs complete command on same cluster -> prefers complete command!
+        clock.advance(5.0)
+        f_clip, o_clip, n_clip = coord.make_ordered_signature("kitchen lights")
+        f_full, o_full, n_full = coord.make_ordered_signature("turn on the kitchen lights")
+        t_clip = asyncio.create_task(coord.submit_and_wait(arb.ArbitrationCandidate(
+            "r-clip-a", "assist_satellite.sat_a", clock(), 2, entity_id="assist_satellite.sat_a",
+            transcript_digest=f_clip, ordered_transcript_digests=o_clip, transcript_negation_flags=n_clip,
+        )))
+        t_full = asyncio.create_task(coord.submit_and_wait(arb.ArbitrationCandidate(
+            "r-full-b", "assist_satellite.sat_b", clock() + 0.05, 2, entity_id="assist_satellite.sat_b",
+            transcript_digest=f_full, ordered_transcript_digests=o_full, transcript_negation_flags=n_full,
+        )))
+        d_clip, d_full = await asyncio.gather(t_clip, t_full)
+        self.assertTrue(d_full.admitted)
+        self.assertFalse(d_clip.admitted)
+        self.assertTrue(d_full.shared_wake_confirmed)
+        self.assertEqual(d_full.winner_reason, "complete_command_preferred")
+        self.assertIsNotNone(coord.confirmed_wake_evidence_for("r-full-b"))
+        self.assertEqual(coord.confirmed_wake_evidence_for("r-full-b")["decision"], "winner")
+        self.assertEqual(coord.confirmed_wake_evidence_for("r-clip-a")["decision"], "loser")
+
+        # 3. Trusted shared capture ID with conflicting final commands before dispatch -> act on neither!
+        clock.advance(5.0)
+        f_on, o_on, n_on = coord.make_ordered_signature("turn on the kitchen lights")
+        f_off, o_off, n_off = coord.make_ordered_signature("turn off the kitchen lights")
+        t_c1 = asyncio.create_task(coord.submit_and_wait(arb.ArbitrationCandidate(
+            "r-cf-a", "assist_satellite.sat_a", clock(), 3, entity_id="assist_satellite.sat_a",
+            shared_capture_id="cap-shared-1",
+            transcript_digest=f_on, ordered_transcript_digests=o_on, transcript_negation_flags=n_on,
+        )))
+        t_c2 = asyncio.create_task(coord.submit_and_wait(arb.ArbitrationCandidate(
+            "r-cf-b", "assist_satellite.sat_b", clock() + 0.05, 3, entity_id="assist_satellite.sat_b",
+            shared_capture_id="cap-shared-1",
+            transcript_digest=f_off, ordered_transcript_digests=o_off, transcript_negation_flags=n_off,
+        )))
+        d_c1, d_c2 = await asyncio.gather(t_c1, t_c2)
+        self.assertFalse(d_c1.admitted)
+        self.assertFalse(d_c2.admitted)
+        self.assertTrue(d_c1.command_conflict and d_c2.command_conflict)
+        self.assertEqual(d_c1.outcome, arb.ArbitrationOutcome.CONFLICT_UNCERTAIN)
+        self.assertEqual(coord.confirmed_wake_evidence_for("r-cf-a")["decision"], "conflict")
+
+        # 4. Separate confirmed wakes with identical words -> both admitted!
+        clock.advance(5.0)
+        t_s1 = asyncio.create_task(coord.submit_and_wait(arb.ArbitrationCandidate(
+            "r-sep-a", "assist_satellite.sat_a", clock(), 4, entity_id="assist_satellite.sat_a",
+            shared_capture_id="cap-sep-1",
+            transcript_digest=f_on, ordered_transcript_digests=o_on, transcript_negation_flags=n_on,
+        )))
+        t_s2 = asyncio.create_task(coord.submit_and_wait(arb.ArbitrationCandidate(
+            "r-sep-b", "assist_satellite.sat_b", clock() + 0.05, 4, entity_id="assist_satellite.sat_b",
+            shared_capture_id="cap-sep-2",
+            transcript_digest=f_on, ordered_transcript_digests=o_on, transcript_negation_flags=n_on,
+        )))
+        d_s1, d_s2 = await asyncio.gather(t_s1, t_s2)
+        self.assertTrue(d_s1.admitted and d_s2.admitted)
+
+        # 5. Endpoint resolution: conflicting command after winner dispatched on SAME capture -> blocks second & reports conflict;
+        # without shared capture ID, distinct correction command is admitted!
+        clock.advance(5.0)
+        ep_cfg = adapters.build_arbitration_config(
+            "entry-a2-ep",
+            ["assist_satellite.sat_a", "assist_satellite.sat_b"],
+            mode="active",
+            timing_mode="first_to_endpoint",
+            endpoint_sibling_grace_ms=0,
+            endpoint_wait_ms=0,
+        )
+        ep_coord = arb.SatelliteArbitrationCoordinator(ep_cfg, adapters.SimulatedNativeGateAdapter(), clock=clock, sleep_fn=clock.sleep)
+        await ep_coord.submit_and_wait(arb.ArbitrationCandidate(
+            "ep-a1", "assist_satellite.sat_a", clock(), 1, entity_id="assist_satellite.sat_a", shared_capture_id="cap-ep-1"
+        ))
+        await ep_coord.submit_and_wait(arb.ArbitrationCandidate(
+            "ep-b1", "assist_satellite.sat_b", clock(), 1, entity_id="assist_satellite.sat_b", shared_capture_id="cap-ep-1"
+        ))
+        win_ep = await ep_coord.resolve_endpoint_arbitration("assist_satellite.sat_a", run_id="ep-a1", transcript_text="turn on the kitchen lights")
+        self.assertTrue(win_ep is not None and win_ep.admitted)
+        # Re-add a late sibling on the same capture with a conflicting command -> blocked with conflict_uncertain
+        await ep_coord.submit_and_wait(arb.ArbitrationCandidate(
+            "ep-b2", "assist_satellite.sat_b", clock() + 0.1, 2, entity_id="assist_satellite.sat_b", shared_capture_id="cap-ep-1"
+        ))
+        # Use a fresh run on sat_b without shared capture ID and conflicting command ("turn off") -> admitted as distinct command!
+        ep_coord2 = arb.SatelliteArbitrationCoordinator(ep_cfg, adapters.SimulatedNativeGateAdapter(), clock=clock, sleep_fn=clock.sleep)
+        await ep_coord2.submit_and_wait(arb.ArbitrationCandidate("ep2-a", "assist_satellite.sat_a", clock(), 1, entity_id="assist_satellite.sat_a"))
+        win2 = await ep_coord2.resolve_endpoint_arbitration("assist_satellite.sat_a", run_id="ep2-a", transcript_text="turn on the kitchen lights")
+        self.assertTrue(win2 is not None and win2.admitted)
+        # Simulate sat_b finishing with a correction ("turn off the kitchen lights") without shared capture ID
+        ep_coord2._records["ep2-b"] = arb._CandidateRecord(
+            candidate=arb.ArbitrationCandidate("ep2-b", "assist_satellite.sat_b", clock() + 0.2, 1, entity_id="assist_satellite.sat_b"),
+            group_key="default",
+            session_id="s-b",
+            state=arb.CandidateState.ADMISSION_GRANTED,
+            registered_at=clock() + 0.2,
+        )
+        corr = await ep_coord2.resolve_endpoint_arbitration("assist_satellite.sat_b", run_id="ep2-b", transcript_text="turn off the kitchen lights")
+        self.assertIsNotNone(corr)
+        self.assertTrue(corr.admitted)
+        self.assertEqual(corr.outcome, arb.ArbitrationOutcome.ADMITTED_UNCERTAIN)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

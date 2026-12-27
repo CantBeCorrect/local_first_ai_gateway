@@ -792,6 +792,8 @@ class DynamicToolSuite:
                 user_id=caller.user_id,
                 authorize_light=_authorize_light,
                 authorize_entity=_authorize_entity,
+                snapshot_getter=lambda: self.index.snapshot,
+                state_getter=self.state_reader.get_state,
             )
             if res.get("replay_blocked"):
                 self.metrics.replay_blocks += 1

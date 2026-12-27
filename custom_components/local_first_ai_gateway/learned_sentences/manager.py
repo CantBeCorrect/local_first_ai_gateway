@@ -30,6 +30,7 @@ from .models import (
     canonical_digest,
 )
 from .safety import (
+    ALLOWED_DISCOVERY_TOOLS,
     CONTROL_TOOLS,
     DISQUALIFYING_TOOLS,
     check_turn_tools_safety,
@@ -55,6 +56,8 @@ MAX_DISMISSED = 200
 MAX_NEVER_AGAIN = 300
 MAX_APPLIED_ALIASES = 200
 HIT_FLUSH_DELAY_SECONDS = 5.0
+MAX_OPEN_PENDING_TURNS = 128
+MAX_PENDING_TURN_AGE_SECONDS = 180.0
 
 
 class _MemoryStore:
@@ -88,18 +91,62 @@ def ha_learned_store(hass: Any, entry_id: str) -> Any:
 class _PendingTurn:
     """In-flight tool observations for a single user conversation turn."""
 
-    __slots__ = ("language", "raw_utterance", "normalized", "politeness", "tool_names", "steps", "cautions", "disqualified", "handle")
+    __slots__ = (
+        "language",
+        "raw_utterance",
+        "normalized",
+        "politeness",
+        "created_at",
+        "chat_log",
+        "turn_id",
+        "in_flight_calls",
+        "completed_calls",
+        "verified_control_call_ids",
+        "tool_names",
+        "steps",
+        "cautions",
+        "disqualified",
+        "handle",
+    )
 
-    def __init__(self, language: str, raw_utterance: str, normalized: str, politeness: bool) -> None:
+    def __init__(
+        self,
+        language: str,
+        raw_utterance: str,
+        normalized: str,
+        politeness: bool,
+        *,
+        created_at: float = 0.0,
+        chat_log: Any = None,
+        turn_id: str = "",
+    ) -> None:
         self.language = language
         self.raw_utterance = raw_utterance
         self.normalized = normalized
         self.politeness = politeness
+        self.created_at = created_at
+        self.chat_log = chat_log
+        self.turn_id = turn_id
+        self.in_flight_calls: dict[str, str] = {}
+        self.completed_calls: set[str] = set()
+        self.verified_control_call_ids: set[str] = set()
         self.tool_names: list[str] = []
         self.steps: list[LearnedActionStep] = []
         self.cautions: list[str] = []
         self.disqualified: bool = False
         self.handle: asyncio.TimerHandle | None = None
+
+    def veto(self) -> None:
+        """Drop utterance text and steps immediately, retaining only a rejection marker."""
+        self.disqualified = True
+        self.raw_utterance = ""
+        self.normalized = ""
+        self.politeness = False
+        self.steps.clear()
+        self.cautions.clear()
+        if self.handle is not None:
+            self.handle.cancel()
+            self.handle = None
 
 
 class LearnedSentencesManager:
@@ -140,7 +187,9 @@ class LearnedSentencesManager:
         self._advisor_last_run: dict[str, Any] | None = None
         self._daily_metrics: dict[str, dict[str, int]] = {}
 
-        self._pending_turns: dict[tuple[str, str], _PendingTurn] = {}
+        self._pending_turns: dict[tuple[str, str, str], _PendingTurn] = {}
+        self._closed_turns: dict[tuple[str, str, str], float] = {}
+        self._auto_call_seq: int = 0
         self._listeners: list[Callable[[], None]] = []
         self._hit_flush_handle: asyncio.TimerHandle | None = None
         self._advisor_task: asyncio.Task | None = None
@@ -169,6 +218,8 @@ class LearnedSentencesManager:
     def configure(self, options: Mapping[str, Any]) -> None:
         prev = self.config
         self.config = LearnedRuntimeConfig.from_options(options)
+        if not self.config.enabled:
+            self._cancel_all_pending_turns()
         if self._loaded:
             self._prune_state()
             self._recompute_recommendations(self._last_suite)
@@ -323,6 +374,14 @@ class LearnedSentencesManager:
         except RuntimeError:
             pass
 
+    def _cancel_all_pending_turns(self) -> None:
+        for pending in self._pending_turns.values():
+            if pending.handle is not None:
+                pending.handle.cancel()
+                pending.handle = None
+        self._pending_turns.clear()
+        self._closed_turns.clear()
+
     async def async_shutdown(self) -> None:
         if self._advisor_task is not None:
             self._advisor_task.cancel()
@@ -331,10 +390,7 @@ class LearnedSentencesManager:
             except asyncio.CancelledError:
                 pass
             self._advisor_task = None
-        for pending in self._pending_turns.values():
-            if pending.handle is not None:
-                pending.handle.cancel()
-        self._pending_turns.clear()
+        self._cancel_all_pending_turns()
         if self._hit_flush_handle is not None:
             self._hit_flush_handle.cancel()
             self._hit_flush_handle = None
@@ -497,7 +553,269 @@ class LearnedSentencesManager:
                     aliases_by_id[aid] = item
         self._cached_aliases = sorted(aliases_by_id.values(), key=lambda a: (-a.observations, -a.last_seen, a.id))
 
-    # --- Passive observation hooks (called from _DynamicTool.async_call) ---
+    # --- Passive observation hooks (Start / Finish / Close lifecycle) ---
+
+    def _turn_key(self, conversation_id: str, turn_id: str) -> tuple[str, str, str]:
+        return (self.entry_id, conversation_id, turn_id)
+
+    def prune_pending_turns(self) -> int:
+        """Expire open turns and closed-turn tombstones older than MAX_PENDING_TURN_AGE_SECONDS."""
+        now = self._now()
+        removed = 0
+        for key, pending in list(self._pending_turns.items()):
+            if (now - pending.created_at) >= MAX_PENDING_TURN_AGE_SECONDS:
+                if pending.handle is not None:
+                    pending.handle.cancel()
+                    pending.handle = None
+                self._pending_turns.pop(key, None)
+                removed += 1
+        for key, closed_at in list(self._closed_turns.items()):
+            if (now - closed_at) >= MAX_PENDING_TURN_AGE_SECONDS:
+                self._closed_turns.pop(key, None)
+        while len(self._closed_turns) > MAX_OPEN_PENDING_TURNS * 2:
+            self._closed_turns.pop(next(iter(self._closed_turns)), None)
+        return removed
+
+    def _schedule_turn_recheck(self, key: tuple[str, str, str], pending: _PendingTurn) -> None:
+        if pending.handle is not None:
+            pending.handle.cancel()
+            pending.handle = None
+        try:
+            loop = asyncio.get_running_loop()
+            delay_s = self.config.turn_commit_delay_ms / 1000.0
+            pending.handle = loop.call_later(
+                delay_s,
+                lambda k=key: asyncio.create_task(self._async_recheck_pending_turn(k)),
+            )
+        except RuntimeError:
+            self._commit_pending_turn(key)
+
+    def _get_or_create_pending(
+        self,
+        key: tuple[str, str, str],
+        *,
+        turn_id: str,
+        utterance: str | None,
+        language: str | None,
+        chat_log: Any = None,
+        allow_create: bool = True,
+    ) -> _PendingTurn | None:
+        self.prune_pending_turns()
+        if key in self._closed_turns:
+            return None
+        pending = self._pending_turns.get(key)
+        if pending is not None:
+            if pending.chat_log is None and chat_log is not None:
+                pending.chat_log = chat_log
+            return pending
+        if not allow_create:
+            return None
+        if len(self._pending_turns) >= MAX_OPEN_PENDING_TURNS:
+            return None
+        now = self._now()
+        lang = normalize_language(language)
+        ok, _reason, normalized, politeness = check_utterance_safety(
+            utterance or "",
+            lang,
+            min_chars=self.config.min_utterance_chars,
+            max_chars=self.config.max_utterance_chars,
+            min_words=self.config.min_content_words,
+        )
+        if not ok:
+            marker = _PendingTurn(lang, "", "", False, created_at=now, chat_log=chat_log, turn_id=turn_id)
+            marker.veto()
+            self._pending_turns[key] = marker
+            return marker
+        pending = _PendingTurn(
+            lang,
+            (utterance or "").strip(),
+            normalized,
+            politeness,
+            created_at=now,
+            chat_log=chat_log,
+            turn_id=turn_id,
+        )
+        self._pending_turns[key] = pending
+        return pending
+
+    def observe_tool_start(
+        self,
+        *,
+        conversation_id: str | None,
+        turn_id: str | None,
+        call_id: str | None,
+        utterance: str | None,
+        language: str | None,
+        tool_name: str,
+        chat_log: Any = None,
+        suite: Any = None,
+    ) -> bool:
+        """Start event: register an in-flight tool invocation without evaluating an absent result."""
+        if suite is not None:
+            self._last_suite = suite
+        if not self.config.enabled or not conversation_id or not turn_id:
+            return False
+
+        key = self._turn_key(conversation_id, turn_id)
+        cid = str(call_id).strip() if call_id else ""
+        if not cid:
+            self._auto_call_seq += 1
+            cid = f"auto-{self._auto_call_seq}"
+
+        # Disqualifying or unknown tools veto learning for the entire turn, in any order.
+        if tool_name not in CONTROL_TOOLS and tool_name not in ALLOWED_DISCOVERY_TOOLS:
+            pending = self._pending_turns.get(key)
+            if pending is not None:
+                pending.tool_names.append(tool_name)
+                pending.veto()
+            elif key not in self._closed_turns:
+                self.prune_pending_turns()
+                if len(self._pending_turns) < MAX_OPEN_PENDING_TURNS:
+                    marker = _PendingTurn(
+                        normalize_language(language),
+                        "",
+                        "",
+                        False,
+                        created_at=self._now(),
+                        chat_log=chat_log,
+                        turn_id=turn_id,
+                    )
+                    marker.tool_names.append(tool_name)
+                    marker.veto()
+                    self._pending_turns[key] = marker
+            return False
+
+        pending = self._get_or_create_pending(
+            key,
+            turn_id=turn_id,
+            utterance=utterance,
+            language=language,
+            chat_log=chat_log,
+            allow_create=True,
+        )
+        if pending is None or pending.disqualified:
+            return False
+        if cid in pending.in_flight_calls or cid in pending.completed_calls:
+            pending.veto()
+            return False
+        # Cancel any commit timer while another invocation is in flight.
+        if pending.handle is not None:
+            pending.handle.cancel()
+            pending.handle = None
+        pending.in_flight_calls[cid] = tool_name
+        return True
+
+    def observe_tool_error(
+        self,
+        *,
+        conversation_id: str | None,
+        turn_id: str | None,
+        call_id: str | None,
+        tool_name: str,
+    ) -> None:
+        """Exception/cancellation event: veto learning for this turn without blocking propagation."""
+        if not conversation_id or not turn_id:
+            return
+        key = self._turn_key(conversation_id, turn_id)
+        pending = self._pending_turns.get(key)
+        if pending is None:
+            return
+        if call_id:
+            pending.in_flight_calls.pop(str(call_id).strip(), None)
+        pending.tool_names.append(tool_name)
+        pending.veto()
+
+    def observe_tool_finish(
+        self,
+        *,
+        conversation_id: str | None,
+        turn_id: str | None,
+        call_id: str | None,
+        tool_name: str,
+        tool_args: Mapping[str, Any] | None = None,
+        result: Mapping[str, Any] | None = None,
+        snapshot: Any = None,
+        scope_policy: Any = None,
+        suite: Any = None,
+        commit_immediately: bool = False,
+    ) -> bool:
+        """Finish event: match a started invocation once, validate verified result, and schedule close recheck."""
+        if suite is not None:
+            self._last_suite = suite
+        if not self.config.enabled or not conversation_id or not turn_id:
+            return False
+
+        self.prune_pending_turns()
+        key = self._turn_key(conversation_id, turn_id)
+        if key in self._closed_turns:
+            return False
+        # Late completions cannot create or reopen entries.
+        pending = self._pending_turns.get(key)
+        if pending is None:
+            return False
+
+        cid = str(call_id).strip() if call_id else ""
+        if not cid or cid not in pending.in_flight_calls:
+            return False
+        started_tool = pending.in_flight_calls.pop(cid)
+        if started_tool != tool_name:
+            pending.veto()
+            return False
+        pending.completed_calls.add(cid)
+
+        if pending.disqualified:
+            return False
+
+        if tool_name in ALLOWED_DISCOVERY_TOOLS:
+            pending.tool_names.append(tool_name)
+            if not pending.in_flight_calls and pending.steps:
+                if commit_immediately:
+                    return self._commit_pending_turn(key)
+                self._schedule_turn_recheck(key, pending)
+            return True
+
+        if tool_name not in CONTROL_TOOLS:
+            pending.tool_names.append(tool_name)
+            pending.veto()
+            return False
+
+        if not isinstance(result, Mapping):
+            pending.veto()
+            return False
+
+        steps, cautions, reject = extract_verified_steps(
+            tool_name,
+            tool_args or {},
+            result,
+            snapshot,
+            scope_policy,
+            allow_scenes_scripts=self.config.allow_scenes_scripts,
+            max_steps=self.config.max_steps_per_rule,
+        )
+        if reject or not steps:
+            pending.veto()
+            return False
+
+        pending.tool_names.append(tool_name)
+        pending.verified_control_call_ids.add(cid)
+        pending.steps.extend(steps)
+        if len(pending.steps) > self.config.max_steps_per_rule:
+            pending.veto()
+            return False
+        for c in cautions:
+            if c not in pending.cautions:
+                pending.cautions.append(c)
+        if len(pending.steps) > 1 and "multi_action" not in pending.cautions:
+            pending.cautions.append("multi_action")
+
+        if pending.in_flight_calls:
+            return True
+
+        if commit_immediately:
+            return self._commit_pending_turn(key)
+
+        self._schedule_turn_recheck(key, pending)
+        return True
 
     def observe_tool_call(
         self,
@@ -513,108 +831,169 @@ class LearnedSentencesManager:
         scope_policy: Any = None,
         suite: Any = None,
         commit_immediately: bool = False,
+        call_id: str | None = None,
+        chat_log: Any = None,
     ) -> bool:
-        """Observe a tool call inside an Assist turn; schedules turn commit after configured debounce."""
+        """Backward-compatible single-call helper for direct unit tests."""
         if suite is not None:
             self._last_suite = suite
         if not self.config.enabled or not conversation_id or not turn_id:
             return False
 
-        key = (conversation_id, turn_id)
-        pending = self._pending_turns.get(key)
+        cid = str(call_id).strip() if call_id else ""
+        if not cid:
+            self._auto_call_seq += 1
+            cid = f"direct-{self._auto_call_seq}"
 
-        if tool_name in DISQUALIFYING_TOOLS:
-            if pending is not None:
-                pending.disqualified = True
-                pending.tool_names.append(tool_name)
-                if pending.handle is not None:
-                    pending.handle.cancel()
-                    pending.handle = None
-            else:
-                lang = normalize_language(language)
-                marker = _PendingTurn(lang, "", "", False)
-                marker.disqualified = True
-                marker.tool_names.append(tool_name)
-                self._pending_turns[key] = marker
-            return False
-
-        if tool_name not in CONTROL_TOOLS:
-            if pending is not None:
-                pending.tool_names.append(tool_name)
-            return False
-
-        if pending is not None and pending.disqualified:
-            return False
-
-        lang = normalize_language(language)
-        if pending is None:
-            ok, _reason, normalized, politeness = check_utterance_safety(
-                utterance or "",
-                lang,
-                min_chars=self.config.min_utterance_chars,
-                max_chars=self.config.max_utterance_chars,
-                min_words=self.config.min_content_words,
+        if tool_name in DISQUALIFYING_TOOLS or (tool_name not in CONTROL_TOOLS and tool_name not in ALLOWED_DISCOVERY_TOOLS):
+            return self.observe_tool_start(
+                conversation_id=conversation_id,
+                turn_id=turn_id,
+                call_id=cid,
+                utterance=utterance,
+                language=language,
+                tool_name=tool_name,
+                chat_log=chat_log,
+                suite=suite,
             )
-            if not ok:
-                marker = _PendingTurn(lang, "", "", False)
-                marker.disqualified = True
-                self._pending_turns[key] = marker
-                return False
-            pending = _PendingTurn(lang, (utterance or "").strip(), normalized, politeness)
-            self._pending_turns[key] = pending
 
-        steps, cautions, reject = extract_verified_steps(
-            tool_name,
-            tool_args or {},
-            result or {},
-            snapshot,
-            scope_policy,
-            allow_scenes_scripts=self.config.allow_scenes_scripts,
-            max_steps=self.config.max_steps_per_rule,
+        if result is None and tool_name in CONTROL_TOOLS:
+            # Start-only invocation without result must NOT evaluate an absent result.
+            return self.observe_tool_start(
+                conversation_id=conversation_id,
+                turn_id=turn_id,
+                call_id=cid,
+                utterance=utterance,
+                language=language,
+                tool_name=tool_name,
+                chat_log=chat_log,
+                suite=suite,
+            )
+
+        started = self.observe_tool_start(
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            call_id=cid,
+            utterance=utterance,
+            language=language,
+            tool_name=tool_name,
+            chat_log=chat_log,
+            suite=suite,
         )
-        if reject or not steps:
-            pending.disqualified = True
-            if pending.handle is not None:
-                pending.handle.cancel()
-                pending.handle = None
+        if not started:
+            return False
+        return self.observe_tool_finish(
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            call_id=cid,
+            tool_name=tool_name,
+            tool_args=tool_args,
+            result=result,
+            snapshot=snapshot,
+            scope_policy=scope_policy,
+            suite=suite,
+            commit_immediately=commit_immediately,
+        )
+
+    def _reconcile_chat_log(self, pending: _PendingTurn) -> tuple[str, list[str]]:
+        """Inspect HA ChatLog for turn closure and external tool reconciliation.
+
+        Returns (status, reconciled_tool_names) where status is:
+        - 'ready': turn closed and reconciled cleanly
+        - 'wait': HA turn is still active
+        - 'reject': turn ambiguous, incomplete, or ran disqualifying/external tools
+        """
+        log = pending.chat_log
+        if log is None:
+            return "ready", list(pending.tool_names)
+        if getattr(log, "turn_active", False):
+            return "wait", []
+        content = getattr(log, "content", None)
+        if not isinstance(content, (list, tuple)) or not content:
+            return "reject", []
+
+        # Locate the exact user message for pending.turn_id.
+        user_indices: list[int] = []
+        matching_idx: int | None = None
+        for idx, msg in enumerate(content):
+            cls_name = type(msg).__name__
+            is_user = cls_name == "UserContent" or getattr(msg, "role", None) == "user"
+            if is_user:
+                user_indices.append(idx)
+                created = getattr(msg, "created", None)
+                created_iso = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
+                if created_iso == pending.turn_id:
+                    if matching_idx is not None:
+                        return "reject", []  # ambiguous duplicate timestamp
+                    matching_idx = idx
+        if matching_idx is None:
+            return "reject", []
+
+        # Slice messages belonging solely to this user turn (up to the next user turn).
+        next_user = next((i for i in user_indices if i > matching_idx), len(content))
+        turn_slice = content[matching_idx + 1 : next_user]
+
+        observed_tools: list[str] = list(pending.tool_names)
+        chat_control_call_ids: set[str] = set()
+        for msg in turn_slice:
+            tool_calls = getattr(msg, "tool_calls", None)
+            if isinstance(tool_calls, (list, tuple)):
+                for tc in tool_calls:
+                    tname = getattr(tc, "tool_name", None) or getattr(tc, "name", None)
+                    tc_id = getattr(tc, "id", None)
+                    if not isinstance(tname, str) or not tname:
+                        return "reject", []
+                    if tname not in CONTROL_TOOLS and tname not in ALLOWED_DISCOVERY_TOOLS:
+                        return "reject", []
+                    observed_tools.append(tname)
+                    if tname in CONTROL_TOOLS:
+                        if not tc_id:
+                            return "reject", []
+                        chat_control_call_ids.add(str(tc_id))
+            t_res_name = getattr(msg, "tool_name", None)
+            if isinstance(t_res_name, str) and t_res_name:
+                if t_res_name not in CONTROL_TOOLS and t_res_name not in ALLOWED_DISCOVERY_TOOLS:
+                    return "reject", []
+                observed_tools.append(t_res_name)
+                if t_res_name in CONTROL_TOOLS:
+                    tc_id = getattr(msg, "tool_call_id", None) or getattr(msg, "id", None)
+                    if tc_id:
+                        chat_control_call_ids.add(str(tc_id))
+
+        # Every control tool recorded in HA's chat log for this turn must be verified by us.
+        if chat_control_call_ids and not chat_control_call_ids <= pending.verified_control_call_ids:
+            return "reject", []
+        return "ready", observed_tools
+
+    def _commit_pending_turn(self, key: tuple[str, str, str] | tuple[str, str]) -> bool:
+        if len(key) == 2:
+            key = (self.entry_id, key[0], key[1])
+        self.prune_pending_turns()
+        pending = self._pending_turns.get(key)
+        if pending is None:
+            return False
+        if pending.in_flight_calls:
             return False
 
-        pending.tool_names.append(tool_name)
-        pending.steps.extend(steps)
-        if len(pending.steps) > self.config.max_steps_per_rule:
-            pending.disqualified = True
-            if pending.handle is not None:
-                pending.handle.cancel()
-                pending.handle = None
+        # Reconcile HA chat log closure if attached.
+        status, reconciled_tools = self._reconcile_chat_log(pending)
+        if status == "wait":
+            # Turn still open in HA; recheck until closure or MAX_PENDING_TURN_AGE_SECONDS expiry.
+            if (self._now() - pending.created_at) >= MAX_PENDING_TURN_AGE_SECONDS:
+                self._discard_pending_turn(key)
+                return False
+            self._schedule_turn_recheck(key, pending)
             return False
-        for c in cautions:
-            if c not in pending.cautions:
-                pending.cautions.append(c)
-        if len(pending.steps) > 1 and "multi_action" not in pending.cautions:
-            pending.cautions.append("multi_action")
 
-        if commit_immediately:
-            self._commit_pending_turn(key)
-            return True
+        self._pending_turns.pop(key, None)
+        if pending.handle is not None:
+            pending.handle.cancel()
+            pending.handle = None
+        self._closed_turns[key] = self._now()
 
-        try:
-            loop = asyncio.get_running_loop()
-            if pending.handle is not None:
-                pending.handle.cancel()
-            delay_s = self.config.turn_commit_delay_ms / 1000.0
-            pending.handle = loop.call_later(
-                delay_s,
-                lambda k=key: asyncio.create_task(self._async_commit_pending_turn(k)),
-            )
-        except RuntimeError:
-            self._commit_pending_turn(key)
-        return True
-
-    def _commit_pending_turn(self, key: tuple[str, str]) -> bool:
-        pending = self._pending_turns.pop(key, None)
-        if pending is None or pending.disqualified or not pending.steps:
+        if status != "ready" or pending.disqualified or not pending.steps:
             return False
-        ok_tools, _ = check_turn_tools_safety(pending.tool_names)
+        ok_tools, _ = check_turn_tools_safety(reconciled_tools)
         if not ok_tools:
             return False
 
@@ -659,12 +1038,22 @@ class LearnedSentencesManager:
         self._notify_listeners()
         return True
 
-    async def _async_commit_pending_turn(self, key: tuple[str, str]) -> None:
+    def _discard_pending_turn(self, key: tuple[str, str, str]) -> None:
+        pending = self._pending_turns.pop(key, None)
+        if pending is not None and pending.handle is not None:
+            pending.handle.cancel()
+            pending.handle = None
+        self._closed_turns[key] = self._now()
+
+    async def _async_recheck_pending_turn(self, key: tuple[str, str, str]) -> None:
         if self._commit_pending_turn(key):
             try:
                 await self.async_save()
             except Exception:  # noqa: BLE001
                 _LOGGER.debug("Failed saving learned observation", exc_info=True)
+
+    async def _async_commit_pending_turn(self, key: tuple[str, str, str]) -> None:
+        await self._async_recheck_pending_turn(key)
 
     # --- Runtime lookup & hit tracking ---
 

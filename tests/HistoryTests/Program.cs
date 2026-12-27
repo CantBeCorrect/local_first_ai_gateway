@@ -446,16 +446,25 @@ try {
     var kvClockDetect=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Custom header 03:04:46 remaining"},{"role":"user","content":"Hallo"}]}""")!.AsObject();
     if(PromptCacheNormalizer.FindUnstabilizedTimeOffset(kvClockDetect) != 14)
         throw new Exception("FindUnstabilizedTimeOffset missed unstripped clock pattern");
-    // Cross-satellite TTS echo with 1-2 ASR glitches must be suppressed via bigram echo matching,
-    // without falsely suppressing genuine user follow-up requests.
+    // Cross-satellite TTS echo with 1-2 ASR glitches must be suppressed ONLY when correlated playback
+    // is present, without falsely suppressing genuine user follow-up requests or interruptions.
     var echoDedup=new VoiceUtteranceDeduplicator();
-    echoDedup.RecordAssistantSpeechText("conv-a","Ich habe die Lichter im Treppenhaus ein kleines bisschen wärmer eingestellt.");
+    echoDedup.RecordAssistantSpeechText("conv-a","Ich habe die Lichter im Treppenhaus ein kleines bisschen wärmer eingestellt.", satellite: "sat-a");
     var echoReq=JsonNode.Parse("""{"messages":[{"role":"user","content":"Ich habe dich da im Treffenhaus ein kleines bisschen wärmer eingestellt."}]}""")!.AsObject();
-    if(!echoDedup.TryCheckAndRecord(echoReq,"conv-b",4000,out var echoMatch) || echoMatch!="tts_echo")
-        throw new Exception("Bigram TTS echo detection missed slightly garbled cross-satellite echo");
+    var noPbEcho=echoDedup.TryCheckAndRecord(echoReq,"conv-b-nopb",4000, satellite: "sat-b");
+    if(!noPbEcho.Admitted)
+        throw new Exception($"Generated text alone without correlated playback must not suppress: {noPbEcho}");
+    echoDedup.RecordPlayback("sat-a", active: true);
+    var echoRes=echoDedup.TryCheckAndRecord(echoReq,"conv-b",4000, satellite: "sat-b", evidence: new VoiceWakeEvidence(HasCorrelatedPlayback: true));
+    if(!echoRes.Suppressed || echoRes.Reason!="tts_echo")
+        throw new Exception("Bigram TTS echo detection missed slightly garbled cross-satellite echo with correlated playback");
     var followUpReq=JsonNode.Parse("""{"messages":[{"role":"user","content":"Ich bin bereit. Ich hätte dich gebeten, die Lichter noch ein kleines bisschen wärmer zu machen."}]}""")!.AsObject();
-    if(echoDedup.TryCheckAndRecord(followUpReq,"conv-c",4000,out var falseEcho))
-        throw new Exception($"Bigram TTS echo falsely suppressed genuine user follow-up: {falseEcho}");
+    var falseEcho=echoDedup.TryCheckAndRecord(followUpReq,"conv-c",4000, satellite: "sat-b", evidence: new VoiceWakeEvidence(HasCorrelatedPlayback: true));
+    if(!falseEcho.Admitted)
+        throw new Exception($"Bigram TTS echo falsely suppressed genuine user follow-up: {falseEcho.Reason}");
+    var negatedFollowUp=JsonNode.Parse("""{"messages":[{"role":"user","content":"Ich habe die Lichter im Treppenhaus nicht ein kleines bisschen wärmer eingestellt."}]}""")!.AsObject();
+    if(!echoDedup.TryCheckAndRecord(negatedFollowUp,"conv-d",4000, satellite: "sat-b", evidence: new VoiceWakeEvidence(HasCorrelatedPlayback: true)).Admitted)
+        throw new Exception("Negated interruption during playback must not be suppressed as TTS echo");
 
     // Exercise the same ordering as the gateway. HA keeps its original unmodified
     // messages, including the same system clock for some multi-turn conversations.

@@ -68,4 +68,52 @@ class VoiceBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.bridge._observe('assist_satellite.a','responding')
         await self.hass.drain(); self.assertEqual(len(self.api.calls),1)
 
+    async def test_arbitration_reference_negotiation_one_use_replacement_and_unload(self):
+        # Without capability negotiation, registration is skipped cleanly.
+        await self.observe('assist_satellite.a', 'listening')
+        ref_none = await self.bridge.async_register_arbitration_decision(
+            'assist_satellite.a', wake_id='wake-1', decision='winner', arb_run_id='obs-1-a-1'
+        )
+        self.assertIsNone(ref_none)
+
+        # Enable negotiated capability and register decision
+        self.bridge.gateway_capabilities = {'arbitrationDecisions': True}
+        self.api.request = self._make_arb_api()
+        ref1 = await self.bridge.async_register_arbitration_decision(
+            'assist_satellite.a', wake_id='wake-1', decision='winner', arb_run_id='obs-1-a-1'
+        )
+        self.assertIsNotNone(ref1)
+        registry = types.SimpleNamespace(async_get=lambda entity: types.SimpleNamespace(device_id=entity[-1]))
+        tag1 = self.bridge.consume_arbitration_ref('a', registry)
+        self.assertIn(f'[lfag-arb-v1:{ref1}]', tag1)
+        # One-use: second consume returns empty string
+        self.assertEqual(self.bridge.consume_arbitration_ref('a', registry), '')
+
+        # Replacement by a new listening turn invalidates prior reference
+        ref2 = await self.bridge.async_register_arbitration_decision(
+            'assist_satellite.a', wake_id='wake-2', decision='winner', arb_run_id='obs-1-a-2'
+        )
+        self.assertIsNotNone(ref2)
+        await self.observe('assist_satellite.a', 'idle')
+        self.assertEqual(self.bridge.consume_arbitration_ref('a', registry), '')
+
+        # Unload clears references and triggers remote cleanup
+        await self.observe('assist_satellite.a', 'listening')
+        ref3 = await self.bridge.async_register_arbitration_decision(
+            'assist_satellite.a', wake_id='wake-3', decision='winner', arb_run_id='obs-1-a-3'
+        )
+        self.assertIsNotNone(ref3)
+        self.bridge.close()
+        await self.hass.drain()
+        self.assertEqual(self.bridge.arbitration_refs, {})
+        self.assertTrue(any(path == '/gateway/manage/voice/arbitration' and kw.get('method') == 'DELETE' for path, kw in self.api.calls))
+
+    def _make_arb_api(self):
+        async def _req(path, **kwargs):
+            self.api.calls.append((path, kwargs))
+            if path == '/gateway/manage/voice/arbitration':
+                return {'registered': True}
+            return {'accepted': True, 'capabilities': {'arbitrationDecisions': True}}
+        return _req
+
 if __name__=='__main__': unittest.main(verbosity=2)

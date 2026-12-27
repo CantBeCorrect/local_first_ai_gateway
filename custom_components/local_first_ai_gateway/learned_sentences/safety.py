@@ -226,6 +226,11 @@ def extract_verified_steps(
     if any(result.get(k) for k in ("truncated", "error", "replayed", "skipped", "next_action")):
         return None, [], "result_incomplete_or_replayed"
 
+    counts = result.get("counts")
+    if isinstance(counts, Mapping):
+        if any(int(counts.get(k) or 0) > 0 for k in ("failed", "unknown", "skipped")):
+            return None, [], "partial_or_failed_result"
+
     top_status = str(result.get("status") or "completed")
     if top_status not in ("completed", "scheduled", "running"):
         return None, [], f"unsupported_status:{top_status}"
@@ -242,6 +247,13 @@ def extract_verified_steps(
         return None, [], "missing_result_rows"
     if len(rows) > max_steps:
         return None, [], "too_many_targets"
+    expected_eids = tool_args.get("entity_ids")
+    if isinstance(expected_eids, (list, tuple)):
+        unique_expected = {str(e).strip() for e in expected_eids if str(e).strip()}
+        if unique_expected and len(rows) < len(unique_expected):
+            return None, [], "partial_result_rows"
+    if isinstance(counts, Mapping) and int(counts.get("planned") or 0) > len(rows):
+        return None, [], "partial_result_rows"
 
     # Build a lookup of requested actions/params when v2 `actions` list is used.
     action_items = tool_args.get("actions") if isinstance(tool_args.get("actions"), list) else None
@@ -332,11 +344,11 @@ def extract_verified_steps(
         if row_action in NON_IDEMPOTENT_ACTIONS and row_action not in CAUTION_NON_IDEMPOTENT_ACTIONS:
             return None, [], f"non_idempotent_blocked:{row_action}"
 
-        # Verification gate: immediate controls must be service_accepted AND state_verified.
+        # Verification gate: immediate controls must be explicitly service_accepted AND state_verified.
         row_status = str(row.get("status") or top_status)
         if row_status not in ("completed", "scheduled", "running"):
             return None, [], f"row_status_not_verified:{row_status}"
-        if row.get("service_accepted") is False:
+        if row.get("service_accepted") is not True:
             return None, [], "service_not_accepted"
         if row_status == "completed" and domain not in SIDE_EFFECT_DOMAINS:
             if row.get("state_verified") is not True:

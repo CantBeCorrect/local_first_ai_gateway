@@ -362,6 +362,7 @@ const ALL_SEARCHABLE_GROUPS = [
       [`number.${PFX}dynamic_initial_context_bytes`, 'Initial context budget'],
       [`number.${PFX}dynamic_result_bytes`, 'Tool result budget'],
       [`number.${PFX}dynamic_action_target_limit`, 'Targets per group command'],
+      [`switch.${PFX}dynamic_parallel_light_actions`, 'Parallel room light actions (v1)'],
       [`switch.${PFX}dynamic_entity_history_enabled`, 'Allow entity history queries'],
       [`number.${PFX}dynamic_history_max_hours`, 'History max time range'],
       [`number.${PFX}dynamic_history_max_entities`, 'History max entities'],
@@ -751,6 +752,7 @@ const OPTION_DEFAULTS = {
   "dynamic_initial_context_bytes": 4096,
   "dynamic_result_bytes": 8192,
   "dynamic_action_target_limit": 100,
+  "dynamic_parallel_light_actions": false,
   "dynamic_area_hints": true,
   "dynamic_presence_max_age_seconds": 60,
   "dynamic_entity_history_enabled": false,
@@ -979,7 +981,8 @@ const PARENT_GATE_BY_KEY = new Map([
   ['deferred_poll_seconds', [`switch.${PFX}deferred_enabled`]],
   ...['dynamic_context_mode', 'dynamic_conversation_idle_reset_seconds', 'dynamic_area_hints',
     'dynamic_presence_entity', 'dynamic_presence_max_age_seconds', 'dynamic_search_limit',
-    'dynamic_initial_context_bytes', 'dynamic_result_bytes', 'dynamic_action_target_limit']
+    'dynamic_initial_context_bytes', 'dynamic_result_bytes', 'dynamic_action_target_limit',
+    'dynamic_parallel_light_actions']
     .map(key => [key, [`switch.${PFX}dynamic_entity_discovery_enabled`]]),
   ['dynamic_history_max_hours', [`switch.${PFX}dynamic_entity_history_enabled`]],
   ['dynamic_history_max_entities', [`switch.${PFX}dynamic_entity_history_enabled`]],
@@ -1237,10 +1240,11 @@ const HELP = {
   dynamic_initial_context_bytes: 'UTF-8 byte budget for initial dynamic entity context.',
   dynamic_result_bytes: 'UTF-8 byte budget for dynamic tool responses.',
   dynamic_action_target_limit: 'Maximum devices controlled by a single group action.',
+  dynamic_parallel_light_actions: 'Run immediate on/off commands across multiple distinct room lights concurrently (up to 4 total, 1 per bridge) on Simple and Standard (v1) schemas. Automatically turned off and disabled on Extended (v2), whose control tool already dispatches its actions array in parallel. Single lights, groups, scenes, scripts, toggles, schedules, and fades always stay serial.',
   dynamic_entity_history_enabled: 'Allow bounded read-only history queries for eligible entities.',
   dynamic_history_max_hours: 'Maximum lookback window for dynamic entity history queries.',
   dynamic_history_max_entities: 'Maximum entities included in a single history query.',
-  dynamic_tool_schema: 'Choose tool schema complexity: simple (compact v1 for smaller/faster models), standard (expanded v1 state/history filters), or extended (v2 with protection labels, durable schedules, and undo).',
+  dynamic_tool_schema: 'Choose tool schema complexity: simple (compact v1 for smaller/faster models), standard (expanded v1 state/history filters), or extended (v2 with protection labels, durable schedules, undo, and built-in parallel control actions).',
   dynamic_reference_minutes: 'Remember conversational entity references across turns for this many minutes (v2).',
   dynamic_label_explicit_only: 'Home Assistant label ID requiring explicit entity targeting (v2).',
   dynamic_label_protected: 'Home Assistant label ID requiring conversational confirmation before acting (v2).',
@@ -1978,17 +1982,32 @@ class GatewayPipelineCard extends HTMLElement {
       || (c.phase === 'error' && c.value !== undefined));
   }
 
+  _isParallelLightsSchemaDisabled() {
+    return this._value(`select.${PFX}dynamic_tool_schema`) === 'extended';
+  }
+
   _stage(eid, value) {
+    if (eid === `switch.${PFX}dynamic_parallel_light_actions` && this._isParallelLightsSchemaDisabled()) return;
     const current = stVal(this._hass, eid);
     const same = eid.startsWith('number.') ? Number(current) === Number(value) : current === value;
     this._setChange(eid, same ? null : { phase: 'draft', value, message: 'Unsaved changes' });
+    if (eid === `select.${PFX}dynamic_tool_schema`) {
+      const parallelEid = `switch.${PFX}dynamic_parallel_light_actions`;
+      if (value === 'extended' && this.changes.has(parallelEid)) {
+        this._setChange(parallelEid, null);
+      } else {
+        const parallelRow = this.shadowRoot?.querySelector(`[data-setting="${parallelEid}"]`);
+        if (parallelRow) this._syncRow(parallelRow, parallelEid);
+      }
+    }
   }
 
   _reset(items) {
     this.review = true;
-    const skipped = items.filter(([eid]) => !available(stVal(this._hass, eid)) || this.changes.get(eid)?.phase === 'saving');
+    const isSchemaDisabled = (eid) => eid === `switch.${PFX}dynamic_parallel_light_actions` && this._isParallelLightsSchemaDisabled();
+    const skipped = items.filter(([eid]) => !isSchemaDisabled(eid) && (!available(stVal(this._hass, eid)) || this.changes.get(eid)?.phase === 'saving'));
     for (const [eid] of items) {
-      if (!available(stVal(this._hass, eid)) || this.changes.get(eid)?.phase === 'saving') continue;
+      if (isSchemaDisabled(eid) || !available(stVal(this._hass, eid)) || this.changes.get(eid)?.phase === 'saving') continue;
       const value = defaultFor(settingKey(eid));
       if (value !== undefined) this._stage(eid, displayValue(value));
     }
@@ -2048,6 +2067,10 @@ class GatewayPipelineCard extends HTMLElement {
       }
       if (changed.has(cloud) && value(cloud) === 'off') notes.push(label + ' will also lose its cloud model order.');
       if (changed.has(cloud) && value(cloud) === 'on' && value('cloud_enabled') === 'off') notes.push(label + ' stays local while global cloud fallback is off.');
+    }
+    if (changed.has('dynamic_tool_schema') && value('dynamic_tool_schema') === 'extended' &&
+        stVal(this._hass, `switch.${PFX}dynamic_parallel_light_actions`) === 'on') {
+      notes.push('Parallel room light actions (v1) will be turned off and disabled on Extended (v2) because Extended already dispatches control actions in parallel.');
     }
     return { errors, notes };
   }
@@ -2168,6 +2191,15 @@ class GatewayPipelineCard extends HTMLElement {
     if (key.endsWith('_allow_cloud') && value === 'on' && this._value(SETTINGS.get('cloud_enabled').eid) === 'off') {
       return 'Global cloud fallback is off. This profile stays local.';
     }
+    if (key === 'dynamic_parallel_light_actions') {
+      if (this._isParallelLightsSchemaDisabled()) {
+        return 'Disabled on Extended (v2) schema — Extended control already dispatches its actions array in parallel (up to 4). Switch to Simple or Standard (v1) to use this per-bridge light pilot.';
+      }
+      if (value === 'on') {
+        return 'Active on Simple/Standard (v1) · up to 4 concurrent writes, 1 per bridge, immediate on/off lights only.';
+      }
+      return 'Applies only to Simple and Standard (v1) schemas (off = serial room light execution).';
+    }
     if (key === 'satellite_arbitration_presence_entity' && value === '') {
       const dynPres = this._value(`text.${PFX}dynamic_presence_entity`);
       if (available(dynPres) && dynPres) return 'Using Dynamic Home Control presence sensor · ' + dynPres;
@@ -2196,11 +2228,12 @@ class GatewayPipelineCard extends HTMLElement {
     const busy = change?.phase === 'saving';
     const action = key === 'revalidate_metadata';
     const state = stVal(this._hass, key);
-    const unavailable = !action && !available(state);
-    const disabled = this.snapshotTask?.operation === 'restore' || !!this.applying || busy || unavailable || !this._hass.user?.is_admin;
+    const schemaDisabled = key === `switch.${PFX}dynamic_parallel_light_actions` && this._isParallelLightsSchemaDisabled();
+    const unavailable = !action && !schemaDisabled && !available(state);
+    const disabled = this.snapshotTask?.operation === 'restore' || !!this.applying || busy || unavailable || schemaDisabled || !this._hass.user?.is_admin;
     const status = row.querySelector('.feedback');
     status.dataset.phase = change?.phase || '';
-    status.textContent = unavailable ? 'Unavailable' : change?.message || '';
+    status.textContent = schemaDisabled ? 'Disabled on Extended (v2)' : unavailable ? 'Unavailable' : change?.message || '';
     const input = row.querySelector('input');
     const save = row.querySelector('.btn');
     const reset = row.querySelector('.reset');
@@ -2225,12 +2258,13 @@ class GatewayPipelineCard extends HTMLElement {
     const select = row.querySelector('select');
     if (select) select.value = change?.value ?? state;
     const toggle = row.querySelector('.toggle');
-    if (toggle) toggle.setAttribute('aria-checked', String((change?.value ?? state) === 'on'));
+    if (toggle) toggle.setAttribute('aria-checked', schemaDisabled ? 'false' : String((change?.value ?? state) === 'on'));
   }
 
   async _call(domain, service, data) {
     const key = data.entity_id || service;
     if (this.applying || !this._hass.user?.is_admin || this.changes.get(key)?.phase === 'saving') return;
+    if (key === `switch.${PFX}dynamic_parallel_light_actions` && this._isParallelLightsSchemaDisabled()) return;
     if (data.entity_id && !available(stVal(this._hass, key))) return;
     const action = !data.entity_id;
     const value = domain === 'switch' ? (service === 'turn_on' ? 'on' : 'off') : data.value ?? data.option;
@@ -2871,6 +2905,7 @@ class GatewayPipelineCard extends HTMLElement {
         this._renderField(`number.${PFX}dynamic_initial_context_bytes`, 'Initial context budget'),
         this._renderField(`number.${PFX}dynamic_result_bytes`, 'Tool result budget'),
         this._renderField(`number.${PFX}dynamic_action_target_limit`, 'Targets per group command'),
+        this._renderField(`switch.${PFX}dynamic_parallel_light_actions`, 'Parallel room light actions (v1)'),
       );
     } else {
       p1.append(el('p', 'Enable dynamic discovery to configure context budgets, presence hints, and search limits.', 'muted'));

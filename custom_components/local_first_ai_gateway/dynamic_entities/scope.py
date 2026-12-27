@@ -111,6 +111,9 @@ class DynamicEntitiesConfig:
     history_timeout_seconds: float = 5.0
     conversation_idle_reset_seconds: int = 60
     group_actions_enabled: bool = True
+    parallel_light_actions: bool = False
+    parallel_light_max_concurrent: int = 4
+    parallel_light_per_bridge: int = 1
     private_entities: tuple[PrivateEntityRef, ...] = ()
     private_label: str = "ai_gateway_private"
     pinned_label: str = "ai_gateway_pinned"
@@ -190,12 +193,17 @@ class DynamicEntitiesConfig:
         if isinstance(q_raw, Iterable) and not isinstance(q_raw, (str, bytes)):
             quarantined.update(str(x).strip() for x in q_raw if ENTITY_ID_RE.match(str(x).strip()))
 
+        tool_schema = effective_dynamic_tool_schema(raw)
+
         group_actions = bool(raw.get("dynamic_group_actions", True))
+        parallel_light_actions = (
+            False if tool_schema == "extended" else bool(raw.get("dynamic_parallel_light_actions", False))
+        )
+        parallel_light_max_concurrent = _coerce_int(raw.get("dynamic_parallel_light_max_concurrent", 4), 4, 1, 4)
+        parallel_light_per_bridge = _coerce_int(raw.get("dynamic_parallel_light_per_bridge", 1), 1, 1, 4)
         public_agent = str(raw.get("dynamic_public_agent", "")).strip()
         private_agent = str(raw.get("dynamic_private_agent", "")).strip()
         gateway_local_url = str(raw.get("dynamic_gateway_local_url", raw.get("url", ""))).strip()
-
-        tool_schema = effective_dynamic_tool_schema(raw)
 
         return cls(
             enabled=enabled,
@@ -226,6 +234,9 @@ class DynamicEntitiesConfig:
             history_max_entities=hist_entities,
             conversation_idle_reset_seconds=idle_reset_seconds,
             group_actions_enabled=group_actions,
+            parallel_light_actions=parallel_light_actions,
+            parallel_light_max_concurrent=parallel_light_max_concurrent,
+            parallel_light_per_bridge=parallel_light_per_bridge,
             private_entities=private_refs,
             private_label=private_label,
             pinned_label=pinned_label,

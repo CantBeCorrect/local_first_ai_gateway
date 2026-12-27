@@ -172,6 +172,8 @@ class VoiceSessionBridge:
         self._active_tool_check = active_tool_check
         self.sessions = {}
         self.runs = {}
+        self.arbitration_refs = {}
+        self.arb_run_map = {}
         self.locks = {entity: asyncio.Lock() for entity in self.entities}
         self.closed = False
         self.prefill_tasks = set()
@@ -349,6 +351,117 @@ class VoiceSessionBridge:
             "recent_listening_timings": list(self.listening_timings),
         }
 
+    def bind_arbitration_run(self, entity, arb_run_id):
+        """Map an HA-local arbitration run ID to the live satellite, session and run ID."""
+        if self.closed or not entity or not arb_run_id:
+            return None
+        sess = self.sessions.get(entity)
+        run = self.runs.get(entity)
+        session_id = sess[0] if sess else None
+        live_run_id = run["run_id"] if isinstance(run, dict) and run.get("session") == session_id else None
+        if len(self.arb_run_map) >= 256:
+            self.arb_run_map.pop(next(iter(self.arb_run_map)), None)
+        self.arb_run_map[arb_run_id] = (entity, session_id, live_run_id)
+        return (entity, session_id, live_run_id)
+
+    def supports_arbitration_refs(self):
+        """True only after gateway capability negotiation confirms arbitration decision support."""
+        if isinstance(self.gateway_capabilities, dict) and self.gateway_capabilities.get("arbitrationDecisions") is True:
+            return True
+        runtime = getattr(self.entry, "runtime_data", None)
+        status_data = getattr(getattr(runtime, "status", None), "data", None)
+        return isinstance(status_data, dict) and status_data.get("voiceArbitrationRefV1") is True
+
+    def expire_arbitration_ref(self, entity):
+        """Expire any locally buffered one-use arbitration reference for a satellite."""
+        self.arbitration_refs.pop(entity, None)
+
+    async def async_register_arbitration_decision(
+        self,
+        entity,
+        *,
+        wake_id,
+        decision,
+        arb_run_id=None,
+        winner_entity=None,
+        winner_run_id=None,
+        ttl_seconds=15.0,
+    ):
+        """Negotiate support and register a confirmed wake decision via authenticated management."""
+        if self.closed or entity not in self.entities or not self.supports_arbitration_refs():
+            return None
+        if decision not in ("winner", "loser", "conflict", "independent") or not self._safe_id(wake_id):
+            return None
+        sess = self.sessions.get(entity)
+        if not sess:
+            return None
+        session_id = sess[0]
+        run = self.runs.get(entity)
+        live_run_id = run["run_id"] if isinstance(run, dict) and run.get("session") == session_id else None
+        if arb_run_id:
+            self.bind_arbitration_run(entity, arb_run_id)
+        ref = uuid.uuid4().hex
+        sat_key = satellite_key(self.entry.entry_id, entity)
+        winner_sat_key = satellite_key(self.entry.entry_id, winner_entity) if winner_entity else None
+        ttl_int = max(1, min(30, int(round(float(ttl_seconds)))))
+        payload = {
+            "reference": ref,
+            "wakeId": wake_id,
+            "satellite": sat_key,
+            "session": session_id,
+            "decision": decision,
+            "ttlSeconds": ttl_int,
+        }
+        if live_run_id:
+            payload["runId"] = live_run_id
+        if winner_sat_key:
+            payload["winnerSatellite"] = winner_sat_key
+        if winner_run_id and self._safe_id(winner_run_id):
+            payload["winnerRunId"] = winner_run_id
+        # Replace any previous local ref for this satellite before registering the new one.
+        self.arbitration_refs.pop(entity, None)
+        try:
+            resp = await self.api.request("/gateway/manage/voice/arbitration", method="POST", timeout=1.5, data=payload)
+        except Exception:
+            return None
+        if not isinstance(resp, dict) or not resp.get("registered"):
+            return None
+        self.arbitration_refs[entity] = {
+            "reference": ref,
+            "wake_id": wake_id,
+            "decision": decision,
+            "session_id": session_id,
+            "run_id": live_run_id,
+            "arb_run_id": arb_run_id,
+            "expires_at": time.monotonic() + float(ttl_int),
+        }
+        return ref
+
+    def consume_arbitration_ref(self, device_id, registry):
+        """Consume a one-use arbitration reference tag for a unique live satellite run."""
+        if self.closed or not device_id or not self.supports_arbitration_refs():
+            return ""
+        matches = [
+            entity for entity in self.entities
+            if (row := registry.async_get(entity)) and row.device_id == device_id
+        ]
+        if len(matches) != 1:
+            return ""
+        entity = matches[0]
+        item = self.arbitration_refs.pop(entity, None)
+        if not item:
+            return ""
+        if time.monotonic() >= item["expires_at"]:
+            return ""
+        sess = self.sessions.get(entity)
+        if not sess or sess[0] != item["session_id"]:
+            return ""
+        run = self.runs.get(entity)
+        live_run_id = run["run_id"] if isinstance(run, dict) and run.get("session") == sess[0] else None
+        if item["run_id"] is not None and live_run_id != item["run_id"]:
+            return ""
+        return f"\n[lfag-arb-v1:{item['reference']}]\n"
+
     def _observe(self, entity, phase, attributes=None):
         if self.closed or entity not in self.entities:
             return
@@ -368,8 +481,11 @@ class VoiceSessionBridge:
                 or followup
             )
             current = (uuid.uuid4().hex if new else previous[0], phase)
+            if new:
+                self.arbitration_refs.pop(entity, None)
         elif phase == "idle" and previous and prev_phase in ACTIVE:
             current = (previous[0], "idle")
+            self.arbitration_refs.pop(entity, None)
         else:
             return  # unavailable/unknown: let the bounded gateway lease expire
         if overlap:
@@ -471,10 +587,14 @@ class VoiceSessionBridge:
                 or followup
             )
             current = (uuid.uuid4().hex if new else previous[0], phase)
+            if new:
+                self.arbitration_refs.pop(entity, None)
         elif previous is not None:
             current = (previous[0], phase)
+            self.arbitration_refs.pop(entity, None)
         else:
             current = (uuid.uuid4().hex, phase)
+            self.arbitration_refs.pop(entity, None)
         self.sessions[entity] = current
         if arbitration_outcome in VALID_ARBITRATION:
             self.counters["arbitration_decisions"] += 1
@@ -666,9 +786,22 @@ class VoiceSessionBridge:
 
     def close(self):
         self.closed = True
+        had_refs = bool(self.arbitration_refs)
+        self.arbitration_refs.clear()
+        self.arb_run_map.clear()
         for task in self.prefill_tasks:
             task.cancel()
         if self.unsubscribe:
             self.unsubscribe()
         if self.task:
             self.task.cancel()
+        if had_refs and self.api is not None and hasattr(self.hass, "async_create_task"):
+            async def _clear_remote():
+                try:
+                    await self.api.request("/gateway/manage/voice/arbitration", method="DELETE", timeout=1.5)
+                except Exception:
+                    return
+            try:
+                self.hass.async_create_task(_clear_remote())
+            except Exception:
+                pass

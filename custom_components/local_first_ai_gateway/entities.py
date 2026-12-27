@@ -121,6 +121,8 @@ from .const import (
     CONF_DYNAMIC_INITIAL_CONTEXT_BYTES,
     CONF_DYNAMIC_RESULT_BYTES,
     CONF_DYNAMIC_ACTION_TARGET_LIMIT,
+    CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS,
+    DEFAULT_DYNAMIC_PARALLEL_LIGHT_ACTIONS,
     CONF_DYNAMIC_AREA_HINTS,
     CONF_DYNAMIC_HISTORY_ENABLED,
     CONF_DYNAMIC_HISTORY_MAX_HOURS,
@@ -455,6 +457,7 @@ OPTION_SETTINGS = [
     OptionSetting("dynamic_initial_context_bytes", "Dynamic initial context bytes", CONF_DYNAMIC_INITIAL_CONTEXT_BYTES, "number", 4096, 256, 8192, "B"),
     OptionSetting("dynamic_result_bytes", "Dynamic result bytes", CONF_DYNAMIC_RESULT_BYTES, "number", 8192, 1024, 32768, "B"),
     OptionSetting("dynamic_action_target_limit", "Dynamic action target limit", CONF_DYNAMIC_ACTION_TARGET_LIMIT, "number", 100, 1, 100, None),
+    OptionSetting("dynamic_parallel_light_actions", "Dynamic parallel light actions", CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS, "switch", DEFAULT_DYNAMIC_PARALLEL_LIGHT_ACTIONS),
     OptionSetting("dynamic_area_hints", "Dynamic area hints", CONF_DYNAMIC_AREA_HINTS, "switch", True),
     OptionSetting("dynamic_presence_max_age_seconds", "Dynamic presence max age seconds", CONF_DYNAMIC_PRESENCE_MAX_AGE, "number", 60, 5, 600, "s"),
     OptionSetting("dynamic_history_enabled", "Dynamic entity history enabled", CONF_DYNAMIC_HISTORY_ENABLED, "switch", False),
@@ -539,6 +542,32 @@ class OptionSettingEntity(Entity):
         )
 
     @property
+    def available(self):
+        if (
+            self.spec.option_key == CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS
+            and effective_dynamic_tool_schema(self._entry.options) == "extended"
+        ):
+            return False
+        return super().available
+
+    @property
+    def extra_state_attributes(self):
+        if self.spec.option_key == CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS:
+            schema = effective_dynamic_tool_schema(self._entry.options)
+            disabled = schema == "extended"
+            return {
+                "applies_to_schemas": ["simple", "standard"],
+                "active_tool_schema": schema,
+                "disabled_by_tool_schema": disabled,
+                "reason": (
+                    "Applies only to Simple and Standard (v1) tool schemas; Extended (v2) already dispatches control actions in parallel."
+                    if disabled
+                    else "Runs immediate turn_on/turn_off across distinct lights concurrently (max 4 total, 1 per bridge) on Simple/Standard (v1) schemas."
+                ),
+            }
+        return super().extra_state_attributes
+
+    @property
     def value(self):
         options = self._entry.options
         key = self.spec.option_key
@@ -546,6 +575,8 @@ class OptionSettingEntity(Entity):
             return effective_arbitration_mode(options)
         if key == CONF_DYNAMIC_TOOL_SCHEMA:
             return effective_dynamic_tool_schema(options)
+        if key == CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS and effective_dynamic_tool_schema(options) == "extended":
+            return False
         if self.spec.member is not None:
             return self.spec.member in options.get(key, BROAD_OFF_DOMAINS[:3])
         if key == CONF_DYNAMIC_HISTORY_ENABLED and key not in options:
@@ -574,6 +605,11 @@ class OptionSettingEntity(Entity):
             or key.startswith("learned_sentences_")
         ):
             await self._require_admin()
+        if key == CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS and value and effective_dynamic_tool_schema(self._entry.options) == "extended":
+            raise HomeAssistantError(
+                "Parallel light actions only applies to Simple and Standard (v1) tool schemas. "
+                "Extended (v2) already dispatches control actions in parallel."
+            )
         updated = dict(self._entry.options)
         if self.spec.member is not None:
             # Merge into the latest selection, including an explicitly empty list.
@@ -587,6 +623,8 @@ class OptionSettingEntity(Entity):
             updated[CONF_ARBITRATION_DRY_RUN] = value == "dry_run"
         if key == CONF_DYNAMIC_TOOL_SCHEMA:
             updated["dynamic_api_v2"] = value == "extended"
+            if value == "extended":
+                updated[CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS] = False
         updated[key] = value
         self.hass.config_entries.async_update_entry(self._entry, options=updated)
         self.async_write_ha_state()

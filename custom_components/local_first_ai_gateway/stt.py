@@ -82,6 +82,133 @@ def default_wyoming_endpoint(hass) -> str:
     return "tcp://127.0.0.1:10300"
 
 
+def _resolve_unique_stream_binding(hass, voice_bridge, claimed_runs: set[str], metadata=None):
+    """Bind an audio stream to a unique HA pipeline run when available; leave unassigned if ambiguous.
+
+    Never uses a recency guess to cancel a pipeline, select a room, or associate a winner.
+    Returns (chosen_entity, voice_session_id, voice_run_id, claim_token, timed_run).
+    """
+    if voice_bridge is None or not isinstance(getattr(voice_bridge, "sessions", None), dict):
+        return None, None, None, None, None
+
+    sessions = voice_bridge.sessions
+    runs_map = getattr(voice_bridge, "runs", None)
+    if not isinstance(runs_map, dict):
+        runs_map = {}
+
+    def _entry_for(sat_id: str):
+        sess_info = sessions.get(sat_id)
+        session_id = (
+            sess_info[0]
+            if isinstance(sess_info, (tuple, list)) and len(sess_info) >= 1 and isinstance(sess_info[0], str)
+            else None
+        )
+        phase = sess_info[1] if isinstance(sess_info, (tuple, list)) and len(sess_info) >= 2 else None
+        run_info = runs_map.get(sat_id) if isinstance(runs_map.get(sat_id), dict) else {}
+        run_id = run_info.get("run_id") if isinstance(run_info.get("run_id"), str) and run_info.get("run_id") else None
+        meta = run_info.get("meta") if isinstance(run_info.get("meta"), dict) else {}
+        token = run_id or session_id or sat_id
+        timed = (
+            run_info
+            if (
+                run_id
+                and session_id
+                and getattr(voice_bridge, "extended_events", False)
+                and run_info.get("session") == session_id
+            )
+            else None
+        )
+        return sat_id, session_id, run_id, token, timed, phase, meta
+
+    # 1. Authoritative HA task binding: AssistSatelliteEntity._pipeline_task is the exact running asyncio.Task.
+    try:
+        current_task = asyncio.current_task()
+    except RuntimeError:
+        current_task = None
+    data = getattr(hass, "data", None) if hass is not None else None
+    if current_task is not None and isinstance(data, dict):
+        entity_components = data.get("entity_components")
+        comp = entity_components.get("assist_satellite") if isinstance(entity_components, dict) else data.get("assist_satellite")
+        get_entity = getattr(comp, "get_entity", None)
+        if callable(get_entity):
+            task_matches = []
+            for sat_id in sessions:
+                ent = get_entity(sat_id)
+                if ent is not None and getattr(ent, "_pipeline_task", None) is current_task:
+                    task_matches.append(sat_id)
+            if len(task_matches) == 1:
+                sat_id, session_id, run_id, token, timed, _phase, meta = _entry_for(task_matches[0])
+                if meta.get("arbitrationOutcome") not in ("rejected", "expired") and token not in claimed_runs:
+                    return sat_id, session_id, run_id, token, timed
+                return None, None, None, None, None
+            if len(task_matches) > 1:
+                return None, None, None, None, None
+
+    # 2. Explicit satellite/entity identifier on metadata when provided by an adapter/harness.
+    explicit_sat = getattr(metadata, "satellite_id", None) or getattr(metadata, "entity_id", None)
+    if isinstance(explicit_sat, str) and explicit_sat in sessions:
+        sat_id, session_id, run_id, token, timed, _phase, meta = _entry_for(explicit_sat)
+        if meta.get("arbitrationOutcome") not in ("rejected", "expired") and token not in claimed_runs:
+            return sat_id, session_id, run_id, token, timed
+        return None, None, None, None, None
+
+    # 3. Unique active HA assist_pipeline STT run when available.
+    if isinstance(data, dict) and data.get("assist_pipeline") is not None:
+        ap = data["assist_pipeline"]
+        pipelines = getattr(getattr(ap, "pipeline_runs", None), "_pipeline_runs", None)
+        if isinstance(pipelines, dict):
+            active_sats = []
+            for runs_by_key in pipelines.values():
+                if not isinstance(runs_by_key, dict):
+                    continue
+                for run in runs_by_key.values():
+                    sat_id = getattr(run, "satellite_id", None)
+                    if (
+                        not sat_id
+                        or sat_id not in sessions
+                        or not getattr(run, "_started", False)
+                        or getattr(run, "_ended", False)
+                    ):
+                        continue
+                    _s, _sid, _rid, tok, _t, _p, meta = _entry_for(sat_id)
+                    if meta.get("arbitrationOutcome") in ("rejected", "expired") or tok in claimed_runs:
+                        continue
+                    if sat_id not in active_sats:
+                        active_sats.append(sat_id)
+            if len(active_sats) == 1:
+                sat_id, session_id, run_id, token, timed, _phase, _meta = _entry_for(active_sats[0])
+                return sat_id, session_id, run_id, token, timed
+            if len(active_sats) > 1:
+                return None, None, None, None, None
+
+    # 4. Fallback to voice_bridge.sessions ONLY when unambiguous (exactly 1 eligible candidate).
+    listening_candidates = []
+    other_candidates = []
+    for sat_id in sessions:
+        s_id, session_id, run_id, token, timed, phase, meta = _entry_for(sat_id)
+        if phase not in ("listening", "wake_detected", "processing", "responding", None):
+            continue
+        if meta.get("arbitrationOutcome") in ("rejected", "expired"):
+            continue
+        if token in claimed_runs:
+            continue
+        item = (s_id, session_id, run_id, token, timed)
+        if phase in ("listening", "wake_detected"):
+            listening_candidates.append(item)
+        else:
+            other_candidates.append(item)
+
+    if len(listening_candidates) == 1:
+        return listening_candidates[0]
+    if len(listening_candidates) > 1:
+        # Multiple satellites listening simultaneously without unique HA pipeline binding:
+        # fail closed as unassigned instead of guessing by recency.
+        return None, None, None, None, None
+    if len(other_candidates) == 1:
+        return other_candidates[0]
+    return None, None, None, None, None
+
+
 class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
     """Stream 16 kHz PCM from Voice PE to Linux Gateway for 4-stage smart endpointing & STT."""
 
@@ -143,47 +270,14 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
         claim_token = None
         timed_run = None
         voice_bridge = getattr(self._entry.runtime_data, "voice_sessions", None)
-        if voice_bridge is not None and isinstance(getattr(voice_bridge, "sessions", None), dict):
-            # Multi-satellite safe selection (handles arbitration preemption where two satellites
-            # briefly overlap in 'listening' phase):
-            # 1. Exclude runs rejected/expired by arbitration or already claimed by an active STT stream.
-            # 2. Prefer listening/wake_detected, then arbitration-accepted, then most recently started run.
-            sessions = voice_bridge.sessions
-            runs_map = getattr(voice_bridge, "runs", None)
-            if not isinstance(runs_map, dict):
-                runs_map = {}
-            candidates = []
-            for sat_id, sess_info in sessions.items():
-                if not sess_info:
-                    continue
-                session_id = sess_info[0] if isinstance(sess_info, (tuple, list)) and len(sess_info) >= 1 and isinstance(sess_info[0], str) else None
-                phase = sess_info[1] if isinstance(sess_info, (tuple, list)) and len(sess_info) >= 2 else None
-                if phase not in ("listening", "wake_detected", "processing", "responding", None):
-                    continue
-                run_info = runs_map.get(sat_id) if isinstance(runs_map.get(sat_id), dict) else {}
-                run_id = run_info.get("run_id") if isinstance(run_info.get("run_id"), str) and run_info.get("run_id") else None
-                meta = run_info.get("meta") if isinstance(run_info.get("meta"), dict) else {}
-                arb_outcome = meta.get("arbitrationOutcome")
-                if arb_outcome in ("rejected", "expired"):
-                    continue
-                token = run_id or session_id or sat_id
-                if token in self._claimed_runs:
-                    continue
-                marks = run_info.get("marks") if isinstance(run_info.get("marks"), dict) else {}
-                recency = marks.get("listeningMonotonic") or run_info.get("monotonic_time") or 0.0
-                is_listening = 1 if phase in ("listening", "wake_detected") else 0
-                is_accepted = 1 if arb_outcome == "accepted" else 0
-                candidates.append(((is_listening, is_accepted, float(recency)), sat_id, session_id, run_id, token))
-            if candidates:
-                candidates.sort(key=lambda item: item[0], reverse=True)
-                _, chosen_entity, voice_session_id, voice_run_id, claim_token = candidates[0]
-                # Hash satellite identity with entry_id to match VoiceSessionBridge / voice_runs.satellite privacy boundary.
-                satellite = satellite_key(self._entry.entry_id, chosen_entity)
+        chosen_entity, voice_session_id, voice_run_id, claim_token, timed_run = _resolve_unique_stream_binding(
+            self.hass, voice_bridge, self._claimed_runs, metadata
+        )
+        if chosen_entity is not None:
+            # Hash satellite identity with entry_id to match VoiceSessionBridge / voice_runs.satellite privacy boundary.
+            satellite = satellite_key(self._entry.entry_id, chosen_entity)
+            if claim_token is not None:
                 self._claimed_runs.add(claim_token)
-                if (voice_run_id and voice_session_id and getattr(voice_bridge, "extended_events", False)
-                        and sum(item[0][0] for item in candidates) == 1
-                        and runs_map[chosen_entity].get("session") == voice_session_id):
-                    timed_run = runs_map[chosen_entity]
 
         total_timeout = max(5, max_listen + stt_timeout + 5)
 
@@ -452,6 +546,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             return SpeechResult(None, SpeechResultState.ERROR)
 
         # In first_to_endpoint arbitration mode, gate right before HA starts intent/LLM/TTS.
+        # Only runs when this stream was unambiguously bound to a unique satellite.
         resolve_endpoint = (
             getattr(arbitration, "resolve_endpoint_arbitration", None)
             if chosen_entity and arbitration is not None
@@ -464,7 +559,31 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                 ep_decision = None
             if (
                 ep_decision is not None
+                and voice_bridge is not None
+                and hasattr(voice_bridge, "async_register_arbitration_decision")
+                and getattr(ep_decision, "wake_id", None)
+                and (getattr(ep_decision, "shared_wake_confirmed", False) or getattr(ep_decision, "command_conflict", False))
+            ):
+                role = (
+                    "conflict"
+                    if getattr(ep_decision, "command_conflict", False)
+                    else ("winner" if ep_decision.admitted else "loser")
+                )
+                try:
+                    await voice_bridge.async_register_arbitration_decision(
+                        chosen_entity,
+                        wake_id=ep_decision.wake_id,
+                        decision=role,
+                        arb_run_id=ep_decision.run_id,
+                        winner_entity=ep_decision.winner_satellite_key,
+                        winner_run_id=ep_decision.winner_run_id,
+                    )
+                except Exception:
+                    pass
+            if (
+                ep_decision is not None
                 and not ep_decision.admitted
+                and not getattr(ep_decision, "command_conflict", False)
                 and getattr(arbitration, "active_enforcement_enabled", False)
             ):
                 # Adapter already emitted duplicate_wake_up_detected; cancel this pipeline silently.

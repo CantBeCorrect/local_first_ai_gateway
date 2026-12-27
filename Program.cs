@@ -106,6 +106,7 @@ var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Pat
 var electricity = new ElectricityTracker();
 var conversations = new ConversationTracker();
 var utteranceDeduplicator = new VoiceUtteranceDeduplicator();
+using var arbitrationLedger = new VoiceArbitrationLedger();
 using var acknowledgements = new VoiceAcknowledgements();
 var toolRouteLedger = new ToolCallRouteLedger();
 var localLatency = new LocalLatencyTracker();
@@ -436,6 +437,16 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
         historyMaxRows = settings.HistoryMaxRows;
         power.ObserveWork(PowerBusy()); deferredLocalSignal.Pulse();
     }
+    // Track correlated playback and expire stale arbitration references on terminal phases.
+    if (report.Phase == "responding" || report.PlaybackStartMonotonic is not null) {
+        utteranceDeduplicator.RecordPlayback(report.Satellite, active: true);
+    }
+    if (report.PlaybackFinishMonotonic is not null || report.Phase is "idle" or "idle_estimated" or "release" or "cancelled" or "error") {
+        utteranceDeduplicator.RecordPlayback(report.Satellite, active: false);
+    }
+    if (report.Phase is "idle" or "idle_estimated" or "release" or "cancelled" or "expired" or "error") {
+        arbitrationLedger.Clear(report.Satellite, report.Session);
+    }
     // Persist SQLite telemetry outside the global admission lock so disk I/O never stalls inference or heartbeats.
     var run = voiceRuns.ObserveEvent(report, parsedReqId, prepOutcome, voiceTelemetryRetentionDays, voiceTelemetryMaxRows);
     if (parsedReqId is Guid reqId && run?.GatewayRequestId == reqId && run.CorrelationQuality == "explicit" &&
@@ -448,7 +459,7 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
         voiceHoldRemainingSeconds,
         preparationOutcome = prepOutcome,
         prefillTicket,
-        capabilities = new { protocolVersion = 1, runEvents = true, endpointTiming = true, deviceActionTiming = true, preparationMode = prepMode, holdSeconds = voiceHoldSeconds }
+        capabilities = new { protocolVersion = 1, runEvents = true, endpointTiming = true, deviceActionTiming = true, arbitrationDecisions = true, preparationMode = prepMode, holdSeconds = voiceHoldSeconds }
     });
 });
 app.MapPost("/gateway/manage/voice/prefill", async (PrefillInput input,CancellationToken ct) => {
@@ -593,6 +604,31 @@ app.MapPost("/gateway/manage/voice/verified", async (HttpContext ctx) => {
     } catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException) {
         return Results.BadRequest();
     }
+});
+app.MapPost("/gateway/manage/voice/arbitration", async (HttpContext ctx) => {
+    var size = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
+    if (size is { IsReadOnly: false }) size.MaxRequestBodySize = 8192;
+    if (ctx.Request.ContentLength is > 8192) return Results.Json(new { error = "Voice arbitration payload too large." }, statusCode: 413);
+    try {
+        using var buffer = new MemoryStream(); var bytes = new byte[4096]; int n;
+        while ((n = await ctx.Request.Body.ReadAsync(bytes.AsMemory(), ctx.RequestAborted)) != 0) {
+            if (buffer.Length + n > 8192) return Results.Json(new { error = "Voice arbitration payload too large." }, statusCode: 413);
+            buffer.Write(bytes, 0, n);
+        }
+        var reg = JsonSerializer.Deserialize<VoiceArbitrationRegistration>(buffer.ToArray(), SettingsStore.Json);
+        if (reg is null || !arbitrationLedger.Register(reg))
+            return Results.BadRequest(new { error = "Invalid voice arbitration registration." });
+        return Results.Json(new { registered = true, activeReferences = arbitrationLedger.ActiveCount });
+    } catch (JsonException) {
+        return Results.BadRequest(new { error = "Invalid voice arbitration payload." });
+    }
+});
+app.MapDelete("/gateway/manage/voice/arbitration", (HttpContext ctx) => {
+    string? sat = ctx.Request.Query.TryGetValue("satellite", out var sv) && sv.Count == 1 ? sv.ToString() : null;
+    string? sess = ctx.Request.Query.TryGetValue("session", out var ssv) && ssv.Count == 1 ? ssv.ToString() : null;
+    string? runId = ctx.Request.Query.TryGetValue("runId", out var rv) && rv.Count == 1 ? rv.ToString() : null;
+    int cleared = arbitrationLedger.Clear(sat, sess, runId);
+    return Results.Json(new { cleared });
 });
 app.MapPost("/gateway/manage/tool-route-check", async (HttpContext ctx) => {
     var size = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
@@ -1392,7 +1428,8 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
     await models.RefreshInventory(reachable,ct);
     object powerStatus, deploymentStatus, deferredStatus, desktopProtectionStatus; bool powerPending, workActive, desktopWorkActive; RuntimeSettings observed; HybridRouter observedRouter; QueueSnapshot snapshot;
     lock (admission) { observed=settings; observedRouter=router; snapshot=scheduler.Snapshot(); desktopProtectionStatus=ProtectionStatus(); powerStatus = power.Status(settings,PowerBusy() || operations.Blocked || ProtectionStatus().BlockLocal,operations.DelayForWindowsUpdate(settings,installedVersion)); powerPending = power.Pending; desktopWorkActive=PowerBusy(); workActive=GatewayWorkBusy(); deploymentStatus=operations.Status(installedVersion,updaterStatusPath); deferredStatus=deferred.Status(settings); }
-    return Results.Json(new { ollamaReachable = reachable, assistContextV1 = observedRouter.Enabled, voiceLocalAcknowledgements = observed.VoiceLocalAcknowledgements, queue = snapshot.Queue,
+    return Results.Json(new { ollamaReachable = reachable, assistContextV1 = observedRouter.Enabled, voiceArbitrationRefV1 = observedRouter.Enabled, voiceLocalAcknowledgements = observed.VoiceLocalAcknowledgements, queue = snapshot.Queue,
+        voiceDedupDecisions = utteranceDeduplicator.GetDecisionCounts(),
         active = workActive || powerPending, desktopWorkActive,
         localModelReady = observedRouter.LatestReady, warmupStage = observedRouter.WarmupStage, runnerContext=observedRouter.RunnerStatus(),
         cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), electricity = electricity.Status(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voicePrefill=prefill.Status(), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), audio=audioPipeline.Status(observed),audioPersistence=clipWriter.Status(), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
@@ -1606,8 +1643,9 @@ app.MapFallback("{**path}", async ctx => {
         } else if (inputTainted) {
             ctx.Response.Headers["X-Gateway-Privacy-Scope"] = "local-only";
         }
-        // Layer 2 defense-in-depth: suppress duplicate voice utterances arriving from a second
-        // satellite/conversation within the configured window (zero GPU work, €0 cloud cost).
+        // Evidence-based voice duplicate suppression and clarification (zero GPU work, €0 cloud cost).
+        // Diagnostic [lfag-v1:...] labels never authorize wake ownership; only authenticated one-use
+        // arbitration references ([lfag-arb-v1:...]) carry shared-wake decisions.
         bool isVoiceDedupEligible = settings.VoiceDuplicateUtteranceWindowMilliseconds > 0
             && path == "/api/chat"
             && input is not null
@@ -1616,19 +1654,32 @@ app.MapFallback("{**path}", async ctx => {
                     && ((ctx.Request.Headers.TryGetValue("X-Gateway-Source", out var dedupSrc) && dedupSrc.Count == 1 && dedupSrc.ToString() == "voice")
                         || scheduler.Snapshot().VoiceSessionCount > 0)));
         if (isVoiceDedupEligible) {
+            var activeSession = assist?.Satellite is string satKey ? scheduler.VoiceSessionFor(satKey) : null;
+            var arbEvidence = assist?.ArbitrationRef is string arbRef
+                ? arbitrationLedger.Consume(arbRef, assist.Satellite, activeSession?.Id, activeSession?.RunId)
+                : null;
+            var wakeEvidence = arbEvidence is not null
+                ? new VoiceWakeEvidence(SharedWakeId: arbEvidence.WakeId, ArbitrationDecision: arbEvidence.Decision)
+                : null;
             var dedupConversationKey = observation?.ConversationId
                 ?? (ctx.Request.Headers.TryGetValue("X-Gateway-Conversation-Id", out var explicitConv) && explicitConv.Count == 1 ? explicitConv.ToString() : null)
                 ?? Guid.NewGuid().ToString("N");
-            if (utteranceDeduplicator.TryCheckAndRecord(input, dedupConversationKey, settings.VoiceDuplicateUtteranceWindowMilliseconds, out var dedupMatch,
-                    observation?.Id, assist?.Satellite, out var originalRequest, out var elapsedMs)) {
+            var dedupDecision = utteranceDeduplicator.TryCheckAndRecord(
+                input,
+                dedupConversationKey,
+                settings.VoiceDuplicateUtteranceWindowMilliseconds,
+                observation?.Id,
+                assist?.Satellite,
+                wakeEvidence);
+            if (dedupDecision.Suppressed) {
                 ctx.Response.Headers["X-Gateway-Deduplicated"] = "duplicate-utterance";
                 ctx.Response.Headers["X-Gateway-Route"] = "deduplicated";
                 if (observation is not null) {
-                    observation.DuplicateOf = originalRequest;
-                    observation.DuplicateDelayMs = elapsedMs;
+                    observation.DuplicateOf = dedupDecision.OriginalRequestId;
+                    observation.DuplicateDelayMs = dedupDecision.ElapsedMs;
                     observation.Reason = "duplicate_utterance_suppressed";
                     observation.CommitRoute = "deduplicated";
-                    observation.CommitReason = dedupMatch ?? "duplicate";
+                    observation.CommitReason = dedupDecision.Reason ?? "duplicate";
                     observation.CloudDispatchCount = 0;
                     observation.TerminalStatus = "completed";
                 }
@@ -1648,6 +1699,36 @@ app.MapFallback("{**path}", async ctx => {
                     await ctx.Response.WriteAsync(JsonSerializer.Serialize(emptyPayload) + "\n", ct);
                 } else {
                     await ctx.Response.WriteAsJsonAsync(emptyPayload, ct);
+                }
+                return;
+            }
+            if (dedupDecision.NeedsClarification) {
+                ctx.Response.Headers["X-Gateway-Route"] = "clarification";
+                if (observation is not null) {
+                    observation.DuplicateOf = dedupDecision.OriginalRequestId;
+                    observation.DuplicateDelayMs = dedupDecision.ElapsedMs;
+                    observation.Reason = "voice_clarification_requested";
+                    observation.CommitRoute = "clarification";
+                    observation.CommitReason = dedupDecision.Reason ?? "clarification";
+                    observation.CloudDispatchCount = 0;
+                    observation.TerminalStatus = "completed";
+                }
+                var nowUtc = DateTimeOffset.UtcNow;
+                var clarifyPayload = new {
+                    model = alias ?? target.CanonicalModel ?? "",
+                    created_at = nowUtc,
+                    message = new { role = "assistant", content = dedupDecision.ClarificationReply ?? "" },
+                    done = true,
+                    done_reason = "stop",
+                    prompt_eval_count = 0,
+                    eval_count = 0
+                };
+                bool wantsStream = input!["stream"] is not JsonValue sv || !sv.TryGetValue<bool>(out var sb) || sb;
+                if (wantsStream) {
+                    ctx.Response.ContentType = "application/x-ndjson";
+                    await ctx.Response.WriteAsync(JsonSerializer.Serialize(clarifyPayload) + "\n", ct);
+                } else {
+                    await ctx.Response.WriteAsJsonAsync(clarifyPayload, ct);
                 }
                 return;
             }

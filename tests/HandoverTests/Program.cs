@@ -396,46 +396,169 @@ privTracker.InvalidateModel("qwen3:8b");
 var pt3 = privTracker.Begin(Chat(("user", "Check front door"), ("assistant", "Checking"), ("user", "Unlock it"), ("assistant", "Refused"), ("user", "Really?")), "scope-p")!;
 Check(pt3.Id == pt1.Id && pt3.PrivacyTainted, "InvalidateModel preserves sticky privacy taint");
 
-// Layer 2 VoiceUtteranceDeduplicator tests (exact German traces, continuous-speech prefix clipping, exemptions)
+// Layer 2 VoiceUtteranceDeduplicator & VoiceArbitrationLedger tests (A1/A2 evidence-based matching)
 var dedupClock = new StreamTestClock();
 var dedup = new VoiceUtteranceDeduplicator(dedupClock);
+
+// 1. Confirmed shared wake: exact & harmless ordered-suffix clipped copies suppressed; conflicting commands ask clarification
+var sharedWake1 = new VoiceWakeEvidence(SharedWakeId: "wake-1", ArbitrationDecision: "winner", Language: "de");
+var sharedWake1Loser = new VoiceWakeEvidence(SharedWakeId: "wake-1", ArbitrationDecision: "loser", Language: "de");
 var turn1Vaca = Chat(("user", "Erzähl mir eine kurze Geschichte."));
 var turn1Vpe = Chat(("user", "Erzähl mir eine kurze Geschichte."));
-Check(!dedup.TryCheckAndRecord(turn1Vaca, "conv-vaca-1", 4000, out var m1) && m1 is null, "first satellite utterance admitted");
+var r1 = dedup.TryCheckAndRecord(turn1Vaca, "conv-vaca-1", 4000, Guid.NewGuid(), "sat-vaca", sharedWake1);
+Check(r1.Admitted, "first satellite utterance admitted");
 dedupClock.Advance(TimeSpan.FromMilliseconds(1123));
-Check(dedup.TryCheckAndRecord(turn1Vpe, "conv-vpe-1", 4000, out var m2) && m2 == "exact", "second satellite exact German duplicate suppressed at 1.12s");
-Check(!dedup.TryCheckAndRecord(turn1Vaca, "conv-vaca-1", 4000, out _), "same-conversation retry is never suppressed");
+var r2 = dedup.TryCheckAndRecord(turn1Vpe, "conv-vpe-1", 4000, Guid.NewGuid(), "sat-vpe", sharedWake1Loser);
+Check(r2.Suppressed && r2.Reason == "shared_wake_exact", "second satellite exact German duplicate with shared wake suppressed at 1.12s");
+Check(dedup.TryCheckAndRecord(turn1Vaca, "conv-vaca-1", 4000, Guid.NewGuid(), "sat-vaca").Admitted, "same-conversation retry is never suppressed");
 
-// Continuous-speech prefix clipping (VACA clips first words while Voice PE gets full sentence)
+// Continuous-speech prefix clipping WITH shared wake -> suppressed via ordered suffix
 dedupClock.Advance(TimeSpan.FromSeconds(10));
+var sharedWake2 = new VoiceWakeEvidence(SharedWakeId: "wake-2", ArbitrationDecision: "winner", Language: "de");
+var sharedWake2Loser = new VoiceWakeEvidence(SharedWakeId: "wake-2", ArbitrationDecision: "loser", Language: "de");
 var clippedVaca = Chat(("user", "eine kurze Geschichte."));
 var fullVpe = Chat(("user", "Erzähl mir eine kurze Geschichte."));
-Check(!dedup.TryCheckAndRecord(clippedVaca, "conv-vaca-2", 4000, out _), "clipped first utterance admitted");
+Check(dedup.TryCheckAndRecord(clippedVaca, "conv-vaca-2", 4000, Guid.NewGuid(), "sat-vaca", sharedWake2).Admitted, "clipped first utterance admitted");
 dedupClock.Advance(TimeSpan.FromMilliseconds(1270));
-Check(dedup.TryCheckAndRecord(fullVpe, "conv-vpe-2", 4000, out var m3) && m3 == "containment", "continuous-speech prefix-clipped duplicate suppressed via containment");
+var r3 = dedup.TryCheckAndRecord(fullVpe, "conv-vpe-2", 4000, Guid.NewGuid(), "sat-vpe", sharedWake2Loser);
+Check(r3.Suppressed && r3.Reason == "shared_wake_clipped", "continuous-speech prefix-clipped duplicate with shared wake suppressed");
 
-// Single-word utterance should NOT trigger false containment against a longer unrelated sentence
+// Confirmed shared wake with conflicting final commands -> blocks second action and asks clarification
 dedupClock.Advance(TimeSpan.FromSeconds(10));
-Check(!dedup.TryCheckAndRecord(Chat(("user", "Licht")), "conv-a", 4000, out _), "single-word utterance admitted");
+var sharedWakeConflict = new VoiceWakeEvidence(SharedWakeId: "wake-conflict", ArbitrationDecision: "winner", Language: "en");
+var sharedWakeConflict2 = new VoiceWakeEvidence(SharedWakeId: "wake-conflict", ArbitrationDecision: "loser", Language: "en");
+Check(dedup.TryCheckAndRecord(Chat(("user", "Turn on the kitchen lights")), "conv-cf-1", 4000, Guid.NewGuid(), "sat-a", sharedWakeConflict).Admitted, "winner in shared wake admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(300));
+var rConflict = dedup.TryCheckAndRecord(Chat(("user", "Turn off the kitchen lights")), "conv-cf-2", 4000, Guid.NewGuid(), "sat-b", sharedWakeConflict2);
+Check(rConflict.NeedsClarification && rConflict.Reason == "shared_wake_conflict_after_dispatch" && !string.IsNullOrWhiteSpace(rConflict.ClarificationReply),
+    "conflicting command on same confirmed wake reports uncertainty instead of acting or silently dropping");
+
+// Confirmed separate wakes with identical words -> both admitted
+dedupClock.Advance(TimeSpan.FromSeconds(10));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Turn on the kitchen lights")), "conv-sep-1", 4000, Guid.NewGuid(), "sat-a",
+    new VoiceWakeEvidence(SharedWakeId: "wake-sep-1", ArbitrationDecision: "winner")).Admitted, "separate wake 1 admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(300));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Turn on the kitchen lights")), "conv-sep-2", 4000, Guid.NewGuid(), "sat-b",
+    new VoiceWakeEvidence(SharedWakeId: "wake-sep-2", ArbitrationDecision: "winner")).Admitted, "separate wake 2 with identical words admitted");
+
+// 2. No shared-wake evidence: corrections and distinct commands ALWAYS admitted
+dedupClock.Advance(TimeSpan.FromSeconds(10));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Turn on the kitchen lights")), "conv-c1", 4000, Guid.NewGuid(), "sat-a").Admitted, "initial kitchen on admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Turn off the kitchen lights")), "conv-c2", 4000, Guid.NewGuid(), "sat-b").Admitted, "correction kitchen off admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Turn on the bedroom lights")), "conv-c3", 4000, Guid.NewGuid(), "sat-c").Admitted, "different room bedroom on admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Set the lamp to 20 percent")), "conv-c4", 4000, Guid.NewGuid(), "sat-a").Admitted, "lamp 20 percent admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Set the lamp to 80 percent")), "conv-c5", 4000, Guid.NewGuid(), "sat-b").Admitted, "lamp 80 percent admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Set the lamp to 80 degrees")), "conv-c6", 4000, Guid.NewGuid(), "sat-a").Admitted, "changed unit degrees admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Set thermostat to -5°C")), "conv-c7", 4000, Guid.NewGuid(), "sat-a").Admitted, "negative temp admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Set thermostat to +5°C")), "conv-c8", 4000, Guid.NewGuid(), "sat-b").Admitted, "positive temp admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Set thermostat to 21.5°C")), "conv-c9", 4000, Guid.NewGuid(), "sat-a").Admitted, "decimal temp admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Set thermostat to 215°C")), "conv-c10", 4000, Guid.NewGuid(), "sat-b").Admitted, "non-decimal temp admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Don't turn on the bedroom lights")), "conv-c11", 4000, Guid.NewGuid(), "sat-a").Admitted, "negated command admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Turn bedroom lights on")), "conv-c12", 4000, Guid.NewGuid(), "sat-b").Admitted, "reordered words admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Volume up")), "conv-c13", 4000, Guid.NewGuid(), "sat-a").Admitted, "volume up admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Volume up up")), "conv-c14", 4000, Guid.NewGuid(), "sat-b").Admitted, "repeated word preserved and admitted");
+
+// 3. No shared-wake evidence: exact repeat or harmless clipped copy from another satellite asks clarification,
+// and the next explicit repeat gets a fresh Admit decision so clarification cannot loop.
+dedupClock.Advance(TimeSpan.FromSeconds(10));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Turn on the hallway lamp")), "conv-ne-1", 4000, Guid.NewGuid(), "sat-a").Admitted, "first hallway lamp admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+var rNoEvExact = dedup.TryCheckAndRecord(Chat(("user", "Turn on the hallway lamp")), "conv-ne-2", 4000, Guid.NewGuid(), "sat-b");
+Check(rNoEvExact.NeedsClarification && rNoEvExact.Reason == "missing_wake_evidence_exact", "no-evidence exact repeat from second satellite asks clarification");
 dedupClock.Advance(TimeSpan.FromMilliseconds(500));
-Check(!dedup.TryCheckAndRecord(Chat(("user", "Schalte das Licht im Wohnzimmer ein")), "conv-b", 4000, out _), "single-word utterance does not falsely match longer sentence");
+var rAfterClarify = dedup.TryCheckAndRecord(Chat(("user", "Turn on the hallway lamp")), "conv-ne-3", 4000, Guid.NewGuid(), "sat-b");
+Check(rAfterClarify.Admitted && rAfterClarify.Reason == "clarification_repeat_admitted", "explicit repeat after clarification is admitted without looping");
+
+dedupClock.Advance(TimeSpan.FromSeconds(10));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Erzähl mir eine kurze Geschichte.")), "conv-ne-4", 4000, Guid.NewGuid(), "sat-a").Admitted, "full German sentence admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+var rNoEvClip = dedup.TryCheckAndRecord(Chat(("user", "eine kurze Geschichte.")), "conv-ne-5", 4000, Guid.NewGuid(), "sat-b");
+Check(rNoEvClip.NeedsClarification && rNoEvClip.Reason == "missing_wake_evidence_clipped" && rNoEvClip.ClarificationReply!.Contains("zweimal"),
+    "no-evidence clipped fragment asks localized German clarification");
+
+// Same-satellite repeat is always admitted
+dedupClock.Advance(TimeSpan.FromSeconds(10));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Toggle the desk lamp")), "conv-same-1", 4000, Guid.NewGuid(), "sat-a").Admitted, "same-sat turn 1 admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(400));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Toggle the desk lamp")), "conv-same-2", 4000, Guid.NewGuid(), "sat-a").Admitted, "same-sat repeat admitted");
+
+// Single-word utterance should NOT trigger false clipped match against a longer unrelated sentence
+dedupClock.Advance(TimeSpan.FromSeconds(10));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Licht")), "conv-a", 4000, Guid.NewGuid(), "sat-a").Admitted, "single-word utterance admitted");
+dedupClock.Advance(TimeSpan.FromMilliseconds(500));
+Check(dedup.TryCheckAndRecord(Chat(("user", "Schalte das Licht im Wohnzimmer ein")), "conv-b", 4000, Guid.NewGuid(), "sat-b").Admitted, "single-word utterance does not falsely match longer sentence");
 
 // Tool-call follow-up (role == tool) is never suppressed
 var toolTurn = JsonNode.Parse("""{"messages":[{"role":"user","content":"Erzähl mir eine kurze Geschichte."},{"role":"assistant","tool_calls":[{"function":{"name":"search_entities","arguments":{}}}]},{"role":"tool","content":"ok"}]}""")!.AsObject();
-Check(!dedup.TryCheckAndRecord(toolTurn, "conv-tool", 4000, out _), "tool follow-up turn is never suppressed");
+Check(dedup.TryCheckAndRecord(toolTurn, "conv-tool", 4000).Admitted, "tool follow-up turn is never suppressed");
 
 // Window expiration allows fresh utterance after 4000ms
 dedupClock.Advance(TimeSpan.FromMilliseconds(4500));
-Check(!dedup.TryCheckAndRecord(Chat(("user", "Schalte das Licht im Wohnzimmer ein")), "conv-c", 4000, out _), "utterance after window expiration admitted");
+Check(dedup.TryCheckAndRecord(Chat(("user", "Schalte das Licht im Wohnzimmer ein")), "conv-c", 4000, Guid.NewGuid(), "sat-c").Admitted, "utterance after window expiration admitted");
 
-// Cross-satellite TTS self-echo suppression (e.g. Satellite B picks up Satellite A's spoken confirmation 10s later)
+// 4. Playback echo requires correlated playback AND matching utterance; generated text alone is insufficient
 dedupClock.Advance(TimeSpan.FromSeconds(30));
 dedup.RecordAssistantSpeechText("conv-sat-a", "Alles klar, ich habe die Lichter in der Küche ausgeschaltet.", Guid.NewGuid(), "sat-a");
-dedupClock.Advance(TimeSpan.FromSeconds(10));
-Check(dedup.TryCheckAndRecord(Chat(("user", "Alles klar. Ich habe die Lichter in der Küche ausgeschaltet.")), "conv-sat-b", 4000, out var echoMatch, Guid.NewGuid(), "sat-b", out _, out _) && echoMatch == "tts_echo", "cross-satellite TTS self-echo suppressed at 10s");
-Check(!dedup.TryCheckAndRecord(Chat(("user", "Mach das Licht im Treppenhaus auch aus.")), "conv-sat-b", 4000, out _), "unrelated real follow-up is not suppressed by TTS echo filter");
+dedupClock.Advance(TimeSpan.FromSeconds(2));
+// Without correlated playback -> NOT suppressed as tts_echo
+var rNoPlayback = dedup.TryCheckAndRecord(Chat(("user", "Alles klar. Ich habe die Lichter in der Küche ausgeschaltet.")), "conv-sat-b-no-pb", 4000, Guid.NewGuid(), "sat-b");
+Check(rNoPlayback.Admitted, "generated text alone without correlated playback is never silently suppressed");
+// With correlated playback active on sat-a -> suppressed as tts_echo
+dedupClock.Advance(TimeSpan.FromSeconds(5));
+dedup.RecordPlayback("sat-a", active: true);
+var rEcho = dedup.TryCheckAndRecord(Chat(("user", "Alles klar. Ich habe die Lichter in der Küche ausgeschaltet.")), "conv-sat-b", 4000, Guid.NewGuid(), "sat-b");
+Check(rEcho.Suppressed && rEcho.Reason == "tts_echo", "cross-satellite TTS self-echo suppressed with correlated playback");
+// Changed follow-up / interruption during active playback is preserved
+Check(dedup.TryCheckAndRecord(Chat(("user", "Mach das Licht im Treppenhaus auch aus.")), "conv-sat-b-fu", 4000, Guid.NewGuid(), "sat-b").Admitted, "unrelated real follow-up during playback is not suppressed");
 dedup.RecordAssistantSpeechText("conv-sat-a", "Alles klar.", Guid.NewGuid(), "sat-a");
-Check(!dedup.TryCheckAndRecord(Chat(("user", "Alles klar.")), "conv-sat-b", 4000, out _), "short <4-token replies are not suppressed as TTS echo");
+Check(dedup.TryCheckAndRecord(Chat(("user", "Alles klar.")), "conv-sat-b-short", 4000, Guid.NewGuid(), "sat-b").Admitted, "short <4-token replies are not suppressed as TTS echo");
+
+// Decision counts recorded by reason without transcripts
+var counts = dedup.GetDecisionCounts();
+Check(counts.GetValueOrDefault("suppressed_shared_wake_exact") >= 1 &&
+      counts.GetValueOrDefault("clarification_missing_wake_evidence_exact") >= 1 &&
+      counts.GetValueOrDefault("suppressed_tts_echo") >= 1,
+    "decision counts tracked by reason");
+
+// 5. VoiceArbitrationLedger one-use, expiry, replacement, and forgery checks
+var arbLedger = new VoiceArbitrationLedger(dedupClock);
+var regOk = arbLedger.Register(new VoiceArbitrationRegistration("ref-0123456789abcdef", "wake-100", "sat-a", "sess-a", "winner", "run-a", TtlSeconds: 10));
+Check(regOk && arbLedger.ActiveCount == 1, "arbitration reference registered");
+// Forged satellite fails and consumes/rejects
+Check(arbLedger.Consume("ref-0123456789abcdef", satellite: "sat-forged", session: "sess-a", runId: "run-a") is null, "forged satellite rejected");
+// Re-register and verify one-use consumption
+Check(arbLedger.Register(new VoiceArbitrationRegistration("ref-fedcba9876543210", "wake-101", "sat-a", "sess-a", "winner", "run-a", TtlSeconds: 10)), "re-registered ref");
+var consumed = arbLedger.Consume("ref-fedcba9876543210", satellite: "sat-a", session: "sess-a", runId: "run-a");
+Check(consumed is not null && consumed.WakeId == "wake-101" && consumed.Decision == "winner", "valid one-use ref consumed");
+Check(arbLedger.Consume("ref-fedcba9876543210", satellite: "sat-a", session: "sess-a", runId: "run-a") is null, "one-use ref cannot be replayed");
+// Replacement invalidates prior ref
+Check(arbLedger.Register(new VoiceArbitrationRegistration("ref-old-000000000001", "wake-102", "sat-a", "sess-a", "winner", "run-a", TtlSeconds: 10)), "first ref");
+Check(arbLedger.Register(new VoiceArbitrationRegistration("ref-new-000000000002", "wake-102", "sat-a", "sess-a", "loser", "run-a", TtlSeconds: 10)), "replacement ref");
+Check(arbLedger.Consume("ref-old-000000000001", satellite: "sat-a", session: "sess-a", runId: "run-a") is null, "replaced ref invalidated");
+Check(arbLedger.Consume("ref-new-000000000002", satellite: "sat-a", session: "sess-a", runId: "run-a")?.Decision == "loser", "replacement ref active");
+// Expiry invalidates stale ref
+Check(arbLedger.Register(new VoiceArbitrationRegistration("ref-exp-000000000003", "wake-103", "sat-a", "sess-a", "winner", "run-a", TtlSeconds: 5)), "expiring ref");
+dedupClock.Advance(TimeSpan.FromSeconds(6));
+Check(arbLedger.Consume("ref-exp-000000000003", satellite: "sat-a", session: "sess-a", runId: "run-a") is null, "expired ref rejected");
+// AssistContext strips both diagnostic [lfag-v1] and one-use [lfag-arb-v1] tags before inference
+var taggedMsg = JsonNode.Parse("""{"messages":[{"role":"system","content":"Help.\n[lfag-v1:11111111111111111111111111111111:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\n[lfag-arb-v1:ref-0123456789abcdef]\n"},{"role":"user","content":"Hi"}]}""")!.AsObject();
+var extractedCtx = AssistContext.Extract(taggedMsg);
+Check(extractedCtx is not null && extractedCtx.ArbitrationRef == "ref-0123456789abcdef" &&
+      !taggedMsg["messages"]![0]!["content"]!.ToString().Contains("lfag-"),
+    "AssistContext extracts and strips both lfag-v1 and lfag-arb-v1 tags");
 
 // Pre-tool narration stripping for instant/voice /api/chat tool batches
 var streamWithPreamble = string.Join("\n", new[] {

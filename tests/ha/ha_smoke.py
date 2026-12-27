@@ -724,12 +724,28 @@ async def validate_option_entities():
     await entities["dynamic_label_protected"].async_set_value("protected_zone")
     await entities["dynamic_reference_minutes"].async_set_native_value(23)
     assert entities["dynamic_tool_schema"].current_option == "standard"
+    parallel_lights = entities["dynamic_parallel_light_actions"]
+    assert parallel_lights.available is True and parallel_lights.is_on is False
+    assert parallel_lights.extra_state_attributes["disabled_by_tool_schema"] is False
+    await parallel_lights.async_turn_on()
+    assert entry.options["dynamic_parallel_light_actions"] is True and parallel_lights.is_on is True
     await entities["dynamic_tool_schema"].async_select_option("simple")
     cfg = flow.DynamicEntitiesConfig.from_options(entry.options)
     assert cfg.tool_schema == "simple" and not cfg.v2 and not entry.options["dynamic_api_v2"]
+    assert cfg.parallel_light_actions is True and parallel_lights.available is True and parallel_lights.is_on is True
     await entities["dynamic_tool_schema"].async_select_option("extended")
     cfg = flow.DynamicEntitiesConfig.from_options(entry.options)
     assert cfg.tool_schema == "extended" and cfg.v2 and entry.options["dynamic_api_v2"]
+    assert entry.options["dynamic_parallel_light_actions"] is False
+    assert cfg.parallel_light_actions is False
+    assert parallel_lights.is_on is False and parallel_lights.available is False
+    assert parallel_lights.extra_state_attributes["disabled_by_tool_schema"] is True
+    try:
+        await parallel_lights.async_turn_on()
+    except HomeAssistantError:
+        pass
+    else:
+        raise AssertionError("dynamic_parallel_light_actions must reject turn_on on extended tool schema")
     assert cfg.reference_minutes == 23 and cfg.protection_labels[1] == "protected_zone"
     assert cfg.broad_off == ("remote",)
     private.async_set_context(Context(user_id="viewer"))
@@ -859,4 +875,117 @@ async def validate_export_conversation_debug():
 
 
 asyncio.run(validate_export_conversation_debug())
-print("Home Assistant imports, schema, dashboard, light sentences, web lookup, option entities and satellite cancellation passed.")
+
+
+async def validate_learned_sentences_through_ha_adapter():
+    """B & C smoke: real HA _DynamicTool.async_call + ChatLog + hassil + approval + local repeat."""
+    from types import SimpleNamespace
+    from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.core import Context
+    from homeassistant.helpers import llm
+
+    dynamic = importlib.import_module(PREFIX + ".dynamic_entities")
+    index_mod = importlib.import_module(PREFIX + ".dynamic_entities.index")
+    tools_mod = importlib.import_module(PREFIX + ".dynamic_entities.tools")
+    actions_mod = importlib.import_module(PREFIX + ".dynamic_entities.actions")
+    ls_mgr_mod = importlib.import_module(PREFIX + ".learned_sentences.manager")
+    ls_intent_mod = importlib.import_module(PREFIX + ".learned_sentences.intent_handler")
+
+    with TemporaryDirectory() as config_dir:
+        hass = HomeAssistant(config_dir)
+        hass.services.async_register("conversation", "reload", AsyncMock())
+        lamp_rec = index_mod.EntityRecord(
+            "light.desk_lamp", "light", "Desk Lamp", registry_id="reg-desk-smoke",
+            capabilities=("turn_on", "turn_off", "toggle"),
+        )
+        lamp_state = {"state": "off"}
+        calls = []
+
+        async def _exec(entity_id, domain, action, params, *, user_id=None):
+            calls.append((entity_id, action))
+            lamp_state["state"] = "on" if action == "turn_on" else "off"
+            return actions_mod.ActionInvocationOutcome(True, True, lamp_state["state"])
+
+        reader = SimpleNamespace(
+            is_exposed=lambda *_: True,
+            can_read=lambda *_: True,
+            can_control=lambda *_: True,
+            get_state=lambda eid: tools_mod.LiveEntityState(eid, lamp_state["state"]),
+            area_for_device=lambda *_: (None, None),
+        )
+        gateway = SimpleNamespace(state=ConfigEntryState.LOADED, data={"url": "http://gateway:11434"}, options={})
+        options = {"model": "local-model:latest", "llm_hass_api": [dynamic.PUBLIC_API_ID]}
+        ollama = SimpleNamespace(domain="ollama", data={"url": "http://gateway:11434/"},
+                                 subentries={"agent": SimpleNamespace(data=options)})
+        registry = Mock()
+        registry.async_get.return_value = SimpleNamespace(config_entry_id="ollama", config_subentry_id="agent", device_id=None)
+        hass.config_entries = Mock()
+        hass.config_entries.async_entries.return_value = [gateway]
+        hass.config_entries.async_get_entry.return_value = ollama
+
+        cfg = dynamic.DynamicEntitiesConfig(enabled=True, gateway_local_url=gateway.data["url"])
+        suite = dynamic.DynamicToolSuite(
+            scope=dynamic.ScopeKind.PUBLIC, policy=dynamic.ScopePolicy(cfg),
+            index=index_mod.EntityMetadataIndex(lambda: [lamp_rec]),
+            state_reader=reader,
+            action_controller=actions_mod.ActionController(SimpleNamespace(execute=_exec), actions_mod.ActionReplayGuard()),
+            history_service=None, metrics=dynamic.MetricsRecorder(),
+        )
+        suite.index.rebuild_sync()
+        mgr = ls_mgr_mod.LearnedSentencesManager(
+            hass, "smoke-ls", options={"learned_sentences_min_observations": 2}, config_dir=config_dir
+        )
+        await mgr.async_load()
+        suite.learned_sentences = mgr
+        llm.async_register_api(hass, adapter.DynamicHomeControlAPI(
+            hass, api_id=dynamic.PUBLIC_API_ID, name=dynamic.PUBLIC_API_NAME, suite=suite,
+        ))
+        llm_ctx = llm.LLMContext(
+            platform="ollama", assistant="conversation", context=Context(user_id="u1"),
+            language="en", device_id=None, agent_id="conversation.smoke",
+        )
+        with patch.object(adapter.er, "async_get", return_value=registry):
+            for idx, phrase in enumerate(("Make the desk cozy", "Please make the desk cozy!"), start=1):
+                lamp_state["state"] = "off"
+                user_msg = adapter.ha_chat_log.UserContent(phrase)
+                chat = SimpleNamespace(
+                    conversation_id=f"smoke-conv-{idx}", turn_start=0, turn_active=True, content=[user_msg],
+                )
+                with patch.object(adapter.ha_chat_log, "current_chat_log", Mock(get=lambda c=chat: c)):
+                    api_inst = await llm.async_get_api(hass, dynamic.PUBLIC_API_ID, llm_ctx)
+                    res = await api_inst.async_call_tool(llm.ToolInput(
+                        id=f"tc-{idx}", tool_name="control_entities",
+                        tool_args={"entity_id": "light.desk_lamp", "action": "turn_on"},
+                    ))
+                    assert not res.error and res.data["ok"], res
+                chat.turn_active = False
+                assert mgr._commit_pending_turn((mgr.entry_id, f"smoke-conv-{idx}", user_msg.created.isoformat()))
+
+        pending = mgr.snapshot(suite)["pending"]
+        assert len(pending) == 1, pending
+        approved = await mgr.async_approve(pending[0]["id"], suite=suite)
+        rule_id = approved["approved_rule_id"]
+        # Parse written managed YAML with real hassil
+        yaml_path = ls_yaml.custom_sentence_path(config_dir, "en")
+        compiled = Intents.from_dict(yaml.safe_load(yaml_path.read_text(encoding="utf-8")))
+        hit = recognize_best("Make the desk cozy", compiled, language="en")
+        assert hit and hit.intent.name == ls_yaml.INTENT_TYPE and hit.entities["rule_id"].value == rule_id
+
+        # Execute 3rd turn locally via GatewayLearnedActionIntent (0 LLM calls!)
+        calls.clear()
+        lamp_state["state"] = "off"
+        from homeassistant.helpers import intent as ha_intent
+        intent_handler = ls_intent_mod.GatewayLearnedActionIntent(suite, mgr)
+        intent_obj = ha_intent.Intent(
+            hass, platform="conversation", intent_type=ls_yaml.INTENT_TYPE,
+            slots={"rule_id": {"value": rule_id}}, text_input="Make the desk cozy",
+            context=Context(user_id="u1"), language="en", assistant="conversation",
+        )
+        resp = await intent_handler.async_handle(intent_obj)
+        assert resp.response_type == ha_intent.IntentResponseType.ACTION_DONE, resp
+        assert calls == [("light.desk_lamp", "turn_on")] and lamp_state["state"] == "on"
+        await mgr.async_shutdown()
+
+
+asyncio.run(validate_learned_sentences_through_ha_adapter())
+print("Home Assistant imports, schema, dashboard, light sentences, web lookup, option entities, satellite cancellation and learned sentences adapter passed.")

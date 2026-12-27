@@ -12,6 +12,9 @@
     <Compile Include="../../Routing/OpenAiChatCandidate.cs" Link="OpenAiChatCandidate.cs" />
     <Compile Include="../../Routing/ConversationPrivacy.cs" Link="ConversationPrivacy.cs" />
     <Compile Include="../../Routing/VoiceUtteranceDeduplicator.cs" Link="VoiceUtteranceDeduplicator.cs" />
+    <Compile Include="../../Routing/VoiceArbitrationLedger.cs" Link="VoiceArbitrationLedger.cs" />
+    <Compile Include="../../Scheduling/VoiceSessions.cs" Link="VoiceSessions.cs" />
+    <Compile Include="../../Statistics/AssistContext.cs" Link="AssistContext.cs" />
     <Compile Include="../../Statistics/ConversationTracker.cs" Link="ConversationTracker.cs" />
   </ItemGroup>
 </Project>

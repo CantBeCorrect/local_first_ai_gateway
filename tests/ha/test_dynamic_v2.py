@@ -1110,6 +1110,63 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unavail.get("unavailable_entities"), ["fan.air"], unavail)
         self.assertIn("unavailable", unavail.get("hint", "").lower(), unavail)
 
+    async def test_d_extended_preview_batch_preserves_order_and_bounded_concurrency(self):
+        """Extended preview (v2) dispatches up to 4 concurrent writes and preserves partial/unverified reporting."""
+        recs = [
+            device(f"light.v2_room_{i}", "room", area_name="Room")
+            for i in range(8)
+        ]
+        active = 0
+        peak = 0
+        gates = {r.entity_id: asyncio.Event() for r in recs}
+        entered = {r.entity_id: asyncio.Event() for r in recs}
+
+        class ControlledV2Exec:
+            def __init__(self):
+                self.calls = []
+
+            async def execute(self, entity_id, domain, action, params, *, user_id=None):
+                nonlocal active, peak
+                self.calls.append((entity_id, action))
+                active += 1
+                peak = max(peak, active)
+                entered[entity_id].set()
+                try:
+                    await gates[entity_id].wait()
+                finally:
+                    active -= 1
+                return act_mod.ActionInvocationOutcome(True, True, "off")
+
+        exec_obj = ControlledV2Exec()
+        suite, reader, _, _, _ = make_fixture(
+            {"dynamic_api_v2": True, "dynamic_action_target_limit": 20},
+            executor=exec_obj,
+            now=lambda: self.now,
+            extra=recs,
+        )
+        for r in recs:
+            reader.states[r.entity_id] = tools_mod.LiveEntityState(r.entity_id, "on")
+        engine = EntityAPI(suite)
+        await engine.open()
+
+        eids = [r.entity_id for r in recs]
+        task = asyncio.create_task(suite.call_tool(
+            "control", {"action": "turn_off", "entity_ids": eids}, self.caller, invocation_id="v2-par-8"
+        ))
+        await asyncio.wait_for(asyncio.gather(*(entered[e].wait() for e in eids[:4])), timeout=1.0)
+        self.assertEqual(peak, 4)
+        for e in reversed(eids[:4]):
+            gates[e].set()
+        await asyncio.wait_for(asyncio.gather(*(entered[e].wait() for e in eids[4:])), timeout=1.0)
+        for e in reversed(eids[4:]):
+            gates[e].set()
+        res = await asyncio.wait_for(task, timeout=1.0)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(peak, 4)
+        self.assertEqual([r["entity_id"] for r in res["results"]], eids)
+        await engine.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

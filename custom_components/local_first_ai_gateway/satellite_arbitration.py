@@ -26,6 +26,17 @@ from typing import Any, Awaitable, Callable, Protocol
 _DISALLOWED_AUDIO_METRIC_KINDS = frozenset({"rssi", "wifi_rssi", "signal_strength", "dbm"})
 _STOPWORDS = frozenset({"a", "an", "the", "please"})
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_ORDERED_TOKEN_RE = re.compile(
+    r"[+-]?\d+(?:[.,]\d+)?|°[cf]|°|[%€$£]|[+-]|[^\W\d_]+(?:['\u2019][^\W\d_]+)*",
+    re.UNICODE,
+)
+_NEGATION_TOKENS = frozenset({
+    "no", "not", "never", "without", "dont", "don't", "doesn't", "doesnt", "didn't", "didnt",
+    "won't", "wont", "wouldn't", "wouldnt", "can't", "cant", "cannot", "isn't", "isnt",
+    "aren't", "arent", "shouldn't", "shouldnt", "couldn't", "couldnt", "stop", "cancel",
+    "nein", "nicht", "nichts", "nie", "niemals", "kein", "keine", "keinen", "keiner", "keines",
+    "keinem", "ohne", "stopp", "abbrechen",
+})
 _PCM16_FRAME_MS = 20
 _PCM16_MIN_FRAMES = 12
 _PCM16_NOISE_FLOOR_RMS = 0.001  # -60 dBFS floor clamp prevents silence clicks from faking high SNR
@@ -51,6 +62,7 @@ class ArbitrationOutcome(str, Enum):
     ADMITTED = "admitted"
     ADMITTED_UNCERTAIN = "admitted_uncertain"
     SUPPRESSED_DUPLICATE = "suppressed_duplicate"
+    CONFLICT_UNCERTAIN = "conflict_uncertain"
     REJECTED_STALE = "rejected_stale"
     REJECTED_FAIL_CLOSED = "rejected_fail_closed"
     REJECTED_RATE_LIMITED = "rejected_rate_limited"
@@ -69,6 +81,74 @@ def normalize_phrase(text: str | None) -> str:
         return ""
     tokens = _TOKEN_RE.findall(text.casefold())
     return " ".join(tokens)
+
+
+def tokenize_ordered_command(text: str | None) -> list[str]:
+    """Ordered command tokenizer preserving negation, contractions, signs, decimals, units, and repetitions."""
+    if not text:
+        return []
+    raw_lower = text.casefold().replace("\u2019", "'")
+    tokens: list[str] = []
+    for match in _ORDERED_TOKEN_RE.finditer(raw_lower):
+        tok = match.group(0)
+        if tok in ("+", "-"):
+            start, end = match.span()
+            if start > 0 and end < len(raw_lower) and raw_lower[start - 1].isalpha() and raw_lower[end].isalpha():
+                continue
+        tokens.append(tok)
+    return tokens
+
+
+def make_ordered_transcript_signature(
+    text: str | None,
+    ephemeral_key: bytes,
+) -> tuple[str | None, tuple[str, ...], tuple[bool, ...]]:
+    """Create ephemeral keyed ordered HMAC digests + negation flags. Never retains raw text."""
+    tokens = tokenize_ordered_command(text)
+    if not tokens:
+        return None, (), ()
+    full = hmac.new(ephemeral_key, ("u:" + "\x1f".join(tokens)).encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    ordered = tuple(
+        hmac.new(ephemeral_key, f"t:{tok}".encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+        for tok in tokens
+    )
+    neg_flags = tuple(tok in _NEGATION_TOKENS for tok in tokens)
+    return full, ordered, neg_flags
+
+
+def compare_ordered_transcript_signatures(
+    a_full: str | None,
+    a_tokens: tuple[str, ...],
+    a_neg: tuple[bool, ...],
+    b_full: str | None,
+    b_tokens: tuple[str, ...],
+    b_neg: tuple[bool, ...],
+) -> str:
+    """Compare two ephemeral ordered signatures: 'unknown', 'exact', 'clipped_a_shorter', 'clipped_b_shorter', or 'conflict'."""
+    if not a_tokens or not b_tokens:
+        if a_full and b_full:
+            return "exact" if a_full == b_full else "conflict"
+        return "unknown"
+    if a_full and b_full and a_full == b_full:
+        return "exact"
+    if a_tokens == b_tokens:
+        return "exact"
+    if len(a_tokens) == len(b_tokens):
+        return "conflict"
+    if len(a_tokens) < len(b_tokens):
+        shorter, longer, longer_neg = a_tokens, b_tokens, b_neg
+        kind = "clipped_a_shorter"
+    else:
+        shorter, longer, longer_neg = b_tokens, a_tokens, a_neg
+        kind = "clipped_b_shorter"
+    if len(shorter) < 2:
+        return "conflict"
+    offset = len(longer) - len(shorter)
+    if any(longer_neg[:offset]):
+        return "conflict"
+    if longer[offset:] == shorter:
+        return kind
+    return "conflict"
 
 
 def make_transient_transcript_digests(
@@ -382,6 +462,9 @@ class ArbitrationCandidate:
     presence_signal: PresenceSignal | None = None
     transcript_digest: str | None = None
     transcript_token_digests: frozenset[str] = frozenset()
+    shared_capture_id: str | None = None
+    ordered_transcript_digests: tuple[str, ...] = ()
+    transcript_negation_flags: tuple[bool, ...] = ()
     explicit_independent: bool = False
     already_responding: bool = False
     observation_quality: str = "measured"
@@ -453,6 +536,10 @@ class ArbitrationDecision:
     reason: str = ""
     cluster_id: str | None = None
     audio_score: float | None = None
+    shared_wake_confirmed: bool = False
+    command_conflict: bool = False
+    wake_id: str | None = None
+    evidence_basis: str = ""
 
 
 @dataclass
@@ -498,6 +585,9 @@ class _RecentGrant:
     wake_word_norm: str
     transcript_digest: str | None
     transcript_token_digests: frozenset[str]
+    shared_capture_id: str | None = None
+    ordered_transcript_digests: tuple[str, ...] = ()
+    transcript_negation_flags: tuple[bool, ...] = ()
     winner_processing_started_at: float | None = None
     winner_finished_at: float | None = None
 
@@ -628,6 +718,40 @@ class SatelliteArbitrationCoordinator:
     def make_transient_digests(self, text: str | None) -> tuple[str | None, frozenset[str]]:
         """Create local ephemeral HMAC digests for normalized transcript matching."""
         return make_transient_transcript_digests(text, self._ephemeral_key)
+
+    def make_ordered_signature(self, text: str | None) -> tuple[str | None, tuple[str, ...], tuple[bool, ...]]:
+        """Create local ephemeral ordered HMAC signature + negation flags (no raw text retained)."""
+        return make_ordered_transcript_signature(text, self._ephemeral_key)
+
+    def confirmed_wake_evidence_for(self, run_id: str) -> dict[str, Any] | None:
+        """Return trustworthy shared-wake handoff evidence ONLY when backed by a trusted capture ID
+        or an active HA decision with a unique cluster, overlapping captures, winner and matching commands.
+
+        Time, room and volume alone are inconclusive and return None.
+        """
+        rec = self._records.get(run_id)
+        if rec is None or rec.decision is None:
+            return None
+        dec = rec.decision
+        if not dec.wake_id or not (dec.shared_wake_confirmed or dec.command_conflict):
+            return None
+        if not dec.active_enforced:
+            return None
+        if dec.command_conflict:
+            role = "conflict"
+        elif dec.admitted and dec.winner_run_id == run_id:
+            role = "winner"
+        elif not dec.admitted:
+            role = "loser"
+        else:
+            return None
+        return {
+            "wake_id": dec.wake_id,
+            "decision": role,
+            "winner_run_id": dec.winner_run_id,
+            "winner_satellite_key": dec.winner_satellite_key,
+            "evidence_basis": dec.evidence_basis,
+        }
 
     def register_startup_states(self, states_by_satellite: dict[str, str]) -> None:
         """Record satellites already responding at startup/reload so they are not treated as wakes."""
@@ -1527,44 +1651,129 @@ class SatelliteArbitrationCoordinator:
             if group_key is None:
                 return rec.decision
 
-            # Refresh this satellite's live audio metric.
+            # Refresh this satellite's live audio metric and attach ephemeral ordered transcript signature.
             self._attach_live_audio_locked(rec, now)
+            if transcript_text is not None and transcript_text.strip():
+                t_full, t_ordered, t_neg = self.make_ordered_signature(transcript_text)
+                t_legacy_full, t_legacy_toks = self.make_transient_digests(transcript_text)
+                rec.candidate = replace(
+                    rec.candidate,
+                    transcript_digest=t_full or t_legacy_full,
+                    transcript_token_digests=t_legacy_toks,
+                    ordered_transcript_digests=t_ordered,
+                    transcript_negation_flags=t_neg,
+                )
 
-            # If a sibling already won & started processing, suppress immediately.
+            # If a sibling already won & started processing, check ordered command & shared-wake evidence.
             proc_grant = self._find_processing_grant_locked(rec.candidate, group_key, now)
             if proc_grant is not None:
-                if self.active_enforcement_enabled:
-                    self._counters["duplicate_suppressions"] += 1
-                    rec.state = CandidateState.SUPPRESSED_DUPLICATE
-                    decision = self._finalize_record_decision_locked(
-                        rec,
-                        outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
-                        admitted=False,
-                        winner_run_id=proc_grant.winner_run_id,
-                        winner_satellite_key=proc_grant.winner_satellite_key,
-                        winner_reason="recent_grant_guard",
-                        reason="late_duplicate:winner_already_processing",
-                        now=now,
-                        events_out=events_to_emit,
-                        phase="suppressed",
-                    )
-                    cancels_to_run.append((rec.candidate, group_key, proc_grant.winner_run_id))
+                same_capture = bool(
+                    rec.candidate.shared_capture_id
+                    and proc_grant.shared_capture_id
+                    and rec.candidate.shared_capture_id == proc_grant.shared_capture_id
+                )
+                cmd_cmp = compare_ordered_transcript_signatures(
+                    proc_grant.transcript_digest,
+                    proc_grant.ordered_transcript_digests,
+                    proc_grant.transcript_negation_flags,
+                    rec.candidate.transcript_digest,
+                    rec.candidate.ordered_transcript_digests,
+                    rec.candidate.transcript_negation_flags,
+                )
+                # If both final commands exist and conflict:
+                if cmd_cmp == "conflict":
+                    if same_capture:
+                        # One confirmed wake, conflicting commands after dispatch started:
+                        # retain winner's outcome, block second action, report uncertainty.
+                        wake_id = rec.candidate.shared_capture_id or proc_grant.cluster_id
+                        rec.state = CandidateState.SUPPRESSED_DUPLICATE
+                        decision = self._finalize_record_decision_locked(
+                            rec,
+                            outcome=ArbitrationOutcome.CONFLICT_UNCERTAIN if self.active_enforcement_enabled else ArbitrationOutcome.OBSERVED_DRY_RUN,
+                            admitted=not self.active_enforcement_enabled,
+                            winner_run_id=proc_grant.winner_run_id,
+                            winner_satellite_key=proc_grant.winner_satellite_key,
+                            winner_reason="conflicting_command_after_dispatch",
+                            reason="conflicting_command_after_dispatch",
+                            now=now,
+                            events_out=events_to_emit,
+                            phase="suppressed" if self.active_enforcement_enabled else "observed",
+                            shared_wake_confirmed=True,
+                            command_conflict=True,
+                            wake_id=wake_id,
+                            evidence_basis="shared_capture_id_conflict",
+                        )
+                        self._notify_waiters()
+                    else:
+                        # No shared capture ID and distinct/conflicting final command (e.g. a correction
+                        # like "turn off" after "turn on"): admit independently instead of dropping!
+                        self._counters["admitted_count"] += 1
+                        self._counters["uncertain_admitted_count"] += 1
+                        rec.state = CandidateState.PROCESSING
+                        decision = self._finalize_record_decision_locked(
+                            rec,
+                            outcome=ArbitrationOutcome.ADMITTED_UNCERTAIN,
+                            admitted=True,
+                            winner_run_id=rec.candidate.run_id,
+                            winner_satellite_key=rec.candidate.satellite_key,
+                            winner_reason="distinct_final_command",
+                            uncertainty_reason="distinct_command_without_shared_capture",
+                            reason="admitted_uncertain:distinct_final_command",
+                            now=now,
+                            events_out=events_to_emit,
+                            phase="processing",
+                            shared_wake_confirmed=False,
+                            command_conflict=False,
+                            wake_id=None,
+                            evidence_basis="inconclusive_distinct_command",
+                        )
+                        self._notify_waiters()
                 else:
-                    self._counters["dry_run_observations"] += 1
-                    self._counters["simulated_suppressions"] += 1
-                    decision = self._finalize_record_decision_locked(
-                        rec,
-                        outcome=ArbitrationOutcome.OBSERVED_DRY_RUN,
-                        admitted=True,
-                        winner_run_id=proc_grant.winner_run_id,
-                        winner_satellite_key=proc_grant.winner_satellite_key,
-                        winner_reason="recent_grant_guard",
-                        reason="dry_run_would_suppress_late_duplicate:winner_already_processing",
-                        now=now,
-                        events_out=events_to_emit,
-                        phase="observed",
+                    confirmed_wake = bool(same_capture or cmd_cmp in ("exact", "clipped_a_shorter", "clipped_b_shorter"))
+                    wake_id = (rec.candidate.shared_capture_id or proc_grant.cluster_id) if confirmed_wake else None
+                    ev_basis = (
+                        "shared_capture_id"
+                        if same_capture
+                        else ("confirmed_cluster_matching_command" if confirmed_wake else "inconclusive_no_command_match")
                     )
-                self._notify_waiters()
+                    if self.active_enforcement_enabled:
+                        self._counters["duplicate_suppressions"] += 1
+                        rec.state = CandidateState.SUPPRESSED_DUPLICATE
+                        decision = self._finalize_record_decision_locked(
+                            rec,
+                            outcome=ArbitrationOutcome.SUPPRESSED_DUPLICATE,
+                            admitted=False,
+                            winner_run_id=proc_grant.winner_run_id,
+                            winner_satellite_key=proc_grant.winner_satellite_key,
+                            winner_reason="recent_grant_guard",
+                            reason="late_duplicate:winner_already_processing",
+                            now=now,
+                            events_out=events_to_emit,
+                            phase="suppressed",
+                            shared_wake_confirmed=confirmed_wake,
+                            wake_id=wake_id,
+                            evidence_basis=ev_basis,
+                        )
+                        cancels_to_run.append((rec.candidate, group_key, proc_grant.winner_run_id))
+                    else:
+                        self._counters["dry_run_observations"] += 1
+                        self._counters["simulated_suppressions"] += 1
+                        decision = self._finalize_record_decision_locked(
+                            rec,
+                            outcome=ArbitrationOutcome.OBSERVED_DRY_RUN,
+                            admitted=True,
+                            winner_run_id=proc_grant.winner_run_id,
+                            winner_satellite_key=proc_grant.winner_satellite_key,
+                            winner_reason="recent_grant_guard",
+                            reason="dry_run_would_suppress_late_duplicate:winner_already_processing",
+                            now=now,
+                            events_out=events_to_emit,
+                            phase="observed",
+                            shared_wake_confirmed=False,
+                            wake_id=None,
+                            evidence_basis="dry_run",
+                        )
+                    self._notify_waiters()
 
             # Empty/whitespace transcript must never cancel or beat a sibling that is still listening.
             if decision is None and transcript_text is not None and not transcript_text.strip():
@@ -1767,6 +1976,9 @@ class SatelliteArbitrationCoordinator:
                                     wake_word_norm=normalize_phrase(rec.candidate.wake_word_phrase),
                                     transcript_digest=rec.candidate.transcript_digest,
                                     transcript_token_digests=rec.candidate.transcript_token_digests,
+                                    shared_capture_id=rec.candidate.shared_capture_id,
+                                    ordered_transcript_digests=rec.candidate.ordered_transcript_digests,
+                                    transcript_negation_flags=rec.candidate.transcript_negation_flags,
                                     winner_processing_started_at=now,
                                 )
                             )
@@ -2571,6 +2783,110 @@ class SatelliteArbitrationCoordinator:
             cluster.aborted = True
             return
 
+        # Check for confirmed shared capture ID vs conflicting final commands before dispatch.
+        capture_ids = {r.candidate.shared_capture_id for r in records if r.candidate.shared_capture_id}
+        has_shared_capture = len(records) >= 2 and len(capture_ids) == 1 and all(r.candidate.shared_capture_id for r in records)
+        has_distinct_captures = len(capture_ids) >= 2
+
+        if has_distinct_captures:
+            for rec in records:
+                self._counters["admitted_count"] += 1
+                self._finalize_record_decision_locked(
+                    rec,
+                    outcome=ArbitrationOutcome.ADMITTED if self.active_enforcement_enabled else ArbitrationOutcome.OBSERVED_DRY_RUN,
+                    admitted=True,
+                    winner_run_id=rec.candidate.run_id,
+                    winner_satellite_key=rec.candidate.satellite_key,
+                    winner_reason="distinct_shared_capture_ids",
+                    reason="admitted:distinct_shared_capture_ids",
+                    now=now,
+                    events_out=events_out,
+                    phase="admitted" if self.active_enforcement_enabled else "observed",
+                    shared_wake_confirmed=False,
+                    wake_id=rec.candidate.shared_capture_id,
+                    evidence_basis="distinct_shared_capture_ids",
+                )
+            return
+
+        # Compare ordered final command signatures when all cluster members supply them.
+        with_ordered = [r for r in records if r.candidate.ordered_transcript_digests]
+        all_have_ordered = len(records) >= 2 and len(with_ordered) == len(records)
+        commands_match = False
+        commands_conflict = False
+        complete_preferred: _CandidateRecord | None = None
+        if all_have_ordered:
+            base = records[0]
+            all_compatible = True
+            longest = base
+            for other in records[1:]:
+                cmp_res = compare_ordered_transcript_signatures(
+                    base.candidate.transcript_digest,
+                    base.candidate.ordered_transcript_digests,
+                    base.candidate.transcript_negation_flags,
+                    other.candidate.transcript_digest,
+                    other.candidate.ordered_transcript_digests,
+                    other.candidate.transcript_negation_flags,
+                )
+                if cmp_res == "conflict":
+                    all_compatible = False
+                    commands_conflict = True
+                    break
+                if len(other.candidate.ordered_transcript_digests) > len(longest.candidate.ordered_transcript_digests):
+                    longest = other
+            if all_compatible:
+                commands_match = True
+                if any(
+                    len(r.candidate.ordered_transcript_digests) < len(longest.candidate.ordered_transcript_digests)
+                    for r in records
+                ):
+                    complete_preferred = longest
+
+        # One confirmed wake with conflicting final commands known before dispatch:
+        # ask once and act on neither.
+        if has_shared_capture and commands_conflict and self.active_enforcement_enabled:
+            shared_id = next(iter(capture_ids))
+            for rec in records:
+                rec.state = CandidateState.SUPPRESSED_DUPLICATE
+                self._finalize_record_decision_locked(
+                    rec,
+                    outcome=ArbitrationOutcome.CONFLICT_UNCERTAIN,
+                    admitted=False,
+                    winner_reason="conflicting_commands_pre_dispatch",
+                    reason="conflicting_commands_pre_dispatch",
+                    now=now,
+                    events_out=events_out,
+                    phase="suppressed",
+                    shared_wake_confirmed=True,
+                    command_conflict=True,
+                    wake_id=shared_id,
+                    evidence_basis="shared_capture_id_conflict",
+                )
+            return
+
+        # Without a shared capture ID, conflicting final commands (e.g. "turn on" vs "turn off")
+        # are independent commands — admit both rather than silently dropping either!
+        if not has_shared_capture and commands_conflict:
+            for rec in records:
+                self._counters["admitted_count"] += 1
+                self._counters["uncertain_admitted_count"] += 1
+                self._finalize_record_decision_locked(
+                    rec,
+                    outcome=ArbitrationOutcome.ADMITTED_UNCERTAIN,
+                    admitted=True,
+                    winner_run_id=rec.candidate.run_id,
+                    winner_satellite_key=rec.candidate.satellite_key,
+                    winner_reason="distinct_ordered_commands",
+                    uncertainty_reason="distinct_ordered_commands",
+                    reason="uncertain_independent:distinct_ordered_commands",
+                    now=now,
+                    events_out=events_out,
+                    phase="admitted",
+                    shared_wake_confirmed=False,
+                    wake_id=None,
+                    evidence_basis="inconclusive_distinct_commands",
+                )
+            return
+
         # Check for credible independent simultaneous utterances within the same cluster:
         # 1) Distinct non-empty wake word phrases, OR
         # 2) Both have transcript token digests with 0.0 token overlap.
@@ -2619,8 +2935,32 @@ class SatelliteArbitrationCoordinator:
             "observed_monotonic": now,
         }
 
-        winner_rec = self._records[ranking.ordered_run_ids[0]]
-        loser_recs = [self._records[rid] for rid in ranking.ordered_run_ids[1:]]
+        if complete_preferred is not None:
+            winner_rec = complete_preferred
+            loser_recs = [r for r in records if r is not complete_preferred]
+            cluster.winner_reason = "complete_command_preferred"
+        else:
+            winner_rec = self._records[ranking.ordered_run_ids[0]]
+            loser_recs = [self._records[rid] for rid in ranking.ordered_run_ids[1:]]
+
+        # Trustworthy shared-wake confirmation requires EITHER a trusted shared capture ID
+        # OR an active HA decision with a unique cluster, overlapping captures, a winner, and matching commands.
+        # Time, room and volume alone are inconclusive!
+        cluster_confirmed_wake = bool(
+            self.active_enforcement_enabled
+            and len(records) >= 2
+            and (has_shared_capture or commands_match)
+        )
+        cluster_wake_id = (
+            next(iter(capture_ids))
+            if has_shared_capture
+            else (cluster.cluster_id if cluster_confirmed_wake else None)
+        )
+        cluster_evidence_basis = (
+            "shared_capture_id"
+            if has_shared_capture
+            else ("confirmed_cluster_matching_command" if cluster_confirmed_wake else "inconclusive_time_room_volume_only")
+        )
 
         if not self.active_enforcement_enabled:
             # Dry-run observer mode: never cancels, never claims active protection.
@@ -2693,7 +3033,8 @@ class SatelliteArbitrationCoordinator:
         # Commit atomic grant once.
         cluster.granted_run_id = winner_rec.candidate.run_id
         self._counters["admitted_count"] += 1
-        self._winner_reasons[ranking.winner_reason] = self._winner_reasons.get(ranking.winner_reason, 0) + 1
+        eff_winner_reason = cluster.winner_reason or ranking.winner_reason
+        self._winner_reasons[eff_winner_reason] = self._winner_reasons.get(eff_winner_reason, 0) + 1
         already_processing = winner_rec.pending_processing_at is not None
         winner_rec.state = CandidateState.PROCESSING if already_processing else CandidateState.ADMISSION_GRANTED
         self._finalize_record_decision_locked(
@@ -2702,13 +3043,16 @@ class SatelliteArbitrationCoordinator:
             admitted=True,
             winner_run_id=winner_rec.candidate.run_id,
             winner_satellite_key=winner_rec.candidate.satellite_key,
-            winner_reason=ranking.winner_reason,
+            winner_reason=eff_winner_reason,
             audio_comparable=ranking.audio_comparable,
             audio_skip_reason=ranking.audio_skip_reason,
-            reason=f"admitted:{ranking.winner_reason}",
+            reason=f"admitted:{eff_winner_reason}",
             now=now,
             events_out=events_out,
             phase="processing" if already_processing else "admitted",
+            shared_wake_confirmed=cluster_confirmed_wake,
+            wake_id=cluster_wake_id,
+            evidence_basis=cluster_evidence_basis,
         )
 
         for loser in loser_recs:
@@ -2720,13 +3064,16 @@ class SatelliteArbitrationCoordinator:
                 admitted=False,
                 winner_run_id=winner_rec.candidate.run_id,
                 winner_satellite_key=winner_rec.candidate.satellite_key,
-                winner_reason=ranking.winner_reason,
+                winner_reason=eff_winner_reason,
                 audio_comparable=ranking.audio_comparable,
                 audio_skip_reason=ranking.audio_skip_reason,
-                reason=f"suppressed_duplicate:{ranking.winner_reason}",
+                reason=f"suppressed_duplicate:{eff_winner_reason}",
                 now=now,
                 events_out=events_out,
                 phase="suppressed",
+                shared_wake_confirmed=cluster_confirmed_wake,
+                wake_id=cluster_wake_id,
+                evidence_basis=cluster_evidence_basis,
             )
 
         # Record bounded recent grant for late duplicate guard.
@@ -2744,6 +3091,9 @@ class SatelliteArbitrationCoordinator:
                 wake_word_norm=normalize_phrase(w_cand.wake_word_phrase),
                 transcript_digest=w_cand.transcript_digest,
                 transcript_token_digests=w_cand.transcript_token_digests,
+                shared_capture_id=w_cand.shared_capture_id,
+                ordered_transcript_digests=w_cand.ordered_transcript_digests,
+                transcript_negation_flags=w_cand.transcript_negation_flags,
                 winner_processing_started_at=winner_rec.pending_processing_at,
             )
         )
@@ -2986,6 +3336,10 @@ class SatelliteArbitrationCoordinator:
         audio_comparable: bool = False,
         audio_skip_reason: str | None = None,
         uncertainty_reason: str | None = None,
+        shared_wake_confirmed: bool = False,
+        command_conflict: bool = False,
+        wake_id: str | None = None,
+        evidence_basis: str = "",
     ) -> ArbitrationDecision:
         added_ms = max(0.0, (now - rec.registered_at) * 1000.0)
         self._latency_samples_ms.append(added_ms)
@@ -3008,6 +3362,10 @@ class SatelliteArbitrationCoordinator:
             reason=reason,
             cluster_id=rec.cluster_id,
             audio_score=audio_score,
+            shared_wake_confirmed=shared_wake_confirmed,
+            command_conflict=command_conflict,
+            wake_id=wake_id,
+            evidence_basis=evidence_basis,
         )
         rec.decision = decision
         if outcome == ArbitrationOutcome.REJECTED_STALE:

@@ -918,5 +918,337 @@ class LearnedAliasesAdvisorAndRuntimeConfigTests(unittest.IsolatedAsyncioTestCas
         self.assertEqual(resolve_step_params(step, {"temperature": 22}, temp_min=15, temp_max=26)[0], {"temperature": 22.0})
 
 
+class _FakeChatLog:
+    def __init__(self, conversation_id: str, turn_id: str, utterance: str, *, turn_active: bool = True) -> None:
+        self.conversation_id = conversation_id
+        self.turn_active = turn_active
+        self.turn_start = 0
+        self.content = [
+            SimpleNamespace(role="user", created=turn_id, content=utterance),
+        ]
+
+
+class LearnedSentencesP0LifecycleAndReplayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_p0_b_start_finish_close_both_schemas_and_approval_repeat(self):
+        """B + C acceptance: two turns via Start/Finish/Close -> 1 suggestion -> approve -> restart -> 3rd turn local."""
+        from importlib.util import find_spec
+
+        modes = (False, True) if find_spec("jsonschema") else (False,)
+        for use_v2 in modes:
+            tool_name = "control" if use_v2 else "control_entities"
+            with self.subTest(schema="extended" if use_v2 else "standard"):
+                suite, executor, reader = _build_env(v2=use_v2)
+                if use_v2:
+                    await suite.v2.open()
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    hass = _FakeHass(tmpdir)
+                    store = _MemStore()
+                    clock = [5000.0]
+                    mgr = LearnedSentencesManager(
+                        hass, f"entry-p0-{tool_name}",
+                        options={"learned_sentences_min_observations": 2, "learned_sentences_turn_commit_delay_ms": 250},
+                        store=store, config_dir=tmpdir, now_fn=lambda: clock[0],
+                    )
+                    await mgr.async_load()
+                    caller = scope_mod.CallerInfo(
+                        platform="ollama", assistant="conversation", user_id="u1",
+                        conversation_id="conv-1", language="en",
+                    )
+
+                    # Turn 1: "Make the desk cozy"
+                    log1 = _FakeChatLog("conv-1", "t1", "Make the desk cozy", turn_active=True)
+                    args = {"entity_id": "light.desk_lamp", "action": "turn_on"}
+                    self.assertTrue(mgr.observe_tool_start(
+                        conversation_id="conv-1", turn_id="t1", call_id="call-1",
+                        utterance="Make the desk cozy", language="en",
+                        tool_name=tool_name, chat_log=log1, suite=suite,
+                    ))
+                    res1 = await suite.call_tool(tool_name, args, caller, invocation_id="call-1")
+                    self.assertTrue(res1["ok"], res1)
+                    self.assertTrue(mgr.observe_tool_finish(
+                        conversation_id="conv-1", turn_id="t1", call_id="call-1",
+                        tool_name=tool_name, tool_args=args, result=res1,
+                        snapshot=suite.index.snapshot, scope_policy=suite.policy, suite=suite,
+                    ))
+                    # Turn still active -> must NOT commit yet!
+                    self.assertFalse(mgr._commit_pending_turn((mgr.entry_id, "conv-1", "t1")))
+                    self.assertEqual(len(mgr._observations), 0)
+                    # HA closes turn -> commits count=1, 0 suggestions!
+                    log1.turn_active = False
+                    self.assertTrue(mgr._commit_pending_turn((mgr.entry_id, "conv-1", "t1")))
+                    self.assertEqual(len(mgr._observations), 1)
+                    obs = next(iter(mgr._observations.values()))
+                    self.assertEqual(obs.count, 1)
+                    self.assertEqual(mgr.sensor_value(), 0)
+
+                    # Reset lamp between turns & Turn 2: "Please make the desk cozy!"
+                    reader.states["light.desk_lamp"] = tools_mod.LiveEntityState("light.desk_lamp", "off", "2026-12-27T00:00:00Z", {"supported_color_modes": ["rgb"], "brightness": 0})
+                    clock[0] += 10
+                    log2 = _FakeChatLog("conv-2", "t2", "Please make the desk cozy!", turn_active=True)
+                    caller2 = scope_mod.CallerInfo(
+                        platform="ollama", assistant="conversation", user_id="u1",
+                        conversation_id="conv-2", language="en",
+                    )
+                    self.assertTrue(mgr.observe_tool_start(
+                        conversation_id="conv-2", turn_id="t2", call_id="call-2",
+                        utterance="Please make the desk cozy!", language="en",
+                        tool_name=tool_name, chat_log=log2, suite=suite,
+                    ))
+                    res2 = await suite.call_tool(tool_name, args, caller2, invocation_id="call-2")
+                    self.assertTrue(mgr.observe_tool_finish(
+                        conversation_id="conv-2", turn_id="t2", call_id="call-2",
+                        tool_name=tool_name, tool_args=args, result=res2,
+                        snapshot=suite.index.snapshot, scope_policy=suite.policy, suite=suite,
+                    ))
+                    log2.turn_active = False
+                    self.assertTrue(mgr._commit_pending_turn((mgr.entry_id, "conv-2", "t2")))
+                    self.assertEqual(len(mgr._observations), 1)
+                    self.assertEqual(next(iter(mgr._observations.values())).count, 2)
+                    snap_view = mgr.snapshot(suite)
+                    self.assertEqual(len(snap_view["pending"]), 1)
+                    self.assertEqual(len(snap_view["active"]), 0)
+
+                    # Approve explicitly, reload conversation, survive restart, execute 3rd turn locally
+                    rec_id = snap_view["pending"][0]["id"]
+                    approved = await mgr.async_approve(rec_id, suite=suite)
+                    rule_id = approved["approved_rule_id"]
+                    self.assertEqual(hass.services.calls[-1], ("conversation", "reload", {"language": "en"}))
+                    await mgr.async_shutdown()
+
+                    # Fresh manager instance simulating HA restart
+                    mgr_restarted = LearnedSentencesManager(
+                        hass, mgr.entry_id, options={"learned_sentences_min_observations": 2},
+                        store=store, config_dir=tmpdir, now_fn=lambda: clock[0],
+                    )
+                    await mgr_restarted.async_load()
+                    self.assertIsNotNone(mgr_restarted.get_active_rule(rule_id))
+
+                    # Reset lamp & run 3rd turn via local learned intent handler (0 model calls!)
+                    executor.calls.clear()
+                    handler = GatewayLearnedActionIntent(suite, mgr_restarted)
+                    intent_obj, resp = _make_intent(rule_id)
+                    await handler.async_handle(intent_obj)
+                    self.assertIsNone(resp.error_code)
+                    self.assertEqual(resp.speech, "Done.")
+                    self.assertEqual(len(executor.calls), 1)
+                    self.assertEqual(executor.calls[0][0], "light.desk_lamp")
+                    self.assertEqual(executor.calls[0][2], "turn_on")
+                    await mgr_restarted.async_shutdown()
+
+    async def test_p0_b_late_web_search_after_1500ms_and_external_tool_veto(self):
+        """Control then web search after 1,500 ms (or external tool in chat log) produces zero observations."""
+        suite, _, _ = _build_env()
+        clock = [1000.0]
+        mgr = LearnedSentencesManager(
+            None, "e-web", options={"learned_sentences_min_observations": 1, "learned_sentences_turn_commit_delay_ms": 1500},
+            now_fn=lambda: clock[0],
+        )
+        await mgr.async_load()
+        ok_res = {"ok": True, "status": "completed", "results": [{"entity_id": "light.desk_lamp", "action": "turn_on", "status": "completed", "service_accepted": True, "state_verified": True}]}
+        log = _FakeChatLog("c-web", "t-web", "Make the desk cozy", turn_active=True)
+
+        mgr.observe_tool_start(
+            conversation_id="c-web", turn_id="t-web", call_id="c1",
+            utterance="Make the desk cozy", language="en", tool_name="control", chat_log=log, suite=suite,
+        )
+        mgr.observe_tool_finish(
+            conversation_id="c-web", turn_id="t-web", call_id="c1",
+            tool_name="control", tool_args={"entity_id": "light.desk_lamp", "action": "turn_on"},
+            result=ok_res, snapshot=suite.index.snapshot, scope_policy=suite.policy, suite=suite,
+        )
+        # Advance > 1,500 ms while HA turn is still active -> recheck waits, does NOT commit!
+        clock[0] += 2.0
+        self.assertFalse(mgr._commit_pending_turn((mgr.entry_id, "c-web", "t-web")))
+        # Web search runs AFTER 1,500 ms -> vetoes turn & drops text/steps immediately!
+        mgr.observe_tool_start(
+            conversation_id="c-web", turn_id="t-web", call_id="c2",
+            utterance="Make the desk cozy", language="en", tool_name="search_web", chat_log=log, suite=suite,
+        )
+        pending_entry = mgr._pending_turns[(mgr.entry_id, "c-web", "t-web")]
+        self.assertTrue(pending_entry.disqualified)
+        self.assertEqual(pending_entry.raw_utterance, "")
+        self.assertEqual(pending_entry.steps, [])
+        # Turn closes -> zero observations and zero pending entries!
+        log.turn_active = False
+        self.assertFalse(mgr._commit_pending_turn((mgr.entry_id, "c-web", "t-web")))
+        self.assertEqual(len(mgr._observations), 0)
+        self.assertEqual(len(mgr._pending_turns), 0)
+
+        # External tool recorded in HA chat_log outside our adapter -> vetoed on close!
+        log_ext = _FakeChatLog("c-ext", "t-ext", "Make the desk cozy", turn_active=True)
+        mgr.observe_tool_start(
+            conversation_id="c-ext", turn_id="t-ext", call_id="c3",
+            utterance="Make the desk cozy", language="en", tool_name="control", chat_log=log_ext, suite=suite,
+        )
+        mgr.observe_tool_finish(
+            conversation_id="c-ext", turn_id="t-ext", call_id="c3",
+            tool_name="control", tool_args={"entity_id": "light.desk_lamp", "action": "turn_on"},
+            result=ok_res, snapshot=suite.index.snapshot, scope_policy=suite.policy, suite=suite,
+        )
+        log_ext.content.append(SimpleNamespace(tool_calls=[SimpleNamespace(tool_name="hass_builtin_timer", id="ext-1")]))
+        log_ext.turn_active = False
+        self.assertFalse(mgr._commit_pending_turn((mgr.entry_id, "c-ext", "t-ext")))
+        self.assertEqual(len(mgr._observations), 0)
+        await mgr.async_shutdown()
+
+    async def test_p0_b_concurrent_calls_error_expiry_late_callback_and_capacity(self):
+        """Two concurrent calls, error veto, 180s expiry, late callback, capacity cap (128), and disable/shutdown."""
+        suite, _, _ = _build_env()
+        clock = [2000.0]
+        mgr = LearnedSentencesManager(
+            None, "e-bound", options={"learned_sentences_min_observations": 1}, now_fn=lambda: clock[0],
+        )
+        await mgr.async_load()
+        res1 = {"ok": True, "status": "completed", "results": [{"entity_id": "light.desk_lamp", "action": "turn_on", "status": "completed", "service_accepted": True, "state_verified": True}]}
+        res2 = {"ok": True, "status": "completed", "results": [{"entity_id": "switch.bias_light", "action": "turn_on", "status": "completed", "service_accepted": True, "state_verified": True}]}
+
+        # 1. Two concurrent control calls in one turn -> 1 observation after both finish
+        log_conc = _FakeChatLog("c-conc", "t-conc", "Evening work setup", turn_active=True)
+        mgr.observe_tool_start(conversation_id="c-conc", turn_id="t-conc", call_id="a", utterance="Evening work setup", language="en", tool_name="control", chat_log=log_conc)
+        mgr.observe_tool_start(conversation_id="c-conc", turn_id="t-conc", call_id="b", utterance="Evening work setup", language="en", tool_name="control", chat_log=log_conc)
+        mgr.observe_tool_finish(conversation_id="c-conc", turn_id="t-conc", call_id="a", tool_name="control", tool_args={"entity_id": "light.desk_lamp", "action": "turn_on"}, result=res1, snapshot=suite.index.snapshot, scope_policy=suite.policy)
+        # Call b still in flight -> must NOT commit even if turn_active were False
+        self.assertFalse(mgr._commit_pending_turn((mgr.entry_id, "c-conc", "t-conc")))
+        mgr.observe_tool_finish(conversation_id="c-conc", turn_id="t-conc", call_id="b", tool_name="control", tool_args={"entity_id": "switch.bias_light", "action": "turn_on"}, result=res2, snapshot=suite.index.snapshot, scope_policy=suite.policy)
+        log_conc.turn_active = False
+        self.assertTrue(mgr._commit_pending_turn((mgr.entry_id, "c-conc", "t-conc")))
+        self.assertEqual(len(mgr._observations), 1)
+        self.assertEqual(len(next(iter(mgr._observations.values())).steps), 2)
+
+        # 2. Exception/cancellation vetoes turn
+        mgr.observe_tool_start(conversation_id="c-err", turn_id="t-err", call_id="e1", utterance="Error desk setup", language="en", tool_name="control")
+        mgr.observe_tool_error(conversation_id="c-err", turn_id="t-err", call_id="e1", tool_name="control")
+        self.assertFalse(mgr._commit_pending_turn((mgr.entry_id, "c-err", "t-err")))
+        self.assertEqual(len(mgr._observations), 1)
+
+        # 3. Timeout / expiry past 180s + late callback cannot create or reopen entry
+        mgr.observe_tool_start(conversation_id="c-exp", turn_id="t-exp", call_id="x1", utterance="Stale desk setup", language="en", tool_name="control")
+        clock[0] += 185.0
+        pruned = mgr.prune_pending_turns()
+        self.assertGreaterEqual(pruned, 1)
+        self.assertEqual(len(mgr._pending_turns), 0)
+        # Late completion must NOT create or reopen
+        self.assertFalse(mgr.observe_tool_finish(
+            conversation_id="c-exp", turn_id="t-exp", call_id="x1",
+            tool_name="control", tool_args={"entity_id": "light.desk_lamp", "action": "turn_on"},
+            result=res1, snapshot=suite.index.snapshot, scope_policy=suite.policy,
+        ))
+        self.assertEqual(len(mgr._pending_turns), 0)
+        self.assertEqual(len(mgr._observations), 1)
+
+        # 4. Bounded memory at 128 open entries: 129th refused
+        for i in range(128):
+            self.assertTrue(mgr.observe_tool_start(
+                conversation_id=f"cap-{i}", turn_id="t1", call_id="c1",
+                utterance=f"Make desk lamp scene {i}", language="en", tool_name="control",
+            ))
+        self.assertEqual(len(mgr._pending_turns), 128)
+        self.assertFalse(mgr.observe_tool_start(
+            conversation_id="cap-128", turn_id="t1", call_id="c1",
+            utterance="Make desk lamp scene 128", language="en", tool_name="control",
+        ))
+        self.assertEqual(len(mgr._pending_turns), 128)
+
+        # 5. Disabling learning cancels pending turns and refuses new observations
+        mgr.configure({"learned_sentences_enabled": False})
+        self.assertEqual(len(mgr._pending_turns), 0)
+        self.assertFalse(mgr.observe_tool_start(
+            conversation_id="dis-1", turn_id="t1", call_id="c1",
+            utterance="Make desk cozy", language="en", tool_name="control",
+        ))
+        await mgr.async_shutdown()
+
+    async def test_p0_c_negative_checks_and_replay_guard_on_toggle(self):
+        """C: pause, revoke control, unexpose Assist, identity change, protection, and replay guard on toggle."""
+        from importlib.util import find_spec
+
+        modes = (False, True) if find_spec("jsonschema") else (False,)
+        for use_v2 in modes:
+            with self.subTest(v2=use_v2):
+                suite, executor, reader = _build_env(v2=use_v2)
+                if use_v2:
+                    await suite.v2.open()
+                mgr = LearnedSentencesManager(None, f"e-c-{use_v2}", options={"learned_sentences_min_observations": 1})
+                await mgr.async_load()
+                toggle_res = {
+                    "ok": True, "status": "completed",
+                    "results": [{"entity_id": "light.desk_lamp", "action": "toggle", "status": "completed", "service_accepted": True, "state_verified": True}],
+                }
+                mgr.observe_tool_call(
+                    conversation_id="c1", turn_id="t1", utterance="flip desk lamp", language="en",
+                    tool_name="control", tool_args={"entity_id": "light.desk_lamp", "action": "toggle"},
+                    result=toggle_res, snapshot=suite.index.snapshot, scope_policy=suite.policy, commit_immediately=True,
+                )
+                rec_id = mgr.snapshot(suite)["pending"][0]["id"]
+                rule_id = (await mgr.async_approve(rec_id, suite=suite))["approved_rule_id"]
+                handler = GatewayLearnedActionIntent(suite, mgr)
+
+                # 1. Missing reliable context.id -> skips non-idempotent toggle (0 actions!)
+                intent_no_key, resp_no_key = _make_intent(rule_id)
+                intent_no_key.context = SimpleNamespace(id=None, user_id="u1")
+                await handler.async_handle(intent_no_key)
+                self.assertIsNotNone(resp_no_key.error_code)
+                self.assertEqual(len(executor.calls), 0)
+
+                # 2. Duplicate callback with same context.id -> toggles ONCE, never twice!
+                intent_dup1, resp_dup1 = _make_intent(rule_id)
+                intent_dup1.context = SimpleNamespace(id="ctx-toggle-1", user_id="u1")
+                await handler.async_handle(intent_dup1)
+                self.assertIsNone(resp_dup1.error_code)
+                self.assertEqual(len(executor.calls), 1)
+                self.assertEqual(mgr.get_active_rule(rule_id).hit_count, 1)
+
+                intent_dup2, resp_dup2 = _make_intent(rule_id)
+                intent_dup2.context = SimpleNamespace(id="ctx-toggle-1", user_id="u1")
+                await handler.async_handle(intent_dup2)
+                self.assertEqual(len(executor.calls), 1, "Duplicate callback toggled twice!")
+                self.assertEqual(mgr.get_active_rule(rule_id).hit_count, 1)
+
+                # 3. Unexpose from native Assist (independently of gateway protection labels) -> 0 actions!
+                executor.calls.clear()
+                reader.exposed.discard("light.desk_lamp")
+                intent_unexp, resp_unexp = _make_intent(rule_id)
+                intent_unexp.context = SimpleNamespace(id="ctx-unexp", user_id="u1")
+                await handler.async_handle(intent_unexp)
+                self.assertIsNotNone(resp_unexp.error_code)
+                self.assertEqual(len(executor.calls), 0)
+                self.assertEqual(mgr.get_active_rule(rule_id).stale_reason, "entity_not_exposed_to_assist")
+                reader.exposed.add("light.desk_lamp")
+
+                # 4. Revoke control permission -> 0 actions!
+                reader.controllable = set()
+                intent_perm, resp_perm = _make_intent(rule_id)
+                intent_perm.context = SimpleNamespace(id="ctx-perm", user_id="u1")
+                await handler.async_handle(intent_perm)
+                self.assertIsNotNone(resp_perm.error_code)
+                self.assertEqual(len(executor.calls), 0)
+                reader.controllable = None
+
+                # 5. Replace entity identity -> 0 actions!
+                orig_records = list(suite.index.snapshot.sorted_records)
+                replaced_records = [
+                    replace(r, registry_id="reg-desk-REPLACED") if r.entity_id == "light.desk_lamp" else r
+                    for r in orig_records
+                ]
+                suite.index._loader = lambda: replaced_records
+                await suite.index.async_rebuild_now()
+                intent_idchg, resp_idchg = _make_intent(rule_id)
+                intent_idchg.context = SimpleNamespace(id="ctx-idchg", user_id="u1")
+                await handler.async_handle(intent_idchg)
+                self.assertIsNotNone(resp_idchg.error_code)
+                self.assertEqual(len(executor.calls), 0)
+                self.assertEqual(mgr.get_active_rule(rule_id).stale_reason, "entity_identity_changed")
+
+                # Restore identity, then pause rule -> 0 actions!
+                suite.index._loader = lambda: orig_records
+                await suite.index.async_rebuild_now()
+                await mgr.async_set_rule_enabled(rule_id, False, suite=suite)
+                intent_paused, resp_paused = _make_intent(rule_id)
+                intent_paused.context = SimpleNamespace(id="ctx-paused", user_id="u1")
+                await handler.async_handle(intent_paused)
+                self.assertIsNotNone(resp_paused.error_code)
+                self.assertEqual(len(executor.calls), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

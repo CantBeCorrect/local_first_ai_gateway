@@ -745,6 +745,7 @@ class HaSatelliteArbitrationObserver:
         satellite_areas: dict[str, tuple[str | None, str | None]] | None = None,
         presence_resolver: Callable[..., PresenceSignal | None] | None = None,
         session_for: Callable[[str], str | None] | None = None,
+        voice_bridge: Any = None,
     ) -> None:
         self.hass = hass
         self.entry = entry
@@ -758,6 +759,7 @@ class HaSatelliteArbitrationObserver:
         self._satellite_areas = dict(satellite_areas or {})
         self._presence_resolver = presence_resolver or resolve_live_presence_signal
         self._session_for = session_for
+        self._voice_bridge = voice_bridge
         self._unsubscribe: Any = None
         self._seq_by_entity: dict[str, int] = {}
         self._active_run_by_entity: dict[str, str] = {}
@@ -829,6 +831,8 @@ class HaSatelliteArbitrationObserver:
                     for other_eid, other_phase in list(self._last_phase_by_entity.items()):
                         if other_eid != entity_id and other_phase == "listening":
                             refresh_fn(other_eid)
+                if self._voice_bridge is not None and hasattr(self._voice_bridge, "bind_arbitration_run"):
+                    self._voice_bridge.bind_arbitration_run(entity_id, run_id)
                 candidate = ArbitrationCandidate(
                     run_id=run_id,
                     satellite_key=entity_id,
@@ -841,7 +845,22 @@ class HaSatelliteArbitrationObserver:
                     presence_signal=presence_signal,
                     observation_quality="measured",
                 )
-                await self.coordinator.submit_and_wait(candidate)
+                decision = await self.coordinator.submit_and_wait(candidate)
+                if (
+                    self._voice_bridge is not None
+                    and hasattr(self._voice_bridge, "async_register_arbitration_decision")
+                    and hasattr(self.coordinator, "confirmed_wake_evidence_for")
+                ):
+                    evidence = self.coordinator.confirmed_wake_evidence_for(run_id)
+                    if evidence is not None:
+                        await self._voice_bridge.async_register_arbitration_decision(
+                            entity_id,
+                            wake_id=evidence["wake_id"],
+                            decision=evidence["decision"],
+                            arb_run_id=run_id,
+                            winner_entity=evidence.get("winner_satellite_key"),
+                            winner_run_id=evidence.get("winner_run_id"),
+                        )
             elif phase == "processing":
                 run_id = self._active_run_by_entity.get(entity_id)
                 if run_id:

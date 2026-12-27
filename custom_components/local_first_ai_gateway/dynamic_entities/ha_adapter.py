@@ -9,6 +9,7 @@ import inspect
 import logging
 import time
 from typing import Any
+import uuid
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -234,6 +235,15 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
             continue
         state = states_by_id.get(entry.entity_id)
         device = dev_reg.async_get(entry.device_id) if entry.device_id else None
+        bridge_id: str | None = None
+        if device is not None and getattr(device, "via_device_id", None):
+            cur_bridge = device.via_device_id
+            seen_bridges: set[str] = {device.id} if getattr(device, "id", None) else set()
+            while cur_bridge and cur_bridge not in seen_bridges:
+                seen_bridges.add(cur_bridge)
+                bridge_id = cur_bridge
+                parent_dev = dev_reg.async_get(cur_bridge)
+                cur_bridge = getattr(parent_dev, "via_device_id", None) if parent_dev is not None else None
         effective_area_id = entry.area_id or (device.area_id if device else None)
         area_name, area_aliases, floor_id, floor_name, floor_aliases = _area_and_floor(effective_area_id)
         attrs = state.attributes if state is not None else {}
@@ -283,6 +293,7 @@ def load_entity_records_from_hass(hass: Any) -> list[EntityRecord]:
                 group_member_ids=member_ids,
                 device_id=entry.device_id,
                 device_name=(device.name_by_user or device.name) if device is not None else None,
+                bridge_id=bridge_id,
                 platform=getattr(entry, "platform", None),
                 translation_key=getattr(entry, "translation_key", None),
             )
@@ -1090,7 +1101,15 @@ if HA_AVAILABLE:
                 if acknowledgement and runtime.status.data.get("voiceLocalAcknowledgements") is not True:
                     return ""
                 satellites = runtime.voice_options_snapshot[0] if runtime.voice_options_snapshot else ()
-                return assist_tag(entry.entry_id, caller.conversation_id, caller.device_id, satellites, er.async_get(hass))
+                registry = er.async_get(hass)
+                tag = assist_tag(entry.entry_id, caller.conversation_id, caller.device_id, satellites, registry)
+                if not acknowledgement:
+                    bridge = getattr(runtime, "voice_sessions", None)
+                    if bridge is not None and hasattr(bridge, "consume_arbitration_ref"):
+                        arb_tag = bridge.consume_arbitration_ref(caller.device_id, registry)
+                        if arb_tag:
+                            tag += arb_tag
+                return tag
         return ""
 
     def _brave_search_key(hass: HomeAssistant, suite: DynamicToolSuite, caller: CallerInfo) -> str | None:
@@ -1112,15 +1131,24 @@ if HA_AVAILABLE:
                 return entry.options.get(CONF_BRAVE_SEARCH_KEY)
         return None
 
-    def _user_turn():
-        """Use HA-authored user turns only. LLM arguments cannot supply consent."""
+    def _user_turn_with_log():
+        """Capture HA-authored user turn and active ChatLog once. LLM arguments cannot supply consent."""
         if ha_chat_log is None or not (log := ha_chat_log.current_chat_log.get()) or not getattr(log, "content", None):
-            return None
+            return None, None
         users = [m for m in log.content if isinstance(m, ha_chat_log.UserContent)]
         if not users or users[-1] not in log.content[log.turn_start:]:
-            return None
-        return (users[-1].created.isoformat(), users[-1].content,
-                users[-2].created.isoformat() if len(users) > 1 else None)
+            return None, None
+        turn = (
+            users[-1].created.isoformat(),
+            users[-1].content,
+            users[-2].created.isoformat() if len(users) > 1 else None,
+        )
+        return turn, log
+
+    def _user_turn():
+        """Use HA-authored user turns only. LLM arguments cannot supply consent."""
+        turn, _ = _user_turn_with_log()
+        return turn
 
 
     class _DynamicTool(llm.Tool):
@@ -1146,21 +1174,26 @@ if HA_AVAILABLE:
             self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
         ) -> Any:
             caller = inspect_ollama_caller(hass, llm_context)
+            turn, active_chat_log = _user_turn_with_log()
+            lang = caller.language or getattr(hass.config, "language", "en")
+            call_id = getattr(tool_input, "id", None) or uuid.uuid4().hex
             learned = getattr(self._suite, "learned_sentences", None)
-            if learned is not None and (turn := _user_turn()) is not None:
+            if learned is not None and turn is not None:
                 try:
-                    learned.observe_tool_call(
+                    learned.observe_tool_start(
                         conversation_id=caller.conversation_id,
                         turn_id=turn[0],
+                        call_id=call_id,
                         utterance=turn[1],
-                        language=caller.language or getattr(hass.config, "language", "en"),
+                        language=lang,
                         tool_name=self.name,
+                        chat_log=active_chat_log,
+                        suite=self._suite,
                     )
                 except Exception:  # noqa: BLE001
-                    pass
+                    _LOGGER.debug("Learned sentences start observation skipped", exc_info=True)
             if hasattr(self._suite.state_reader, "async_warm_user"):
                 await self._suite.state_reader.async_warm_user(caller.user_id)
-            turn = _user_turn()
             marks = _voice_action_marks(hass, caller) if self.name in ("control", "control_entities") else None
             token = _action_marks.set(marks)
             try:
@@ -1171,16 +1204,26 @@ if HA_AVAILABLE:
                     invocation_id=getattr(tool_input, "id", None),
                     turn=turn if self._suite.v2 else None,
                 )
+            except BaseException:
+                if learned is not None and turn is not None:
+                    try:
+                        learned.observe_tool_error(
+                            conversation_id=caller.conversation_id,
+                            turn_id=turn[0],
+                            call_id=call_id,
+                            tool_name=self.name,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
             finally:
                 _action_marks.reset(token)
-            learned = getattr(self._suite, "learned_sentences", None)
             if learned is not None and turn is not None:
                 try:
-                    learned.observe_tool_call(
+                    learned.observe_tool_finish(
                         conversation_id=caller.conversation_id,
                         turn_id=turn[0],
-                        utterance=turn[1],
-                        language=caller.language or getattr(hass.config, "language", "en"),
+                        call_id=call_id,
                         tool_name=self.name,
                         tool_args=tool_input.tool_args,
                         result=result,
@@ -1189,7 +1232,7 @@ if HA_AVAILABLE:
                         suite=self._suite,
                     )
                 except Exception:  # noqa: BLE001
-                    _LOGGER.debug("Learned sentences observation skipped", exc_info=True)
+                    _LOGGER.debug("Learned sentences finish observation skipped", exc_info=True)
             if self.name in ("control", "control_entities") and caller.agent_model in (
                 "gateway-voice:latest", "gateway-voice-private:latest", "gateway-voice", "gateway-voice-private"
             ):
@@ -1235,25 +1278,58 @@ if HA_AVAILABLE:
             from ..web_lookup import async_search_web
 
             caller = inspect_ollama_caller(hass, llm_context)
+            turn, active_chat_log = _user_turn_with_log()
+            call_id = getattr(tool_input, "id", None) or uuid.uuid4().hex
             learned = getattr(self._suite, "learned_sentences", None)
-            if learned is not None and (turn := _user_turn()) is not None:
+            if learned is not None and turn is not None:
                 try:
-                    learned.observe_tool_call(
+                    learned.observe_tool_start(
                         conversation_id=caller.conversation_id,
                         turn_id=turn[0],
+                        call_id=call_id,
                         utterance=turn[1],
                         language=caller.language or getattr(hass.config, "language", "en"),
                         tool_name=self.name,
+                        chat_log=active_chat_log,
+                        suite=self._suite,
                     )
                 except Exception:  # noqa: BLE001
                     pass
             verification = self._suite.policy.verify_caller(self._suite.scope, caller)
             key = _brave_search_key(hass, self._suite, caller) if verification.allowed else None
-            if key and self._suite.active:
-                result = await async_search_web(async_get_clientsession(hass), tool_input.tool_args.get("query"), key)
-                result, _ = enforce_result_byte_budget(result, self._suite.policy.config.result_bytes)
-            else:
-                result = {"ok": False, "error": "Web search is unavailable for this conversation."}
+            try:
+                if key and self._suite.active:
+                    result = await async_search_web(async_get_clientsession(hass), tool_input.tool_args.get("query"), key)
+                    result, _ = enforce_result_byte_budget(result, self._suite.policy.config.result_bytes)
+                else:
+                    result = {"ok": False, "error": "Web search is unavailable for this conversation."}
+            except BaseException:
+                if learned is not None and turn is not None:
+                    try:
+                        learned.observe_tool_error(
+                            conversation_id=caller.conversation_id,
+                            turn_id=turn[0],
+                            call_id=call_id,
+                            tool_name=self.name,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+            if learned is not None and turn is not None:
+                try:
+                    learned.observe_tool_finish(
+                        conversation_id=caller.conversation_id,
+                        turn_id=turn[0],
+                        call_id=call_id,
+                        tool_name=self.name,
+                        tool_args=tool_input.tool_args,
+                        result=result,
+                        snapshot=self._suite.index.snapshot,
+                        scope_policy=self._suite.policy,
+                        suite=self._suite,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             if hasattr(llm, "ToolResult"):
                 return llm.ToolResult(data=result, error=not result["ok"])
             return result
