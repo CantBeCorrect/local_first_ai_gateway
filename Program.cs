@@ -103,6 +103,7 @@ var log = app.Logger;
 var power = new PowerCoordinator(agentHash is not null, log: message => log.LogInformation("{PowerDecision}",message));
 var exchangeRates=new ExchangeRates(Path.TrimEndingDirectorySeparator(cacheDir)+".exchange-rates.json",client,log);
 var usage = new UsageLedger(builder.Configuration["Management:UsageFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".usage.json", log,exchangeRate:cfg=>exchangeRates.View(cfg).UsdToEur);
+var electricity = new ElectricityTracker();
 var conversations = new ConversationTracker();
 var utteranceDeduplicator = new VoiceUtteranceDeduplicator();
 using var acknowledgements = new VoiceAcknowledgements();
@@ -1192,6 +1193,20 @@ app.MapPost("/gateway/manage/pricing/refresh", (Func<HttpContext,Task<IResult>>)
     if(cfg.UsdToEurRateMicros==0) await exchangeRates.RefreshAsync(true,ctx.RequestAborted);
     return Results.Json(pricing.Status(cfg,exchangeRates.View(cfg)));
 }));
+app.MapGet("/gateway/manage/electricity/status", () => Results.Json(electricity.Status(CurrentSettings())));
+app.MapPost("/gateway/manage/electricity/telemetry", (Func<HttpContext,Task<IResult>>)(async ctx => {
+    if (!ctx.Request.HasJsonContentType()) return Results.Json(new { error = "JSON payload required." }, statusCode: 415);
+    ElectricityTelemetry? payload;
+    try { payload = await ctx.Request.ReadFromJsonAsync<ElectricityTelemetry>(SettingsStore.Json, ctx.RequestAborted); }
+    catch (JsonException) { return Results.BadRequest(new { error = "Invalid electricity telemetry." }); }
+    catch (BadHttpRequestException ex) { return Results.Json(new { error = "Invalid electricity telemetry." }, statusCode: ex.StatusCode); }
+    if (payload is null) return Results.BadRequest(new { error = "Electricity telemetry required." });
+    var cfg = CurrentSettings();
+    electricity.UpdateTelemetry(payload);
+    var cur = electricity.CurrentTelemetry;
+    usage.UpdateDailyBasePriceShare(cfg, cur.BasePriceMonthly, cur.HouseDailyEnergyKwh, cur.Currency ?? cfg.Currency);
+    return Results.Json(electricity.Status(cfg));
+}));
 // Deferred payloads/results are accessible only to authenticated management clients.
 app.MapGet("/gateway/manage/deferred", () => { lock(admission) return Results.Json(deferred.Status(settings)); });
 app.MapPost("/gateway/manage/deferred", (Func<HttpContext,Task<IResult>>)(async ctx => {
@@ -1266,7 +1281,9 @@ app.MapPost("/gateway/agent/gpu-attribution", (GpuAttribution sample) => {
     if(sample.Reliable && sample.EffectiveProtectedPercent is <=10 && sample.CollectionMilliseconds<=cfg.GpuAttributionMaxAgeSeconds*1000 && sample.ManagedOllamaPercent is double managed) runnerCancellation.ObserveSample(System.Diagnostics.Stopwatch.GetTimestamp(),managed,sample.ObservationWindowMilliseconds,sample.CollectionMilliseconds);
     else runnerCancellation.InvalidateSamples();
     bool externalBusy = false;
+    bool localWorkActive = false;
     lock(admission) {
+        localWorkActive = PowerBusy();
         deferredLocalSignal.Pulse();
         var protection=ProtectionStatus();
         if(protection.BlockLocal) prefill.Cancel();
@@ -1282,6 +1299,7 @@ app.MapPost("/gateway/agent/gpu-attribution", (GpuAttribution sample) => {
             ? audioPipeline.UnloadDesktopWhisperGpuAsync(cfg, "desktop_protection_external_busy", app.Lifetime.ApplicationStopping)
             : audioPipeline.NotifyModelLoadStartingAsync(cfg, "desktop_protection_external_busy", app.Lifetime.ApplicationStopping);
     }
+    electricity.ObserveGpuPower(sample.GpuPowerMilliwatts, localWorkActive);
     return Results.Json(new {received=true});
 });
 app.MapPost("/gateway/agent/audio-tse", (HttpContext ctx, AgentAudioTseReport report) => {
@@ -1377,7 +1395,7 @@ app.MapGet("/gateway/status", async (CancellationToken ct) => {
     return Results.Json(new { ollamaReachable = reachable, assistContextV1 = observedRouter.Enabled, voiceLocalAcknowledgements = observed.VoiceLocalAcknowledgements, queue = snapshot.Queue,
         active = workActive || powerPending, desktopWorkActive,
         localModelReady = observedRouter.LatestReady, warmupStage = observedRouter.WarmupStage, runnerContext=observedRouter.RunnerStatus(),
-        cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voicePrefill=prefill.Status(), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), audio=audioPipeline.Status(observed),audioPersistence=clipWriter.Status(), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
+        cloudActive = observedRouter.CloudActive, cloudEnabled = observedRouter.CloudEnabled, inferenceAuthRequired = inferenceHash is not null, power = powerStatus, usage = usage.Snapshot(observed), electricity = electricity.Status(observed), pricing=pricing.Status(observed,exchangeRates.View(observed)), exchangeRate=exchangeRates.View(observed), deployment=deploymentStatus, deferred=deferredStatus, modelHealth=models.Health(observed.LocalModel, observed.Profiles.Values.Select(p=>p.LocalModelOverride).Where(m=>!string.IsNullOrWhiteSpace(m))), localModels=models.CachedInventory.Take(64).Select(m=>new {id=m.Id,running=m.Running,vramBytes=m.VramBytes,loadedContext=m.LoadedContext}).ToArray(), desktopProtection=desktopProtectionStatus, voiceHoldRemainingSeconds=snapshot.VoiceHoldRemainingSeconds, voiceSessionCount=snapshot.VoiceSessionCount, voicePreparation=voicePrep.Status(observed,observedRouter.TargetModelForProfile(observed.VoicePreparationProfile)), voicePrefill=prefill.Status(), voiceTelemetry=voiceRuns.Summary(observed.VoiceTelemetryRetentionDays,observed.VoiceTelemetryMaxRows), audio=audioPipeline.Status(observed),audioPersistence=clipWriter.Status(), cancellationEvidence=runnerCancellation.Snapshot(), gamingEviction=Volatile.Read(ref gamingEviction) });
 });
 // Metadata only; do not expose prompts, model request bodies or client addresses.
 app.MapGet("/gateway/queue", (HttpContext ctx) => {
@@ -2215,13 +2233,21 @@ async Task DeferredLoopAsync(CancellationToken stopping) {
                 }
                 try {
                     var duration=System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
-                    if(dispatched) usage.Local(cfg,transportSuccess,duration);
+                    var rowId=finalRecord?job.Id:Guid.NewGuid();
+                    LocalElectricityCost? localElec=null;
+                    if(dispatched) {
+                        string ownState; Guid? ownWake;
+                        lock(admission) { ownState=power.OwnershipState; ownWake=power.CurrentWakeId; }
+                        localElec=electricity.RecordLocalTurn(rowId,started,duration,cfg,ownState,ownWake);
+                        var curElec=electricity.CurrentTelemetry;
+                        usage.Local(cfg,transportSuccess,duration,localElec?.ActiveKwh??0,localElec?.ActiveCost??0m,localElec?.Currency,curElec.BasePriceMonthly,curElec.HouseDailyEnergyKwh);
+                    }
                     if(cfg.HistoryEnabled) {
                         var finishedAt=DateTimeOffset.UtcNow;
-                        history.Record(new HistoryRow(finalRecord?job.Id:Guid.NewGuid(),job.CreatedAt,startedAt,finishedAt,job.Messages is null?"/api/generate":"/api/chat",null,"deferred",job.Model,job.Policy??"deferred","background",job.AllowCloud,
+                        history.Record(new HistoryRow(rowId,job.CreatedAt,startedAt,finishedAt,job.Messages is null?"/api/generate":"/api/chat",null,"deferred",job.Model,job.Policy??"deferred","background",job.AllowCloud,
                             dispatched?"local":null,null,dispatched?job.Model:null,error.Length==0?"deferred_execution":error,
                             Math.Max(0,(startedAt-job.CreatedAt).TotalSeconds),duration,Math.Max(0,(finishedAt-job.CreatedAt).TotalSeconds),inputTokens,outputTokens,
-                            dispatched?0m:null,dispatched?1:0,responseStatus??0,state,ReportedLoadSeconds:reportedLoad),cfg.HistoryRetentionDays,cfg.HistoryMaxRows);
+                            dispatched?0m:null,dispatched?1:0,responseStatus??0,state,ReportedLoadSeconds:reportedLoad,LocalElectricityCost:localElec),cfg.HistoryRetentionDays,cfg.HistoryMaxRows);
                     }
                 }
                 finally {
@@ -2427,23 +2453,42 @@ async Task<IResult> AgentEndpoint(HttpContext ctx, bool authorize) {
     catch (JsonException) { return Results.BadRequest(new { error="Invalid agent report." }); }
     catch (BadHttpRequestException ex) { return Results.Json(new { error="Invalid agent report." },statusCode:ex.StatusCode); }
     if (report is null) return Results.BadRequest(new { error="Agent report required." });
+    string? syncOwnState = null; Guid? syncWakeId = null; RuntimeSettings? syncCfg = null;
+    IResult result;
     lock (admission) {
         try {
             if(!PowerCoordinator.SupportsProtocol(report.ProtocolVersion)) {
                 power.ObserveIncompatibleProtocol(report.ProtocolVersion,report.TransitionId);
                 operations.ObserveProtocol(false);
-                return Results.BadRequest(new {error="Unsupported agent protocol; power commands disabled.",minimumProtocol=1,maximumProtocol=2});
+                syncOwnState=power.OwnershipState; syncWakeId=power.CurrentWakeId; syncCfg=settings;
+                result = Results.BadRequest(new {error="Unsupported agent protocol; power commands disabled.",minimumProtocol=1,maximumProtocol=2});
             }
-            if (authorize) return Results.Json(new { action=power.Authorize(settings, report, PowerBusy() || operations.Blocked || ProtectionStatus().BlockLocal,operations.DelayForWindowsUpdate(settings,installedVersion)) });
-            var directive=power.Heartbeat(settings, report, PowerBusy() || operations.Blocked || ProtectionStatus().BlockLocal,operations.DelayForWindowsUpdate(settings,installedVersion));
-            operations.ObserveProtocol(true);
-            deferredLocalSignal.Pulse();
-            if (Operations.ValidRelease(report.AgentVersion)) Volatile.Write(ref activeStamp,activeStamp with { Agent=report.AgentVersion });
-            var notify=operations.ShouldNotifyWindows(settings,installedVersion,report.AgentVersion,directive.RestoreAction=="none");
-            // Do not delay or cancel already authorized power operations for a mere check.
-            return Results.Json(directive with { CheckForUpdate=notify && directive.RestoreAction=="none" });
+            else if (authorize) {
+                var act = power.Authorize(settings, report, PowerBusy() || operations.Blocked || ProtectionStatus().BlockLocal,operations.DelayForWindowsUpdate(settings,installedVersion));
+                syncOwnState=power.OwnershipState; syncWakeId=power.CurrentWakeId; syncCfg=settings;
+                result = Results.Json(new { action=act });
+            }
+            else {
+                var directive=power.Heartbeat(settings, report, PowerBusy() || operations.Blocked || ProtectionStatus().BlockLocal,operations.DelayForWindowsUpdate(settings,installedVersion));
+                syncOwnState=power.OwnershipState; syncWakeId=power.CurrentWakeId; syncCfg=settings;
+                operations.ObserveProtocol(true);
+                deferredLocalSignal.Pulse();
+                if (Operations.ValidRelease(report.AgentVersion)) Volatile.Write(ref activeStamp,activeStamp with { Agent=report.AgentVersion });
+                var notify=operations.ShouldNotifyWindows(settings,installedVersion,report.AgentVersion,directive.RestoreAction=="none");
+                // Do not delay or cancel already authorized power operations for a mere check.
+                result = Results.Json(directive with { CheckForUpdate=notify && directive.RestoreAction=="none" });
+            }
         } catch (SettingsException ex) { return Results.BadRequest(new { error=ex.Message }); }
     }
+    if (syncOwnState is not null && syncCfg is not null) SyncElectricityWake(syncCfg, syncOwnState, syncWakeId);
+    return result;
+}
+void SyncElectricityWake(RuntimeSettings cfg, string ownershipState, Guid? wakeId) {
+    var amortized = electricity.SyncWakeOwnership(ownershipState, wakeId, cfg);
+    if (amortized is null) return;
+    if (amortized.TurnUpdates.Count > 0) history.UpdateLocalElectricityCosts(amortized.TurnUpdates);
+    var cur = electricity.CurrentTelemetry;
+    usage.RecordLocalWakeOverhead(cfg, amortized.WakeCooldownKwh, amortized.WakeCooldownCost, amortized.Currency, cur.BasePriceMonthly, cur.HouseDailyEnergyKwh);
 }
 async Task<bool> Probe(CancellationToken ct) {
     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -2476,9 +2521,19 @@ async Task<bool> EnsureAwake(CancellationToken ct, InferenceScheduler.Lease? lea
             while (true) {
                 token.ThrowIfCancellationRequested();
                 if (DateTimeOffset.UtcNow >= nextWake) {
-                    if(!wakeIntentNoted) { lock(admission) power.NoteWake(settings); wakeIntentNoted=true; }
+                    if(!wakeIntentNoted) {
+                        string ws; Guid? wid; RuntimeSettings wcfg;
+                        lock(admission) { power.NoteWake(settings); ws=power.OwnershipState; wid=power.CurrentWakeId; wcfg=settings; }
+                        SyncElectricityWake(wcfg, ws, wid);
+                        wakeIntentNoted=true;
+                    }
                     try { await SendWakePacket(token); }
-                    catch { lock(admission) power.WakeSendFailed(); throw; }
+                    catch {
+                        string ws; Guid? wid; RuntimeSettings wcfg;
+                        lock(admission) { power.WakeSendFailed(); ws=power.OwnershipState; wid=power.CurrentWakeId; wcfg=settings; }
+                        SyncElectricityWake(wcfg, ws, wid);
+                        throw;
+                    }
                     log.LogInformation("Wake-on-LAN packet sent to {Broadcast}", broadcast);
                     nextWake = DateTimeOffset.UtcNow.AddSeconds(settings.WakeRetrySeconds);
                 }
@@ -2879,6 +2934,7 @@ async Task SpeculateChat(HttpContext ctx,JsonObject input,byte[] localBody,strin
             localAttempt.Observation.FailureDetail,localAttempt.Outcome=="cancelled"?cancellationReason:null,prepared,preparedAfter,localAttempt.Observation.PromptEvalCachedCount,localAttempt.Observation.InputTokens,policy.LocalFallbackMilliseconds,adaptive.Item2,
             localAttempt.Timeline(observed),cloudAttempt.Timeline(observed),selectedAtSeconds);
         observed?.AccountHandover(metrics,localAttempt.Observation,cloudAttempt.Observation);
+        if(observed is not null) electricity.RebindTurnId(localAttempt.Observation.Id,observed.Id);
         if(detached) {
             // No real response or accepted conversation state is accessed by this
             // task. It owns the isolated transport, admission hold and cancellation.
@@ -3095,7 +3151,17 @@ async Task ForwardLocal(HttpContext ctx, byte[]? body, CancellationToken ct,stri
             catch(Exception e) when(e is JsonException or InvalidOperationException or OperationCanceledException or HttpRequestException) { }
         }
     }
-    finally { if(ct.IsCancellationRequested && !success) gpuWork.MarkCancelled(); observation?.FinishDispatch(success,observation.InputTokens,observation.OutputTokens,0m); usage.Local(settings, success, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds); }
+    finally {
+        if(ct.IsCancellationRequested && !success) gpuWork.MarkCancelled();
+        var elapsedSec = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
+        string ownState; Guid? ownWake;
+        lock(admission) { ownState = power.OwnershipState; ownWake = power.CurrentWakeId; }
+        var localElec = observation is not null ? electricity.RecordLocalTurn(observation.Id, started, elapsedSec, settings, ownState, ownWake) : null;
+        if(observation is not null && localElec is not null) observation.LocalElectricityCost = localElec;
+        observation?.FinishDispatch(success,observation.InputTokens,observation.OutputTokens,0m);
+        var curElec = electricity.CurrentTelemetry;
+        usage.Local(settings, success, elapsedSec, localElec?.ActiveKwh ?? 0, localElec?.ActiveCost ?? 0m, localElec?.Currency, curElec.BasePriceMonthly, curElec.HouseDailyEnergyKwh);
+    }
 }
 async Task Forward(HttpContext ctx, byte[]? body, CancellationToken ct, ResolvedDeliveryPolicy? deliveryPolicy = null, long? dispatchStarted = null) {
     using var request = MakeRequest(ctx, body);

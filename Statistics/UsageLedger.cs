@@ -18,11 +18,20 @@ public sealed class UsageRow
     public long OutputTokens { get; set; }
     public decimal KnownCostUsd { get; set; }
     public double SuccessfulSeconds { get; set; }
+    public double LocalActiveKwh { get; set; }
+    public double LocalWakeCooldownKwh { get; set; }
+    public decimal LocalActiveCost { get; set; }
+    public decimal LocalWakeCooldownCost { get; set; }
+    public decimal LocalBasePriceShare { get; set; }
+    public string? LocalCostCurrency { get; set; }
     public Dictionary<string,long> Reasons { get; set; } = new();
 }
 public sealed record UsageTicket(string Day, string Provider, string Model);
 public sealed record UsageTotals(long Attempts, long Successes, long Failures, long UnknownCost,
-    long InputTokens, long OutputTokens, decimal KnownCostUsd, double? AverageLatencySeconds, decimal? KnownCostEur=null);
+    long InputTokens, long OutputTokens, decimal KnownCostUsd, double? AverageLatencySeconds, decimal? KnownCostEur=null,
+    double LocalActiveKwh=0, double LocalWakeCooldownKwh=0, double LocalTotalKwh=0,
+    decimal LocalActiveCost=0m, decimal LocalWakeCooldownCost=0m, decimal LocalBasePriceShare=0m,
+    decimal LocalTotalCost=0m, string? LocalCostCurrency=null);
 
 public sealed class UsageLedger
 {
@@ -43,7 +52,9 @@ public sealed class UsageLedger
                 if (loaded.Any(r => r is null || r.Provider is null || r.Model is null || r.Reasons is null ||
                     !DateOnly.TryParseExact(r.Day,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out _) ||
                     r.Attempts < 0 || r.Successes < 0 || r.Failures < 0 || r.UnknownCost < 0 || r.UnknownCost > r.Attempts ||
-                    r.InputTokens < 0 || r.OutputTokens < 0 || r.KnownCostUsd < 0 || !double.IsFinite(r.SuccessfulSeconds) || r.SuccessfulSeconds < 0))
+                    r.InputTokens < 0 || r.OutputTokens < 0 || r.KnownCostUsd < 0 || !double.IsFinite(r.SuccessfulSeconds) || r.SuccessfulSeconds < 0 ||
+                    !double.IsFinite(r.LocalActiveKwh) || r.LocalActiveKwh < 0 || !double.IsFinite(r.LocalWakeCooldownKwh) || r.LocalWakeCooldownKwh < 0 ||
+                    r.LocalActiveCost < 0 || r.LocalWakeCooldownCost < 0 || r.LocalBasePriceShare < 0))
                     throw new JsonException("Invalid usage aggregates.");
                 rows = loaded;
             }
@@ -78,9 +89,23 @@ public sealed class UsageLedger
     private static UsageTotals Total(IEnumerable<UsageRow> source)
     {
         var a = source.ToArray(); var successes = a.Sum(x => x.Successes);
+        var activeKwh = a.Sum(x => x.LocalActiveKwh);
+        var wakeKwh = a.Sum(x => x.LocalWakeCooldownKwh);
+        var activeCost = a.Sum(x => x.LocalActiveCost);
+        var wakeCost = a.Sum(x => x.LocalWakeCooldownCost);
+        var baseShare = a.Sum(x => x.LocalBasePriceShare);
+        var localCurrency = a.Select(x => x.LocalCostCurrency).LastOrDefault(c => !string.IsNullOrEmpty(c));
         return new(a.Sum(x => x.Attempts), successes, a.Sum(x => x.Failures), a.Sum(x => x.UnknownCost),
             a.Sum(x => x.InputTokens), a.Sum(x => x.OutputTokens), a.Sum(x => x.KnownCostUsd),
-            successes == 0 ? null : Math.Round(a.Sum(x => x.SuccessfulSeconds) / successes, 3));
+            successes == 0 ? null : Math.Round(a.Sum(x => x.SuccessfulSeconds) / successes, 3),
+            LocalActiveKwh: activeKwh,
+            LocalWakeCooldownKwh: wakeKwh,
+            LocalTotalKwh: activeKwh + wakeKwh,
+            LocalActiveCost: activeCost,
+            LocalWakeCooldownCost: wakeCost,
+            LocalBasePriceShare: baseShare,
+            LocalTotalCost: activeCost + wakeCost + baseShare,
+            LocalCostCurrency: localCurrency);
     }
     private IEnumerable<UsageRow> Cloud => rows.Where(r => r.Provider.Length > 0);
     private static bool Within(IEnumerable<UsageRow> scope, string prefix, int cents,decimal? rate)
@@ -124,13 +149,52 @@ public sealed class UsageLedger
             Save(cfg.UsageRetentionDays);
         }
     }
-    public void Local(RuntimeSettings cfg, bool success, double seconds)
+    public void Local(RuntimeSettings cfg, bool success, double seconds, double activeKwh = 0, decimal activeCost = 0m, string? costCurrency = null, decimal? basePriceMonthly = null, double? houseDailyEnergyKwh = null)
     {
         lock (gate) {
             var row = Row(Today,"",""); row.Attempts++;
             if (success) { row.Successes++; row.SuccessfulSeconds += seconds; } else row.Failures++;
+            if (double.IsFinite(activeKwh) && activeKwh > 0) row.LocalActiveKwh += activeKwh;
+            if (activeCost > 0) row.LocalActiveCost += activeCost;
+            if (!string.IsNullOrEmpty(costCurrency)) row.LocalCostCurrency = costCurrency;
+            UpdateBaseShareLocked(row, basePriceMonthly, houseDailyEnergyKwh);
             Save(cfg.UsageRetentionDays);
         }
+    }
+    public void RecordLocalWakeOverhead(RuntimeSettings cfg, double wakeCooldownKwh, decimal wakeCooldownCost, string? costCurrency = null, decimal? basePriceMonthly = null, double? houseDailyEnergyKwh = null)
+    {
+        if ((!double.IsFinite(wakeCooldownKwh) || wakeCooldownKwh <= 0) && wakeCooldownCost <= 0) return;
+        lock (gate) {
+            var row = Row(Today,"","");
+            if (double.IsFinite(wakeCooldownKwh) && wakeCooldownKwh > 0) row.LocalWakeCooldownKwh += wakeCooldownKwh;
+            if (wakeCooldownCost > 0) row.LocalWakeCooldownCost += wakeCooldownCost;
+            if (!string.IsNullOrEmpty(costCurrency)) row.LocalCostCurrency = costCurrency;
+            UpdateBaseShareLocked(row, basePriceMonthly, houseDailyEnergyKwh);
+            Save(cfg.UsageRetentionDays);
+        }
+    }
+    public void UpdateDailyBasePriceShare(RuntimeSettings cfg, decimal? basePriceMonthly, double? houseDailyEnergyKwh, string? costCurrency = null)
+    {
+        lock (gate) {
+            var row = rows.Find(r => r.Day == Today && r.Provider == "" && r.Model == "");
+            if (row is null) return;
+            var prev = row.LocalBasePriceShare;
+            if (!string.IsNullOrEmpty(costCurrency) && string.IsNullOrEmpty(row.LocalCostCurrency)) row.LocalCostCurrency = costCurrency;
+            UpdateBaseShareLocked(row, basePriceMonthly, houseDailyEnergyKwh);
+            if (row.LocalBasePriceShare != prev) Save(cfg.UsageRetentionDays);
+        }
+    }
+    private void UpdateBaseShareLocked(UsageRow row, decimal? basePriceMonthly, double? houseDailyEnergyKwh)
+    {
+        if (basePriceMonthly is not decimal monthly || monthly <= 0) return;
+        if (houseDailyEnergyKwh is not double houseKwh || !double.IsFinite(houseKwh) || houseKwh <= 0) return;
+        double localKwh = row.LocalActiveKwh + row.LocalWakeCooldownKwh;
+        if (localKwh <= 0) { row.LocalBasePriceShare = 0m; return; }
+        var now = clock.GetUtcNow();
+        int daysInMonth = DateTime.DaysInMonth(now.Year, now.Month);
+        decimal dailyBase = monthly / daysInMonth;
+        decimal ratio = Math.Min(1m, (decimal)localKwh / (decimal)houseKwh);
+        row.LocalBasePriceShare = dailyBase * ratio;
     }
     public double Latency(string provider, string model)
     {

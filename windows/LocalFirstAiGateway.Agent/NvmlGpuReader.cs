@@ -35,6 +35,7 @@ internal sealed unsafe class NvmlGpuReader : IDisposable
     private delegate* unmanaged[Cdecl]<IntPtr, NvmlMemory*, int> getMemoryInfo;
     private delegate* unmanaged[Cdecl]<IntPtr, uint, uint*, int> getTemperature;
     private delegate* unmanaged[Cdecl]<IntPtr, NvmlUtilization*, int> getUtilization;
+    private delegate* unmanaged[Cdecl]<IntPtr, uint*, int> getPowerUsage;
 
     public bool IsAvailable => !unavailable && (initialized || TryInitialize());
 
@@ -79,7 +80,11 @@ internal sealed unsafe class NvmlGpuReader : IDisposable
                 NvmlUtilization rawUtil = default;
                 if (getUtilization != null && getUtilization(handle, &rawUtil) == NvmlSuccess && rawUtil.Gpu <= 100)
                     util = (int)rawUtil.Gpu;
-                list.Add(new(name, vramTotal, vramUsed, temp, util));
+                int? powerMw = null;
+                uint rawPowerMw = 0;
+                if (getPowerUsage != null && getPowerUsage(handle, &rawPowerMw) == NvmlSuccess && rawPowerMw <= 2_000_000)
+                    powerMw = (int)rawPowerMw;
+                list.Add(new(name, vramTotal, vramUsed, temp, util, powerMw));
             }
             gpus = list.ToArray();
             return true;
@@ -127,6 +132,7 @@ internal sealed unsafe class NvmlGpuReader : IDisposable
         }
         NativeLibrary.TryGetExport(library, "nvmlDeviceGetTemperature", out var pTemp);
         NativeLibrary.TryGetExport(library, "nvmlDeviceGetUtilizationRates", out var pUtil);
+        NativeLibrary.TryGetExport(library, "nvmlDeviceGetPowerUsage", out var pPower);
 
         initV2 = (delegate* unmanaged[Cdecl]<int>)pInit;
         shutdown = (delegate* unmanaged[Cdecl]<int>)pShutdown;
@@ -136,6 +142,7 @@ internal sealed unsafe class NvmlGpuReader : IDisposable
         getMemoryInfo = (delegate* unmanaged[Cdecl]<IntPtr, NvmlMemory*, int>)pMem;
         getTemperature = pTemp != IntPtr.Zero ? (delegate* unmanaged[Cdecl]<IntPtr, uint, uint*, int>)pTemp : null;
         getUtilization = pUtil != IntPtr.Zero ? (delegate* unmanaged[Cdecl]<IntPtr, NvmlUtilization*, int>)pUtil : null;
+        getPowerUsage = pPower != IntPtr.Zero ? (delegate* unmanaged[Cdecl]<IntPtr, uint*, int>)pPower : null;
 
         if (initV2() != NvmlSuccess)
         {

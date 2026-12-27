@@ -4,6 +4,51 @@ const fmtTime = v => typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? new
 const fmtNum = v => typeof v === 'number' && Number.isFinite(v) ? v.toLocaleString(undefined, {maximumFractionDigits: 2}) : '—';
 const fmtSec = v => typeof v === 'number' && Number.isFinite(v) ? `${fmtNum(v)} s` : '—';
 const fmtCost = (v, currency='USD', rate=1) => typeof v === 'number' && Number.isFinite(v) && typeof rate==='number' && Number.isFinite(rate) && rate>0 ? (currency==='EUR'?'€':'$') + (v*rate).toFixed(6).replace(/0+$/, '').replace(/\.$/, '') : 'Unknown';
+const fmtMoney = (v, currency='USD') => {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 'Unknown';
+  const c = String(currency || 'USD').toUpperCase();
+  const sym = c === 'EUR' ? '€' : c === 'USD' ? '$' : c === 'GBP' ? '£' : `${c} `;
+  return `${sym}${v.toFixed(4)}`;
+};
+const fmtWh = (kwh) => typeof kwh === 'number' && Number.isFinite(kwh) ? `${(kwh * 1000).toFixed(2)} Wh` : '—';
+function localCostBreakdownText(elec) {
+  if (!elec || typeof elec.totalCost !== 'number') return '';
+  const c = elec.currency || 'USD';
+  if (elec.attributionMode === 'owned_wake') {
+    if (elec.pendingAmortization) {
+      return `Active: ${fmtMoney(elec.activeCost, c)} (${fmtWh(elec.activeKwh)}) · Wake & cooldown pending until sleep`;
+    }
+    return `Active: ${fmtMoney(elec.activeCost, c)} (${fmtWh(elec.activeKwh)}) · Wake & cooldown: ${fmtMoney(elec.wakeCooldownCost, c)} (${fmtWh(elec.wakeCooldownKwh)})`;
+  }
+  return `Marginal GPU (desktop running): ${fmtMoney(elec.activeCost, c)} (${fmtWh(elec.activeKwh)})`;
+}
+function buildLocalCostNode(elec) {
+  if (!elec || typeof elec.totalCost !== 'number') return null;
+  const wrap = element('span', null, 'local-cost-wrap');
+  const tip = localCostBreakdownText(elec);
+  const label = `⚡ ${fmtMoney(elec.totalCost, elec.currency)}${elec.pendingAmortization ? '*' : ''}`;
+  const val = element('span', label, 'local-cost-val muted');
+  val.title = tip;
+  wrap.append(val);
+  const hasBreakdown = elec.attributionMode === 'owned_wake' || elec.wakeCooldownCost > 0;
+  if (hasBreakdown) {
+    const infoBtn = element('button', 'ⓘ', 'local-cost-info');
+    infoBtn.type = 'button';
+    infoBtn.title = tip;
+    infoBtn.setAttribute('aria-label', tip);
+    infoBtn.setAttribute('aria-expanded', 'false');
+    const inline = element('span', `(${elec.pendingAmortization ? `active ${fmtMoney(elec.activeCost, elec.currency)}, wake pending` : `active ${fmtMoney(elec.activeCost, elec.currency)} + wake/cooldown ${fmtMoney(elec.wakeCooldownCost, elec.currency)}`})`, 'local-cost-detail muted');
+    inline.hidden = true;
+    infoBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      inline.hidden = !inline.hidden;
+      infoBtn.setAttribute('aria-expanded', String(!inline.hidden));
+    });
+    wrap.append(infoBtn, inline);
+  }
+  return wrap;
+}
 const fields = [
   ['Request ID','id'], ['Submitted','submittedAt',fmtTime], ['Started','startedAt',fmtTime], ['Completed','completedAt',fmtTime],
   ['Source (caller supplied)','source'], ['Conversation','conversationId'], ['Grouping','conversationAttribution'], ['Endpoint','endpoint'],
@@ -712,7 +757,11 @@ function buildTurnSummary(row, costText) {
 
   const right = element('div', null, 'turn-head-right');
   if (validTime(row.totalSeconds)) right.append(element('span', fmtSec(row.totalSeconds), 'turn-dur'));
-  if (costText && costText !== 'Unknown') right.append(element('span', costText, 'muted'));
+  const localNode = buildLocalCostNode(row.localElectricityCost);
+  if (localNode) right.append(localNode);
+  if (costText && costText !== 'Unknown' && !(localNode && row.route === 'local' && row.estimatedApiCostUsd === 0)) {
+    right.append(element('span', costText, 'muted'));
+  }
 
   top.append(left, right);
   sum.append(top);
@@ -1066,7 +1115,11 @@ class GatewayHistoryCard extends HTMLElement {
       .turn-head-left { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
       .turn-head-left::before { content:'▸'; font-size:.82rem; color:var(--secondary-text-color); transition:transform .12s; }
       details[open] > .turn-summary .turn-head-left::before { transform:rotate(90deg); }
-      .turn-head-right { display:flex; align-items:center; gap:8px; flex:none; font-variant-numeric:tabular-nums; }
+      .turn-head-right { display:flex; align-items:center; flex-wrap:wrap; justify-content:flex-end; gap:8px; flex:none; font-variant-numeric:tabular-nums; }
+      .local-cost-wrap { display:inline-flex; align-items:center; gap:4px; flex-wrap:wrap; }
+      .local-cost-info { border:none; background:transparent; color:var(--secondary-text-color); cursor:pointer; padding:0 2px; font-size:.82rem; line-height:1; border-radius:4px; }
+      .local-cost-info:hover, .local-cost-info:focus-visible { color:var(--primary-color); outline:none; }
+      .local-cost-detail { font-size:.76rem; }
       .turn-time { font-weight:600; font-size:.87rem; }
       .turn-dur { font-weight:600; font-size:.87rem; }
       .turn-voice { display:grid; gap:5px; padding-inline-start:14px; }
@@ -1322,7 +1375,11 @@ class GatewayHistoryCard extends HTMLElement {
       const section=element('div',null,'group');
       section.append(element('h3',grouped?(first.source||'Conversation'):'Individual request'));
       const known=rows.filter(r=>typeof r.estimatedApiCostUsd==='number');const total=known.reduce((sum,r)=>sum+r.estimatedApiCostUsd,0);
-      section.append(element('div',`${rows.length} request${rows.length===1?'':'s'} · known API cost ${this.cost(total)}${known.length<rows.length?' + unknown costs':''}${grouped?' · '+(first.conversationAttribution||'explicit'):''}`,'muted'));
+      const localElecRows=rows.filter(r=>typeof r.localElectricityCost?.totalCost==='number');
+      const localElecTotal=localElecRows.reduce((sum,r)=>sum+r.localElectricityCost.totalCost,0);
+      const localElecCurrency=localElecRows[0]?.localElectricityCost?.currency||this.currency;
+      const localSummary=localElecRows.length?` · local electricity ${fmtMoney(localElecTotal,localElecCurrency)}`:'';
+      section.append(element('div',`${rows.length} request${rows.length===1?'':'s'} · known API cost ${this.cost(total)}${known.length<rows.length?' + unknown costs':''}${localSummary}${grouped?' · '+(first.conversationAttribution||'explicit'):''}`,'muted'));
       if(grouped){section.append(element('div',first.conversationId,'muted'));}
       const groupActions=element('div',null,'toolbar');
       if(grouped){groupActions.append(this.button('Filter this conversation',()=>{this.controls.conversation.value=first.conversationId;this.controls.source.value=first.source||'';this.filters={...this.filters,conversation:first.conversationId};if(first.source)this.filters.source=first.source;else delete this.filters.source;this.offset=0;this.load();}));}
@@ -1342,6 +1399,13 @@ class GatewayHistoryCard extends HTMLElement {
         const kv=element('div',null,'kv');
         const add=(name,value)=>kv.append(element('span',name),element('span',value===null||value===undefined?'—':String(value)));
         for(const [name,key,format] of fields) add(name,format===fmtCost?this.cost(row[key]):format?format(row[key]):row[key]);
+        if(row.localElectricityCost) {
+          const e=row.localElectricityCost;
+          add('Local electricity total',`${fmtMoney(e.totalCost,e.currency)} (${fmtWh(e.totalKwh)})${e.pendingAmortization?' · wake amortization pending':''}`);
+          add('Local active inference',`${fmtMoney(e.activeCost,e.currency)} (${fmtWh(e.activeKwh)})`);
+          add('Local wake & cooldown',e.pendingAmortization?'Pending until desktop sleeps':`${fmtMoney(e.wakeCooldownCost,e.currency)} (${fmtWh(e.wakeCooldownKwh)})`);
+          add('Local electricity mode',e.attributionMode==='owned_wake'?'Gateway-owned wake (amortized)':'Marginal GPU (desktop already running)');
+        }
         if(row.voiceCorrelationQuality) add('Satellite match',row.voiceCorrelationQuality);
         if(row.duplicateOf) add('Original request',row.duplicateOf);
         if(row.duplicateDelayMs!=null) add('Duplicate delay (ms)',row.duplicateDelayMs);

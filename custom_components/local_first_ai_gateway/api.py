@@ -146,6 +146,9 @@ class GatewayApi:
         return public_document(await self.request("/gateway/manage/settings", method="PUT",
                                                   data={"revision": revision, "settings": settings}))
 
+    async def push_electricity_telemetry(self, payload):
+        return await self.request("/gateway/manage/electricity/telemetry", method="POST", data=payload)
+
     async def manage_action(self, action):
         paths = {"refresh_prices": "pricing/refresh", "maintenance_start": "maintenance/start",
                  "maintenance_stop": "maintenance/stop", "check_update": "deployment/check", "check_windows_update": "windows-update/check", "clear_queue": "queue/clear", "revalidate_metadata": "metadata/revalidate", "audio_download_models": "audio/models/download"}
@@ -290,6 +293,10 @@ class GatewayApi:
             if isinstance(trace, dict):
                 value["sharedWarmup"] = {k: trace[k] for k in ("id", "stage", "gateWaitSeconds", "upstreamWaitSeconds", "loadSeconds", "elapsedSeconds", "finished")
                                          if k in trace and isinstance(trace[k], (str, bool, int, float, type(None)))}
+            elec = row.get("localElectricityCost")
+            if isinstance(elec, dict):
+                value["localElectricityCost"] = {k: elec[k] for k in ("activeKwh", "wakeCooldownKwh", "totalKwh", "activeCost", "wakeCooldownCost", "totalCost", "currency", "attributionMode", "pendingAmortization")
+                                                 if k in elec and isinstance(elec[k], (str, bool, int, float, type(None)))}
             handover = row.get("handover")
             if isinstance(handover, dict):
                 value["handover"] = {k: handover[k] for k in ("mode", "localSeconds", "cloudSeconds", "cloudPenaltyPercent", "localAffinityBefore", "localAffinityAfter", "localAttempted", "cloudAttempted", "cloudCostUsd", "cloudOutcome", "localBackgroundWarmup", "localOutcome", "fallbackTrigger", "affinityDecision", "consecutiveLocalFailures", "localFirstProgressSeconds", "localPromptSeconds", "localGenerationSeconds", "localOutputTokens", "cloudFirstProgressSeconds", "localQueueSeconds", "localLoadSeconds", "localFirstByteSeconds", "localHttpStatus", "cloudFirstByteSeconds", "cloudOutputTokens", "cloudFirstContentSeconds", "cloudOutputWindowSeconds", "cloudReasoningTokens", "winnerSelectionBasis", "localFailureDetail", "localCancellationReason", "localPreparedBefore", "localPreparedAfter", "localCachedPromptTokens", "localInputTokens", "firstContentBudgetMilliseconds", "firstContentSampleCount", "selectedAtSeconds")
@@ -544,9 +551,10 @@ class GatewayApi:
             for k in ("healthy", "currency", "displayCurrency", "budgetCurrency", "utcDate", "utcMonth", "dailyBudgetReached", "monthlyBudgetReached"):
                 if isinstance(usage.get(k), (str, bool)):
                     safe_usage[k] = usage[k]
-            totals = ("attempts", "successes", "failures", "unknownCost", "inputTokens", "outputTokens", "knownCostUsd", "knownCostEur", "averageLatencySeconds")
+            totals = ("attempts", "successes", "failures", "unknownCost", "inputTokens", "outputTokens", "knownCostUsd", "knownCostEur", "averageLatencySeconds",
+                      "localActiveKwh", "localWakeCooldownKwh", "localTotalKwh", "localActiveCost", "localWakeCooldownCost", "localBasePriceShare", "localTotalCost", "localCostCurrency")
             def safe_total(value):
-                return {k: value[k] for k in totals if k in value and isinstance(value[k], (int, float, type(None)))} if isinstance(value, dict) else {}
+                return {k: value[k] for k in totals if k in value and isinstance(value[k], (str, int, float, type(None)))} if isinstance(value, dict) else {}
             for period in ("today", "month"):
                 value = usage.get(period)
                 if not isinstance(value, dict):
@@ -583,4 +591,4 @@ class GatewayApi:
         voice_telemetry = fields(raw_vt, ("totalRuns", "warmRuns", "coldRuns", "unknownWarmthRuns", "localRuns", "cloudRuns", "nativeFastPathRuns", "suppressedOrRejectedRuns", "failedRuns", "totalEstimatedCostUsd")) if isinstance(raw_vt, dict) else {}
         voice_telemetry.update(voice_timing_summary(raw_vt))
         audio = fields(doc.get("audio"), ("pipelineEnabled", "gpuTseActive", "gpuTseSkipReason", "lastEndpointReason", "lastEndpointLatencyMs", "lastTurnUtc", "modelsReady", "modelsTotal", "desktopSttReady", "lastSttBackend", "lastSmartTurnBackend", "desktopSmartTurnReady", "desktopSttModel", "desktopSttGpuLoaded"))
-        return {k: doc.get(k) for k in ("ollamaReachable", "assistContextV1", "voiceLocalAcknowledgements", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "exchangeRate": fields(doc.get("exchangeRate"), ("displayCurrency", "usdToDisplay", "usdToEur", "source", "fixingDate", "fetchedAt", "stale")), "runnerContext": runner_ctx, "gamingEviction": fields(doc.get("gamingEviction"), ("state", "evictedCount", "model", "reason")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": model_health, "localModels": local_models, "voicePreparation": voice_prep, "voiceTelemetry": voice_telemetry, "audio": audio, "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "unidentifiedPercent", "protectedPercent", "attributionVersion", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}
+        return {k: doc.get(k) for k in ("ollamaReachable", "assistContextV1", "voiceLocalAcknowledgements", "cloudEnabled", "inferenceAuthRequired", "desktopWorkActive", "voiceSessionCount", "voiceHoldRemainingSeconds")} | {"cancellationEvidence": fields(doc.get("cancellationEvidence"), ("state", "elapsedSeconds", "idleSamples")), "exchangeRate": fields(doc.get("exchangeRate"), ("displayCurrency", "usdToDisplay", "usdToEur", "source", "fixingDate", "fetchedAt", "stale")), "electricity": fields(doc.get("electricity"), ("configured", "pricePerKwh", "basePriceMonthly", "desktopPowerWatts", "desktopEnergyKwh", "houseDailyEnergyKwh", "currency", "psuEfficiencyPercent", "gpuPowerWatts", "idleGpuBaselineWatts", "activeWakeSession", "activeWakeTurns", "updatedAt")), "runnerContext": runner_ctx, "gamingEviction": fields(doc.get("gamingEviction"), ("state", "evictedCount", "model", "reason")), "power": safe_power, "usage": safe_usage, "pricing": safe_pricing, "deployment": deployment, "deferred": self.deferred_summary(doc.get("deferred")), "modelHealth": model_health, "localModels": local_models, "voicePreparation": voice_prep, "voiceTelemetry": voice_telemetry, "audio": audio, "desktopProtection": fields(doc.get("desktopProtection"), ("state", "blockLocal", "externalPercent", "managedOllamaPercent", "unidentifiedPercent", "protectedPercent", "attributionVersion", "ageSeconds", "reason", "vramTotalBytes", "vramUsedBytes"))}

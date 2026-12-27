@@ -147,6 +147,7 @@ public sealed record RuntimeSettings
     public int ConversationAffinityMinutes { get; init; } = 30;
     public int HandoverLoserWarmupMilliseconds { get; init; } = 20000;
     public string Currency { get; init; } = "USD";
+    public int ElectricityPsuEfficiencyPercent { get; init; } = 88;
     public int UsdToEurRateMicros { get; init; }
     public int CloudDailyBudgetCents { get; init; }
     public int CloudMonthlyBudgetCents { get; init; }
@@ -363,6 +364,7 @@ public sealed record RuntimeSettings
         if(s.PowerLeaseSeconds < 3*s.PowerAgentPollSeconds + 5) throw new SettingsException("Power lease must be at least three agent polling intervals plus five seconds.");
         if(s.PowerRestorePolicy is not ("never" or "restore_sleep_only" or "restore_previous")) throw new SettingsException("Invalid power restoration policy.");
         if(s.Currency is not ("USD" or "EUR")) throw new SettingsException("Currency must be USD or EUR.");
+        Range(s.ElectricityPsuEfficiencyPercent,50,100,nameof(s.ElectricityPsuEfficiencyPercent));
         if(s.UsdToEurRateMicros!=0 && (s.UsdToEurRateMicros is <10000 or >10000000)) throw new SettingsException("USD to EUR rate override must be zero or 10000–10000000 millionths.");
         Range(s.CloudDailyBudgetCents,0,10000000,nameof(s.CloudDailyBudgetCents)); Range(s.CloudMonthlyBudgetCents,0,10000000,nameof(s.CloudMonthlyBudgetCents));
         Range(s.UsageRetentionDays,32,366,nameof(s.UsageRetentionDays)); Range(s.CostInputWeight,1,100,nameof(s.CostInputWeight));

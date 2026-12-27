@@ -10,7 +10,7 @@ using System.Text.Json;
 // never delays heartbeat/restore authorization, never runs a PATH executable.
 static class HardwareReporter
 {
-    internal sealed record Gpu(string Name,long? VramTotalBytes,long? VramUsedBytes,int? TemperatureC,int? UtilizationPercent);
+    internal sealed record Gpu(string Name,long? VramTotalBytes,long? VramUsedBytes,int? TemperatureC,int? UtilizationPercent,int? PowerMilliwatts=null);
     private sealed record Sample(long? RamTotalBytes,long? RamFreeBytes,long? DiskTotalBytes,long? DiskFreeBytes,Gpu[] Gpus);
     [StructLayout(LayoutKind.Sequential)]
     private struct MemoryStatus {
@@ -89,6 +89,7 @@ static class HardwareReporter
                     gpus=cachedFallbackGpus;
                 }
                 if(SelectSingleGpuVram(gpus) is { } vram) sample=sample with {VramTotalBytes=vram.Total,VramUsedBytes=vram.Used};
+                if(SumGpuPowerMilliwatts(gpus) is int powerMw) sample=sample with {GpuPowerMilliwatts=powerMw};
                 sample=sample with {CollectionMilliseconds=(int)Math.Min(10001,Stopwatch.GetElapsedTime(observedAt).TotalMilliseconds)};
                 using var request=new HttpRequestMessage(HttpMethod.Post,cfg.GatewayUrl.TrimEnd('/')+"/gateway/agent/gpu-attribution") {Content=JsonContent.Create(sample)};
                 request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",cfg.Token);
@@ -105,6 +106,18 @@ static class HardwareReporter
     internal static (long Total,long Used)? SelectSingleGpuVram(Gpu[] gpus) =>
         gpus is [{VramTotalBytes:long total,VramUsedBytes:long used}] && total>0 && used>=0 && used<=total
             ? (total,used) : null;
+
+    internal static int? SumGpuPowerMilliwatts(Gpu[] gpus) {
+        long sum = 0;
+        bool any = false;
+        foreach (var gpu in gpus) {
+            if (gpu.PowerMilliwatts is int mw && mw is >= 0 and <= 2_000_000) {
+                sum += mw;
+                any = true;
+            }
+        }
+        return any && sum <= int.MaxValue ? (int)sum : null;
+    }
 
     internal static Gpu[] ParseNvidiaSmiCsv(string output) {
         if(output.Length>8192) return [];

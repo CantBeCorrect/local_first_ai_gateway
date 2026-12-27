@@ -14,7 +14,7 @@ internal sealed class GpuEngineSampler : IDisposable
     private DateTime cachedConfigWriteUtc;
     private string? cachedExecutable;
 
-    internal sealed record Attribution(bool Reliable, double? ExternalPercent, double? ManagedOllamaPercent,long? VramTotalBytes=null,long? VramUsedBytes=null,int CollectionMilliseconds=0,int ObservationWindowMilliseconds=0,double? UnidentifiedPercent=null,double? ProtectedPercent=null,int AttributionVersion=2,double? ConfirmedExternalPercent=null);
+    internal sealed record Attribution(bool Reliable, double? ExternalPercent, double? ManagedOllamaPercent,long? VramTotalBytes=null,long? VramUsedBytes=null,int CollectionMilliseconds=0,int ObservationWindowMilliseconds=0,double? UnidentifiedPercent=null,double? ProtectedPercent=null,int AttributionVersion=2,double? ConfirmedExternalPercent=null,int? GpuPowerMilliwatts=null);
     [StructLayout(LayoutKind.Sequential)] private struct CounterValue { public uint Status; public double Value; }
     [StructLayout(LayoutKind.Sequential)] private struct CounterItem { public IntPtr Name; public CounterValue Value; }
     [DllImport("pdh.dll", CharSet=CharSet.Unicode, ExactSpelling=true, EntryPoint="PdhOpenQueryW")] private static extern uint Open(string? source, IntPtr user, out IntPtr query);

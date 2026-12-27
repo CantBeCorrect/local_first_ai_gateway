@@ -42,6 +42,7 @@ class RuntimeData:
     learned_sentences: Any = None
     progress_cue: Any = None
     voice_sessions: Any = None
+    electricity: Any = None
     voice_options_snapshot: tuple[Any, ...] = ()
 
 
@@ -219,6 +220,12 @@ async def async_setup_entry(hass, entry):
     progress_cue.start()
     entry.async_on_unload(progress_cue.close)
     runtime.progress_cue = progress_cue
+    from .electricity import ElectricityTelemetryBridge
+
+    electricity_bridge = ElectricityTelemetryBridge(hass, entry, api)
+    electricity_bridge.start()
+    entry.async_on_unload(electricity_bridge.close)
+    runtime.electricity = electricity_bridge
     from .learned_sentences import LearnedSentencesManager
 
     learned_mgr = LearnedSentencesManager(hass, entry.entry_id, options=entry.options)
@@ -266,6 +273,8 @@ async def async_setup_entry(hass, entry):
             )
         if rt.learned_sentences is not None:
             rt.learned_sentences.configure(updated_entry.options)
+        if rt.electricity is not None:
+            rt.electricity.reconfigure(updated_entry.options)
         if rt.dynamic_entities is not None:
             new_dyn_cfg = DynamicEntitiesConfig.from_options(
                 {**updated_entry.options, "dynamic_gateway_local_url": updated_entry.data[CONF_URL]}

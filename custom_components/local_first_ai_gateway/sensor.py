@@ -49,15 +49,22 @@ class GatewaySensor(GatewayEntity, SensorEntity):
     # Queue changes can be frequent; never write request lists to recorder history.
     _unrecorded_attributes = frozenset({"sampled_at", "active_request", "waiting", "cloud_requests", "providers", "profiles", "models", "fallback_reasons", "sources", "jobs", "update_events", "loaded_models", "unloaded_models"})
 
-    def __init__(self, entry, source, key, name, getter, attributes=None, unit=None, precision=None, icon=None):
+    def __init__(self, entry, source, key, name, getter, attributes=None, unit=None, precision=None, icon=None, unit_getter=None):
         super().__init__(getattr(entry.runtime_data, source), entry, key, name)
         self._attr_native_unit_of_measurement = unit
+        self._unit_getter = unit_getter
         if precision is not None:
             self._attr_suggested_display_precision = precision
         if icon is not None:
             self._attr_icon = icon
         self.getter = getter
         self.attribute_getter = attributes
+
+    @property
+    def native_unit_of_measurement(self):
+        if self._unit_getter is not None and self.coordinator.data:
+            return self._unit_getter(self.coordinator.data) or self._attr_native_unit_of_measurement
+        return self._attr_native_unit_of_measurement
 
     @property
     def native_value(self):
@@ -107,6 +114,26 @@ async def async_setup_entry(hass, entry, async_add_entities):
                 ("averageLatencySeconds", "average_latency_seconds", "s", 2, "mdi:timer-outline"),
             ):
                 stats.append(GatewaySensor(entry, "status", f"{route}_{period}_{suffix}", f"{route.capitalize()} {period} {suffix.replace('_', ' ')}", usage_value(period, route, key), unit=unit, precision=prec, icon=ico))
+        def local_currency(d, period=period):
+            return (
+                d.get("usage", {}).get(period, {}).get("local", {}).get("localCostCurrency")
+                or d.get("electricity", {}).get("currency")
+                or d.get("usage", {}).get("displayCurrency")
+                or "USD"
+            )
+        for key, suffix, prec, ico in (
+            ("localActiveCost", "active_electricity_cost", 4, "mdi:flash-outline"),
+            ("localWakeCooldownCost", "wake_cooldown_electricity_cost", 4, "mdi:power-sleep"),
+            ("localBasePriceShare", "base_price_share", 4, "mdi:home-lightning-bolt-outline"),
+            ("localTotalCost", "total_electricity_cost", 4, "mdi:lightning-bolt"),
+        ):
+            stats.append(GatewaySensor(entry, "status", f"local_{period}_{suffix}", f"Local {period} {suffix.replace('_', ' ')}", usage_value(period, "local", key), precision=prec, icon=ico, unit_getter=local_currency))
+        for key, suffix, prec, ico in (
+            ("localActiveKwh", "active_kwh", 4, "mdi:flash-outline"),
+            ("localWakeCooldownKwh", "wake_cooldown_kwh", 4, "mdi:power-sleep"),
+            ("localTotalKwh", "total_kwh", 4, "mdi:lightning-bolt-outline"),
+        ):
+            stats.append(GatewaySensor(entry, "status", f"local_{period}_{suffix}", f"Local {period} {suffix.replace('_', ' ')}", usage_value(period, "local", key), unit="kWh", precision=prec, icon=ico))
         for key, suffix, unit, prec, ico in (
             ("knownCostUsd", "known_cost_usd", "USD", 4, "mdi:currency-usd"),
             ("knownCostEur", "known_cost_eur", "EUR", 4, "mdi:currency-eur"),
@@ -135,6 +162,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         GatewaySensor(entry, "status", "gpu_attribution_age_seconds", "GPU attribution age seconds", lambda d: d.get("desktopProtection", {}).get("ageSeconds"), unit="s", precision=0, icon="mdi:clock-outline"),
         GatewaySensor(entry, "status", "pool_vram_free_mib", "Pool VRAM free MiB", lambda d: (d["desktopProtection"]["vramTotalBytes"]-d["desktopProtection"]["vramUsedBytes"])/1048576 if d.get("desktopProtection", {}).get("vramTotalBytes") is not None and d.get("desktopProtection", {}).get("vramUsedBytes") is not None else None, unit="MiB", precision=0, icon="mdi:memory"),
         GatewaySensor(entry, "status", "usd_to_eur_rate", "USD to EUR rate", lambda d: d.get("exchangeRate", {}).get("usdToEur"), lambda d: d.get("exchangeRate", {}), precision=4, icon="mdi:swap-horizontal"),
+        GatewaySensor(entry, "status", "electricity_status", "Local electricity tracking", lambda d: "configured" if d.get("electricity", {}).get("configured") else "not_configured", lambda d: d.get("electricity", {}), icon="mdi:lightning-bolt-circle"),
         GatewaySensor(entry, "status", "pricing_unknown_models", "Pricing unknown models", lambda d: sum(m.get("quote", {}).get("input") is None or m.get("quote", {}).get("output") is None for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, lambda d: {"models": d.get("pricing", {}).get("models", []), "sources": d.get("pricing", {}).get("sources", [])}, precision=0, icon="mdi:tag-off-outline"),
         GatewaySensor(entry, "status", "pricing_stale_models", "Pricing stale models", lambda d: sum(m.get("quote", {}).get("stale") is True for m in d.get("pricing", {}).get("models", [])) if d.get("pricing") else None, precision=0, icon="mdi:tag-alert-outline"),
         GatewaySensor(entry, "status", "system_health", "System health", lambda d: assess(d)[0], icon="mdi:heart-pulse"),

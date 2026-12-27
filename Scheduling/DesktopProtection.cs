@@ -1,6 +1,6 @@
 namespace LocalFirstAiGateway.Scheduling;
 
-public sealed record GpuAttribution(bool Reliable,double? ExternalPercent,double? ManagedOllamaPercent,long? VramTotalBytes=null,long? VramUsedBytes=null,int CollectionMilliseconds=0,int ObservationWindowMilliseconds=0,double? UnidentifiedPercent=null,double? ProtectedPercent=null,int AttributionVersion=1,double? ConfirmedExternalPercent=null) {
+public sealed record GpuAttribution(bool Reliable,double? ExternalPercent,double? ManagedOllamaPercent,long? VramTotalBytes=null,long? VramUsedBytes=null,int CollectionMilliseconds=0,int ObservationWindowMilliseconds=0,double? UnidentifiedPercent=null,double? ProtectedPercent=null,int AttributionVersion=1,double? ConfirmedExternalPercent=null,int? GpuPowerMilliwatts=null) {
     public double? EffectiveExternalPercent => ConfirmedExternalPercent??ExternalPercent;
     public double? EffectiveProtectedPercent => ProtectedPercent??ExternalPercent;
 }

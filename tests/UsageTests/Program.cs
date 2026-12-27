@@ -62,6 +62,62 @@ try {
     Check(!euroLedger.TryBegin(euroCfg,p,m,"test",out _),"Converted EUR budget reached");
     var euroSnap=JsonSerializer.SerializeToNode(euroLedger.Snapshot(euroCfg),SettingsStore.Json)!;
     Check(euroSnap["today"]!["cloud"]!["knownCostUsd"]!.GetValue<decimal>()==0.0125m && euroSnap["today"]!["cloud"]!["knownCostEur"]!.GetValue<decimal>()==0.01m,"USD records preserved and EUR displayed");
+
+    // Local electricity tracking: marginal GPU (already running) vs owned wake amortization + daily base-price share.
+    var elecTracker = new ElectricityTracker(clock);
+    var elecCfg = new RuntimeSettings { Currency = "EUR", ElectricityPsuEfficiencyPercent = 80 };
+    elecTracker.UpdateTelemetry(new ElectricityTelemetry(
+        PricePerKwh: 0.40m,
+        BasePriceMonthly: 31.00m,
+        DesktopPowerWatts: 180.0,
+        DesktopEnergyKwh: 100.000,
+        HouseDailyEnergyKwh: 10.0,
+        Currency: "EUR",
+        Configured: true));
+    // Establish 20 W idle GPU baseline, then 220 W during inference -> 200 W marginal GPU / 0.80 PSU = 250 W wall.
+    // Over 3600 s = 0.25 kWh -> €0.10.
+    elecTracker.ObserveGpuPower(20_000, localWorkActive: false);
+    long turnStart = clock.GetTimestamp();
+    elecTracker.ObserveGpuPower(220_000, localWorkActive: true);
+    var marginal = elecTracker.RecordLocalTurn(Guid.NewGuid(), turnStart, 3600.0, elecCfg, "unclaimed", null);
+    Check(marginal is not null && marginal.AttributionMode == "marginal_gpu" && !marginal.PendingAmortization, "Marginal GPU mode when desktop already running");
+    Check(Math.Abs(marginal!.ActiveKwh - 0.25) < 0.0001 && Math.Abs(marginal.TotalCost - 0.10m) < 0.0001m, "Marginal GPU energy and cost match PSU-adjusted delta");
+
+    // Owned wake session: 2 turns, total desktop energy delta = 0.010 kWh, active turns = 0.001 kWh each -> 0.008 kWh wake/cooldown -> 0.004 kWh per turn.
+    var wakeId = Guid.NewGuid();
+    Check(elecTracker.SyncWakeOwnership("pending", wakeId, elecCfg) is null, "Start owned wake session");
+    var t1 = Guid.NewGuid();
+    var t2 = Guid.NewGuid();
+    // Desktop power 180 W * 20 s / 3_600_000 = 0.001 kWh per turn.
+    var turn1 = elecTracker.RecordLocalTurn(t1, clock.GetTimestamp(), 20.0, elecCfg, "claimed", wakeId);
+    var turn2 = elecTracker.RecordLocalTurn(t2, clock.GetTimestamp(), 20.0, elecCfg, "claimed", wakeId);
+    Check(turn1 is not null && turn1.AttributionMode == "owned_wake" && turn1.PendingAmortization, "Owned wake turn starts pending amortization");
+    elecTracker.UpdateTelemetry(new ElectricityTelemetry(
+        PricePerKwh: 0.40m,
+        BasePriceMonthly: 31.00m,
+        DesktopPowerWatts: 80.0,
+        DesktopEnergyKwh: 100.010,
+        HouseDailyEnergyKwh: 10.0,
+        Currency: "EUR",
+        Configured: true));
+    var amortized = elecTracker.SyncWakeOwnership("revoked", null, elecCfg);
+    Check(amortized is not null && amortized.TurnUpdates.Count == 2, "Closing owned wake amortizes across both turns");
+    Check(Math.Abs(amortized!.WakeCooldownKwh - 0.008) < 0.0001, "Wake + cooldown overhead kWh computed from energy delta");
+    Check(!amortized.TurnUpdates[t1].PendingAmortization && Math.Abs(amortized.TurnUpdates[t1].WakeCooldownKwh - 0.004) < 0.0001 && Math.Abs(amortized.TurnUpdates[t1].TotalKwh - 0.005) < 0.0001, "Per-turn amortized wake + cooldown matches");
+
+    // UsageLedger daily base-price share: December has 31 days -> €31 / 31 = €1.00/day.
+    // Total local kWh = 0.25 + 0.002 + 0.008 = 0.26 kWh out of 10.0 kWh house daily -> 2.6% of €1.00 = €0.026.
+    var elecLedger = new UsageLedger(Path.Combine(dir, "elec.json"), NullLogger.Instance, clock);
+    elecLedger.Local(elecCfg, true, 1.0, marginal.ActiveKwh, marginal.ActiveCost, "EUR", 31.00m, 10.0);
+    elecLedger.Local(elecCfg, true, 20.0, turn1!.ActiveKwh, turn1.ActiveCost, "EUR", 31.00m, 10.0);
+    elecLedger.Local(elecCfg, true, 20.0, turn2!.ActiveKwh, turn2.ActiveCost, "EUR", 31.00m, 10.0);
+    elecLedger.RecordLocalWakeOverhead(elecCfg, amortized.WakeCooldownKwh, amortized.WakeCooldownCost, "EUR", 31.00m, 10.0);
+    var elecSnap = JsonSerializer.SerializeToNode(elecLedger.Snapshot(elecCfg), SettingsStore.Json)!;
+    var localToday = elecSnap["today"]!["local"]!;
+    Check(Math.Abs(localToday["localTotalKwh"]!.GetValue<double>() - 0.26) < 0.0001, "Daily local total kWh combines active and wake/cooldown");
+    Check(Math.Abs(localToday["localBasePriceShare"]!.GetValue<decimal>() - 0.026m) < 0.0001m, "Daily base-price share proportional to house daily kWh");
+    Check(Math.Abs(localToday["localTotalCost"]!.GetValue<decimal>() - (0.10m + 0.004m + 0.026m)) < 0.0002m, "Daily local total cost sums active, wake/cooldown, and base share");
+
     Console.WriteLine("Usage and budget regression tests passed.");
 } finally { Directory.Delete(dir,true); }
 sealed class FakeClock : TimeProvider {

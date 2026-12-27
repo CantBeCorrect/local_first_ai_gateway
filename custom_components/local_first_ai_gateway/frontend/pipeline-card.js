@@ -444,6 +444,12 @@ const ALL_SEARCHABLE_GROUPS = [
       [`number.${PFX}usd_to_eur_rate_micros`, 'USD→EUR override (micros)'],
       [`number.${PFX}cost_input_weight`, 'Cheapest-cost input weight'],
       [`number.${PFX}usage_retention_days`, 'Usage ledger retention'],
+      [`text.${PFX}electricity_price_entity`, 'Electricity price per kWh entity (optional)'],
+      [`text.${PFX}electricity_base_price_entity`, 'Monthly electricity base price entity (optional)'],
+      [`text.${PFX}electricity_desktop_power_entity`, 'Desktop wall power sensor (optional)'],
+      [`text.${PFX}electricity_desktop_energy_entity`, 'Desktop cumulative energy sensor (optional)'],
+      [`text.${PFX}electricity_house_daily_energy_entity`, 'House daily energy sensor (optional)'],
+      [`number.${PFX}electricity_psu_efficiency_percent`, 'Desktop PSU efficiency (%)'],
       [`switch.${PFX}automatic_updates_enabled`, 'Linux automatic updates'],
       [`switch.${PFX}windows_automatic_updates_enabled`, 'Windows automatic updates'],
       [`switch.${PFX}windows_update_before_restore`, 'Check Windows update before restore'],
@@ -536,6 +542,7 @@ const DEFAULTS = {
   "buffered_preemption_retry_limit": 3,
   "cloud_concurrency": 4,
   "cloud_daily_budget_cents": 0,
+  "electricity_psu_efficiency_percent": 88,
   "cloud_enabled": false,
   "cloud_monthly_budget_cents": 0,
   "cloud_native_streaming_enabled": true,
@@ -791,7 +798,12 @@ const OPTION_DEFAULTS = {
   "satellite_arbitration_audio_noise_floor_dbfs": -60,
   "queue_polling_interval": 5,
   "settings_polling_interval": 15,
-  "status_polling_interval": 15
+  "status_polling_interval": 15,
+  "electricity_price_entity": "",
+  "electricity_base_price_entity": "",
+  "electricity_desktop_power_entity": "",
+  "electricity_desktop_energy_entity": "",
+  "electricity_house_daily_energy_entity": ""
 };
 const OPTION_KEYS = new Set(Object.keys(OPTION_DEFAULTS));
 const defaultFor = key => DEFAULTS[key] ?? OPTION_DEFAULTS[key];
@@ -1159,6 +1171,12 @@ const HELP = {
   power_transition_seconds: 'Allow this long for a requested power state change to take effect.',
   currency: 'Currency used for costs and budget amounts. Check your limits after changing it.',
   cloud_daily_budget_cents: 'Daily cloud spending limit in cents. 0 disables the daily limit.',
+  electricity_price_entity: 'Optional Home Assistant entity (input_number or sensor) with your electricity price per kWh. Leave blank to disable local electricity cost tracking.',
+  electricity_base_price_entity: 'Optional monthly fixed electricity base fee entity. Daily stats allocate a proportional share based on daily house energy.',
+  electricity_desktop_power_entity: 'Optional instantaneous desktop wall power sensor (W or kW). Used for gateway-owned wakes and as fallback if no cumulative energy sensor is set.',
+  electricity_desktop_energy_entity: 'Optional cumulative desktop wall energy sensor (kWh or Wh). Preferred for exact wake + inference + cooldown energy accounting.',
+  electricity_house_daily_energy_entity: 'Optional daily total household energy sensor (kWh or Wh) used to calculate the local AI share of the daily base fee.',
+  electricity_psu_efficiency_percent: 'Estimated desktop power supply efficiency (%) used to convert marginal NVML GPU watts to wall watts when the desktop is already running.',
   cloud_monthly_budget_cents: 'Monthly cloud spending limit in cents. 0 disables the monthly limit.',
   automatic_pricing_enabled: 'Fetch updated model prices from public pricing sources.',
   pricing_refresh_hours: 'How often to download prices. Keep this at or below the maximum price age.',
@@ -2257,7 +2275,8 @@ class GatewayPipelineCard extends HTMLElement {
       this._setChange(eid, { phase: 'invalid', value, message: 'Use lowercase letters, numbers, and underscores.' });
       return;
     }
-    if ((key === 'dynamic_presence_entity' || key === 'satellite_arbitration_presence_entity') &&
+    if ((key === 'dynamic_presence_entity' || key === 'satellite_arbitration_presence_entity' ||
+         (key.startsWith('electricity_') && key.endsWith('_entity'))) &&
         value && !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(value)) {
       this._setChange(eid, { phase: 'invalid', value, message: 'Enter an entity ID (domain.name) or leave blank.' });
       return;
@@ -2270,6 +2289,25 @@ class GatewayPipelineCard extends HTMLElement {
     const loaded = (o?.attributes?.loaded_models || []).map((m) => m.id).filter(Boolean);
     const unloaded = (o?.attributes?.unloaded_models || []).filter(Boolean);
     return [...new Set([...loaded, ...unloaded])];
+  }
+
+  _electricityEntities() {
+    const states = this._hass?.states || {};
+    const out = [];
+    for (const [eid, st] of Object.entries(states)) {
+      if (!eid.startsWith('input_number.') && !eid.startsWith('sensor.') && !eid.startsWith('number.')) continue;
+      if (eid.includes(PFX)) continue;
+      const dc = String(st?.attributes?.device_class || '').toLowerCase();
+      const unit = String(st?.attributes?.unit_of_measurement || '').toLowerCase();
+      const val = Number(st?.state);
+      if (dc === 'power' || dc === 'energy' || dc === 'monetary' ||
+          unit.includes('wh') || unit === 'w' || unit === 'kw' ||
+          unit.includes('eur') || unit.includes('usd') || unit.includes('€') || unit.includes('$') ||
+          eid.startsWith('input_number.') || Number.isFinite(val)) {
+        out.push(eid);
+      }
+    }
+    return out.sort();
   }
 
   _renderField(eid, customLabel, kindHint = null) {
@@ -2347,6 +2385,10 @@ class GatewayPipelineCard extends HTMLElement {
           inp.required = true;
         }
         if (kindHint === 'model') inp.setAttribute('list', 'lfag-installed-models');
+        if (kindHint === 'electricity-entity') {
+          inp.setAttribute('list', 'lfag-electricity-entities');
+          inp.placeholder = 'Optional entity ID (blank = off)';
+        }
       }
       inp.value = this.changes.get(eid)?.value ?? (['unknown', 'unavailable'].includes(obj.state) ? '' : obj.state);
       inp.addEventListener('input', () => this._edit(inp, eid));
@@ -3056,8 +3098,38 @@ class GatewayPipelineCard extends HTMLElement {
       [`number.${PFX}usd_to_eur_rate_micros`, 'USD→EUR override (micros)'],
       [`number.${PFX}cost_input_weight`, 'Cheapest-cost input weight'],
       [`number.${PFX}usage_retention_days`, 'Usage ledger retention'],
+      [`text.${PFX}electricity_price_entity`, 'Electricity price per kWh entity (optional)'],
+      [`text.${PFX}electricity_base_price_entity`, 'Monthly electricity base price entity (optional)'],
+      [`text.${PFX}electricity_desktop_power_entity`, 'Desktop wall power sensor (optional)'],
+      [`text.${PFX}electricity_desktop_energy_entity`, 'Desktop cumulative energy sensor (optional)'],
+      [`text.${PFX}electricity_house_daily_energy_entity`, 'House daily energy sensor (optional)'],
+      [`number.${PFX}electricity_psu_efficiency_percent`, 'Desktop PSU efficiency (%)'],
     ]));
     grid.append(p2);
+
+    const elecStatus = stObj(hass, `sensor.${PFX}electricity_status`);
+    const elecAttrs = elecStatus?.attributes || {};
+    const elecConfigured = elecStatus?.state === 'configured';
+    const pElec = el('div', null, 'panel');
+    const elecTitle = el('div', null, 'panel-title');
+    elecTitle.append(
+      el('span', 'Local Electricity Cost (Optional) '),
+      el('span', elecConfigured ? 'Configured' : 'Optional · Off', `pill ${elecConfigured ? 'ok' : ''}`),
+    );
+    const elecHint = elecConfigured && typeof elecAttrs.pricePerKwh === 'number'
+      ? `Active: ${elecAttrs.pricePerKwh} ${elecAttrs.currency || ''}/kWh${typeof elecAttrs.gpuPowerWatts === 'number' ? ` · GPU ${elecAttrs.gpuPowerWatts} W` : ''}. Desktop already running uses marginal NVML GPU power; gateway-owned wakes amortize full desktop wall energy.`
+      : 'Optional: link your Home Assistant electricity rate and desktop power/energy sensors to estimate local inference costs alongside cloud costs. Leave blank to keep disabled.';
+    pElec.append(
+      elecTitle,
+      el('p', elecHint, 'muted'),
+      this._renderField(`text.${PFX}electricity_price_entity`, 'Price per kWh entity (required to enable)', 'electricity-entity'),
+      this._renderField(`text.${PFX}electricity_desktop_energy_entity`, 'Desktop cumulative energy sensor (kWh)', 'electricity-entity'),
+      this._renderField(`text.${PFX}electricity_desktop_power_entity`, 'Desktop live power sensor (W)', 'electricity-entity'),
+      this._renderField(`text.${PFX}electricity_base_price_entity`, 'Monthly electricity base price entity', 'electricity-entity'),
+      this._renderField(`text.${PFX}electricity_house_daily_energy_entity`, 'Daily house total energy sensor (kWh)', 'electricity-entity'),
+      this._renderField(`number.${PFX}electricity_psu_efficiency_percent`, 'Desktop PSU efficiency (%)'),
+    );
+    grid.append(pElec);
 
     const p3 = el('div', null, 'panel');
     p3.append(
@@ -3326,7 +3398,14 @@ class GatewayPipelineCard extends HTMLElement {
       opt.value = m;
       dl.append(opt);
     }
-    card.append(dl);
+    const elecDl = document.createElement('datalist');
+    elecDl.id = 'lfag-electricity-entities';
+    for (const e of this._electricityEntities()) {
+      const opt = document.createElement('option');
+      opt.value = e;
+      elecDl.append(opt);
+    }
+    card.append(dl, elecDl);
 
     // Header + quick search
     const top = el('div', null, 'top-bar');

@@ -131,6 +131,7 @@ public sealed class RequestObservation
     public long? OutputTokens { get; private set; }
     public int? AnswerWordCount { get; private set; }
     public decimal? EstimatedApiCostUsd { get; private set; }
+    public LocalElectricityCost? LocalElectricityCost { get; set; }
     public int Attempts { get; private set; }
     public bool? DispatchSucceeded { get; private set; }
     public bool HasToolsInput { get; private set; }
@@ -243,7 +244,7 @@ public sealed class RequestObservation
         StartedAt=winner.StartedAt; dispatched=winner.dispatched;
         PreDispatchSeconds=StartedAt is {} t ? Math.Max(0,(t-SubmittedAt).TotalSeconds) : null;
         ExecutionSeconds=winner.ExecutionSeconds; InputTokens=winner.InputTokens; OutputTokens=winner.OutputTokens; AnswerWordCount=winner.AnswerWordCount;
-        EstimatedApiCostUsd=winner.EstimatedApiCostUsd; DispatchSucceeded=winner.DispatchSucceeded;
+        EstimatedApiCostUsd=winner.EstimatedApiCostUsd; LocalElectricityCost=winner.LocalElectricityCost; DispatchSucceeded=winner.DispatchSucceeded;
         UpstreamStatus=winner.UpstreamStatus; FailureDetail=winner.FailureDetail; Attempts=attempts;
         FirstByteSeconds=winner.FirstByteSeconds; ReportedLoadSeconds=winner.ReportedLoadSeconds;
         PromptEvalCachedCount=winner.PromptEvalCachedCount; ReportedPromptEvalSeconds=winner.ReportedPromptEvalSeconds; ReportedEvalSeconds=winner.ReportedEvalSeconds;
@@ -261,6 +262,7 @@ public sealed class RequestObservation
         Handover=metrics; Attempts=local.Attempts+cloud.Attempts;
         CloudDispatchCount=cloud.CloudDispatchCount??0;
         if(cloud.Attempts>0) EstimatedApiCostUsd=cloud.EstimatedApiCostUsd; // includes a losing provider, or unknown cost
+        if(local.LocalElectricityCost is not null) LocalElectricityCost=local.LocalElectricityCost;
     }
     public void FirstByte() { if(dispatched is long t) FirstByteSeconds ??= Stopwatch.GetElapsedTime(t).TotalSeconds; }
     public static RequestObservation? Get(HttpContext ctx) => ctx.Items.TryGetValue(typeof(RequestObservation), out var value) ? value as RequestObservation : null;
@@ -286,7 +288,7 @@ public sealed class RequestObservation
         aborted && delivered is null ? "disconnected" : failed || DispatchSucceeded == false || status >= 400 ? (status == 409 ? "cancelled" : "failed") : "completed", ConversationAttribution, QueueWaitSeconds, LocalReadyWaitSeconds, UpstreamWaitSeconds, FirstByteSeconds, ReportedLoadSeconds, SharedWarmup?.Snapshot(), promptText is not null || responseText is not null || toolCalls is not null || toolResults is not null, promptText,responseText,FailureDetail,UpstreamStatus,Handover,ReportedPromptEvalSeconds,ReportedEvalSeconds,CloudFirstContentSeconds,CloudOutputWindowSeconds,CloudReasoningTokens,PromptEvalCachedCount,
         DeliveryMode, CommitRoute, CommitReason, FirstVisibleUpstreamTextSeconds, FirstDownstreamTextSeconds, FirstUsableToolOfferSeconds, ArbitrationWaitSeconds, BufferedDelaySeconds, TerminalStatus, PostCommitFailureReason, CloudDispatchCount,
         ModelDigest, EffectiveContext, ContextSource, ResidencyEpoch, VoiceRunKey, VoiceCorrelationQuality, toolCalls, toolResults, QueueStartSeconds, ReadinessStartSeconds, SatelliteKey, DuplicateOf, DuplicateDelayMs,
-        PreambleSuppressed: PreambleSuppressed, UnexecutedPromiseDetected: UnexecutedPromiseDetected, ReadOnlyNudgeAttempted: ReadOnlyNudgeAttempted, ReadOnlyNudgeRecovered: ReadOnlyNudgeRecovered, ToolRounds: toolRounds, Continued: IsContinuation);
+        PreambleSuppressed: PreambleSuppressed, UnexecutedPromiseDetected: UnexecutedPromiseDetected, ReadOnlyNudgeAttempted: ReadOnlyNudgeAttempted, ReadOnlyNudgeRecovered: ReadOnlyNudgeRecovered, ToolRounds: toolRounds, Continued: IsContinuation, LocalElectricityCost: LocalElectricityCost);
 }
 public sealed record HistoryPage(HistoryRow[] Requests, int? NextOffset, string DisplayCurrency,
     decimal? UsdToDisplay, DateOnly? ExchangeRateDate);
@@ -311,7 +313,7 @@ public sealed record HistoryRow(Guid Id, DateTimeOffset SubmittedAt, DateTimeOff
     string? ModelDigest=null,int? EffectiveContext=null,string? ContextSource=null,Guid? ResidencyEpoch=null,string? VoiceRunKey=null,string? VoiceCorrelationQuality=null,
     IReadOnlyList<RetainedToolCall>? ToolCalls=null, IReadOnlyList<RetainedToolResult>? ToolResults=null, double? QueueStartSeconds=null, double? ReadinessStartSeconds=null,
     string? SatelliteKey=null, Guid? DuplicateOf=null, double? DuplicateDelayMs=null, PlaybackDiagnostics? Playback=null,
-    bool? PreambleSuppressed=null, bool? UnexecutedPromiseDetected=null, bool? ReadOnlyNudgeAttempted=null, bool? ReadOnlyNudgeRecovered=null, PerformanceStamp? Stamp=null, bool? WithTools=null, TurnFeedback? Feedback=null, int? ToolRounds=null, bool? Continued=null) {
+    bool? PreambleSuppressed=null, bool? UnexecutedPromiseDetected=null, bool? ReadOnlyNudgeAttempted=null, bool? ReadOnlyNudgeRecovered=null, PerformanceStamp? Stamp=null, bool? WithTools=null, TurnFeedback? Feedback=null, int? ToolRounds=null, bool? Continued=null, LocalElectricityCost? LocalElectricityCost=null) {
     public double? PromptCacheHitPercent => Route=="local" && InputTokens is >0 && PromptEvalCachedCount is long cached && cached>=0 && cached<=InputTokens ? 100d*cached/InputTokens.Value:null;
     public double? UncachedPromptTokensPerSecond => PromptCacheHitPercent is not null && ReportedPromptEvalSeconds is >0 && InputTokens is long count && PromptEvalCachedCount is long c ? (count-c)/ReportedPromptEvalSeconds.Value:null;
 }
@@ -440,6 +442,23 @@ public sealed class RequestHistory
             Param(update,"$payload",JsonSerializer.Serialize(row with {Handover=metrics,Attempts=attempts},json)); Param(update,"$id",id.ToString());
             update.ExecuteNonQuery();
         } catch(Exception e) when(StorageError(e) || e is JsonException) { log.LogWarning("Handover history update failed ({Type})",e.GetType().Name); }
+    }
+    public void UpdateLocalElectricityCosts(IReadOnlyDictionary<Guid, LocalElectricityCost> updates) {
+        if (updates.Count == 0) return;
+        lock(gate) try {
+            if(!File.Exists(path)) return;
+            using var connection=Open();
+            foreach (var (id, cost) in updates) {
+                using var read=connection.CreateCommand();
+                read.CommandText="SELECT payload FROM request_history WHERE id=$id"; Param(read,"$id",id.ToString());
+                if(read.ExecuteScalar() is not string payload) continue;
+                var row=JsonSerializer.Deserialize<HistoryRow>(payload,json); if(row is null) continue;
+                using var update=connection.CreateCommand();
+                update.CommandText="UPDATE request_history SET payload=$payload WHERE id=$id";
+                Param(update,"$payload",JsonSerializer.Serialize(row with {LocalElectricityCost=cost},json)); Param(update,"$id",id.ToString());
+                update.ExecuteNonQuery();
+            }
+        } catch(Exception e) when(StorageError(e) || e is JsonException) { log.LogWarning("Local electricity history update failed ({Type})",e.GetType().Name); }
     }
     public void Sweep(int days,int maxRows) {
         lock(gate) try { if (File.Exists(path)) { using var connection = Open(); Prune(connection,days,maxRows); } }

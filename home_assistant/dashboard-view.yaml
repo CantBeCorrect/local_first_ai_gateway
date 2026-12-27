@@ -453,6 +453,41 @@ views:
         row:
           entity: sensor.local_first_ai_gateway_cloud_today_known_cost_eur
           name: Cloud cost (EUR)
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_today_active_electricity_cost
+          name: Local active inference cost
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_today_wake_cooldown_electricity_cost
+          name: Local wake & cooldown cost
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_today_base_price_share
+          name: Local base-price share (daily)
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_today_total_electricity_cost
+          name: Local total electricity cost
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_today_total_kwh
+          name: Local energy used (today)
       - entity: sensor.local_first_ai_gateway_cloud_today_unknown_cost
         name: Unknown-cost calls
       - entity: sensor.local_first_ai_gateway_cloud_today_input_tokens
@@ -536,6 +571,41 @@ views:
         name: Local failures
       - entity: sensor.local_first_ai_gateway_local_month_average_latency_seconds
         name: Local avg latency
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_month_active_electricity_cost
+          name: Local active inference cost
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_month_wake_cooldown_electricity_cost
+          name: Local wake & cooldown cost
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_month_base_price_share
+          name: Local base-price share (month)
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_month_total_electricity_cost
+          name: Local total electricity cost
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_month_total_kwh
+          name: Local energy used (month)
       - entity: sensor.local_first_ai_gateway_cloud_month_attempts
         name: Cloud attempts
       - entity: sensor.local_first_ai_gateway_cloud_month_failures
@@ -649,7 +719,7 @@ views:
         - {{ src.source | e }}: {% if src.lastSuccess %}{{ src.lastSuccess[:16] | replace('T', ' ') }} UTC{% else %}never refreshed{% endif %}{% if src.error %} · failed{% endif %}
         {% endfor %}
 
-        *Estimated API cost only; local electricity is not included.*
+        *Cloud costs are estimated from token usage. Local electricity cost (active inference, amortized wake & cooldown, and daily base-price share) is shown when optional electricity sensors are configured in Configuration → Power, Budgets & Ops.*
       grid_options:
         columns: 12
         rows: auto
