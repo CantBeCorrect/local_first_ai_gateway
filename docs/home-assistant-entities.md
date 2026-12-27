@@ -725,3 +725,27 @@ Each entity displays a count. Enter `+light.kitchen,light.hall` to add members o
 - `text.local_first_ai_gateway_voice_satellites`
 - `text.local_first_ai_gateway_estimated_playback_satellites`
 - `text.local_first_ai_gateway_preferred_satellites`
+
+### Electricity tracking (21)
+
+- `number.local_first_ai_gateway_electricity_psu_efficiency_percent`
+- `sensor.local_first_ai_gateway_electricity_status`
+- `sensor.local_first_ai_gateway_local_month_active_electricity_cost`
+- `sensor.local_first_ai_gateway_local_month_active_kwh`
+- `sensor.local_first_ai_gateway_local_month_base_price_share`
+- `sensor.local_first_ai_gateway_local_month_total_electricity_cost`
+- `sensor.local_first_ai_gateway_local_month_total_kwh`
+- `sensor.local_first_ai_gateway_local_month_wake_cooldown_electricity_cost`
+- `sensor.local_first_ai_gateway_local_month_wake_cooldown_kwh`
+- `sensor.local_first_ai_gateway_local_today_active_electricity_cost`
+- `sensor.local_first_ai_gateway_local_today_active_kwh`
+- `sensor.local_first_ai_gateway_local_today_base_price_share`
+- `sensor.local_first_ai_gateway_local_today_total_electricity_cost`
+- `sensor.local_first_ai_gateway_local_today_total_kwh`
+- `sensor.local_first_ai_gateway_local_today_wake_cooldown_electricity_cost`
+- `sensor.local_first_ai_gateway_local_today_wake_cooldown_kwh`
+- `text.local_first_ai_gateway_desktop_cumulative_energy_sensor_entity`
+- `text.local_first_ai_gateway_desktop_power_sensor_entity`
+- `text.local_first_ai_gateway_electricity_monthly_base_price_entity`
+- `text.local_first_ai_gateway_electricity_price_per_kwh_entity`
+- `text.local_first_ai_gateway_house_daily_energy_sensor_entity`
