@@ -488,6 +488,20 @@ views:
         row:
           entity: sensor.local_first_ai_gateway_local_today_total_kwh
           name: Local energy used (today)
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_today_active_kwh
+          name: Local active energy (today)
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_today_wake_cooldown_kwh
+          name: Local wake & cooldown energy (today)
       - entity: sensor.local_first_ai_gateway_cloud_today_unknown_cost
         name: Unknown-cost calls
       - entity: sensor.local_first_ai_gateway_cloud_today_input_tokens
@@ -606,6 +620,32 @@ views:
         row:
           entity: sensor.local_first_ai_gateway_local_month_total_kwh
           name: Local energy used (month)
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_month_active_kwh
+          name: Local active energy (month)
+      - type: conditional
+        conditions:
+        - entity: sensor.local_first_ai_gateway_electricity_status
+          state: configured
+        row:
+          entity: sensor.local_first_ai_gateway_local_month_wake_cooldown_kwh
+          name: Local wake & cooldown energy (month)
+      - entity: number.local_first_ai_gateway_electricity_psu_efficiency_percent
+        name: PSU efficiency (%)
+      - entity: text.local_first_ai_gateway_desktop_cumulative_energy_sensor_entity
+        name: Desktop cumulative energy sensor
+      - entity: text.local_first_ai_gateway_desktop_power_sensor_entity
+        name: Desktop power sensor
+      - entity: text.local_first_ai_gateway_electricity_monthly_base_price_entity
+        name: Monthly base price entity
+      - entity: text.local_first_ai_gateway_electricity_price_per_kwh_entity
+        name: Price per kWh entity
+      - entity: text.local_first_ai_gateway_house_daily_energy_sensor_entity
+        name: House daily energy sensor
       - entity: sensor.local_first_ai_gateway_cloud_month_attempts
         name: Cloud attempts
       - entity: sensor.local_first_ai_gateway_cloud_month_failures
