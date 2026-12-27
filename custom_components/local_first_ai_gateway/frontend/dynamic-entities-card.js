@@ -9,6 +9,117 @@ const el = (tag, text, cls) => {
   return n;
 };
 
+const CSS = `
+  :host { display: block; width: 100%; color: var(--primary-text-color); }
+  ha-card {
+    display: block; padding: 18px 20px; border-radius: var(--ha-card-border-radius, 14px);
+    background: var(--ha-card-background, var(--card-background-color, #fff));
+    box-sizing: border-box;
+  }
+  h2 { font-size: 1.12rem; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+  h3 { margin: 0; font-size: .94rem; font-weight: 600; }
+  .top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 6px; }
+  .muted { color: var(--secondary-text-color); font-size: .82rem; line-height: 1.45; margin: 4px 0 8px; }
+  .error { color: var(--error-color, #b3261e); font-size: .83rem; line-height: 1.45; margin: 4px 0 8px; }
+  .sections-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 8px;
+  }
+  @media (max-width: 820px) { .sections-grid { grid-template-columns: 1fr; } }
+  section {
+    border: 1px solid color-mix(in srgb, var(--divider-color) 85%, transparent);
+    border-radius: 12px; padding: 14px 16px;
+    background: color-mix(in srgb, var(--secondary-background-color) 30%, var(--ha-card-background, var(--card-background-color, #fff)));
+    display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  }
+  section.full { grid-column: 1 / -1; }
+  .sec-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .count-pill {
+    font-size: .73rem; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    background: var(--secondary-background-color); border: 1px solid var(--divider-color);
+    color: var(--secondary-text-color); font-variant-numeric: tabular-nums;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
+    font-size: .83rem; background: var(--ha-card-background, var(--card-background-color, #fff));
+    border: 1px solid var(--divider-color); max-width: 100%; box-sizing: border-box;
+  }
+  .chip.labeled { border-style: dashed; opacity: .9; }
+  .chip-id { color: var(--secondary-text-color); font-size: .75rem; overflow-wrap: anywhere; }
+  .chip button {
+    border: none; background: transparent; color: var(--secondary-text-color); cursor: pointer;
+    padding: 0 3px; font-weight: 700; font-size: 1rem; line-height: 1; border-radius: 4px;
+  }
+  .chip button:hover { color: var(--error-color, #b3261e); }
+  .sat-list { display: grid; gap: 8px; margin: 4px 0; }
+  .satellite {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 6px; max-width: 100%;
+    padding: 10px 12px; border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--divider-color) 75%, transparent);
+    background: var(--ha-card-background, var(--card-background-color, #fff));
+  }
+  .sat-opts { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+  .satellite label {
+    display: inline-flex; align-items: center; gap: 6px; font-size: .82rem; cursor: pointer;
+    color: var(--primary-text-color); min-height: 28px;
+  }
+  .satellite input[type="checkbox"] { accent-color: var(--primary-color); width: 16px; height: 16px; }
+  .picker { position: relative; margin-top: 2px; }
+  input[type="text"], input[type="search"] {
+    width: 100%; box-sizing: border-box; font: inherit; font-size: .84rem;
+    color: var(--primary-text-color); background: var(--card-background-color, var(--ha-card-background));
+    border: 1px solid var(--divider-color); border-radius: 8px; padding: 7px 10px; min-height: 36px;
+    transition: border-color 0.15s ease;
+  }
+  input[type="text"]:focus, input[type="search"]:focus { border-color: var(--primary-color); }
+  :focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+  .dropdown {
+    position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 25;
+    max-height: 220px; overflow-y: auto; border: 1px solid var(--divider-color);
+    border-radius: 10px; background: var(--ha-card-background, var(--card-background-color, #fff));
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2); padding: 4px;
+  }
+  .dropdown[hidden] { display: none; }
+  .opt {
+    display: flex; flex-direction: column; width: 100%; text-align: left; border: none;
+    border-radius: 7px; background: transparent; color: var(--primary-text-color);
+    padding: 7px 10px; cursor: pointer; font: inherit; font-size: .84rem;
+  }
+  .opt:hover, .opt.is-active { background: var(--secondary-background-color); }
+  .opt small { color: var(--secondary-text-color); font-size: .75rem; }
+  .opt-empty { padding: 8px 10px; font-size: .82rem; color: var(--secondary-text-color); }
+  .row { display: flex; align-items: center; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
+  .row > input { flex: 1 1 180px; min-width: 0; }
+  .job-row {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+    padding: 8px 10px; border-radius: 8px; font-size: .84rem;
+    border: 1px solid color-mix(in srgb, var(--divider-color) 75%, transparent);
+    background: var(--ha-card-background, var(--card-background-color, #fff));
+  }
+  button.btn {
+    font: inherit; font-size: .83rem; font-weight: 500; color: var(--primary-text-color);
+    background: var(--secondary-background-color); border: 1px solid var(--divider-color);
+    border-radius: 8px; padding: 7px 12px; min-height: 36px; cursor: pointer; white-space: nowrap;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  button.btn:hover:not(:disabled) { border-color: var(--primary-color); }
+  button.btn:disabled { opacity: .45; cursor: default; }
+  .badge {
+    font-size: .71rem; font-weight: 600; padding: 1px 7px; border-radius: 999px;
+    background: color-mix(in srgb, var(--primary-color) 16%, transparent);
+    color: var(--primary-color); border: 1px solid color-mix(in srgb, var(--primary-color) 35%, transparent);
+  }
+  .status { font-size: .82rem; color: var(--secondary-text-color); margin: 2px 0 6px; min-height: 1.2em; }
+  @media (max-width: 600px) {
+    ha-card { padding: 14px; }
+    section { padding: 12px; }
+    input[type="text"], input[type="search"], button.btn { min-height: 40px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    input[type="text"], input[type="search"], button.btn { transition: none; }
+  }
+`;
+
 class GatewayDynamicEntitiesCard extends HTMLElement {
   constructor() {
     super();
@@ -17,6 +128,8 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
     this.generation = 0;
     this.initialized = false;
     this.stateDoc = null;
+    this._styleEl = el('style', CSS);
+    this._cardEl = el('ha-card');
   }
 
   setConfig(config) {
@@ -47,7 +160,7 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
   disconnectedCallback() {
     this.initialized = false;
     this.generation++;
-    this.shadowRoot.replaceChildren();
+    this._cardEl.replaceChildren();
   }
 
   getCardSize() {
@@ -101,37 +214,9 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
 
   init() {
     this.initialized = true;
-    const style = el(
-      'style',
-      `:host{display:block;width:100%}
-      ha-card{padding:18px 20px;border-radius:var(--ha-card-border-radius,14px)}
-      h2{font-size:1.1rem;font-weight:600;margin:0 0 10px}
-      h3{margin:0 0 6px;font-size:.94rem;font-weight:600}
-      .top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
-      .muted{color:var(--secondary-text-color);font-size:.82rem;margin:2px 0 8px}
-      section{border:1px solid var(--divider-color);border-radius:12px;padding:12px 14px;margin:10px 0;background:color-mix(in srgb,var(--secondary-background-color) 28%,var(--ha-card-background,var(--card-background-color,#fff)))}
-      .chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
-      .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:16px;font-size:.84rem;background:var(--secondary-background-color);border:1px solid var(--divider-color);max-width:100%}
-      .satellite{display:flex;flex-direction:column;align-items:flex-start;gap:4px;max-width:100%}
-      .satellite label{font-size:.83rem;cursor:pointer}
-      .chip.labeled{border-style:dashed;opacity:.9}
-      .chip-id{color:var(--secondary-text-color);font-size:.76rem;overflow-wrap:anywhere}
-      .chip button{border:none;background:transparent;color:var(--primary-text-color);cursor:pointer;padding:0 2px;font-weight:bold;font-size:.95rem;line-height:1}
-      .picker{position:relative;margin-top:6px}
-      input[type="text"],input[type="search"]{width:100%;box-sizing:border-box;font:inherit;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:8px}
-      .dropdown{position:relative;margin-top:4px;max-height:190px;overflow-y:auto;border:1px solid var(--divider-color);border-radius:8px;background:var(--card-background-color)}
-      .opt{display:flex;flex-direction:column;width:100%;text-align:left;border:none;border-bottom:1px solid var(--divider-color);background:transparent;color:var(--primary-text-color);padding:7px 10px;cursor:pointer;font:inherit}
-      .opt:last-child{border-bottom:none}
-      .opt:hover{background:var(--secondary-background-color)}
-      .opt small{color:var(--secondary-text-color);font-size:.76rem}
-      .row{display:flex;align-items:center;gap:8px;margin-top:8px}
-      button.btn{font:inherit;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:6px 12px;cursor:pointer}
-      button.btn:disabled{opacity:.5;cursor:default}
-      .badge{font-size:.72rem;padding:1px 6px;border-radius:10px;background:var(--primary-color);color:var(--text-primary-color,#fff)}
-      .status{font-size:.84rem;color:var(--secondary-text-color);margin:4px 0}`
-    );
-    const card = el('ha-card');
-    this.shadowRoot.replaceChildren(style, card);
+    if (!this._styleEl.isConnected) this.shadowRoot.replaceChildren(this._styleEl, this._cardEl);
+    const card = this._cardEl;
+    card.replaceChildren();
 
     const top = el('div', undefined, 'top');
     top.append(el('h2', this.config.title || 'AI Gateway entity lists'));
@@ -162,7 +247,7 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
       this.stateDoc = doc;
       this.statusEl.textContent = 'Ready (changes apply immediately).';
       this.render(seq);
-    } catch (e) {
+    } catch {
       if (seq === this.generation) {
         this.statusEl.textContent = 'Could not load dynamic entity lists.';
       }
@@ -201,6 +286,7 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
       const rm = el('button', '×');
       rm.type = 'button';
       rm.title = `Remove ${entityId}`;
+      rm.setAttribute('aria-label', `Remove ${entityId}`);
       rm.addEventListener('click', onRemove);
       chip.append(rm);
     }
@@ -212,38 +298,76 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
     const input = document.createElement('input');
     input.type = 'search';
     input.placeholder = placeholder;
+    input.setAttribute('aria-label', placeholder);
+    input.setAttribute('autocomplete', 'off');
     const dropdown = el('div', undefined, 'dropdown');
     dropdown.hidden = true;
+    let matches = [];
+    let activeIdx = -1;
+
+    const pick = (entityId) => {
+      input.value = '';
+      dropdown.hidden = true;
+      activeIdx = -1;
+      onSelect(entityId);
+    };
 
     const renderOptions = () => {
       const q = input.value.trim().toLowerCase();
-      const matches = this.entityCandidates(domainFilter)
+      matches = this.entityCandidates(domainFilter)
         .filter((item) => !selectedSet.has(item.entityId))
         .filter((item) => !q || item.entityId.toLowerCase().includes(q) || item.friendly.toLowerCase().includes(q))
         .slice(0, 30);
+      if (activeIdx >= matches.length) activeIdx = matches.length - 1;
       dropdown.replaceChildren();
       if (!matches.length) {
-        dropdown.hidden = true;
+        if (q) {
+          dropdown.append(el('div', 'No matching entities.', 'opt-empty'));
+          dropdown.hidden = false;
+        } else {
+          dropdown.hidden = true;
+        }
         return;
       }
-      for (const item of matches) {
-        const btn = el('button', undefined, 'opt');
+      matches.forEach((item, idx) => {
+        const btn = el('button', undefined, idx === activeIdx ? 'opt is-active' : 'opt');
         btn.type = 'button';
         btn.append(el('span', item.friendly || item.entityId));
         if (item.friendly) btn.append(el('small', item.entityId));
-        btn.addEventListener('mousedown', (ev) => {
+        btn.addEventListener('pointerdown', (ev) => {
           ev.preventDefault();
-          input.value = '';
-          dropdown.hidden = true;
-          onSelect(item.entityId);
+          pick(item.entityId);
         });
+        btn.addEventListener('click', () => pick(item.entityId));
         dropdown.append(btn);
-      }
+      });
       dropdown.hidden = false;
     };
 
-    input.addEventListener('focus', renderOptions);
-    input.addEventListener('input', renderOptions);
+    input.addEventListener('focus', () => { activeIdx = -1; renderOptions(); });
+    input.addEventListener('input', () => { activeIdx = -1; renderOptions(); });
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        dropdown.hidden = true;
+        activeIdx = -1;
+        return;
+      }
+      if (dropdown.hidden || !matches.length) return;
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        activeIdx = (activeIdx + 1) % matches.length;
+        renderOptions();
+        dropdown.querySelector('.opt.is-active')?.scrollIntoView({ block: 'nearest' });
+      } else if (ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        activeIdx = activeIdx <= 0 ? matches.length - 1 : activeIdx - 1;
+        renderOptions();
+        dropdown.querySelector('.opt.is-active')?.scrollIntoView({ block: 'nearest' });
+      } else if (ev.key === 'Enter' && matches.length) {
+        ev.preventDefault();
+        pick(matches[activeIdx >= 0 ? activeIdx : 0].entityId);
+      }
+    });
     input.addEventListener('blur', () => {
       setTimeout(() => {
         dropdown.hidden = true;
@@ -254,15 +378,28 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
   }
 
   buildLabelRow(title, fieldKey, currentValue, seq) {
+    const initial = currentValue || '';
     const row = el('div', undefined, 'row');
     const input = document.createElement('input');
     input.type = 'text';
-    input.value = currentValue || '';
+    input.value = initial;
     input.placeholder = `${title} (blank disables HA label matching)`;
     input.setAttribute('aria-label', title);
     const btn = el('button', 'Save label', 'btn');
     btn.type = 'button';
-    btn.addEventListener('click', () => this.savePatch({ [fieldKey]: input.value.trim() }, seq));
+    btn.disabled = true;
+    const syncDirty = () => { btn.disabled = input.value.trim() === initial; };
+    const save = () => {
+      if (!btn.disabled) this.savePatch({ [fieldKey]: input.value.trim() }, seq);
+    };
+    input.addEventListener('input', syncDirty);
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !btn.disabled) {
+        ev.preventDefault();
+        save();
+      }
+    });
+    btn.addEventListener('click', save);
     row.append(input, btn);
     return row;
   }
@@ -275,14 +412,21 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
       ? this.config.sections
       : ALL_SECTIONS;
 
+    const grid = el('div', undefined, 'sections-grid');
+
     if (Array.isArray(doc.entity_jobs)) {
-      const section = el('section');
-      section.append(el('h3', 'Scheduled device actions'));
+      const section = el('section', undefined, 'full');
+      const hdr = el('div', undefined, 'sec-hdr');
+      hdr.append(
+        el('h3', 'Scheduled device actions'),
+        el('span', `${doc.entity_jobs.length} queued`, 'count-pill'),
+      );
+      section.append(hdr);
       if (doc.entity_storage_error) {
         section.append(el('p', 'Device control paused. Check the Home Assistant log and restore the job store before reloading.', 'error'));
       } else if (!doc.entity_jobs.length) section.append(el('p', 'No pending or missed actions.', 'muted'));
       for (const job of doc.entity_jobs) {
-        const row = el('div', undefined, 'row');
+        const row = el('div', undefined, 'job-row');
         const when = job.due_at || job.expires_at;
         row.append(el('span', [job.actions.join(', '), job.target_count + ' targets',
           job.status.replaceAll('_', ' '), when && new Date(when).toLocaleString(),
@@ -290,21 +434,27 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
         if (job.status.startsWith('waiting_')) {
           const cancel = el('button', 'Cancel', 'btn');
           cancel.type = 'button';
-          cancel.addEventListener('click', () => this.savePatch({cancel_entity_job: job.job_id}, seq));
+          cancel.addEventListener('click', () => this.savePatch({ cancel_entity_job: job.job_id }, seq));
           row.append(cancel);
         }
         section.append(row);
       }
-      this.contentEl.append(section);
+      grid.append(section);
     }
 
     if (wanted.includes('private')) {
       const sec = el('section');
-      sec.append(el('h3', 'Private-only entities'));
-      sec.append(el('p', 'Blocked on cloud routes and taints local-only conversations. You can pick entities here or assign the HA label below.', 'muted'));
-      const chips = el('div', undefined, 'chips');
       const selected = doc.private_entities || [];
       const selectedSet = new Set(selected);
+      const labeledExtra = (doc.labeled_private_entities || []).filter((eid) => !selectedSet.has(eid));
+      const hdr = el('div', undefined, 'sec-hdr');
+      hdr.append(
+        el('h3', 'Private-only entities'),
+        el('span', `${selected.length + labeledExtra.length} protected`, 'count-pill'),
+      );
+      sec.append(hdr);
+      sec.append(el('p', 'Blocked on cloud routes and taints local-only conversations. Pick entities here or assign the HA label below.', 'muted'));
+      const chips = el('div', undefined, 'chips');
       for (const eid of selected) {
         chips.append(
           this.buildChip(eid, {
@@ -313,10 +463,8 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
           })
         );
       }
-      for (const eid of doc.labeled_private_entities || []) {
-        if (!selectedSet.has(eid)) {
-          chips.append(this.buildChip(eid, { removable: false, badge: `label: ${doc.private_label}` }));
-        }
+      for (const eid of labeledExtra) {
+        chips.append(this.buildChip(eid, { removable: false, badge: `label: ${doc.private_label}` }));
       }
       if (!chips.childElementCount) chips.append(el('span', 'No private entities configured.', 'muted'));
       sec.append(chips);
@@ -328,16 +476,22 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
         })
       );
       sec.append(this.buildLabelRow('HA Private label', 'private_label', doc.private_label, seq));
-      this.contentEl.append(sec);
+      grid.append(sec);
     }
 
     if (wanted.includes('pinned')) {
       const sec = el('section');
-      sec.append(el('h3', 'Pinned entities (max 20)'));
-      sec.append(el('p', 'Always included in hybrid initial context (never includes private entities on cloud routes).', 'muted'));
-      const chips = el('div', undefined, 'chips');
       const selected = doc.pinned_entities || [];
       const selectedSet = new Set(selected);
+      const labeledExtra = (doc.labeled_pinned_entities || []).filter((eid) => !selectedSet.has(eid));
+      const hdr = el('div', undefined, 'sec-hdr');
+      hdr.append(
+        el('h3', 'Pinned entities (max 20)'),
+        el('span', `${selected.length} / 20`, 'count-pill'),
+      );
+      sec.append(hdr);
+      sec.append(el('p', 'Always included in hybrid initial context (never includes private entities on cloud routes).', 'muted'));
+      const chips = el('div', undefined, 'chips');
       for (const eid of selected) {
         chips.append(
           this.buildChip(eid, {
@@ -346,10 +500,8 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
           })
         );
       }
-      for (const eid of doc.labeled_pinned_entities || []) {
-        if (!selectedSet.has(eid)) {
-          chips.append(this.buildChip(eid, { removable: false, badge: `label: ${doc.pinned_label}` }));
-        }
+      for (const eid of labeledExtra) {
+        chips.append(this.buildChip(eid, { removable: false, badge: `label: ${doc.pinned_label}` }));
       }
       if (!chips.childElementCount) chips.append(el('span', 'No pinned entities configured.', 'muted'));
       sec.append(chips);
@@ -363,14 +515,20 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
         );
       }
       sec.append(this.buildLabelRow('HA Pinned label', 'pinned_label', doc.pinned_label, seq));
-      this.contentEl.append(sec);
+      grid.append(sec);
     }
 
     if (wanted.includes('presence')) {
       const sec = el('section');
-      sec.append(el('h3', 'Presence sensor entity'));
-      const chips = el('div', undefined, 'chips');
       const current = doc.presence_entity || '';
+      const hdr = el('div', undefined, 'sec-hdr');
+      hdr.append(
+        el('h3', 'Presence sensor entity'),
+        el('span', current ? 'Configured' : 'Not set', 'count-pill'),
+      );
+      sec.append(hdr);
+      sec.append(el('p', 'Used by Dynamic Home Control (and Satellite Arbitration when no dedicated arbitration sensor is set).', 'muted'));
+      const chips = el('div', undefined, 'chips');
       if (current) {
         chips.append(
           this.buildChip(current, {
@@ -389,21 +547,27 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
           onSelect: (eid) => this.savePatch({ presence_entity: eid }, seq),
         })
       );
-      this.contentEl.append(sec);
+      grid.append(sec);
     }
 
     if (wanted.includes('satellites')) {
       const sec = el('section');
-      sec.append(el('h3', 'Voice satellites'));
-      sec.append(el('p', 'Select assist_satellite entities managed by this gateway.', 'muted'));
-      const chips = el('div', undefined, 'chips');
       const selected = doc.voice_satellites || [];
       const selectedSet = new Set(selected);
+      const hdr = el('div', undefined, 'sec-hdr');
+      hdr.append(
+        el('h3', 'Voice satellites'),
+        el('span', `${selected.length} selected`, 'count-pill'),
+      );
+      sec.append(hdr);
+      sec.append(el('p', 'Select assist_satellite entities managed by this gateway.', 'muted'));
+      const satList = el('div', undefined, 'sat-list');
       for (const eid of selected) {
-        const row = el('div', undefined, 'satellite');
-        row.append(this.buildChip(eid, {
+        const satCard = el('div', undefined, 'satellite');
+        satCard.append(this.buildChip(eid, {
           onRemove: () => this.savePatch({ voice_satellites: selected.filter((x) => x !== eid) }, seq),
         }));
+        const opts = el('div', undefined, 'sat-opts');
         for (const [key, title] of [
           ['arbitration_preferred_satellites', 'Preferred for arbitration'],
           ['voice_estimate_only', 'Estimate playback completion'],
@@ -422,12 +586,13 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
             input.disabled = false;
           });
           label.append(input, title);
-          row.append(label);
+          opts.append(label);
         }
-        chips.append(row);
+        satCard.append(opts);
+        satList.append(satCard);
       }
-      if (!chips.childElementCount) chips.append(el('span', 'No voice satellites configured.', 'muted'));
-      sec.append(chips);
+      if (!satList.childElementCount) satList.append(el('span', 'No voice satellites configured.', 'muted'));
+      sec.append(satList);
       sec.append(
         this.buildSearchPicker({
           placeholder: 'Search assist_satellite entity…',
@@ -436,8 +601,10 @@ class GatewayDynamicEntitiesCard extends HTMLElement {
           onSelect: (eid) => this.savePatch({ voice_satellites: [...selected, eid] }, seq),
         })
       );
-      this.contentEl.append(sec);
+      grid.append(sec);
     }
+
+    this.contentEl.append(grid);
   }
 }
 

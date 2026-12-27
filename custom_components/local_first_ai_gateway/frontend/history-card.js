@@ -959,7 +959,8 @@ class GatewayHistoryCard extends HTMLElement {
   }
   _insightPanel() {
     const panel = element('details', null, 'insights');
-    const summary = element('summary', 'Performance insights');
+    const summary = element('summary');
+    summary.append(element('span', 'Performance insights'), element('span', 'Latest 100 requests', 'chip muted-chip'));
     const note = element('p', 'Analyzes the latest 100 requests across all history pages, independent of the filters below. Durations and cloud share use completed requests only. P95 is the time within which 95% finished.', 'muted');
     const controls = element('div', null, 'toolbar');
     const results = element('div');
@@ -1002,26 +1003,34 @@ class GatewayHistoryCard extends HTMLElement {
 
   initialize() {
     this.initialized=true;
-    const style=element('style',`:host{display:block;width:100%}
-      dialog { width:min(580px,88vw); max-height:85dvh; box-sizing:border-box; border:0; border-radius:16px;
-        padding:20px; background:var(--card-background-color,#fff); color:var(--primary-text-color); }
+    const style=element('style',`:host{display:block;width:100%;color:var(--primary-text-color)}
+      dialog { width:min(600px,94vw); max-height:86dvh; box-sizing:border-box; border:1px solid var(--divider-color); border-radius:16px;
+        padding:18px 20px; background:var(--ha-card-background,var(--card-background-color,#fff)); color:var(--primary-text-color); }
       dialog::backdrop { background:rgba(0,0,0,.5); }
-      dialog label { display:flex; gap:9px; align-items:center; padding:9px 4px; cursor:pointer; font-size:.88rem; overflow-wrap:anywhere; }
-      dialog input { flex:none; width:17px; height:17px; accent-color:var(--primary-color); }
-      dialog .choices { margin:12px 0; max-height:36dvh; overflow:auto; }
-      dialog .choice-row { display:flex; align-items:center; gap:8px; border-top:1px solid var(--divider-color); }
+      dialog label { display:flex; gap:9px; align-items:center; padding:8px 6px; cursor:pointer; font-size:.86rem; overflow-wrap:anywhere; border-radius:6px; }
+      dialog input { flex:none; width:17px; height:17px; min-height:auto; padding:0; accent-color:var(--primary-color); }
+      dialog .choices { margin:10px 0; max-height:36dvh; overflow:auto; border:1px solid color-mix(in srgb,var(--divider-color) 75%,transparent); border-radius:10px; }
+      dialog .choice-row { display:flex; align-items:center; gap:8px; border-top:1px solid color-mix(in srgb,var(--divider-color) 75%,transparent); padding:2px 6px; }
+      dialog .choice-row:first-child { border-top:none; }
       dialog .choice-row label { flex:1; }
-      dialog .choice-debug { flex:none; padding:4px 8px; font-size:.78rem; }
+      dialog .choice-debug { flex:none; padding:5px 9px; min-height:30px; font-size:.77rem; }
       dialog label:hover { background:var(--secondary-background-color); }
       dialog .field-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr)); }
-      dialog .toolbar:last-child { justify-content:flex-end; margin-bottom:0; }
-      dialog .toolbar:last-child button:last-child { background:var(--primary-color); color:var(--text-primary-color,#fff); }
-      .insights { border:1px solid var(--divider-color); border-radius:12px; margin:12px 0; padding:14px; }
-      .insights > summary { cursor:pointer; font-weight:600; }
-      .metrics { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr)); }
-      .metrics > div { background:var(--secondary-background-color); padding:10px; border-radius:8px; }
-      .metrics strong { display:block; font-size:1.15rem; margin-top:4px; }
-      .timeline { margin:12px 0; padding:14px; border:1px solid var(--divider-color); border-radius:12px; font-size:.84rem; font-variant-numeric:tabular-nums; display:grid; gap:14px; }
+      dialog .toolbar:last-child { justify-content:flex-end; margin-bottom:0; padding-top:10px; border-top:1px solid color-mix(in srgb,var(--divider-color) 75%,transparent); }
+      dialog .toolbar:last-child button:last-child { background:var(--primary-color); color:var(--text-primary-color,#fff); border-color:var(--primary-color); }
+      .hdr { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 14px; margin-bottom:10px; }
+      .hdr-tools { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+      .seg { display:inline-flex; gap:3px; padding:3px; border-radius:10px; background:var(--secondary-background-color); border:1px solid color-mix(in srgb,var(--divider-color) 75%,transparent); }
+      .seg button { border:none; background:transparent; padding:6px 12px; min-height:32px; border-radius:7px; color:var(--secondary-text-color); font-weight:500; }
+      .seg button:hover:not(:disabled) { color:var(--primary-text-color); }
+      .seg button[aria-pressed="true"] { background:var(--ha-card-background,var(--card-background-color,#fff)); color:var(--primary-color); font-weight:600; box-shadow:0 1px 3px rgba(0,0,0,.14); }
+      .insights { border:1px solid color-mix(in srgb,var(--divider-color) 85%,transparent); border-radius:12px; margin:10px 0; padding:11px 14px; background:color-mix(in srgb,var(--secondary-background-color) 28%,transparent); }
+      .insights > summary { cursor:pointer; font-weight:600; font-size:.87rem; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; list-style:none; }
+      .insights > summary::-webkit-details-marker { display:none; }
+      .metrics { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(130px,100%),1fr)); margin:8px 0; }
+      .metrics > div { background:var(--ha-card-background,var(--card-background-color,#fff)); border:1px solid color-mix(in srgb,var(--divider-color) 75%,transparent); padding:10px 12px; border-radius:10px; }
+      .metrics strong { display:block; font-size:1.12rem; margin-top:3px; font-variant-numeric:tabular-nums; }
+      .timeline { margin:12px 0; padding:14px; border:1px solid color-mix(in srgb,var(--divider-color) 85%,transparent); border-radius:12px; font-size:.84rem; font-variant-numeric:tabular-nums; display:grid; gap:14px; background:var(--ha-card-background,var(--card-background-color,#fff)); }
       .voice-timeline { padding-bottom:12px; border-bottom:1px solid var(--divider-color); }
       .tl-hdr { display:flex; justify-content:space-between; align-items:baseline; gap:8px; flex-wrap:wrap; }
       .time-axis, .time-label { display:flex; justify-content:space-between; margin:7px 0 3px; gap:6px; align-items:center; }
@@ -1051,19 +1060,19 @@ class GatewayHistoryCard extends HTMLElement {
       .tl-legend { display:flex; flex-wrap:wrap; gap:10px; margin-top:8px; }
       .timeline details { margin-top:8px; }
       .event { display:grid; grid-template-columns:80px 1fr; gap:8px; padding:4px 0; }
-      .turn-summary { list-style:none; cursor:pointer; display:grid; gap:6px; padding:4px 0; }
+      .turn-summary { list-style:none; cursor:pointer; display:grid; gap:6px; padding:5px 0; }
       .turn-summary::-webkit-details-marker { display:none; }
       .turn-top { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
       .turn-head-left { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
       .turn-head-left::before { content:'▸'; font-size:.82rem; color:var(--secondary-text-color); transition:transform .12s; }
       details[open] > .turn-summary .turn-head-left::before { transform:rotate(90deg); }
       .turn-head-right { display:flex; align-items:center; gap:8px; flex:none; font-variant-numeric:tabular-nums; }
-      .turn-time { font-weight:600; font-size:.88rem; }
-      .turn-dur { font-weight:600; font-size:.88rem; }
+      .turn-time { font-weight:600; font-size:.87rem; }
+      .turn-dur { font-weight:600; font-size:.87rem; }
       .turn-voice { display:grid; gap:5px; padding-inline-start:14px; }
       .turn-sat { font-size:.75rem; color:var(--secondary-text-color); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
       .turn-pills { display:flex; flex-wrap:wrap; gap:5px; }
-      .chip { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:.76rem; line-height:1.35; font-weight:500; background:var(--secondary-background-color); color:var(--primary-text-color); border:1px solid var(--divider-color); }
+      .chip { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:.75rem; line-height:1.35; font-weight:500; background:var(--secondary-background-color); color:var(--primary-text-color); border:1px solid var(--divider-color); }
       .chip.local { background:color-mix(in srgb,var(--success-color,#329464) 15%,transparent); border-color:color-mix(in srgb,var(--success-color,#329464) 40%,transparent); color:var(--success-color,#329464); }
       .chip.cloud { background:color-mix(in srgb,#9167de 15%,transparent); border-color:color-mix(in srgb,#9167de 40%,transparent); color:#9167de; }
       .chip.warn { background:color-mix(in srgb,var(--warning-color,#ec9c2c) 16%,transparent); border-color:color-mix(in srgb,var(--warning-color,#ec9c2c) 45%,transparent); color:var(--warning-color,#ec9c2c); }
@@ -1075,49 +1084,110 @@ class GatewayHistoryCard extends HTMLElement {
       .chip.stt { background:color-mix(in srgb,#64748b 14%,transparent); border-color:color-mix(in srgb,#64748b 35%,transparent); }
       .chip.tts { background:color-mix(in srgb,#db2777 12%,transparent); border-color:color-mix(in srgb,#db2777 35%,transparent); }
       .chip.muted-chip { color:var(--secondary-text-color); }
-      .decision { display:grid; gap:6px; margin:10px 0; padding:12px; line-height:1.45; overflow-wrap:anywhere;
-        background:var(--secondary-background-color); border-inline-start:3px solid var(--primary-color); border-radius:6px; }
-      .decision a { color:var(--primary-color); }
-      ha-card{padding:18px 20px;box-sizing:border-box;border-radius:var(--ha-card-border-radius,14px)}h2{font-size:1.1rem;font-weight:600;margin:0 0 12px}h3{font-size:1rem;margin:0}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:8px 0}.toolbar label{display:flex;flex-direction:column;gap:4px;flex:1;min-width:120px;font-size:.82rem;color:var(--secondary-text-color)}input,select,button{font:inherit;font-size:.84rem;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:8px;padding:7px 10px;min-width:0;box-sizing:border-box}button{cursor:pointer;background:var(--secondary-background-color)}button:hover:not(:disabled){border-color:var(--primary-color)}button[aria-pressed="true"]{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 14%,transparent);color:var(--primary-color);font-weight:600}button:disabled{opacity:.45;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--primary-color)}.muted{color:var(--secondary-text-color);font-size:.82rem;overflow-wrap:anywhere}.error{color:var(--error-color,#c33)}.group{border:1px solid var(--divider-color);border-radius:12px;padding:12px;margin:10px 0;background:color-mix(in srgb,var(--secondary-background-color) 28%,var(--ha-card-background,var(--card-background-color,#fff)))}.request{border-top:1px solid var(--divider-color);margin-top:8px;padding:8px 0 0}summary{cursor:pointer;overflow-wrap:anywhere}.kv{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 10px;font-size:.84rem;margin:8px 0}.kv span{overflow-wrap:anywhere}.kv span:nth-child(odd){color:var(--secondary-text-color)}.danger{color:var(--error-color,#c33)}.status{margin-top:8px;min-height:1.3em}.page{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}.page .muted{flex:1}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:4px 0 12px}.transcript{margin-top:12px}.message{width:fit-content;max-width:90%;border:1px solid var(--divider-color);border-radius:12px;padding:8px 12px;margin:8px 0}.message.user{margin-left:auto;background:var(--secondary-background-color)}.message pre{margin-bottom:0}label.check{flex-direction:row;align-items:center;gap:6px;min-width:0;flex:0 1 auto}.audio-playback{margin:8px 0}.audio-playback audio{display:block;width:100%;max-width:420px;margin-top:6px}`);
+      .decision { display:grid; gap:6px; margin:10px 0; padding:12px 14px; line-height:1.45; overflow-wrap:anywhere;
+        background:color-mix(in srgb,var(--secondary-background-color) 65%,transparent); border-inline-start:3px solid var(--primary-color); border-radius:8px; }
+      .decision a { color:var(--primary-color); font-weight:500; text-decoration:none; }
+      .decision a:hover { text-decoration:underline; }
+      .filters-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr)); gap:8px; margin:8px 0; }
+      .filters-grid label { display:flex; flex-direction:column; gap:4px; font-size:.8rem; color:var(--secondary-text-color); min-width:0; }
+      .filters-grid input, .filters-grid select { width:100%; }
+      .req-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-top:10px; padding-top:8px; border-top:1px solid color-mix(in srgb,var(--divider-color) 55%,transparent); }
+      ha-card{display:block;padding:18px 20px;box-sizing:border-box;border-radius:var(--ha-card-border-radius,14px);background:var(--ha-card-background,var(--card-background-color,#fff))}
+      h2{font-size:1.12rem;font-weight:600;letter-spacing:-0.01em;margin:0}h3{font-size:.96rem;font-weight:600;margin:0}
+      .toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+      .toolbar label{display:flex;flex-direction:column;gap:4px;flex:1;min-width:120px;font-size:.82rem;color:var(--secondary-text-color)}
+      input,select,button{font:inherit;font-size:.84rem;color:var(--primary-text-color);background:var(--card-background-color,var(--ha-card-background));border:1px solid var(--divider-color);border-radius:8px;padding:7px 10px;min-height:35px;min-width:0;box-sizing:border-box;transition:border-color .15s ease,background .15s ease}
+      button{cursor:pointer;background:var(--secondary-background-color);font-weight:500}
+      button:hover:not(:disabled){border-color:var(--primary-color)}
+      button[aria-pressed="true"]{border-color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 14%,transparent);color:var(--primary-color);font-weight:600}
+      button:disabled{opacity:.45;cursor:default}
+      button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--primary-color);outline-offset:2px}
+      .muted{color:var(--secondary-text-color);font-size:.82rem;overflow-wrap:anywhere;line-height:1.45}
+      .error{color:var(--error-color,#c33)}
+      .group{border:1px solid color-mix(in srgb,var(--divider-color) 85%,transparent);border-radius:12px;padding:13px 14px;margin:10px 0;background:color-mix(in srgb,var(--secondary-background-color) 28%,var(--ha-card-background,var(--card-background-color,#fff)))}
+      .request{border-top:1px solid color-mix(in srgb,var(--divider-color) 75%,transparent);margin-top:8px;padding:8px 0 0}
+      summary{cursor:pointer;overflow-wrap:anywhere;user-select:none}
+      .kv{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:0 12px;font-size:.82rem;margin:8px 0;font-variant-numeric:tabular-nums}
+      .kv span{overflow-wrap:anywhere;padding:5px 4px;border-bottom:1px solid color-mix(in srgb,var(--divider-color) 45%,transparent)}
+      .kv span:nth-child(odd){color:var(--secondary-text-color)}
+      .kv span:nth-child(even){text-align:right;font-family:var(--code-font-family,monospace);font-size:.78rem}
+      .danger{color:var(--error-color,#c33);border-color:color-mix(in srgb,var(--error-color,#c33) 40%,transparent)}
+      .danger:hover:not(:disabled){border-color:var(--error-color,#c33);background:color-mix(in srgb,var(--error-color,#c33) 10%,transparent)}
+      .status{margin-top:8px;min-height:1.2em}
+      .page{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
+      .page .muted{flex:1}
+      pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:4px 0 12px}
+      .transcript{margin-top:12px}
+      .message{width:fit-content;max-width:90%;border:1px solid var(--divider-color);border-radius:12px;padding:8px 12px;margin:8px 0}
+      .message.user{margin-left:auto;background:var(--secondary-background-color)}
+      .message pre{margin-bottom:0}
+      label.check{flex-direction:row;align-items:center;gap:6px;min-width:0;flex:0 1 auto;cursor:pointer;font-size:.83rem;color:var(--primary-text-color)}
+      label.check input{width:17px;height:17px;min-height:auto;padding:0;accent-color:var(--primary-color)}
+      .audio-playback{margin:8px 0}
+      .audio-playback audio{display:block;width:100%;max-width:420px;margin-top:6px}
+      @media (max-width:600px){
+        ha-card{padding:14px}
+        .group{padding:11px 12px}
+        input,select,button{min-height:40px}
+        .seg{width:100%}.seg button{flex:1}
+        .turn-voice{padding-inline-start:0}
+        .kv{grid-template-columns:minmax(0,1fr) minmax(0,.9fr)}
+        .feedback select,.feedback input{width:100%;flex:1 1 100%}
+      }
+      @media (prefers-reduced-motion:reduce){input,select,button,.turn-head-left::before{transition:none}}`);
     this.card=element('ha-card'); this.shadowRoot.replaceChildren(style,this.card);
-    this.card.append(element('h2',this.config.title||'Request history'));
-    if(!this._hass?.user?.is_admin) { this.card.append(element('p','Request history is available only to Home Assistant administrators.','muted')); return; }
+    const hdr=element('div',null,'hdr');
+    hdr.append(element('h2',this.config.title||'Request history'));
+    if(!this._hass?.user?.is_admin) { this.card.append(hdr,element('p','Request history is available only to Home Assistant administrators.','muted')); return; }
     const route = new URLSearchParams(location.search).get('route');
     if (['local', 'cloud'].includes(route)) this.filters.route = route;
-    const modes=element('div',null,'toolbar');
+    const hdrTools=element('div',null,'hdr-tools');
+    const modeSeg=element('div',null,'seg');
     this.technicalMode=this.button('Technical history',()=>this.switchView('technical'));
     this.conversationMode=this.button('Conversation log',()=>this.switchView('conversation'));
-    modes.append(this.technicalMode,this.conversationMode);
+    modeSeg.append(this.technicalMode,this.conversationMode);
     this.insights = this._insightPanel();
     const dashboard = this.dashboard = element('div');
-    modes.append(this.button('Performance', () => {
-      if (dashboard.firstElementChild?.tagName === 'LOCAL-FIRST-AI-GATEWAY-PERFORMANCE') { dashboard.replaceChildren(); return; }
+    const syncToolButtons = () => {
+      const tag = dashboard.firstElementChild?.tagName || '';
+      perfBtn.setAttribute('aria-pressed', String(tag === 'LOCAL-FIRST-AI-GATEWAY-PERFORMANCE'));
+      learnedBtn.setAttribute('aria-pressed', String(tag === 'LOCAL-FIRST-AI-GATEWAY-LEARNED-SENTENCES'));
+    };
+    const perfBtn = this.button('Performance', () => {
+      if (dashboard.firstElementChild?.tagName === 'LOCAL-FIRST-AI-GATEWAY-PERFORMANCE') { dashboard.replaceChildren(); syncToolButtons(); return; }
       dashboard.replaceChildren();
       const panel = element('local-first-ai-gateway-performance');
-      if (!panel.setConfig) { this.status.textContent = 'Reload Home Assistant to load the Performance card.'; return; }
+      if (!panel.setConfig) { this.status.textContent = 'Reload Home Assistant to load the Performance card.'; syncToolButtons(); return; }
       panel.setConfig({config_entry_id:this.config.config_entry_id});
       panel.hass = this._hass;
       dashboard.append(panel);
-    }));
-    modes.append(this.button('Learned sentences', () => {
-      if (dashboard.firstElementChild?.tagName === 'LOCAL-FIRST-AI-GATEWAY-LEARNED-SENTENCES') { dashboard.replaceChildren(); return; }
+      syncToolButtons();
+    });
+    const learnedBtn = this.button('Learned sentences', () => {
+      if (dashboard.firstElementChild?.tagName === 'LOCAL-FIRST-AI-GATEWAY-LEARNED-SENTENCES') { dashboard.replaceChildren(); syncToolButtons(); return; }
       dashboard.replaceChildren();
       const panel = element('local-first-ai-gateway-learned-sentences');
-      if (!panel.setConfig) { this.status.textContent = 'Reload Home Assistant to load the Learned sentences card.'; return; }
+      if (!panel.setConfig) { this.status.textContent = 'Reload Home Assistant to load the Learned sentences card.'; syncToolButtons(); return; }
       panel.setConfig({config_entry_id:this.config.config_entry_id});
       panel.hass = this._hass;
       dashboard.append(panel);
-    }));
-    this.card.append(modes, dashboard, this.insights);
-    const filters=element('div',null,'toolbar'); this.card.append(filters);
+      syncToolButtons();
+    });
+    perfBtn.setAttribute('aria-pressed', 'false');
+    learnedBtn.setAttribute('aria-pressed', 'false');
+    hdrTools.append(modeSeg, perfBtn, learnedBtn);
+    hdr.append(hdrTools);
+    this.card.append(hdr, dashboard, this.insights);
+    const filters=element('div',null,'filters-grid'); this.card.append(filters);
     this.controls={};
-    const select=(key,label,options)=>{const wrapper=element('label',label);const control=element('select');for(const [v,t] of options){const o=element('option',t);o.value=v;control.append(o);}control.value=this.filters[key]||'';wrapper.append(control);filters.append(wrapper);this.controls[key]=control;};
-    const input=(key,label)=>{const wrapper=element('label',label);const control=element('input');control.type='text';control.maxLength=128;control.value=this.filters[key]||'';wrapper.append(control);filters.append(wrapper);this.controls[key]=control;};
+    const applyFilters=()=>{this.filters={};for(const [key,control] of Object.entries(this.controls)) if(control.value.trim()) this.filters[key]=control.value.trim();this.offset=0;this.load();};
+    const select=(key,label,options)=>{const wrapper=element('label',label);const control=element('select');for(const [v,t] of options){const o=element('option',t);o.value=v;control.append(o);}control.value=this.filters[key]||'';control.addEventListener('change',applyFilters);wrapper.append(control);filters.append(wrapper);this.controls[key]=control;};
+    const input=(key,label)=>{const wrapper=element('label',label);const control=element('input');control.type='text';control.maxLength=128;control.value=this.filters[key]||'';control.addEventListener('keydown',(ev)=>{if(ev.key==='Enter'){ev.preventDefault();applyFilters();}});wrapper.append(control);filters.append(wrapper);this.controls[key]=control;};
     select('route','Route',[['','All routes'],['local','Local'],['cloud','Cloud']]);
     select('outcome','Outcome',[['','All outcomes'],['completed','Completed'],['failed','Failed'],['cancelled','Cancelled'],['disconnected','Disconnected'],['interrupted','Interrupted']]);
     input('conversation','Conversation ID');input('source','Source ID');
     const actions=element('div',null,'toolbar');this.card.append(actions);
-    const apply=this.button('Apply filters',()=>{this.filters={};for(const [key,control] of Object.entries(this.controls)) if(control.value.trim()) this.filters[key]=control.value.trim();this.offset=0;this.load();});
+    const apply=this.button('Apply filters',applyFilters);
     const refresh=this.button('Refresh',()=>{this.offset=0;this.load();});
     const groupLabel=element('label',null,'check');const check=element('input');check.type='checkbox';check.checked=this.grouped;check.addEventListener('change',()=>{this.grouped=check.checked;this.renderRows();});groupLabel.append(check,element('span','Group conversations'));actions.append(apply,refresh,groupLabel);
     this.exportButton=this.button('Export displayed JSON',()=>this.exportPage()); actions.append(this.exportButton);
@@ -1349,8 +1419,10 @@ class GatewayHistoryCard extends HTMLElement {
         detail.append(technical);if(warm) detail.append(element('p','Shared warm-up timings can overlap between requests; they are not additive. Incomplete phases are unknown.','muted'));
         const audioControls=this._audioControls(row);
         if(audioControls) detail.append(audioControls);
+        const reqActions=element('div',null,'req-actions');
+        let contentBox=null;
         if(row.hasContent===true){
-          const box=element('div');let revealed=false;
+          const box=contentBox=element('div');let revealed=false;
           const show=this.button('Show retained text',async()=>{
             if(revealed){box.replaceChildren();revealed=false;show.textContent='Show retained text';return;}
             const seq=this.requestSeq;show.disabled=true;
@@ -1366,9 +1438,12 @@ class GatewayHistoryCard extends HTMLElement {
               revealed=true;show.textContent='Hide retained text';
             }catch(error){if(box.isConnected)box.replaceChildren(element('p','Retained text unavailable.','error'));}
             finally{show.disabled=false;}
-          });detail.append(show,box);
+          });reqActions.append(show);
         }
-        detail.append(this.button('Delete request',async()=>{if(!window.confirm('Delete this history record? Usage totals are retained.'))return;await this.remove(row.id);},'danger'));section.append(detail);
+        reqActions.append(this.button('Delete request',async()=>{if(!window.confirm('Delete this history record? Usage totals are retained.'))return;await this.remove(row.id);},'danger'));
+        detail.append(reqActions);
+        if(contentBox) detail.append(contentBox);
+        section.append(detail);
       }
       this.results.append(section);
     }

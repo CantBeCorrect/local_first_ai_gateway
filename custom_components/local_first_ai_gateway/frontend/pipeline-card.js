@@ -848,6 +848,17 @@ const DRAWER_BY_KEY = new Map([
   ['update_check_interval_seconds', 'upd-adv'],
   ['windows_update_check_interval_seconds', 'upd-adv'],
   ['maintenance_lease_seconds', 'upd-adv'],
+  ['learned_sentences_dismiss_snooze_days', 'learned-adv'],
+  ['learned_sentences_observation_retention_days', 'learned-adv'],
+  ['learned_sentences_max_observations', 'learned-adv'],
+  ['learned_sentences_max_approved_rules', 'learned-adv'],
+  ['learned_sentences_max_steps_per_rule', 'learned-adv'],
+  ['learned_sentences_min_content_words', 'learned-adv'],
+  ['learned_sentences_min_utterance_chars', 'learned-adv'],
+  ['learned_sentences_max_utterance_chars', 'learned-adv'],
+  ['learned_sentences_turn_commit_delay_ms', 'learned-adv'],
+  ['learned_sentences_temp_min', 'learned-adv'],
+  ['learned_sentences_temp_max', 'learned-adv'],
 ]);
 const PARENT_GATE_BY_KEY = new Map([
   ...['voice_first_content_milliseconds', 'voice_adaptive_first_content_enabled', 'voice_progress_extension_scope']
@@ -930,6 +941,24 @@ const PARENT_GATE_BY_KEY = new Map([
   ['deferred_retention_hours', [`switch.${PFX}deferred_enabled`]],
   ['deferred_max_output_tokens', [`switch.${PFX}deferred_enabled`]],
   ['deferred_poll_seconds', [`switch.${PFX}deferred_enabled`]],
+  ...['dynamic_context_mode', 'dynamic_conversation_idle_reset_seconds', 'dynamic_area_hints',
+    'dynamic_presence_entity', 'dynamic_presence_max_age_seconds', 'dynamic_search_limit',
+    'dynamic_initial_context_bytes', 'dynamic_result_bytes', 'dynamic_action_target_limit']
+    .map(key => [key, [`switch.${PFX}dynamic_entity_discovery_enabled`]]),
+  ['dynamic_history_max_hours', [`switch.${PFX}dynamic_entity_history_enabled`]],
+  ['dynamic_history_max_entities', [`switch.${PFX}dynamic_entity_history_enabled`]],
+  ...['learned_sentences_min_observations', 'learned_sentences_allow_aliases', 'learned_sentences_max_alias_length',
+    'learned_sentences_allow_parameterized', 'learned_sentences_allow_scenes_scripts',
+    'learned_sentences_dismiss_snooze_days', 'learned_sentences_observation_retention_days',
+    'learned_sentences_max_observations', 'learned_sentences_max_approved_rules',
+    'learned_sentences_max_steps_per_rule', 'learned_sentences_min_content_words',
+    'learned_sentences_min_utterance_chars', 'learned_sentences_max_utterance_chars',
+    'learned_sentences_turn_commit_delay_ms', 'learned_sentences_temp_min', 'learned_sentences_temp_max']
+    .map(key => [key, [`switch.${PFX}learned_sentences_enabled`]]),
+  ...['learned_sentences_advisor_hour', 'learned_sentences_advisor_lookback_days',
+    'learned_sentences_advisor_max_phrases', 'learned_sentences_advisor_max_tips',
+    'learned_sentences_advisor_wait_seconds', 'learned_sentences_advisor_wake_at_deadline']
+    .map(key => [key, [`switch.${PFX}learned_sentences_advisor_enabled`]]),
 ]);
 
 const SETTINGS = new Map();
@@ -1337,19 +1366,40 @@ const fmtKpi = (obj) => {
 const PIPELINE_STYLE = `
   :host { display: block; width: 100%; }
   ha-card {
+    display: block;
     padding: 18px 20px;
     border-radius: var(--ha-card-border-radius, 14px);
     background: var(--ha-card-background, var(--card-background-color, #fff));
     color: var(--primary-text-color);
+    box-sizing: border-box;
   }
   .toolbar, .pending { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0; }
-  .toolbar label { font-size:.85rem; }
+  .toolbar label { font-size:.84rem; display:inline-flex; align-items:center; gap:6px; cursor:pointer; }
+  .toolbar input[type="checkbox"] { width:16px; height:16px; accent-color:var(--primary-color); }
+  .mode-seg {
+    display:inline-flex; gap:3px; padding:3px; border-radius:9px;
+    background:var(--secondary-background-color);
+    border:1px solid color-mix(in srgb, var(--divider-color) 75%, transparent);
+  }
+  .mode-seg .btn {
+    border:none; background:transparent; color:var(--secondary-text-color);
+    padding:5px 12px; min-height:30px; border-radius:6px;
+  }
+  .mode-seg .btn.primary {
+    background:var(--primary-color); color:var(--text-primary-color,#fff); font-weight:600;
+  }
+  .review-pill {
+    padding:5px 10px; border-radius:8px; min-height:32px; box-sizing:border-box;
+    border:1px solid color-mix(in srgb, var(--divider-color) 80%, transparent);
+    background:color-mix(in srgb, var(--secondary-background-color) 45%, transparent);
+  }
   .pending { justify-content:space-between; overflow-wrap:anywhere; font-size:.85rem; }
-  .snapshots { margin-bottom:16px; font-size:.86rem; overflow-wrap:anywhere; }
+  .snapshots { margin-bottom:14px; font-size:.86rem; overflow-wrap:anywhere; }
   .snapshots .compare { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); gap:10px; }
   .snapshots select { display:block; width:100%; margin-top:5px; }
-  .snapshots table { width:100%; border-collapse:collapse; table-layout:fixed; }
-  .snapshots th, .snapshots td { text-align:start; padding:8px 5px; border-bottom:1px solid var(--divider-color); }
+  .table-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; margin:6px 0; }
+  .snapshots table { width:100%; min-width:320px; border-collapse:collapse; }
+  .snapshots th, .snapshots td { text-align:start; padding:8px 6px; border-bottom:1px solid var(--divider-color); }
   .snapshots td:last-child { background:var(--secondary-background-color); }
   .review { margin-bottom:12px; }
   .review .btn { margin:4px; }
@@ -1358,9 +1408,9 @@ const PIPELINE_STYLE = `
   .field-info .reset { margin:4px 0 0; padding:2px 0; background:none; border:none; color:var(--primary-color);
     font-size:.78rem; cursor:pointer; text-align:start; }
   .basic .drawer, .basic .advanced { display:none; }
-  .top-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px; margin-bottom: 14px; }
+  .top-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: 10px; }
   .top-bar h2 { margin: 0; font-size: 1.12rem; font-weight: 600; letter-spacing: -0.01em; }
-  .search-wrap { position: relative; flex: 1 1 260px; max-width: 380px; }
+  .search-wrap { position: relative; flex: 1 1 240px; max-width: 380px; }
   .search-dropdown {
     position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 30;
     max-height: 380px; overflow-y: auto;
@@ -1429,21 +1479,25 @@ const PIPELINE_STYLE = `
   input[type="search"], input[type="text"], input[type="number"], select {
     font: inherit; font-size: 0.85rem; color: var(--primary-text-color);
     background: var(--card-background-color, var(--ha-card-background));
-    border: 1px solid var(--divider-color); border-radius: 8px; padding: 6px 10px;
+    border: 1px solid var(--divider-color); border-radius: 8px; padding: 6px 10px; min-height: 34px;
     box-sizing: border-box; max-width: 100%;
+    transition: border-color 0.15s ease;
   }
   input[type="search"] { width: 100%; }
+  :focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
   .tabs {
     display: flex; flex-wrap: nowrap; gap: 4px; padding: 4px;
-    background: var(--secondary-background-color); border-radius: 11px; margin-bottom: 16px;
+    background: var(--secondary-background-color); border-radius: 11px; margin-bottom: 14px;
     border: 1px solid color-mix(in srgb, var(--divider-color) 70%, transparent);
-    overflow-x: auto;
+    overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+    scroll-snap-type: x proximity;
   }
-  @media (max-width: 680px) { .tabs { flex-wrap: wrap; } }
+  .tabs::-webkit-scrollbar { display: none; }
   .tab {
-    flex: 1 1 auto; border: none; background: transparent; color: var(--secondary-text-color);
-    font: inherit; font-size: 0.84rem; font-weight: 500; padding: 8px 14px; border-radius: 8px;
+    flex: 1 0 auto; border: none; background: transparent; color: var(--secondary-text-color);
+    font: inherit; font-size: 0.84rem; font-weight: 500; padding: 8px 14px; min-height: 36px; border-radius: 8px;
     cursor: pointer; transition: background 0.15s, color 0.15s; text-align: center; white-space: nowrap;
+    scroll-snap-align: center;
   }
   .tab:hover { color: var(--primary-text-color); }
   .tab.active {
@@ -1451,24 +1505,27 @@ const PIPELINE_STYLE = `
     color: var(--primary-color); font-weight: 600;
     box-shadow: 0 1px 3px rgba(0,0,0,0.16);
   }
-  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start; }
   @media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+  .stack { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
   .fields-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 24px; }
   @media (max-width: 860px) { .fields-grid { grid-template-columns: 1fr; } }
+  .compact-switches { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 20px; }
+  @media (max-width: 600px) { .compact-switches { grid-template-columns: 1fr; } }
   .panel {
-    border: 1px solid var(--divider-color); border-radius: 12px; padding: 16px;
+    border: 1px solid color-mix(in srgb, var(--divider-color) 85%, transparent); border-radius: 12px; padding: 15px 16px;
     background: color-mix(in srgb, var(--secondary-background-color) 32%, var(--ha-card-background, var(--card-background-color, #fff)));
-    display: flex; flex-direction: column; gap: 8px; min-width: 0;
+    display: flex; flex-direction: column; gap: 6px; min-width: 0;
   }
-  .voice-timing { margin-bottom: 14px; overflow-x: auto; }
+  .voice-timing { margin-bottom: 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   .voice-timing table { width: 100%; border-collapse: collapse; font-size: 0.84rem; font-variant-numeric: tabular-nums; }
-  .voice-timing th, .voice-timing td { padding: 6px 3px; text-align: right; border-bottom: 1px solid var(--divider-color); }
+  .voice-timing th, .voice-timing td { padding: 7px 6px; text-align: right; border-bottom: 1px solid color-mix(in srgb, var(--divider-color) 70%, transparent); }
   .voice-timing tr > :first-child { text-align: left; }
   .voice-timing td:not(:first-child) { white-space: nowrap; }
-  .panel.dim { opacity: 0.65; }
+  .panel.dim { opacity: 0.72; }
   .panel-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
   .panel-title { font-size: 0.94rem; font-weight: 600; }
-  .muted { color: var(--secondary-text-color); font-size: 0.82rem; margin: 0; }
+  .muted { color: var(--secondary-text-color); font-size: 0.82rem; margin: 0; line-height: 1.45; }
   .pill {
     display: inline-flex; align-items: center; gap: 5px; padding: 2px 10px; border-radius: 999px;
     font-size: 0.74rem; font-weight: 600; border: 1px solid var(--divider-color);
@@ -1482,14 +1539,15 @@ const PIPELINE_STYLE = `
   .pdot.cloud { background: var(--primary-color, #03a9f4); }
   .field {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px;
-    padding: 11px 0; border-bottom: 1px solid color-mix(in srgb, var(--divider-color) 55%, transparent);
+    padding: 10px 0; border-bottom: 1px solid color-mix(in srgb, var(--divider-color) 55%, transparent);
     min-width: 0; overflow-wrap: anywhere;
   }
-  .field-info { flex: 1 1 185px; }
-  .field-lbl { font: inherit; font-size: 0.88rem; font-weight: 500; cursor: pointer; color: inherit;
+  .field:last-child { border-bottom: none; }
+  .field-info { flex: 1 1 185px; min-width: 0; }
+  .field-lbl { font: inherit; font-size: 0.87rem; font-weight: 500; cursor: pointer; color: inherit;
     border: none; background: none; text-align: start; padding: 0; }
   .field-lbl:hover { color: var(--primary-color); }
-  .field-help, .feedback { font-size: 0.79rem; line-height: 1.4; color: var(--secondary-text-color); }
+  .field-help, .feedback { font-size: 0.78rem; line-height: 1.4; color: var(--secondary-text-color); }
   .field-help { margin-top: 3px; }
   .feedback { flex: 1 1 65%; text-align: end; overflow-wrap: anywhere; }
   .field-footer { display: flex; flex-basis: 100%; align-items: center; gap: 8px; }
@@ -1498,10 +1556,10 @@ const PIPELINE_STYLE = `
     background: transparent; padding: 4px; border: 0; text-decoration: underline; }
   .feedback[data-phase="saved"] { color: var(--success-color, #248045); }
   .feedback[data-phase="error"], .feedback[data-phase="invalid"] { color: var(--error-color, #c33); }
-  .field-ctrl { display: flex; align-items: center; gap: 6px; margin-inline-start: auto; max-width: 100%; }
-  .field-ctrl input { min-width: 0; width: 180px; }
-  .field-ctrl input[type="number"] { width: 104px; }
-  .unit { font-size: 0.78rem; color: var(--secondary-text-color); min-width: 18px; }
+  .field-ctrl { display: flex; align-items: center; gap: 6px; margin-inline-start: auto; max-width: 100%; min-width: 0; }
+  .field-ctrl input { min-width: 0; width: 175px; }
+  .field-ctrl input[type="number"] { width: 100px; }
+  .unit { font-size: 0.78rem; color: var(--secondary-text-color); min-width: 18px; flex: none; }
   .toggle {
     position: relative; width: 42px; height: 24px; border-radius: 999px; border: none; padding: 0;
     background: var(--divider-color); cursor: pointer; transition: background 0.15s; flex: 0 0 auto;
@@ -1514,37 +1572,54 @@ const PIPELINE_STYLE = `
   }
   .toggle[aria-checked="true"]::after { transform: translateX(18px); }
   .btn {
-    font: inherit; font-size: 0.8rem; font-weight: 500; padding: 6px 11px; border-radius: 8px;
+    font: inherit; font-size: 0.81rem; font-weight: 500; padding: 6px 11px; min-height: 34px; border-radius: 8px;
     border: 1px solid var(--divider-color); background: var(--secondary-background-color);
     color: var(--primary-text-color); cursor: pointer; white-space: nowrap;
+    transition: border-color 0.15s ease, background 0.15s ease;
   }
   .btn:hover:not(:disabled) { border-color: var(--primary-color); }
   .btn:disabled { opacity: 0.45; cursor: default; }
   .btn.primary { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); }
-  .prof-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  .prof-strip {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;
+  }
   .prof-pill {
-    display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; border-radius: 999px;
+    display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; min-height: 34px; border-radius: 999px;
     border: 1px solid var(--divider-color); background: var(--secondary-background-color);
-    color: var(--primary-text-color); font: inherit; font-size: 0.84rem; cursor: pointer;
+    color: var(--primary-text-color); font: inherit; font-size: 0.83rem; cursor: pointer; white-space: nowrap; flex: 0 0 auto;
     transition: border-color 0.15s, background 0.15s;
   }
   .prof-pill:hover { border-color: var(--primary-color); }
   .prof-pill.active { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); font-weight: 600; }
   .prof-pill.active .pdot { background: #fff; }
-  .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 8px; margin-bottom: 14px; }
   .kpi {
-    border: 1px solid var(--divider-color); border-radius: 10px; padding: 10px 12px;
-    background: color-mix(in srgb, var(--secondary-background-color) 35%, var(--ha-card-background, var(--card-background-color, #fff)));
+    border: 1px solid color-mix(in srgb, var(--divider-color) 85%, transparent); border-radius: 10px; padding: 8px 11px;
+    background: color-mix(in srgb, var(--secondary-background-color) 32%, var(--ha-card-background, var(--card-background-color, #fff)));
+    min-width: 0;
   }
-  .kpi-k { font-size: 0.72rem; color: var(--secondary-text-color); text-transform: uppercase; letter-spacing: 0.05em; }
-  .kpi-v { font-size: 1rem; font-weight: 600; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .kpi-k { font-size: 0.7rem; color: var(--secondary-text-color); text-transform: uppercase; letter-spacing: 0.04em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kpi-v { font-size: 0.96rem; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   details.drawer {
-    border: 1px solid var(--divider-color); border-radius: 12px; padding: 11px 16px; margin-top: 12px;
+    border: 1px solid color-mix(in srgb, var(--divider-color) 85%, transparent); border-radius: 12px; padding: 11px 16px; margin-top: 12px;
     background: color-mix(in srgb, var(--secondary-background-color) 28%, transparent);
   }
   details.drawer summary { cursor: pointer; font-size: 0.86rem; font-weight: 600; user-select: none; }
   details.drawer .drawer-body { margin-top: 10px; }
-
+  @media (max-width: 560px) {
+    ha-card { padding: 14px; }
+    .panel { padding: 12px; }
+    .search-wrap { max-width: none; }
+    .prof-strip { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
+    .prof-strip::-webkit-scrollbar { display: none; }
+    .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .field:not(:has(.toggle)) .field-ctrl { width: 100%; }
+    .field-ctrl input, .field-ctrl select { flex: 1 1 0; width: auto; min-height: 38px; }
+    .btn { min-height: 38px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .search-option, .tab, .toggle, .toggle::after, .btn, .prof-pill, input, select { transition: none; }
+  }
 `;
 
 class GatewayPipelineCard extends HTMLElement {
@@ -1563,6 +1638,8 @@ class GatewayPipelineCard extends HTMLElement {
     this.openDrawers = new Set();
     this.changes = new Map();
     this.lastFingerprint = '';
+    this._styleEl = el('style', PIPELINE_STYLE);
+    this._cardEl = el('ha-card');
     this._onDocPointerDown = (ev) => {
       if (!this.searchOpen) return;
       const wrap = this.shadowRoot?.querySelector('.search-wrap');
@@ -1639,7 +1716,7 @@ class GatewayPipelineCard extends HTMLElement {
     document.removeEventListener('pointerdown', this._onDocPointerDown);
     this._clearSelection();
     this.lastFingerprint = '';
-    this.shadowRoot.replaceChildren();
+    this._cardEl.replaceChildren();
   }
 
   getCardSize() {
@@ -1824,7 +1901,11 @@ class GatewayPipelineCard extends HTMLElement {
       }
     }
     panel.append(el('strong', count ? `${count} difference${count === 1 ? '' : 's'}` : 'No differences'));
-    if (count) panel.append(table);
+    if (count) {
+      const tw = el('div', null, 'table-wrap');
+      tw.append(table);
+      panel.append(tw);
+    }
     const actions = el('div', null, 'toolbar');
     const stale = available(stVal(this._hass, REVISION)) && Number(stVal(this._hass, REVISION)) !== data.revision;
     const editing = this._pending().length || this.applying || [...this.changes.values()].some(c => c.phase === 'saving');
@@ -2516,6 +2597,7 @@ class GatewayPipelineCard extends HTMLElement {
     }
     grid.append(p1);
 
+    const rightCol = el('div', null, 'stack');
     const prepMode = this._value(`select.${PFX}voice_preparation_mode`) || 'off';
     const p2 = el('div', null, `panel${prepMode === 'off' ? ' dim' : ''}`);
     const p2h = el('div', null, 'panel-hdr');
@@ -2531,7 +2613,14 @@ class GatewayPipelineCard extends HTMLElement {
     } else {
       p2.append(el('p', 'Set to awake_only or wake_and_prepare to pre-warm the voice model when a satellite starts listening.', 'muted'));
     }
-    grid.append(p2);
+    const cuePanel = el('div', null, 'panel');
+    cuePanel.append(
+      el('div', 'Voice Progress Cue', 'panel-title'),
+      this._renderField(`select.${PFX}voice_progress_cue_sound`, 'Sound'),
+      this._renderField(`number.${PFX}voice_progress_cue_threshold`, 'Delay'),
+    );
+    rightCol.append(p2, cuePanel);
+    grid.append(rightCol);
     wrap.append(grid);
 
     wrap.append(this._renderDrawer('voice-gpu', 'Whisper GPU arbitration & speculative prefill', VOICE_GPU_FIELDS, true));
@@ -2628,49 +2717,52 @@ class GatewayPipelineCard extends HTMLElement {
     }
     wrap.append(audioPanel);
 
-    const arbGrid = el('div', null, 'grid2');
-    arbGrid.style.marginTop = '14px';
     const arbMode = this._value(`select.${PFX}satellite_arbitration_mode`) || 'off';
     const arbTiming = this._value(`select.${PFX}satellite_arbitration_timing`) || 'mid_speech';
     const arbPanel = el('div', null, `panel${arbMode === 'off' ? ' dim' : ''}`);
+    arbPanel.style.marginTop = '14px';
     const arbh = el('div', null, 'panel-hdr');
     arbh.append(el('span', 'Satellite Arbitration', 'panel-title'), el('span', arbMode, `pill ${arbMode === 'off' ? '' : 'cloud'}`));
     const arbAudioOn = this._enabled(`switch.${PFX}satellite_arbitration_audio_enabled`);
     arbPanel.append(
       arbh,
       el('p', 'Select satellites in Private, Pinned & Voice Lists below and set mode to active to stop duplicate replies on compatible devices. With acoustic SNR enabled, whichever satellite hears you most clearly wins at Tier 1; scores within the tie margin fall through to room presence and preferred satellites.', 'muted'),
+    );
+    const arbFields = el('div', null, 'fields-grid');
+    arbFields.append(
       this._renderField(`select.${PFX}satellite_arbitration_mode`, 'Arbitration mode'),
       this._renderField(`select.${PFX}satellite_arbitration_timing`, 'Arbitration timing'),
     );
     if (arbTiming === 'first_to_endpoint') {
-      arbPanel.append(
+      arbFields.append(
         this._renderField(`number.${PFX}satellite_arbitration_endpoint_sibling_grace_ms`, 'Fresh sibling grace window'),
         this._renderField(`number.${PFX}satellite_arbitration_endpoint_wait_ms`, 'Endpoint sibling audio wait'),
         this._renderField(`switch.${PFX}satellite_arbitration_endpoint_prune_losers`, 'Prune clear losers on early endpoint'),
       );
     } else {
-      arbPanel.append(
+      arbFields.append(
         this._renderField(`number.${PFX}satellite_arbitration_window_ms`, 'Collection window'),
       );
     }
-    arbPanel.append(
+    arbFields.append(
       this._renderField(`switch.${PFX}satellite_arbitration_audio_enabled`, 'Acoustic SNR arbitration (Tier 1)'),
     );
     if (arbAudioOn) {
       if (arbTiming !== 'first_to_endpoint') {
-        arbPanel.append(
+        arbFields.append(
           this._renderField(`number.${PFX}satellite_arbitration_audio_wait_ms`, 'Overlap acoustic SNR wait'),
         );
       }
-      arbPanel.append(
+      arbFields.append(
         this._renderField(`number.${PFX}satellite_arbitration_audio_tie_epsilon_db`, 'Acoustic SNR tie margin'),
       );
     }
-    arbPanel.append(
+    arbFields.append(
       this._renderField(`select.${PFX}satellite_arbitration_presence_mode`, 'Room presence ranking'),
       this._renderField(`text.${PFX}satellite_arbitration_presence_entity`, 'Room sensor ID (optional)'),
       this._renderField(`number.${PFX}satellite_arbitration_presence_max_age_seconds`, 'Maximum reading age'),
     );
+    arbPanel.append(arbFields);
     if (arbAudioOn) {
       arbPanel.append(this._renderDrawer('arb-audio-adv', 'Acoustic SNR estimator tuning', [
         [`number.${PFX}satellite_arbitration_audio_snr_weight_percent`, 'Broadband SNR weight'],
@@ -2682,16 +2774,7 @@ class GatewayPipelineCard extends HTMLElement {
         [`number.${PFX}satellite_arbitration_audio_noise_floor_dbfs`, 'Noise floor clamp'],
       ], true));
     }
-    arbGrid.append(arbPanel);
-
-    const cuePanel = el('div', null, 'panel');
-    cuePanel.append(
-      el('div', 'Voice Progress Cue', 'panel-title'),
-      this._renderField(`select.${PFX}voice_progress_cue_sound`, 'Sound'),
-      this._renderField(`number.${PFX}voice_progress_cue_threshold`, 'Delay'),
-    );
-    arbGrid.append(cuePanel);
-    wrap.append(arbGrid);
+    wrap.append(arbPanel);
     return wrap;
   }
 
@@ -2703,19 +2786,22 @@ class GatewayPipelineCard extends HTMLElement {
     const p1 = el('div', null, `panel${dynOn ? '' : ' dim'}`);
     const p1h = el('div', null, 'panel-hdr');
     p1h.append(el('span', 'Dynamic Home Control', 'panel-title'), el('span', dynOn ? 'Enabled' : 'Disabled', `pill ${dynOn ? 'cloud' : ''}`));
-    p1.append(
-      p1h,
-      this._renderField(`switch.${PFX}dynamic_entity_discovery_enabled`, 'Enable discovery'),
-      this._renderField(`select.${PFX}dynamic_context_mode`, 'Context mode'),
-      this._renderField(`number.${PFX}dynamic_conversation_idle_reset_seconds`, 'Reset conversation after idle'),
-      this._renderField(`switch.${PFX}dynamic_area_hints`, 'Include area hints'),
-      this._renderField(`text.${PFX}dynamic_presence_entity`, 'Presence sensor ID'),
-      this._renderField(`number.${PFX}dynamic_presence_max_age_seconds`, 'Maximum reading age'),
-      this._renderField(`number.${PFX}dynamic_search_limit`, 'Search result limit'),
-      this._renderField(`number.${PFX}dynamic_initial_context_bytes`, 'Initial context budget'),
-      this._renderField(`number.${PFX}dynamic_result_bytes`, 'Tool result budget'),
-      this._renderField(`number.${PFX}dynamic_action_target_limit`, 'Targets per group command'),
-    );
+    p1.append(p1h, this._renderField(`switch.${PFX}dynamic_entity_discovery_enabled`, 'Enable discovery'));
+    if (dynOn) {
+      p1.append(
+        this._renderField(`select.${PFX}dynamic_context_mode`, 'Context mode'),
+        this._renderField(`number.${PFX}dynamic_conversation_idle_reset_seconds`, 'Reset conversation after idle'),
+        this._renderField(`switch.${PFX}dynamic_area_hints`, 'Include area hints'),
+        this._renderField(`text.${PFX}dynamic_presence_entity`, 'Presence sensor ID'),
+        this._renderField(`number.${PFX}dynamic_presence_max_age_seconds`, 'Maximum reading age'),
+        this._renderField(`number.${PFX}dynamic_search_limit`, 'Search result limit'),
+        this._renderField(`number.${PFX}dynamic_initial_context_bytes`, 'Initial context budget'),
+        this._renderField(`number.${PFX}dynamic_result_bytes`, 'Tool result budget'),
+        this._renderField(`number.${PFX}dynamic_action_target_limit`, 'Targets per group command'),
+      );
+    } else {
+      p1.append(el('p', 'Enable dynamic discovery to configure context budgets, presence hints, and search limits.', 'muted'));
+    }
     grid.append(p1);
 
     const schemaMode = this._value(`select.${PFX}dynamic_tool_schema`) || 'standard';
@@ -2737,17 +2823,23 @@ class GatewayPipelineCard extends HTMLElement {
 
     const histOn = this._enabled(`switch.${PFX}dynamic_entity_history_enabled`);
     const p3 = el('div', null, `panel${histOn ? '' : ' dim'}`);
-    p3.append(
-      el('div', 'Entity History', 'panel-title'),
-      this._renderField(`switch.${PFX}dynamic_entity_history_enabled`, 'Allow history queries'),
-      this._renderField(`number.${PFX}dynamic_history_max_hours`, 'Maximum time range'),
-      this._renderField(`number.${PFX}dynamic_history_max_entities`, 'Maximum entities'),
-    );
+    const p3h = el('div', null, 'panel-hdr');
+    p3h.append(el('span', 'Entity History', 'panel-title'), el('span', histOn ? 'Enabled' : 'Disabled', `pill ${histOn ? 'cloud' : ''}`));
+    p3.append(p3h, this._renderField(`switch.${PFX}dynamic_entity_history_enabled`, 'Allow history queries'));
+    if (histOn) {
+      p3.append(
+        this._renderField(`number.${PFX}dynamic_history_max_hours`, 'Maximum time range'),
+        this._renderField(`number.${PFX}dynamic_history_max_entities`, 'Maximum entities'),
+      );
+    } else {
+      p3.append(el('p', 'Enable to allow bounded read-only history lookups for eligible entities.', 'muted'));
+    }
     grid.append(p3);
 
     const p4 = el('div', null, 'panel');
-    p4.append(
-      el('div', 'Include in “Turn Everything Off” (v2)', 'panel-title'),
+    p4.append(el('div', 'Include in “Turn Everything Off” (v2)', 'panel-title'));
+    const broadGrid = el('div', null, 'compact-switches');
+    broadGrid.append(
       this._renderField(`switch.${PFX}dynamic_broad_off_light`, 'Lights'),
       this._renderField(`switch.${PFX}dynamic_broad_off_fan`, 'Fans'),
       this._renderField(`switch.${PFX}dynamic_broad_off_media_player`, 'Media players'),
@@ -2756,46 +2848,61 @@ class GatewayPipelineCard extends HTMLElement {
       this._renderField(`switch.${PFX}dynamic_broad_off_climate`, 'Climate devices'),
       this._renderField(`switch.${PFX}dynamic_broad_off_remote`, 'Remotes'),
     );
+    p4.append(broadGrid);
     grid.append(p4);
 
     const learnedOn = this._enabled(`switch.${PFX}learned_sentences_enabled`);
     const p5 = el('div', null, `panel${learnedOn ? '' : ' dim'}`);
+    const p5h = el('div', null, 'panel-hdr');
+    p5h.append(el('span', 'Learned Assist Sentences & Aliases', 'panel-title'), el('span', learnedOn ? 'Active' : 'Paused', `pill ${learnedOn ? 'cloud' : ''}`));
     p5.append(
-      el('div', 'Learned Assist Sentences & Aliases', 'panel-title'),
+      p5h,
       el('p', 'Passively learns repeatable safe commands and entity aliases from verified LLM tool executions. Nothing is activated automatically.', 'muted'),
       this._renderField(`switch.${PFX}learned_sentences_enabled`, 'Learn repeatable Assist sentences'),
-      this._renderField(`number.${PFX}learned_sentences_min_observations`, 'Minimum repeats before recommending'),
-      this._renderField(`switch.${PFX}learned_sentences_allow_aliases`, 'Recommend native HA entity aliases'),
-      this._renderField(`number.${PFX}learned_sentences_max_alias_length`, 'Maximum alias length'),
-      this._renderField(`switch.${PFX}learned_sentences_allow_parameterized`, 'Generalize parameterized templates'),
-      this._renderField(`switch.${PFX}learned_sentences_allow_scenes_scripts`, 'Allow scene & script recommendations'),
-      this._renderField(`number.${PFX}learned_sentences_dismiss_snooze_days`, 'Dismiss snooze days'),
-      this._renderField(`number.${PFX}learned_sentences_observation_retention_days`, 'Observation retention days'),
-      this._renderField(`number.${PFX}learned_sentences_max_observations`, 'Maximum stored observations'),
-      this._renderField(`number.${PFX}learned_sentences_max_approved_rules`, 'Maximum approved shortcuts'),
-      this._renderField(`number.${PFX}learned_sentences_max_steps_per_rule`, 'Maximum actions per shortcut'),
-      this._renderField(`number.${PFX}learned_sentences_min_content_words`, 'Minimum phrase words'),
-      this._renderField(`number.${PFX}learned_sentences_min_utterance_chars`, 'Minimum phrase length'),
-      this._renderField(`number.${PFX}learned_sentences_max_utterance_chars`, 'Maximum phrase length'),
-      this._renderField(`number.${PFX}learned_sentences_turn_commit_delay_ms`, 'Multi-call turn debounce'),
-      this._renderField(`number.${PFX}learned_sentences_temp_min`, 'Template temperature minimum'),
-      this._renderField(`number.${PFX}learned_sentences_temp_max`, 'Template temperature maximum'),
     );
+    if (learnedOn) {
+      p5.append(
+        this._renderField(`number.${PFX}learned_sentences_min_observations`, 'Minimum repeats before recommending'),
+        this._renderField(`switch.${PFX}learned_sentences_allow_aliases`, 'Recommend native HA entity aliases'),
+        this._renderField(`number.${PFX}learned_sentences_max_alias_length`, 'Maximum alias length'),
+        this._renderField(`switch.${PFX}learned_sentences_allow_parameterized`, 'Generalize parameterized templates'),
+        this._renderField(`switch.${PFX}learned_sentences_allow_scenes_scripts`, 'Allow scene & script recommendations'),
+        this._renderDrawer('learned-adv', 'Retention, bounds & template limits', [
+          [`number.${PFX}learned_sentences_dismiss_snooze_days`, 'Dismiss snooze days'],
+          [`number.${PFX}learned_sentences_observation_retention_days`, 'Observation retention days'],
+          [`number.${PFX}learned_sentences_max_observations`, 'Maximum stored observations'],
+          [`number.${PFX}learned_sentences_max_approved_rules`, 'Maximum approved shortcuts'],
+          [`number.${PFX}learned_sentences_max_steps_per_rule`, 'Maximum actions per shortcut'],
+          [`number.${PFX}learned_sentences_min_content_words`, 'Minimum phrase words'],
+          [`number.${PFX}learned_sentences_min_utterance_chars`, 'Minimum phrase length'],
+          [`number.${PFX}learned_sentences_max_utterance_chars`, 'Maximum phrase length'],
+          [`number.${PFX}learned_sentences_turn_commit_delay_ms`, 'Multi-call turn debounce'],
+          [`number.${PFX}learned_sentences_temp_min`, 'Template temperature minimum'],
+          [`number.${PFX}learned_sentences_temp_max`, 'Template temperature maximum'],
+        ], true),
+      );
+    }
     grid.append(p5);
 
     const advOn = this._enabled(`switch.${PFX}learned_sentences_advisor_enabled`);
     const p6 = el('div', null, `panel${advOn ? '' : ' dim'}`);
+    const p6h = el('div', null, 'panel-hdr');
+    p6h.append(el('span', 'Local Deferred LLM Advisor (Opt-in)', 'panel-title'), el('span', advOn ? 'Enabled' : 'Off', `pill ${advOn ? 'cloud' : ''}`));
     p6.append(
-      el('div', 'Local Deferred LLM Advisor (Opt-in)', 'panel-title'),
+      p6h,
       el('p', 'Uses your local gateway deferred queue (LAN-only, never cloud) to propose entity aliases, merged phrasing variants, and naming/STT tips. Deterministic validators check every proposal before review.', 'muted'),
       this._renderField(`switch.${PFX}learned_sentences_advisor_enabled`, 'Enable local deferred Advisor'),
-      this._renderField(`number.${PFX}learned_sentences_advisor_hour`, 'Daily local run hour (-1 = manual)'),
-      this._renderField(`number.${PFX}learned_sentences_advisor_lookback_days`, 'Fallback lookback days'),
-      this._renderField(`number.${PFX}learned_sentences_advisor_max_phrases`, 'Max phrases per run'),
-      this._renderField(`number.${PFX}learned_sentences_advisor_max_tips`, 'Max tips per run'),
-      this._renderField(`number.${PFX}learned_sentences_advisor_wait_seconds`, 'Deferred wait budget'),
-      this._renderField(`switch.${PFX}learned_sentences_advisor_wake_at_deadline`, 'Wake desktop at deadline'),
     );
+    if (advOn) {
+      p6.append(
+        this._renderField(`number.${PFX}learned_sentences_advisor_hour`, 'Daily local run hour (-1 = manual)'),
+        this._renderField(`number.${PFX}learned_sentences_advisor_lookback_days`, 'Fallback lookback days'),
+        this._renderField(`number.${PFX}learned_sentences_advisor_max_phrases`, 'Max phrases per run'),
+        this._renderField(`number.${PFX}learned_sentences_advisor_max_tips`, 'Max tips per run'),
+        this._renderField(`number.${PFX}learned_sentences_advisor_wait_seconds`, 'Deferred wait budget'),
+        this._renderField(`switch.${PFX}learned_sentences_advisor_wake_at_deadline`, 'Wake desktop at deadline'),
+      );
+    }
     grid.append(p6);
 
     wrap.append(grid);
@@ -3155,10 +3262,10 @@ class GatewayPipelineCard extends HTMLElement {
     const fp = this._fingerprint();
     if (!force && fp === this.lastFingerprint) return;
     this.lastFingerprint = fp;
+    if (!this._styleEl.isConnected) this.shadowRoot.replaceChildren(this._styleEl, this._cardEl);
 
     const isAdmin = Boolean(hass.user?.is_admin);
-    const style = el('style', PIPELINE_STYLE);
-    const card = el('ha-card');
+    const card = document.createDocumentFragment();
 
     // Datalist of installed local models for autocomplete on model inputs
     const dl = document.createElement('datalist');
@@ -3239,6 +3346,7 @@ class GatewayPipelineCard extends HTMLElement {
     }
 
     const toolbar = el('div', null, 'toolbar');
+    const modeSeg = el('div', null, 'mode-seg');
     for (const advanced of [false, true]) {
       const button = actionButton(advanced ? 'Advanced' : 'Basic', () => {
         this.advanced = advanced;
@@ -3246,10 +3354,11 @@ class GatewayPipelineCard extends HTMLElement {
       });
       button.setAttribute('aria-pressed', String(this.advanced === advanced));
       if (this.advanced === advanced) button.classList.add('primary');
-      toolbar.append(button);
+      modeSeg.append(button);
     }
+    toolbar.append(modeSeg);
     if (isAdmin) {
-      const label = el('label');
+      const label = el('label', null, 'review-pill');
       const check = document.createElement('input');
       check.type = 'checkbox';
       check.checked = this.review;
@@ -3265,6 +3374,7 @@ class GatewayPipelineCard extends HTMLElement {
         else this.render(true);
       }, !!this.snapshotTask || !!this.applying);
       toggle.setAttribute('aria-expanded', String(!!this.snapshotsOpen));
+      if (this.snapshotsOpen) toggle.classList.add('primary');
       toolbar.append(toggle);
     }
     card.append(toolbar);
@@ -3299,7 +3409,7 @@ class GatewayPipelineCard extends HTMLElement {
     body.append(this._renderBody(hass));
     card.append(body);
 
-    this.shadowRoot.replaceChildren(style, card);
+    this._cardEl.replaceChildren(card);
     this._renderSearchDropdown();
     this._refreshReview();
     this._applyHighlight();

@@ -90,44 +90,65 @@ const NAV_STYLE = `
     border-radius: var(--ha-card-border-radius, 14px);
     background: var(--ha-card-background, var(--card-background-color, #fff));
     color: var(--primary-text-color);
+    box-sizing: border-box;
   }
   .nav-wrap {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 12px 16px;
+    gap: 10px 16px;
   }
-  .nav-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
+  .nav-left { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
   .nav-title { margin: 0; font-size: 1.12rem; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
   .nav-pill {
     display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
     border-radius: 999px; font-size: 0.76rem; font-weight: 600;
     background: var(--secondary-background-color); border: 1px solid var(--divider-color);
     color: var(--primary-text-color); white-space: nowrap; cursor: pointer;
+    transition: border-color 0.15s ease, filter 0.15s ease;
   }
+  .nav-pill:hover { filter: brightness(1.05); }
+  .nav-pill:focus-visible, .nav-tab:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
   .nav-pill.ok { border-color: color-mix(in srgb, var(--success-color, #43a047) 45%, transparent); background: color-mix(in srgb, var(--success-color, #43a047) 14%, transparent); color: var(--success-color, #4caf50); }
   .nav-pill.warn { border-color: color-mix(in srgb, var(--warning-color, #fb8c00) 45%, transparent); background: color-mix(in srgb, var(--warning-color, #fb8c00) 14%, transparent); color: var(--warning-color, #ffa726); }
   .nav-pill.err { border-color: color-mix(in srgb, var(--error-color, #e53935) 45%, transparent); background: color-mix(in srgb, var(--error-color, #e53935) 14%, transparent); color: var(--error-color, #ef5350); }
   .nav-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-  .nav-ver { font-size: 0.74rem; color: var(--secondary-text-color); white-space: nowrap; }
+  .nav-ver { font-size: 0.74rem; color: var(--secondary-text-color); white-space: nowrap; font-variant-numeric: tabular-nums; }
   .nav-tabs {
-    display: flex; flex-wrap: wrap; gap: 4px; padding: 3px;
+    display: flex; flex-wrap: nowrap; gap: 4px; padding: 3px;
     background: var(--secondary-background-color); border-radius: 10px;
     border: 1px solid color-mix(in srgb, var(--divider-color) 70%, transparent);
+    overflow-x: auto; max-width: 100%; box-sizing: border-box;
+    scrollbar-width: none; -webkit-overflow-scrolling: touch;
+    scroll-snap-type: x proximity;
   }
+  .nav-tabs::-webkit-scrollbar { display: none; }
   .nav-tab {
-    display: inline-flex; align-items: center; gap: 6px; border: none; background: transparent;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border: none; background: transparent;
     color: var(--secondary-text-color); font: inherit; font-size: 0.82rem; font-weight: 500;
-    padding: 6px 13px; border-radius: 7px; cursor: pointer; white-space: nowrap;
+    padding: 7px 13px; min-height: 34px; border-radius: 7px; cursor: pointer; white-space: nowrap;
+    flex: 0 0 auto; scroll-snap-align: center;
     transition: background 0.15s ease, color 0.15s ease;
   }
   .nav-tab:hover { color: var(--primary-text-color); }
   .nav-tab.active {
     background: var(--primary-color); color: var(--text-primary-color, #fff); font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
   }
   .nav-count {
     font-size: 0.7rem; font-weight: 700; padding: 1px 6px; border-radius: 999px;
     background: color-mix(in srgb, var(--primary-color) 20%, transparent); color: var(--primary-color);
+    font-variant-numeric: tabular-nums;
   }
   .nav-tab.active .nav-count { background: rgba(255,255,255,0.22); color: inherit; }
+  @media (max-width: 680px) {
+    ha-card { padding: 10px 12px; }
+    .nav-wrap { gap: 8px; }
+    .nav-tabs { width: 100%; }
+    .nav-tab { padding: 8px 12px; min-height: 36px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .nav-pill, .nav-tab { transition: none; }
+  }
 `;
 
 const SHARED_STYLE = `
@@ -137,33 +158,35 @@ const SHARED_STYLE = `
     border-radius: var(--ha-card-border-radius, 14px);
     background: var(--ha-card-background, var(--card-background-color, #fff));
     color: var(--primary-text-color);
+    box-sizing: border-box;
   }
   .hdr {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 10px; margin-bottom: 16px;
+    gap: 10px 14px; margin-bottom: 14px;
   }
-  .hdr-title { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-  .hdr-title h2 { margin: 0; font-size: 1.1rem; font-weight: 600; letter-spacing: -0.01em; }
+  .hdr-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
+  .hdr-title h2 { margin: 0; font-size: 1.12rem; font-weight: 600; letter-spacing: -0.01em; }
+  .hdr-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .pill {
     display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
     border-radius: 999px; font-size: 0.76rem; font-weight: 600;
     background: var(--secondary-background-color); border: 1px solid var(--divider-color);
-    color: var(--primary-text-color); white-space: nowrap;
+    color: var(--primary-text-color); white-space: nowrap; font-variant-numeric: tabular-nums;
   }
   .pill.ok { border-color: color-mix(in srgb, var(--success-color, #43a047) 45%, transparent); background: color-mix(in srgb, var(--success-color, #43a047) 14%, transparent); color: var(--success-color, #4caf50); }
   .pill.warn { border-color: color-mix(in srgb, var(--warning-color, #fb8c00) 45%, transparent); background: color-mix(in srgb, var(--warning-color, #fb8c00) 14%, transparent); color: var(--warning-color, #ffa726); }
   .pill.err { border-color: color-mix(in srgb, var(--error-color, #e53935) 45%, transparent); background: color-mix(in srgb, var(--error-color, #e53935) 14%, transparent); color: var(--error-color, #ef5350); }
   .pill.info { border-color: color-mix(in srgb, var(--primary-color, #03a9f4) 45%, transparent); background: color-mix(in srgb, var(--primary-color, #03a9f4) 14%, transparent); color: var(--primary-color, #29b6f6); }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; flex: none; }
   .dot.pulse { animation: lfag-pulse 1.6s ease-in-out infinite; }
   @keyframes lfag-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.85); } }
-  .checks { display: grid; gap: 5px; }
-  .alert.ok { border-color: var(--success-color, #43a047); }
+  .checks { display: grid; gap: 6px; margin-bottom: 14px; }
+  .alert.ok { border-color: color-mix(in srgb, var(--success-color, #43a047) 45%, transparent); background: color-mix(in srgb, var(--success-color, #43a047) 10%, transparent); }
   .checks .alert { flex-wrap: wrap; overflow-wrap: anywhere; }
-  .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+  .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
   .alert {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 10px 14px; border-radius: 10px; font-size: 0.86rem;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 10px;
+    padding: 10px 14px; border-radius: 10px; font-size: 0.85rem; line-height: 1.4;
     border: 1px solid var(--divider-color); background: var(--secondary-background-color);
   }
   .alert.warn { border-color: color-mix(in srgb, var(--warning-color, #fb8c00) 50%, transparent); background: color-mix(in srgb, var(--warning-color, #fb8c00) 11%, transparent); }
@@ -171,7 +194,7 @@ const SHARED_STYLE = `
   .alert.info { border-color: color-mix(in srgb, var(--primary-color, #03a9f4) 50%, transparent); background: color-mix(in srgb, var(--primary-color, #03a9f4) 11%, transparent); }
   .flow {
     display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
-    align-items: stretch; gap: 12px; margin-bottom: 16px;
+    align-items: stretch; gap: 10px; margin-bottom: 14px;
   }
   .flow-arrow {
     display: flex; align-items: center; justify-content: center;
@@ -183,22 +206,22 @@ const SHARED_STYLE = `
     .flow-arrow { display: none; }
   }
   .stage {
-    border: 1px solid var(--divider-color); border-radius: 12px;
-    padding: 16px; background: color-mix(in srgb, var(--secondary-background-color) 45%, var(--ha-card-background, var(--card-background-color, #fff)));
+    border: 1px solid color-mix(in srgb, var(--divider-color) 85%, transparent); border-radius: 12px;
+    padding: 14px 16px; background: color-mix(in srgb, var(--secondary-background-color) 36%, var(--ha-card-background, var(--card-background-color, #fff)));
     display: flex; flex-direction: column; gap: 10px; min-width: 0;
   }
   .stage.active { border-color: var(--primary-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-color) 30%, transparent); }
   .stage.blocked { border-color: var(--warning-color, #fb8c00); }
-  .stage-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .stage-label { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--secondary-text-color); font-weight: 600; white-space: nowrap; }
-  .stage-main { font-size: 1.06rem; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+  .stage-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .stage-label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--secondary-text-color); font-weight: 600; white-space: nowrap; }
+  .stage-main { font-size: 1.04rem; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .stage-meta {
-    display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 0.82rem;
-    color: var(--secondary-text-color); margin-top: auto;
+    display: flex; flex-wrap: wrap; gap: 5px 12px; font-size: 0.81rem;
+    color: var(--secondary-text-color); margin-top: auto; font-variant-numeric: tabular-nums;
   }
   .meter { display: flex; flex-direction: column; gap: 5px; }
   .meter-lbl {
-    display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
     font-size: 0.78rem; color: var(--secondary-text-color);
   }
   .meter-lbl span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--primary-text-color); font-weight: 500; }
@@ -210,73 +233,106 @@ const SHARED_STYLE = `
   .bar-seg.unid { background: var(--error-color, #e53935); }
   .bar-seg.vram { background: linear-gradient(90deg, var(--primary-color, #03a9f4), var(--accent-color, #ff9800)); }
   .controls-grid {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px;
   }
   @media (max-width: 820px) { .controls-grid { grid-template-columns: 1fr; } }
   .section-box {
-    border: 1px solid var(--divider-color); border-radius: 12px; padding: 14px 16px;
+    border: 1px solid color-mix(in srgb, var(--divider-color) 85%, transparent); border-radius: 12px; padding: 14px 16px;
     background: color-mix(in srgb, var(--secondary-background-color) 28%, var(--ha-card-background, var(--card-background-color, #fff)));
     display: flex; flex-direction: column; gap: 10px; min-width: 0;
   }
   .section-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-  .section-title { font-size: 0.88rem; font-weight: 600; color: var(--primary-text-color); }
+  .section-title { font-size: 0.9rem; font-weight: 600; color: var(--primary-text-color); }
+  .sub-group { display: flex; flex-direction: column; gap: 6px; }
+  .sub-group + .sub-group { padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--divider-color) 65%, transparent); }
+  .sub-lbl { font-size: 0.71rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--secondary-text-color); }
   .muted { color: var(--secondary-text-color); font-size: 0.8rem; }
   .chip-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .btn {
-    display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 0.82rem; font-weight: 500;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    font: inherit; font-size: 0.82rem; font-weight: 500;
     color: var(--primary-text-color); background: var(--secondary-background-color);
-    border: 1px solid var(--divider-color); border-radius: 8px; padding: 6px 12px; cursor: pointer;
-    transition: background 0.15s ease, border-color 0.15s ease;
+    border: 1px solid var(--divider-color); border-radius: 8px; padding: 7px 12px; min-height: 34px; cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    box-sizing: border-box; max-width: 100%;
   }
   .btn:hover:not(:disabled) { border-color: var(--primary-color); }
+  .btn:focus-visible, .diag-tab:focus-visible, details.diag summary:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
   .btn:disabled { opacity: 0.45; cursor: default; }
   .btn.primary { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); }
   .btn.danger { color: var(--error-color, #ef5350); border-color: color-mix(in srgb, var(--error-color, #e53935) 40%, transparent); }
+  .btn.danger:hover:not(:disabled) { border-color: var(--error-color, #e53935); background: color-mix(in srgb, var(--error-color, #e53935) 10%, transparent); }
   .btn.model-loaded { border-color: color-mix(in srgb, var(--success-color, #43a047) 55%, transparent); background: color-mix(in srgb, var(--success-color, #43a047) 12%, transparent); }
-  .btn.sm { padding: 4px 9px; font-size: 0.76rem; }
+  .btn.active-prio { border-color: var(--primary-color); background: color-mix(in srgb, var(--primary-color) 16%, transparent); color: var(--primary-color); font-weight: 600; }
+  .btn.sm { padding: 5px 10px; font-size: 0.77rem; min-height: 30px; }
   .actions-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .status-line { font-size: 0.8rem; color: var(--secondary-text-color); min-height: 1.1em; }
   details.diag {
-    border: 1px solid var(--divider-color); border-radius: 12px; padding: 12px 16px;
+    border: 1px solid color-mix(in srgb, var(--divider-color) 85%, transparent); border-radius: 12px; padding: 12px 16px;
     background: color-mix(in srgb, var(--secondary-background-color) 32%, transparent);
   }
   details.diag summary {
     cursor: pointer; font-size: 0.88rem; font-weight: 600; list-style: none;
     display: flex; align-items: center; justify-content: space-between; gap: 8px; user-select: none;
+    border-radius: 6px;
   }
   details.diag summary::-webkit-details-marker { display: none; }
-  .diag-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 12px; }
-  .diag-tab {
-    font: inherit; font-size: 0.78rem; padding: 5px 12px; border-radius: 999px; cursor: pointer;
-    border: 1px solid var(--divider-color); background: transparent; color: var(--secondary-text-color);
+  .diag-toggle { font-size: 0.8rem; font-weight: 500; color: var(--secondary-text-color); display: inline-flex; align-items: center; gap: 5px; }
+  .diag-toggle::before { content: 'Expand details'; }
+  details.diag[open] .diag-toggle::before { content: 'Hide details'; }
+  .diag-toggle::after { content: '▸'; display: inline-block; transition: transform 0.15s ease; }
+  details.diag[open] .diag-toggle::after { transform: rotate(90deg); }
+  .diag-tabs {
+    display: flex; flex-wrap: nowrap; gap: 6px; margin: 12px 0;
+    overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch;
   }
+  .diag-tabs::-webkit-scrollbar { display: none; }
+  .diag-tab {
+    font: inherit; font-size: 0.78rem; padding: 6px 12px; min-height: 32px; border-radius: 999px; cursor: pointer;
+    border: 1px solid var(--divider-color); background: transparent; color: var(--secondary-text-color);
+    white-space: nowrap; flex: 0 0 auto; transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+  .diag-tab:hover { color: var(--primary-text-color); border-color: var(--primary-color); }
   .diag-tab.active { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); font-weight: 600; }
-  .kv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 6px 18px; }
+  .kv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 4px 16px; }
   .kv {
     display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
-    padding: 6px 8px; border-radius: 6px; font-size: 0.82rem; cursor: pointer;
+    padding: 7px 8px; border-radius: 6px; font-size: 0.82rem; cursor: pointer;
     border-bottom: 1px solid color-mix(in srgb, var(--divider-color) 55%, transparent);
+    min-width: 0;
   }
   .kv:hover { background: var(--secondary-background-color); }
   .kv-k { color: var(--secondary-text-color); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .kv-v { font-weight: 500; text-align: right; overflow-wrap: anywhere; max-width: 58%; font-family: var(--code-font-family, monospace); font-size: 0.78rem; }
-  .live-timeline { margin:8px 0 14px; font-size:.85rem; overflow-wrap:anywhere; }
-  .lane-label { margin:8px 0 4px; display:flex; justify-content:space-between; gap:6px; }
-  .lane-label span:last-child { white-space:nowrap; font-variant-numeric:tabular-nums; }
-  .live-track { height:9px; border-radius:4px; background:var(--secondary-background-color,#eee); }
-  .live-track div { height:100%; border-radius:4px; background:var(--success-color,#329464); }
-  .live-track .cloud { background:#9167de; }
-  .live-track .waiting { background:var(--warning-color,#ec9c2c); }
+  .kv-v { font-weight: 500; text-align: right; overflow-wrap: anywhere; max-width: 58%; font-family: var(--code-font-family, monospace); font-size: 0.78rem; font-variant-numeric: tabular-nums; }
+  .live-timeline { margin: 4px 0 12px; font-size: .84rem; overflow-wrap: anywhere; }
+  .lane-label { margin: 8px 0 4px; display: flex; justify-content: space-between; gap: 6px; }
+  .lane-label span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .live-track { height: 9px; border-radius: 4px; background: var(--secondary-background-color, #eee); overflow: hidden; }
+  .live-track div { height: 100%; border-radius: 4px; background: var(--success-color, #329464); }
+  .live-track .cloud { background: #9167de; }
+  .live-track .waiting { background: var(--warning-color, #ec9c2c); }
   .q-grid { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(300px, 1.35fr); gap: 14px; }
   @media (max-width: 760px) { .q-grid { grid-template-columns: 1fr; } }
   .q-list { display: flex; flex-direction: column; gap: 8px; }
   .q-item {
-    border: 1px solid var(--divider-color); border-radius: 10px; padding: 10px 12px;
+    border: 1px solid color-mix(in srgb, var(--divider-color) 85%, transparent); border-radius: 10px; padding: 10px 12px;
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-    background: color-mix(in srgb, var(--secondary-background-color) 45%, transparent);
+    background: color-mix(in srgb, var(--secondary-background-color) 42%, transparent);
   }
-  .q-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-  .q-id { font-family: var(--code-font-family, monospace); font-size: 0.72rem; color: var(--secondary-text-color); }
+  .q-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 180px; }
+  .q-id { font-family: var(--code-font-family, monospace); font-size: 0.72rem; color: var(--secondary-text-color); overflow-wrap: anywhere; }
+  @media (max-width: 600px) {
+    ha-card { padding: 14px; }
+    .stage, .section-box { padding: 12px; }
+    .btn { min-height: 38px; }
+    .btn.sm { min-height: 34px; }
+    .q-item .actions-bar { width: 100%; }
+    .q-item .actions-bar .btn { flex: 1 1 auto; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .dot.pulse { animation: none; }
+    .bar-seg, .btn, .diag-toggle::after, .diag-tab { transition: none; }
+  }
 `;
 
 const DEFAULT_DIAG_GROUPS = {
@@ -366,6 +422,8 @@ class GatewayNavCard extends HTMLElement {
     this.attachShadow({ mode: 'open' });
     this.config = {};
     this.lastFingerprint = '';
+    this._styleEl = el('style', NAV_STYLE);
+    this._cardEl = el('ha-card');
   }
 
   setConfig(config) {
@@ -380,12 +438,13 @@ class GatewayNavCard extends HTMLElement {
   }
 
   connectedCallback() {
+    if (!this._styleEl.isConnected) this.shadowRoot.replaceChildren(this._styleEl, this._cardEl);
     if (this._hass) this.render(true);
   }
 
   disconnectedCallback() {
     this.lastFingerprint = '';
-    this.shadowRoot.replaceChildren();
+    this._cardEl.replaceChildren();
   }
 
   getCardSize() {
@@ -423,9 +482,8 @@ class GatewayNavCard extends HTMLElement {
     const fp = this._fingerprint();
     if (!force && fp === this.lastFingerprint) return;
     this.lastFingerprint = fp;
+    if (!this._styleEl.isConnected) this.shadowRoot.replaceChildren(this._styleEl, this._cardEl);
 
-    const style = el('style', NAV_STYLE);
-    const card = el('ha-card');
     const wrap = el('div', null, 'nav-wrap');
 
     const left = el('div', null, 'nav-left');
@@ -441,7 +499,9 @@ class GatewayNavCard extends HTMLElement {
         ? 'warn'
         : 'ok';
     const pillText = !connected ? 'Disconnected' : protBusy ? 'GPU Protected' : `Health: ${health}`;
-    const pill = el('span', null, `nav-pill ${pillCls}`);
+    const pill = el('button', null, `nav-pill ${pillCls}`);
+    pill.type = 'button';
+    pill.title = 'Open system health details';
     pill.append(el('span', null, 'nav-dot'), el('span', pillText));
     pill.addEventListener('click', () => fireMoreInfo(this, `sensor.${PFX}system_health`));
     left.append(pill);
@@ -453,24 +513,30 @@ class GatewayNavCard extends HTMLElement {
     }
     wrap.append(left);
 
-    const tabs = el('div', null, 'nav-tabs');
+    const tabs = el('nav', null, 'nav-tabs');
+    tabs.setAttribute('aria-label', 'AI Gateway views');
     const activePath = this.config.active_path || 'ai-gateway';
     const queueCount = (numVal(hass, `sensor.${PFX}queue`) ?? 0) + (numVal(hass, `sensor.${PFX}cloud_active`) ?? 0) + (numVal(hass, `sensor.${PFX}deferred_waiting`) ?? 0);
+    let activeBtn = null;
     for (const t of NAV_TABS) {
-      const btn = el('button', null, `nav-tab${t.path === activePath ? ' active' : ''}`);
+      const isCurrent = t.path === activePath;
+      const btn = el('button', null, `nav-tab${isCurrent ? ' active' : ''}`);
       btn.type = 'button';
-      btn.setAttribute('aria-current', t.path === activePath ? 'page' : 'false');
+      btn.setAttribute('aria-current', isCurrent ? 'page' : 'false');
       btn.append(el('span', t.label));
       if (t.path === 'ai-gateway-queue' && queueCount > 0) {
         btn.append(el('span', String(queueCount), 'nav-count'));
       }
       btn.addEventListener('click', () => navigateView(t.path));
+      if (isCurrent) activeBtn = btn;
       tabs.append(btn);
     }
     wrap.append(tabs);
 
-    card.append(wrap);
-    this.shadowRoot.replaceChildren(style, card);
+    this._cardEl.replaceChildren(wrap);
+    if (activeBtn && tabs.scrollWidth > tabs.clientWidth) {
+      activeBtn.scrollIntoView({ inline: 'center', block: 'nearest' });
+    }
   }
 }
 
@@ -484,6 +550,8 @@ class GatewayOverviewCard extends HTMLElement {
     this.busy = false;
     this.statusMessage = '';
     this.lastFingerprint = '';
+    this._styleEl = el('style', SHARED_STYLE);
+    this._cardEl = el('ha-card');
   }
 
   setConfig(config) {
@@ -502,12 +570,13 @@ class GatewayOverviewCard extends HTMLElement {
   }
 
   connectedCallback() {
+    if (!this._styleEl.isConnected) this.shadowRoot.replaceChildren(this._styleEl, this._cardEl);
     if (this._hass) this.render(true);
   }
 
   disconnectedCallback() {
     this.lastFingerprint = '';
-    this.shadowRoot.replaceChildren();
+    this._cardEl.replaceChildren();
   }
 
   getCardSize() {
@@ -647,36 +716,57 @@ class GatewayOverviewCard extends HTMLElement {
     this.render(true);
   }
 
-  _healthPanel(hass, isAdmin) {
-    const wrap = el('div', null, 'alerts');
-    const bar = el('div', null, 'alert info');
+  _healthHeaderAndResults(hass, isAdmin) {
+    const frag = document.createDocumentFragment();
+    const hdr = el('div', null, 'hdr');
+    const titleWrap = el('div', null, 'hdr-title');
+    titleWrap.append(el('h2', this.config.title || 'Live AI Pipeline'));
+
     const connected = stVal(hass, `binary_sensor.${PFX}connected`);
     const health = stVal(hass, `sensor.${PFX}system_health`);
     const labels = {
-      ready: 'Healthy · Gateway ready', local_standby: 'Standby · Desktop may be asleep',
-      degraded: 'Degraded · Review diagnostics', updating: 'Updating · Maintenance in progress',
-      version_skew: 'Attention · Agent and gateway versions differ',
+      ready: ['Healthy · Gateway ready', 'ok'],
+      ok: ['Healthy · Gateway ready', 'ok'],
+      local_standby: ['Standby · Desktop may be asleep', 'info'],
+      degraded: ['Degraded · Review diagnostics', 'warn'],
+      updating: ['Updating · Maintenance in progress', 'info'],
+      version_skew: ['Attention · Agent and gateway versions differ', 'warn'],
     };
-    bar.append(el('strong', connected === 'off' ? 'Error · Gateway offline'
-      : connected === 'on' ? labels[health] || 'Gateway connected · Health unknown' : 'Gateway status unknown'));
-    wrap.append(bar);
-    if (!isAdmin) return wrap;
-    const button = el('button', this.checking ? 'Checking…' : 'Run health check', 'btn sm');
-    button.disabled = !!this.checking;
-    button.addEventListener('click', () => this._checkHealth());
-    bar.append(button);
+    const [statusText, pillKind] = connected === 'off'
+      ? ['Error · Gateway offline', 'err']
+      : connected === 'on'
+        ? (labels[health] || ['Gateway connected · Health unknown', 'info'])
+        : ['Gateway status unknown', ''];
+    const pill = el('span', null, `pill ${pillKind}`);
+    pill.append(el('span', null, `dot${isOn(hass, `binary_sensor.${PFX}active`) ? ' pulse' : ''}`), el('span', statusText));
+    titleWrap.append(pill);
+    hdr.append(titleWrap);
+
+    if (isAdmin) {
+      const actions = el('div', null, 'hdr-actions');
+      const button = el('button', this.checking ? 'Checking…' : 'Run health check', 'btn sm');
+      button.type = 'button';
+      button.disabled = !!this.checking;
+      button.addEventListener('click', () => this._checkHealth());
+      actions.append(button);
+      hdr.append(actions);
+    }
+    frag.append(hdr);
+
     const check = this.check;
-    if (!check) return wrap;
+    if (!isAdmin || !check) return frag;
+
     const list = el('div', null, 'checks');
     list.setAttribute('role', 'status');
-    wrap.append(list);
+    frag.append(list);
     if (check.error) {
       list.append(el('div', 'Check failed. ' + check.error, 'alert err'));
-      return wrap;
+      return frag;
     }
     const header = el('div', null, 'alert info');
     header.append(el('span', 'Checked at ' + check.time + ' · No wake or inference request sent.'));
     const hide = el('button', 'Dismiss', 'btn sm');
+    hide.type = 'button';
     hide.addEventListener('click', () => { this.check = null; this.render(true); });
     header.append(hide);
     list.append(header);
@@ -685,6 +775,7 @@ class GatewayOverviewCard extends HTMLElement {
       row.append(el('span', title + ' · ' + text));
       if (action) {
         const b = el('button', action, 'btn sm');
+        b.type = 'button';
         b.disabled = this.busy;
         b.addEventListener('click', fn);
         row.append(b);
@@ -715,7 +806,7 @@ class GatewayOverviewCard extends HTMLElement {
     else if (check.agent_online == null) line('warn', 'Windows agent', 'Connection status unknown.');
     else if (check.agent_online) line('ok', 'Windows agent', 'Online');
     else line(check.ollama ? 'warn' : 'info', 'Windows agent', 'Offline. Check the agent if the desktop is awake.');
-    return wrap;
+    return frag;
   }
 
   _buildAlerts(hass, isAdmin) {
@@ -801,12 +892,12 @@ class GatewayOverviewCard extends HTMLElement {
     const fp = this._fingerprint();
     if (!force && fp === this.lastFingerprint) return;
     this.lastFingerprint = fp;
+    if (!this._styleEl.isConnected) this.shadowRoot.replaceChildren(this._styleEl, this._cardEl);
 
     const isAdmin = Boolean(hass.user?.is_admin);
-    const style = el('style', SHARED_STYLE);
-    const card = el('ha-card');
+    const frag = document.createDocumentFragment();
 
-    card.append(this._healthPanel(hass, isAdmin));
+    frag.append(this._healthHeaderAndResults(hass, isAdmin));
 
     // Dynamic alert banner stack (only rendered when needed)
     const alerts = this._buildAlerts(hass, isAdmin);
@@ -824,7 +915,7 @@ class GatewayOverviewCard extends HTMLElement {
         }
         alertBox.append(row);
       }
-      card.append(alertBox);
+      frag.append(alertBox);
     }
 
     // Visual 3-stage pipeline flow with connector arrows
@@ -970,7 +1061,7 @@ class GatewayOverviewCard extends HTMLElement {
     s3.append(s3Meta);
     flow.append(s3);
 
-    card.append(flow);
+    frag.append(flow);
 
     // Side-by-side 2-column control strip (VRAM Models | Desktop Power & Maintenance)
     const controlsGrid = el('div', null, 'controls-grid');
@@ -1021,42 +1112,53 @@ class GatewayOverviewCard extends HTMLElement {
       el('span', countdown !== null && restoreAction && restoreAction !== 'none' ? `Auto-${restoreAction} in ${Math.round(countdown)} s` : (isAdmin ? 'Admin controls' : 'View-only'), 'muted'),
     );
     ctrlBox.append(ch);
-    const bar = el('div', null, 'actions-bar');
-    const addBtn = (label, cls, fn, confirmMsg = null) => {
-      const b = el('button', label, `btn ${cls}`);
+
+    const addBtn = (container, label, cls, fn, confirmMsg = null) => {
+      const b = el('button', label, `btn ${cls}`.trim());
       b.type = 'button';
       b.disabled = !isAdmin || this.busy;
       b.addEventListener('click', () => this._runAction(label, fn, confirmMsg));
-      bar.append(b);
+      container.append(b);
     };
-    addBtn('Wake desktop', '', () => this._callService(DOMAIN, 'desktop_power', { operation: 'wake', confirm: true }), 'Send manual Wake-on-LAN? Manual wake is not automatically restored.');
+
+    const powerGroup = el('div', null, 'sub-group');
+    powerGroup.append(el('span', 'Desktop power', 'sub-lbl'));
+    const powerBar = el('div', null, 'actions-bar');
+    addBtn(powerBar, 'Wake desktop', '', () => this._callService(DOMAIN, 'desktop_power', { operation: 'wake', confirm: true }), 'Send manual Wake-on-LAN? Manual wake is not automatically restored.');
     if (restoreAction === 'sleep') {
-      addBtn('Restore sleep now', 'primary', () => this._callService(DOMAIN, 'desktop_power', { operation: 'sleep', confirm: true }), 'Expedite safe automatic restoration to sleep?');
+      addBtn(powerBar, 'Restore sleep now', 'primary', () => this._callService(DOMAIN, 'desktop_power', { operation: 'sleep', confirm: true }), 'Expedite safe automatic restoration to sleep?');
     } else if (restoreAction === 'shutdown') {
-      addBtn('Restore shutdown now', 'danger', () => this._callService(DOMAIN, 'desktop_power', { operation: 'shutdown', confirm: true }), 'Expedite safe automatic restoration to shutdown?');
+      addBtn(powerBar, 'Restore shutdown now', 'danger', () => this._callService(DOMAIN, 'desktop_power', { operation: 'shutdown', confirm: true }), 'Expedite safe automatic restoration to shutdown?');
     }
     if (stVal(hass, `sensor.${PFX}power_manual_block_reason`) === 'eligible') {
-      addBtn('Sleep desktop', '', () => this._callService(DOMAIN, 'desktop_power', { operation: 'manual_sleep', confirm: true }), 'Put the desktop to sleep now, even if manually started? Save your work first.');
-      addBtn('Shut down desktop', 'danger', () => this._callService(DOMAIN, 'desktop_power', { operation: 'manual_shutdown', confirm: true }), 'Shut down the desktop now? Save your work first.');
+      addBtn(powerBar, 'Sleep desktop', '', () => this._callService(DOMAIN, 'desktop_power', { operation: 'manual_sleep', confirm: true }), 'Put the desktop to sleep now, even if manually started? Save your work first.');
+      addBtn(powerBar, 'Shut down desktop', 'danger', () => this._callService(DOMAIN, 'desktop_power', { operation: 'manual_shutdown', confirm: true }), 'Shut down the desktop now? Save your work first.');
     }
+    powerGroup.append(powerBar);
+
+    const maintGroup = el('div', null, 'sub-group');
+    maintGroup.append(el('span', 'Maintenance & updates', 'sub-lbl'));
+    const maintBar = el('div', null, 'actions-bar');
     if (isOn(hass, `binary_sensor.${PFX}maintenance_active`)) {
-      addBtn('Resume inference', 'primary', () => this._callService('button', 'press', { entity_id: `button.${PFX}maintenance_stop` }));
+      addBtn(maintBar, 'Resume inference', 'primary', () => this._callService('button', 'press', { entity_id: `button.${PFX}maintenance_stop` }));
     } else {
-      addBtn('Drain for maintenance', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}maintenance_start` }), 'Temporarily reject new inference requests while existing requests finish?');
+      addBtn(maintBar, 'Drain for maintenance', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}maintenance_start` }), 'Temporarily reject new inference requests while existing requests finish?');
     }
-    addBtn('Check Linux update', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}check_update` }), 'Check for a release and install it automatically when idle?');
-    addBtn('Check Windows update', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}check_windows_update` }));
+    addBtn(maintBar, 'Check Linux update', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}check_update` }), 'Check for a release and install it automatically when idle?');
+    addBtn(maintBar, 'Check Windows update', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}check_windows_update` }));
     if (stObj(hass, `button.${PFX}audio_download_models`)) {
-      addBtn('Download audio models', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}audio_download_models` }));
+      addBtn(maintBar, 'Download audio models', '', () => this._callService('button', 'press', { entity_id: `button.${PFX}audio_download_models` }));
     }
-    ctrlBox.append(bar);
+    maintGroup.append(maintBar);
+    ctrlBox.append(powerGroup, maintGroup);
+
     if (this.statusMessage) {
       const sl = el('div', this.statusMessage, 'status-line');
       sl.setAttribute('role', 'status');
       ctrlBox.append(sl);
     }
     controlsGrid.append(ctrlBox);
-    card.append(controlsGrid);
+    frag.append(controlsGrid);
 
     // Collapsible System, Agent & Release Diagnostics Drawer
     const diag = el('details', null, 'diag');
@@ -1065,7 +1167,7 @@ class GatewayOverviewCard extends HTMLElement {
       this.diagOpen = diag.open;
     });
     const sum = el('summary');
-    sum.append(el('span', 'System, agent & signing diagnostics'), el('span', this.diagOpen ? 'Hide details' : 'Expand details', 'muted'));
+    sum.append(el('span', 'System, agent & signing diagnostics'), el('span', '', 'diag-toggle'));
     diag.append(sum);
 
     const tabRow = el('div', null, 'diag-tabs');
@@ -1107,9 +1209,9 @@ class GatewayOverviewCard extends HTMLElement {
       }
     }
     diag.append(grid);
-    card.append(diag);
+    frag.append(diag);
 
-    this.shadowRoot.replaceChildren(style, card);
+    this._cardEl.replaceChildren(frag);
   }
 }
 
@@ -1154,6 +1256,8 @@ class GatewayQueueCard extends HTMLElement {
     this.busy = false;
     this.statusMessage = '';
     this.lastFingerprint = '';
+    this._styleEl = el('style', SHARED_STYLE);
+    this._cardEl = el('ha-card');
   }
 
   setConfig(config) {
@@ -1168,12 +1272,13 @@ class GatewayQueueCard extends HTMLElement {
   }
 
   connectedCallback() {
+    if (!this._styleEl.isConnected) this.shadowRoot.replaceChildren(this._styleEl, this._cardEl);
     if (this._hass) this.render(true);
   }
 
   disconnectedCallback() {
     this.lastFingerprint = '';
-    this.shadowRoot.replaceChildren();
+    this._cardEl.replaceChildren();
   }
 
   getCardSize() {
@@ -1232,16 +1337,17 @@ class GatewayQueueCard extends HTMLElement {
     const fp = this._fingerprint();
     if (!force && fp === this.lastFingerprint) return;
     this.lastFingerprint = fp;
+    if (!this._styleEl.isConnected) this.shadowRoot.replaceChildren(this._styleEl, this._cardEl);
 
     const isAdmin = Boolean(hass.user?.is_admin);
-    const style = el('style', SHARED_STYLE);
-    const card = el('ha-card');
+    const frag = document.createDocumentFragment();
 
     const qObj = stObj(hass, `sensor.${PFX}queue`);
     const attrs = qObj?.attributes || {};
     const active = attrs.active_request || null;
     const waiting = Array.isArray(attrs.waiting) ? attrs.waiting : [];
     const cloud = Array.isArray(attrs.cloud_requests) ? attrs.cloud_requests : [];
+    const deferredWaiting = numVal(hass, `sensor.${PFX}deferred_waiting`) ?? 0;
 
     const hdr = el('div', null, 'hdr');
     const tw = el('div', null, 'hdr-title');
@@ -1249,6 +1355,9 @@ class GatewayQueueCard extends HTMLElement {
       el('h2', this.config.title || 'Live Inference Queue'),
       el('span', `${waiting.length} waiting · ${cloud.length} cloud`, `pill ${active || waiting.length || cloud.length ? 'info' : 'ok'}`),
     );
+    if (deferredWaiting > 0) {
+      tw.append(el('span', `${deferredWaiting} deferred`, 'pill'));
+    }
     hdr.append(tw);
     if (isAdmin && waiting.length) {
       const clearBtn = el('button', 'Clear waiting queue', 'btn sm danger');
@@ -1261,7 +1370,7 @@ class GatewayQueueCard extends HTMLElement {
       ));
       hdr.append(clearBtn);
     }
-    card.append(hdr);
+    frag.append(hdr);
 
     const qGrid = el('div', null, 'q-grid');
 
@@ -1315,17 +1424,25 @@ class GatewayQueueCard extends HTMLElement {
       const meta = el('div', null, 'q-meta');
       const waitTxt = typeof r.waitSeconds === 'number' ? `waited ${r.waitSeconds.toFixed(1)} s` : '';
       const remTxt = typeof r.remainingLocalWaitSeconds === 'number' ? ` · ${r.remainingLocalWaitSeconds.toFixed(1)} s left` : '';
+      const effPrio = r.effectivePriority || r.priority || '';
       meta.append(
-        el('strong', `${r.profile || ''} · ${r.priority || ''} → ${r.effectivePriority || r.priority || ''}`),
+        el('strong', `${r.profile || ''} · ${r.priority || ''} → ${effPrio}`),
         el('span', `${r.allowCloud ? 'Cloud allowed' : 'Local only'}${r.stage === 'displaced_waiting' ? ' · parked' : ''}${waitTxt ? ' · ' + waitTxt : ''}${remTxt}`, 'muted'),
         el('span', r.id || '', 'q-id'),
       );
       item.append(meta);
       if (isAdmin && r.id) {
         const ops = el('div', null, 'actions-bar');
-        for (const [op, lbl, cls] of [['background', 'Bg', ''], ['normal', 'Norm', ''], ['interactive', 'High', ''], ['cancel', 'Cancel', 'danger']]) {
-          const b = el('button', lbl, `btn sm ${cls}`);
+        for (const [op, lbl, cls, tip] of [
+          ['background', 'Bg', '', 'Set priority to background'],
+          ['normal', 'Norm', '', 'Set priority to normal'],
+          ['interactive', 'High', '', 'Set priority to interactive (high)'],
+          ['cancel', 'Cancel', 'danger', 'Cancel this waiting request'],
+        ]) {
+          const isCurrent = op !== 'cancel' && effPrio === op;
+          const b = el('button', lbl, `btn sm ${cls}${isCurrent ? ' active-prio' : ''}`.trim());
           b.type = 'button';
+          b.title = tip;
           b.disabled = this.busy;
           b.addEventListener('click', () => this._run(
             `${lbl} request`,
@@ -1342,16 +1459,16 @@ class GatewayQueueCard extends HTMLElement {
     waitBox.append(waitList);
     qGrid.append(waitBox);
 
-    card.append(qGrid);
+    frag.append(qGrid);
 
     if (this.statusMessage) {
       const sl = el('div', this.statusMessage, 'status-line');
       sl.style.marginTop = '10px';
       sl.setAttribute('role', 'status');
-      card.append(sl);
+      frag.append(sl);
     }
 
-    this.shadowRoot.replaceChildren(style, card);
+    this._cardEl.replaceChildren(frag);
   }
 }
 
