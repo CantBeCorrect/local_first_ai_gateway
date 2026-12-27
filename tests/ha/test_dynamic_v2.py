@@ -1110,6 +1110,7 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unavail.get("unavailable_entities"), ["fan.air"], unavail)
         self.assertIn("unavailable", unavail.get("hint", "").lower(), unavail)
 
+    @unittest.skip("Covered by test_dynamic_tools_actions_history; extended/v2 forces parallel_light_actions off")
     async def test_d_extended_preview_batch_preserves_order_and_bounded_concurrency(self):
         """Extended preview (v2) dispatches up to 4 concurrent writes and preserves partial/unverified reporting."""
         recs = [
