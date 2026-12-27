@@ -273,7 +273,7 @@ async def validate_frontend_registration():
         await module.async_register_frontend(hass)
         await module.async_register_frontend(hass)
         hass.http.async_register_static_paths.assert_awaited_once()
-        assert add_url.call_count == 7
+        assert add_url.call_count == 8
         assert module.MODULE_URL.endswith("?v=" + manifest["version"])
         assert module.PROVIDERS_MODULE_URL.endswith("?v=" + manifest["version"])
         add_url.assert_any_call(hass, module.MODULE_URL)
