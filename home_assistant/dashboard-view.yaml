@@ -636,15 +636,15 @@ views:
           name: Local wake & cooldown energy (month)
       - entity: number.local_first_ai_gateway_electricity_psu_efficiency_percent
         name: PSU efficiency (%)
-      - entity: text.local_first_ai_gateway_desktop_cumulative_energy_sensor_entity
+      - entity: text.local_first_ai_gateway_electricity_desktop_energy_entity
         name: Desktop cumulative energy sensor
-      - entity: text.local_first_ai_gateway_desktop_power_sensor_entity
+      - entity: text.local_first_ai_gateway_electricity_desktop_power_entity
         name: Desktop power sensor
-      - entity: text.local_first_ai_gateway_electricity_monthly_base_price_entity
+      - entity: text.local_first_ai_gateway_electricity_base_price_entity
         name: Monthly base price entity
-      - entity: text.local_first_ai_gateway_electricity_price_per_kwh_entity
+      - entity: text.local_first_ai_gateway_electricity_price_entity
         name: Price per kWh entity
-      - entity: text.local_first_ai_gateway_house_daily_energy_sensor_entity
+      - entity: text.local_first_ai_gateway_electricity_house_daily_energy_entity
         name: House daily energy sensor
       - entity: sensor.local_first_ai_gateway_cloud_month_attempts
         name: Cloud attempts

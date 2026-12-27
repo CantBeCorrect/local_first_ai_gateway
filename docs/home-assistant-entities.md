@@ -744,8 +744,8 @@ Each entity displays a count. Enter `+light.kitchen,light.hall` to add members o
 - `sensor.local_first_ai_gateway_local_today_total_kwh`
 - `sensor.local_first_ai_gateway_local_today_wake_cooldown_electricity_cost`
 - `sensor.local_first_ai_gateway_local_today_wake_cooldown_kwh`
-- `text.local_first_ai_gateway_desktop_cumulative_energy_sensor_entity`
-- `text.local_first_ai_gateway_desktop_power_sensor_entity`
-- `text.local_first_ai_gateway_electricity_monthly_base_price_entity`
-- `text.local_first_ai_gateway_electricity_price_per_kwh_entity`
-- `text.local_first_ai_gateway_house_daily_energy_sensor_entity`
+- `text.local_first_ai_gateway_electricity_desktop_energy_entity`
+- `text.local_first_ai_gateway_electricity_desktop_power_entity`
+- `text.local_first_ai_gateway_electricity_base_price_entity`
+- `text.local_first_ai_gateway_electricity_price_entity`
+- `text.local_first_ai_gateway_electricity_house_daily_energy_entity`
