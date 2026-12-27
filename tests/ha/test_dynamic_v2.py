@@ -1113,7 +1113,14 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
     async def test_d_extended_preview_batch_preserves_order_and_bounded_concurrency(self):
         """Extended preview (v2) dispatches up to 4 concurrent writes and preserves partial/unverified reporting."""
         recs = [
-            device(f"light.v2_room_{i}", "room", area_name="Room")
+            device(
+                f"light.v2_room_{i}",
+                "room",
+                area_name="Room",
+                source="registry",
+                device_id=f"dev-v2-{i}",
+                bridge_id=f"bridge-v2-{i}",
+            )
             for i in range(8)
         ]
         active = 0
