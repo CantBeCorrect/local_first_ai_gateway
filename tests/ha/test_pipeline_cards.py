@@ -158,6 +158,8 @@ def main():
             ['sensor.' + P + 'voice_runs_total']: mk('12', { percentiles: {
               listeningToProcessingMs: {count:12, p50:2400, p95:3800},
               speechEndToSttFinalMs: {count:8, p50:0, p95:704.4},
+              lastSpeechToDeviceActionMs: {count:3, p50:750, p95:900},
+              lastSpeechToPlaybackStartMs: {count:6, p50:1250, p95:1600},
             }}),
             ['sensor.' + P + 'voice_p50_gateway_ms']: mk('420', { unit_of_measurement: 'ms' }),
             ['binary_sensor.' + P + 'audio_gpu_tse_active']: mk('on'),
@@ -491,7 +493,9 @@ def main():
         page.get_by_role("button", name="Voice & Assist").click()
         table = card.locator(".voice-timing table")
         assert table.locator("tr", has_text="Detected end to final transcript").locator("td").all_text_contents()[1:] == ["0 ms", "704 ms", "8"]
-        assert table.locator("tr", has_text="Last voiced frame").locator("td").all_text_contents()[1:] == ["—", "—", "0"]
+        assert table.locator("tr", has_text="Last voiced frame to detected end").locator("td").all_text_contents()[1:] == ["—", "—", "0"]
+        assert table.locator("tr", has_text="verified device change").locator("td").all_text_contents()[1:] == ["750 ms", "900 ms", "3"]
+        assert table.locator("tr", has_text="playback start").locator("td").all_text_contents()[1:] == ["1250 ms", "1600 ms", "6"]
         page.get_by_label("Preparation mode", exact=True).select_option("awake_only")
         assert page.evaluate("serviceCalls.some(c => c.domain==='select' && c.data.option==='awake_only')")
         page.get_by_text("Satellite Arbitration", exact=True).wait_for()

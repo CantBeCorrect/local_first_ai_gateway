@@ -1264,6 +1264,9 @@ class GatewayHistoryCard extends HTMLElement {
           timing('Intent duration',p.intentDurationMs);
           timing('Processing to responding',p.processingToRespondingMs);
           timing('Detected end to responding',p.speechEndToRespondingMs);
+          timing('Last voiced frame to verified device change',p.lastSpeechToDeviceActionMs);
+          timing('Last voiced frame to first audio',p.lastSpeechToFirstAudioMs);
+          timing('Last voiced frame to playback start',p.lastSpeechToPlaybackStartMs);
           timing('Detected end to first audio',p.endToEndSpeechEndToAudioMs);
           add('HA local intent matching (ms)',stageVal(p.haLocalIntentMs,'haLocalIntent'));
           add('Entity index rebuild (ms)',stageVal(p.haIndexRebuildMs,'entityIndexRebuild'));
@@ -1292,6 +1295,8 @@ class GatewayHistoryCard extends HTMLElement {
               add('STT selection',selection.reason?.replaceAll('_',' '));
               add('Desktop Whisper ready at start',selection.desktopReady ? 'Yes' : 'No');
               add('Desktop Whisper attempted',selection.desktopAttempted ? 'Yes' : 'No');
+              timing('Wyoming finalization',selection.wyomingElapsedMs);
+              timing('Usable backup held',selection.backupHeldMs);
               timing('Desktop Whisper elapsed',selection.desktopElapsedMs);
               timing('Desktop Whisper grace period',selection.graceMs);
             }

@@ -416,6 +416,7 @@ def main():
                 }, token=admin)
                 assert code == 200 and resp_awake['preparationOutcome'] == 'started_awake_only', resp_awake
                 assert resp_awake['capabilities']['endpointTiming'] is True
+                assert resp_awake['capabilities']['deviceActionTiming'] is True
                 assert resp_awake['voiceHoldRemainingSeconds'] == 0, resp_awake
                 until(lambda: call('/gateway/status')[1]['voicePreparation']['lastOutcome'] == 'ready')
                 with lock:
@@ -456,13 +457,14 @@ def main():
                     'eventVersion': 1, 'runId': 'run-awake', 'sequence': 3,
                     'respondingMonotonic': 101.5, 'intentEndMonotonic': 101.4,
                     'monotonicTime': 101.9, 'firstAudioMonotonic': 101.6,
+                    'deviceActionMonotonic': 101.25, 'playbackStartMonotonic': 101.75,
                     'pipelinePath': 'llm', 'gatewayRequestId': gw_req_id,
                 }, token=admin)[0] == 200
 
                 code, history, _ = call('/gateway/manage/history', token=admin)
                 bound = next(r for r in history['requests'] if r['id'] == gw_req_id)
                 assert bound['voiceCorrelationQuality'] == 'explicit' and bound['satelliteKey'] == 'sat-a'
-                assert bound['playback']['firstAudioObserved'] and not bound['playback']['playbackStartObserved']
+                assert bound['playback']['firstAudioObserved'] and bound['playback']['playbackStartObserved']
 
                 playback = bound['playback']
                 assert playback['listeningToProcessingMs'] == 900
@@ -474,6 +476,10 @@ def main():
                 assert playback['speechEndToRespondingMs'] == 700
                 assert playback['endToEndSpeechEndToAudioMs'] == 800
                 assert playback['intentDurationMs'] == 500
+                last_word = {'lastSpeechToDeviceActionMs': 750, 'lastSpeechToFirstAudioMs': 1100,
+                             'lastSpeechToPlaybackStartMs': 1250}
+                for key, ms in last_word.items():
+                    assert playback[key] == ms, playback
                 assert playback['stageAvailability']['endOfUtteranceDetection'] == 'measured'
 
                 # Verify correlated VoiceRunRecord in /gateway/manage/voice/runs
@@ -486,6 +492,9 @@ def main():
                 assert run_awake['coldLoad'] is False, run_awake
                 assert abs(run_awake['endToEndSpeechEndToAudioMs'] - 800.0) < 1.0, run_awake
                 assert run_awake['playbackDurationMs'] is None, run_awake  # missing stage remains null
+                for key, ms in last_word.items():
+                    assert run_awake[key] == ms and runs_doc['summary']['percentiles'][key]['p50'] == ms
+                print('Simulated HA timestamps in ms', {key: run_awake[key] for key in last_word})
                 assert runs_doc['summary']['percentiles']['endToEndSpeechEndToAudioMs']['count'] >= 1
 
                 assert runs_doc['summary']['percentiles']['endOfUtteranceDetectionMs']['p50'] == 300

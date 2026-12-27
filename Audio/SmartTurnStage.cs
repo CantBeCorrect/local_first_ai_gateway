@@ -170,14 +170,14 @@ public sealed class SmartTurnStage
         timeout = TimeSpan.FromMilliseconds(Math.Clamp(timeoutMs, 30, 1000));
     }
 
-    public async Task<SmartTurnResult> EvaluatePauseAsync(ReadOnlyMemory<float> trailingAudio16k, CancellationToken ct)
+    public async Task<SmartTurnResult> EvaluatePauseAsync(ReadOnlyMemory<float> trailingAudio16k, CancellationToken ct, TimeSpan? remaining = null)
     {
         if (!engine.IsAvailable)
             return new(SmartTurnOutcome.Unavailable, 0f, 0);
 
         var started = Stopwatch.GetTimestamp();
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(timeout);
+        timeoutCts.CancelAfter(remaining is { } limit && limit < timeout ? limit : timeout);
 
         try
         {

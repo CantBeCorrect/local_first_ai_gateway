@@ -32,8 +32,26 @@ async def validate_smart_stt_and_audio_entities():
     binary_mod = importlib.import_module(PREFIX + ".binary_sensor")
     button_mod = importlib.import_module(PREFIX + ".button")
 
+    adapter = importlib.import_module(PREFIX + ".dynamic_entities.ha_adapter")
+    state = SimpleNamespace(state="off", attributes={})
+    fake = SimpleNamespace(states=SimpleNamespace(get=lambda _: state),
+                           services=SimpleNamespace(async_call=AsyncMock()))
+    marks = {}
+    token = adapter._action_marks.set(marks)
+    try:
+        executor = adapter.HaActionExecutor(fake)
+        outcome = await executor.execute("light.one", "light", "turn_on", {}, user_id=None)
+        assert not outcome.state_verified and not marks
+        state = SimpleNamespace(state="on", attributes={})
+        assert outcome.recheck()[0] and marks["deviceActionMonotonic"] > 0
+        marks.clear()
+        outcome = await executor.execute("light.one", "light", "turn_on", {}, user_id=None)
+        assert outcome.state_verified and not marks  # Already on
+    finally:
+        adapter._action_marks.reset(token)
+
     selection = {"desktopReady": True, "desktopAttempted": True, "desktopElapsedMs": 410.5,
-                 "reason": "desktop_within_grace", "graceMs": 500}
+                 "reason": "desktop_within_grace", "graceMs": 500, "wyomingElapsedMs": 100, "backupHeldMs": 310.5}
     row = {"audioSttSelection": {**selection, "transcript": "private"}}
     client = SimpleNamespace(request=AsyncMock(return_value={"requests": [{"playback": row}], "runs": [row]}))
     history = await api_mod.GatewayApi.history(client)
@@ -114,6 +132,7 @@ async def validate_smart_stt_and_audio_entities():
             "endpointReason": "smart_turn",
             "listenMs": 1420.5,
             "endpointLatencyMs": 365.0,
+            "lastSpeechOffsetMs": 320,
             "smartTurnMs": 21.3,
             "speakerGateMs": 17.8,
             "gpuTseUsed": False,
@@ -185,6 +204,7 @@ async def validate_smart_stt_and_audio_entities():
         status_coord = SimpleNamespace(api=api, data=st, last_update_success=True, async_request_refresh=AsyncMock())
         queue_coord = SimpleNamespace(api=api, data={"queue": 0, "queueLimit": 16, "active": False, "activeRequest": None, "waiting": [], "cloudActive": 0, "cloudRequests": [], "localModelReady": True, "warmupStage": "idle"}, last_update_success=True)
         voice_sessions = SimpleNamespace(
+            extended_events=True,
             sessions={
                 "assist_satellite.loser": ("sess-0", "listening"),
                 "assist_satellite.study": ("sess-1", "listening"),
@@ -197,6 +217,7 @@ async def validate_smart_stt_and_audio_entities():
                 },
                 "assist_satellite.study": {
                     "run_id": "run-xyz-1",
+                    "session": "sess-1",
                     "marks": {"listeningMonotonic": 100.5},
                     "meta": {"arbitrationOutcome": "accepted"},
                 },
@@ -265,6 +286,8 @@ async def validate_smart_stt_and_audio_entities():
         result = await entity.async_process_audio_stream(meta, pcm_gen())
         assert result.result is SpeechResultState.SUCCESS
         assert result.text == "schalte das licht im wohnzimmer an"
+        assert voice_sessions.runs["assist_satellite.study"]["marks"]["lastSpeechMonotonic"] > 100.5
+        assert "lastSpeechMonotonic" not in voice_sessions.runs["assist_satellite.loser"]["marks"]
         from custom_components.local_first_ai_gateway.voice_sessions import satellite_key
         assert received_headers["X-Audio-Language"] == "de"
         assert received_headers["X-Audio-Sample-Rate"] == "16000"

@@ -94,6 +94,9 @@ public sealed class PerformanceSeries(bool voice, Func<int>? archiveDays = null)
                 v.HasTools,v.AudioSttBackend,v.AudioSmartTurnBackend,v.Route);
             m.Count("runs");
             m.Count("voiceErrors", v.ErrorStage is not null);
+            m.Time("lastSpeechToDeviceAction",v.LastSpeechToDeviceActionMs);
+            m.Time("lastSpeechToFirstAudio",v.LastSpeechToFirstAudioMs);
+            m.Time("lastSpeechToPlaybackStart",v.LastSpeechToPlaybackStartMs);
             m.Time("speechToAudio",v.EndToEndSpeechEndToAudioMs);
             m.Time("endpoint",v.AudioEndpointLatencyMs ?? v.EndOfUtteranceDetectionMs);
             m.Time("stt",v.AudioUpstreamSttMs);

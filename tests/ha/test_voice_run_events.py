@@ -125,6 +125,7 @@ class VoiceRunEventBridgeTests(unittest.IsolatedAsyncioTestCase):
             vadSpeechStartMonotonic=10.1,
             vadSpeechEndMonotonic=11.0,
             firstAudioMonotonic=11.6,
+            deviceActionMonotonic=11.4,
         )
         self.assertTrue(ok)
         await hass.drain()
@@ -134,6 +135,7 @@ class VoiceRunEventBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second['pipelinePath'], 'llm')
         self.assertEqual(second['vadSpeechEndMonotonic'], 11.0)
         self.assertEqual(second['firstAudioMonotonic'], 11.6)
+        self.assertNotIn('deviceActionMonotonic', second)
 
         # Estimate-only satellite reports idle_estimated and estimated quality
         bridge._observe('assist_satellite.living', 'processing')
@@ -146,7 +148,7 @@ class VoiceRunEventBridgeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_assist_pipeline_timing_is_scoped_and_content_free(self):
         entity = "assist_satellite.kitchen"
-        hass, api = FakeHass(), Api({"runEvents": True, "endpointTiming": True})
+        hass, api = FakeHass(), Api({"runEvents": True, "endpointTiming": True, "deviceActionTiming": True})
         now = datetime.now(timezone.utc)
         def event(kind, seconds, **data):
             return types.SimpleNamespace(type=kind, timestamp=(now + timedelta(seconds=seconds)).isoformat(), data=data)
@@ -219,6 +221,26 @@ class VoiceRunEventBridgeTests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertFalse(rows[1]["playback"])
             self.assertFalse(rows[2]["playback"])
+            registry = types.SimpleNamespace(async_get=lambda _: types.SimpleNamespace(device_id="speaker"))
+            self.assertIsNone(bridge.action_marks("other", "secret", registry))
+            self.assertIsNone(bridge.action_marks("speaker", "other", registry))
+            marks = bridge.action_marks("speaker", "secret", registry)
+            marks["deviceActionMonotonic"] = 104.5
+            events[0].data["tts_output"] = {"url": "/api/tts_proxy/stream.mp3", "stream_response": True}
+            bridge._observe_playback(entity, "http://ha/api/tts_proxy/stream.mp3")
+            self.assertEqual(marks.pop("playbackStartMonotonic"), 105.1)
+            events.append(event("tts-end", 5.2, tts_output={"url": "/api/tts_proxy/secret.mp3"}))
+            advance(5.4)
+            bridge._observe_playback(entity, "http://ha/cue.wav")
+            self.assertNotIn("playbackStartMonotonic", marks)
+            bridge._observe_playback(entity, "http://ha/api/tts_proxy/secret.mp3")
+            advance(5.9)
+            bridge._observe(entity, "idle")
+            await hass.drain()
+            data = api.calls[-1][1]["data"]
+            self.assertEqual(data["playbackStartMonotonic"], 105.4)
+            self.assertEqual(data["deviceActionMonotonic"], 104.5)
+            self.assertNotIn("secret", repr(data))
             advance(6)
             bridge._observe(entity, "listening")
             await hass.drain()

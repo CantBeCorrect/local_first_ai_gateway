@@ -905,7 +905,18 @@ try
 
         var resFb = await coordFb.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg with { AudioSmartTurnTimeoutMs = 40 }, CancellationToken.None);
         Check(resFb.EndpointReason == EndpointReasons.SmartTurn, $"Fallback N100 Smart Turn should complete turn, got {resFb.EndpointReason}");
-        Check(resFb.Pauses?.DesktopMisses == 1, "Desktop miss not tracked");
+        Check(res.LastSpeechOffsetMs is >= 960 and <= 1056, $"Incorrect last voiced frame: {res.LastSpeechOffsetMs}");
+        Check(resFb.Pauses?.DesktopMisses == 1 && resFb.SmartTurnMs >= 15, "Desktop miss time not tracked");
+        using var slowBoth = new AudioPipelineCoordinator(modelMgr, new FakeUpstreamStt("backup"), slowDesktop,
+            _ => new VoxLockEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144), NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(), smartTurnEngineFactory: () => new SlowSmartTurnEngine(800));
+        slowBoth.ReportAgentTseStatus(
+            new AgentAudioTseReport(true, 11435, true, true, 6144, "VoxLock-CPU", "10.0.20.12", SmartTurnReady: true),
+            "http://10.0.20.12:11435");
+        var timeout = await slowBoth.ProcessAudioStreamAsync(new MemoryStream(pcm),
+            new AudioStreamRequest("de", 16000, null, null, null, null), cfg with { AudioSmartTurnTimeoutMs = 200 }, default);
+        Check(timeout.Pauses is { DesktopMisses: 1, Timeouts: 1 } && timeout.SmartTurnMs is >= 175 and < 350,
+            $"Both attempts must share one deadline, got {timeout.SmartTurnMs}ms");
         Check(resFb.SmartTurnBackend == "proxmox_n100" && fallbackN100.Calls == 1,
             $"Timed out Desktop Smart Turn must fall back to proxmox_n100 (backend={resFb.SmartTurnBackend}, n100Calls={fallbackN100.Calls})");
     }
@@ -950,6 +961,15 @@ try
             Check(desktop.LastSttMode == "gpu_then_cpu", $"Expected X-Stt-Mode=gpu_then_cpu, got {desktop.LastSttMode}");
             Check(sw.ElapsedMilliseconds < 1000, $"Desktop GPU win must NOT wait for 2000ms N100 leg (elapsed={sw.ElapsedMilliseconds}ms)");
             Check(gpuLeaseCount > 0, "Desktop GPU Whisper must hold gpuWork lease");
+            foreach (bool stallOpen in new[] { true, false })
+            {
+                slowN100.OpenDelayMs = stallOpen ? 2000 : 0;
+                slowN100.SendDelayMs = stallOpen ? 0 : 2000;
+                using var limit = new CancellationTokenSource(1000);
+                var fast = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm),
+                    new AudioStreamRequest("de", 16000, null, null, null, null), cfg, limit.Token);
+                Check(fast.SttBackend == "desktop_gpu", "Wyoming open/send stalled desktop");
+            }
             Check(coord.Status(cfg).DesktopSttReady && coord.Status(cfg).LastSttBackend == "desktop_gpu", "Status snapshot must reflect DesktopSttReady & LastSttBackend");
         }
 
@@ -979,7 +999,7 @@ try
             var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg, CancellationToken.None);
             Check(res.Text == "wie spät ist es" && res.SttBackend == "desktop_cpu", $"Expected Desktop CPU win, got '{res.Text}' / '{res.SttBackend}'");
             Check(res.Selection is { DesktopReady: true, DesktopAttempted: true, DesktopElapsedMs: > 0,
-                Reason: "desktop_within_grace", GraceMs: 500 }, "Desktop CPU should supersede a faster N100 within grace");
+                Reason: "desktop_within_grace", GraceMs: 500, WyomingElapsedMs: >= 0, BackupHeldMs: > 0 }, "Desktop CPU should supersede a faster N100 within grace");
             var first = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null),
                 cfg with { AudioDesktopSttGraceMs = 0 }, CancellationToken.None);
             Check(first.Text == "World Sunday" && first.Selection?.Reason == "n100_first", "Zero grace should restore first valid result");
@@ -1021,7 +1041,7 @@ try
         // 18d. Desktop returns error immediately -> seamlessly returns already-running N100 result!
         {
             var failingDesktop = new FakeDesktopAudioClient(sttText: "", sttBackend: "desktop_error", sttDelayMs: 5, sttError: "http_503");
-            var n100 = new DelayableUpstreamStt("n100 seamless fallback", finishDelayMs: 40);
+            var n100 = new DelayableUpstreamStt("n100 seamless fallback", finishDelayMs: 40) { OpenDelayMs = 20 };
             using var coord = new AudioPipelineCoordinator(
                 modelMgr,
                 n100,
@@ -1042,7 +1062,11 @@ try
                 AudioDesktopSttTimeoutMs = 2000
             };
             var res = await coord.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, null, null), cfg, CancellationToken.None);
-            Check(res.Selection?.Reason == "desktop_error", "Desktop errors should be distinguishable from grace expiry");
+            Check(res.Selection is { Reason: "desktop_error", WyomingElapsedMs: >= 35, BackupHeldMs: null },
+                "Desktop errors should be distinguishable from grace expiry");
+            Check(n100.Received.Length == res.AudioBytesSentToStt &&
+                n100.Received.ToArray().SequenceEqual(pcm.Take((int)res.AudioBytesSentToStt)),
+                "Queued backup must receive all PCM in order after slow connect");
             Check(res.Text == "n100 seamless fallback" && res.SttBackend == "desktop_gpu_fallback_n100",
                 $"Desktop failure must fall back seamlessly to parallel N100 (got text='{res.Text}', backend='{res.SttBackend}')");
         }
@@ -1510,8 +1534,13 @@ sealed class ScriptedDesktopAudioClient(Func<int, (byte[]? Cleaned, string? Fail
 
 sealed class DelayableUpstreamStt(string transcript, int finishDelayMs) : IUpstreamSttClient
 {
-    public Task<IUpstreamSttSession> StartSessionAsync(string? language, string wyomingEndpoint, TimeSpan timeout, CancellationToken ct)
-        => Task.FromResult<IUpstreamSttSession>(new DelaySession(transcript, finishDelayMs));
+    public int OpenDelayMs, SendDelayMs;
+    public MemoryStream Received = new();
+    public async Task<IUpstreamSttSession> StartSessionAsync(string? language, string wyomingEndpoint, TimeSpan timeout, CancellationToken ct)
+    {
+        if (OpenDelayMs > 0) await Task.Delay(OpenDelayMs, ct);
+        return new DelaySession(transcript, finishDelayMs, SendDelayMs, Received);
+    }
 
     public async Task<string> TranscribeAsync(ReadOnlyMemory<byte> pcm16Mono16k, string? language, string wyomingEndpoint, TimeSpan timeout, CancellationToken ct)
     {
@@ -1520,9 +1549,13 @@ sealed class DelayableUpstreamStt(string transcript, int finishDelayMs) : IUpstr
         return await s.FinishAsync(ct);
     }
 
-    private sealed class DelaySession(string transcript, int finishDelayMs) : IUpstreamSttSession
+    private sealed class DelaySession(string transcript, int finishDelayMs, int sendDelayMs, MemoryStream received) : IUpstreamSttSession
     {
-        public Task SendChunkAsync(ReadOnlyMemory<byte> pcm16Mono16k, CancellationToken ct) => Task.CompletedTask;
+        public async Task SendChunkAsync(ReadOnlyMemory<byte> pcm16Mono16k, CancellationToken ct)
+        {
+            if (sendDelayMs > 0) await Task.Delay(sendDelayMs, ct);
+            received.Write(pcm16Mono16k.Span);
+        }
         public async Task<string> FinishAsync(CancellationToken ct)
         {
             if (finishDelayMs > 0) await Task.Delay(finishDelayMs, ct);

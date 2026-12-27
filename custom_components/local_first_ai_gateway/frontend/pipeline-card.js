@@ -2367,6 +2367,9 @@ class GatewayPipelineCard extends HTMLElement {
       ['Detected end to final transcript', 'speechEndToSttFinalMs'],
       ['Processing to responding', 'processingToRespondingMs'],
       ['Detected end to responding', 'speechEndToRespondingMs'],
+      ['Last voiced frame to verified device change', 'lastSpeechToDeviceActionMs'],
+      ['Last voiced frame to first audio', 'lastSpeechToFirstAudioMs'],
+      ['Last voiced frame to playback start', 'lastSpeechToPlaybackStartMs'],
       ['Detected end to first audio', 'endToEndSpeechEndToAudioMs'],
       ['Listening to responding', 'listeningToRespondingMs'],
     ];

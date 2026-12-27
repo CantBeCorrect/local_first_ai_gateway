@@ -937,6 +937,9 @@ def cmd_perf(args: argparse.Namespace, gw: GatewayClient, ha: HaClient) -> int:
                 "intentFirstProgressMs",
                 "intentDurationMs",
                 "ttsToFirstAudioMs",
+                "lastSpeechToDeviceActionMs",
+                "lastSpeechToFirstAudioMs",
+                "lastSpeechToPlaybackStartMs",
                 "endToEndSpeechEndToAudioMs",
             )
         },

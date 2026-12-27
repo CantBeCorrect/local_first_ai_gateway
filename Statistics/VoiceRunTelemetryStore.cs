@@ -27,7 +27,9 @@ public sealed record PlaybackDiagnostics(string Phase, string Quality, string? A
     string? AudioGpuTseSkipReason = null, double? AudioUpstreamSttMs = null,
     bool? AudioHasUnprocessedClip = null, bool? AudioHasProcessedClip = null,
     string? AudioSttBackend = null, string? AudioSmartTurnBackend = null,
-    double? AudioSmartTurnProbability = null, int? AudioSmartTurnEvaluations = null, PauseDiagnostics? Pauses = null, SttSelection? AudioSttSelection = null);
+    double? AudioSmartTurnProbability = null, int? AudioSmartTurnEvaluations = null, PauseDiagnostics? Pauses = null, SttSelection? AudioSttSelection = null,
+    double? LastSpeechToDeviceActionMs = null, double? LastSpeechToFirstAudioMs = null,
+    double? LastSpeechToPlaybackStartMs = null);
 
 public sealed record VoiceRunEventInput(
     string Satellite,
@@ -68,7 +70,8 @@ public sealed record VoiceRunEventInput(
     double? ListeningMonotonic = null,
     double? RespondingMonotonic = null,
     double? LastSpeechMonotonic = null,
-    double? VadSilenceTargetMs = null);
+    double? VadSilenceTargetMs = null,
+    double? DeviceActionMonotonic = null);
 
 public sealed record VoiceRunRecord
 {
@@ -108,6 +111,7 @@ public sealed record VoiceRunRecord
     public double? HaWakeMonotonic { get; init; }
     public double? HaListeningMonotonic { get; init; }
     public double? HaRespondingMonotonic { get; init; }
+    public double? HaDeviceActionMonotonic { get; init; }
     public double? HaLastSpeechMonotonic { get; init; }
     public double? VadSilenceTargetMs { get; init; }
     public double? HaSpeechStartMonotonic { get; init; }
@@ -129,8 +133,12 @@ public sealed record VoiceRunRecord
     public double? ProcessingToRespondingMs => DeltaMs(HaIntentStartMonotonic, HaRespondingMonotonic);
     public double? SpeechEndToRespondingMs => DeltaMs(HaSpeechEndMonotonic, HaRespondingMonotonic);
     // Only adapters that observe the last voiced frame can measure the detector's tail.
-    public double? EndOfUtteranceDetectionMs => HaLastSpeechMonotonic < HaSpeechStartMonotonic || HaLastSpeechMonotonic < HaListeningMonotonic
-        ? null : DeltaMs(HaLastSpeechMonotonic, HaSpeechEndMonotonic);
+    private double? LastFrame => HaLastSpeechMonotonic < HaSpeechStartMonotonic || HaLastSpeechMonotonic < HaListeningMonotonic
+        ? null : HaLastSpeechMonotonic;
+    public double? EndOfUtteranceDetectionMs => DeltaMs(LastFrame, HaSpeechEndMonotonic);
+    public double? LastSpeechToDeviceActionMs => DeltaMs(LastFrame, HaDeviceActionMonotonic);
+    public double? LastSpeechToFirstAudioMs => DeltaMs(LastFrame, HaFirstAudioMonotonic);
+    public double? LastSpeechToPlaybackStartMs => DeltaMs(LastFrame, HaPlaybackStartMonotonic);
     public double? SpeechDurationMs => DeltaMs(HaSpeechStartMonotonic, HaSpeechEndMonotonic);
     public double? SpeechEndToSttFinalMs => DeltaMs(HaSpeechEndMonotonic, HaSttFinalMonotonic);
     public double? SttFinalToFirstAudioMs => DeltaMs(HaSttFinalMonotonic, HaFirstAudioMonotonic);
@@ -257,7 +265,7 @@ public sealed class VoiceRunTelemetryStore
         static bool ValidMonotonic(double? v) => v is null || (double.IsFinite(v.Value) && v.Value >= 0);
         if (!ValidMonotonic(ev.MonotonicTime) || !ValidMonotonic(ev.WakeDetectedMonotonic) ||
             !ValidMonotonic(ev.ListeningMonotonic) || !ValidMonotonic(ev.RespondingMonotonic) ||
-            !ValidMonotonic(ev.LastSpeechMonotonic) || !ValidMonotonic(ev.VadSilenceTargetMs) || ev.VadSilenceTargetMs > 60_000 ||
+            !ValidMonotonic(ev.LastSpeechMonotonic) || !ValidMonotonic(ev.DeviceActionMonotonic) || !ValidMonotonic(ev.VadSilenceTargetMs) || ev.VadSilenceTargetMs > 60_000 ||
             !ValidMonotonic(ev.VadSpeechStartMonotonic) || !ValidMonotonic(ev.VadSpeechEndMonotonic) ||
             !ValidMonotonic(ev.SttFinalMonotonic) || !ValidMonotonic(ev.IntentStartMonotonic) ||
             !ValidMonotonic(ev.IntentFirstProgressMonotonic) || !ValidMonotonic(ev.IntentEndMonotonic) ||
@@ -408,6 +416,7 @@ public sealed class VoiceRunTelemetryStore
                 HaWakeMonotonic = wake,
                 HaListeningMonotonic = listening,
                 HaRespondingMonotonic = responding,
+                HaDeviceActionMonotonic = existing?.HaDeviceActionMonotonic ?? PickMark(null, ev.DeviceActionMonotonic),
                 HaLastSpeechMonotonic = PickMark(existing?.HaLastSpeechMonotonic, ev.LastSpeechMonotonic),
                 VadSilenceTargetMs = ev.VadSilenceTargetMs ?? existing?.VadSilenceTargetMs,
                 HaSpeechStartMonotonic = speechStart,
@@ -649,7 +658,8 @@ public sealed class VoiceRunTelemetryStore
                     run.AudioGpuTseSkipReason, run.AudioUpstreamSttMs,
                     hasUnprocessedClip, hasProcessedClip,
                     run.AudioSttBackend, run.AudioSmartTurnBackend,
-                    run.AudioSmartTurnProbability, run.AudioSmartTurnEvaluations, run.Pauses, run.AudioSttSelection);
+                    run.AudioSmartTurnProbability, run.AudioSmartTurnEvaluations, run.Pauses, run.AudioSttSelection,
+                    run.LastSpeechToDeviceActionMs, run.LastSpeechToFirstAudioMs, run.LastSpeechToPlaybackStartMs);
                 foreach (var (row, i) in group)
                 {
                     if (row.SatelliteKey != null && row.SatelliteKey != run.SatelliteKey) continue;
@@ -760,6 +770,9 @@ public sealed class VoiceRunTelemetryStore
                 listeningToRespondingMs = Percentiles(runs.Select(r => r.ListeningToRespondingMs)),
                 sttFinalToFirstAudioMs = Percentiles(runs.Select(r => r.SttFinalToFirstAudioMs)),
                 sttFinalToPlaybackMs = Percentiles(runs.Select(r => r.SttFinalToPlaybackMs)),
+                lastSpeechToDeviceActionMs = Percentiles(runs.Select(r => r.LastSpeechToDeviceActionMs)),
+                lastSpeechToFirstAudioMs = Percentiles(runs.Select(r => r.LastSpeechToFirstAudioMs)),
+                lastSpeechToPlaybackStartMs = Percentiles(runs.Select(r => r.LastSpeechToPlaybackStartMs)),
                 endToEndSpeechEndToAudioMs = Percentiles(runs.Select(r => r.EndToEndSpeechEndToAudioMs)),
                 gatewayTotalMs = Percentiles(runs.Select(r => r.GatewayTotalMs)),
                 gatewayFirstByteMs = Percentiles(runs.Select(r => r.GatewayFirstByteMs)),
@@ -773,6 +786,7 @@ public sealed class VoiceRunTelemetryStore
             },
             missingStageCounts = new
             {
+                deviceAction = runs.Count(r => r.HaDeviceActionMonotonic is null),
                 lastSpeech = runs.Count(r => r.HaLastSpeechMonotonic is null),
                 sttFinal = runs.Count(r => r.HaSttFinalMonotonic is null),
                 vadSpeechEnd = runs.Count(r => r.HaSpeechEndMonotonic is null),

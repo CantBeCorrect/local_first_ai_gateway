@@ -39,7 +39,7 @@ public sealed record AudioStreamRequest(
     string? VoiceSessionId = null, long CaptureGeneration = 0);
 
 public sealed record SttSelection(bool DesktopReady, bool DesktopAttempted, double? DesktopElapsedMs,
-    string Reason, int GraceMs);
+    string Reason, int GraceMs, double? WyomingElapsedMs = null, double? BackupHeldMs = null);
 
 public sealed record PauseDiagnostics(int Holds, int Resumes, int Timeouts, int DesktopMisses);
 
@@ -59,7 +59,8 @@ public sealed record AudioPipelineResult(
     string? SttBackend = null,
     string? SmartTurnBackend = null,
     double? SmartTurnProbability = null,
-    int? SmartTurnEvaluations = null, PauseDiagnostics? Pauses = null, SttSelection? Selection = null);
+    int? SmartTurnEvaluations = null, PauseDiagnostics? Pauses = null, SttSelection? Selection = null,
+    double? LastSpeechOffsetMs = null);
 
 public sealed record AudioModelFileStatus(
     string Key,

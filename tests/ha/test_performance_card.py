@@ -18,7 +18,8 @@ with sync_playwright() as pw:
       panel.setConfig({config_entry_id:'only'});
       window.ha={user:{id:'1',is_admin:false},callWS:async req=>{
         calls.push(req);
-        const sample={times:{total:{n:36,p50:320,p95:910}},counts:{requests:36,completed:35,local:34},costUsd:0.03};
+        const sample={times:{total:{n:36,p50:320,p95:910},
+          lastSpeechToDeviceAction:{n:12,p50:750,p95:900},lastSpeechToPlaybackStart:{n:32,p50:1250,p95:1600}},counts:{requests:36,completed:35,local:34},costUsd:0.03};
         return {response:{retentionDays:180,controls:{performance_report_days:48,performance_comparison_min_samples:44},
           choices:['v2','v1'],options:{profile:['voice','private'],model:['<img src=x>']},
           corrections:[{actual:'Kitchen',intended:'Study',count:3}],
@@ -34,6 +35,8 @@ with sync_playwright() as pw:
     assert page.evaluate("calls.length")==0
     page.evaluate("panel.hass={...ha,user:{id:'2',is_admin:true}}")
     page.get_by_text("Completed requests · p95").wait_for()
+    page.get_by_text("Last voiced frame → verified device change · p50").wait_for()
+    page.get_by_text("Last voiced frame → playback start · p95").wait_for()
     page.get_by_text("Performance summaries · 180 days", exact=False).wait_for()
     page.get_by_text("Changes with fewer than 44 samples", exact=False).wait_for()
     assert page.get_by_label("Window").locator("option:checked").inner_text() == "Default (48 days)"

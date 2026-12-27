@@ -351,7 +351,6 @@ public sealed class AudioPipelineCoordinator : IDisposable
             : 0;
 
         IUpstreamSttSession? sttSession = null;
-        bool sttOpenFailed = false;
         var rollingTail = new List<byte>(Math.Max(4096, cpuTailBudgetBytes + 4096));
         int preSpeechCapBytes = (Math.Max(cfg.AudioSileroMinSpeechMs + 128, 320) * AudioConstants.BytesPerSecond / 1000) & ~1;
         var preSpeechRing = new List<byte>(preSpeechCapBytes + 4096);
@@ -396,6 +395,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             && agentReport is { WhisperPreview: true, WhisperGpuLoaded: true, SidecarRunning: true };
         using var previewStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Task? previewJob = null;
+        Task<bool>? prefillDrain = null;
         Guid? candidate = null;
         double previewAt = -1000;
         double pauseAt = -1;
@@ -433,36 +433,16 @@ public sealed class AudioPipelineCoordinator : IDisposable
 
         async Task EnsureSttOpenAsync()
         {
-            if (sttSession is not null || sttOpenFailed) return;
-            try
-            {
-                sttSession = await sttClient.StartSessionAsync(request.Language, upstreamEndpoint, sttTimeout, ct);
-            }
-            catch (Exception ex) when (desktopSttEligible && !ct.IsCancellationRequested)
-            {
-                sttOpenFailed = true;
-                log.LogWarning("Upstream N100 Wyoming STT open failed ({Type}); continuing with Desktop Whisper only.", ex.GetType().Name);
-            }
+            sttSession ??= desktopSttEligible
+                ? new QueuedSttSession(sttClient, request.Language, upstreamEndpoint, sttTimeout, log, ct)
+                : await sttClient.StartSessionAsync(request.Language, upstreamEndpoint, sttTimeout, ct);
         }
 
         async Task SendChunkToSttAsync(ReadOnlyMemory<byte> chunk)
         {
             desktopSttAccumulator?.Write(chunk.Span);
             bytesSentToStt += chunk.Length;
-            if (sttSession is not null)
-            {
-                try
-                {
-                    await sttSession.SendChunkAsync(chunk, ct);
-                }
-                catch (Exception ex) when (desktopSttEligible && !ct.IsCancellationRequested)
-                {
-                    sttOpenFailed = true;
-                    log.LogWarning("Upstream N100 Wyoming STT chunk send failed ({Type}); continuing with Desktop Whisper.", ex.GetType().Name);
-                    try { await sttSession.DisposeAsync(); } catch { }
-                    sttSession = null;
-                }
-            }
+            if (sttSession is not null) await sttSession.SendChunkAsync(chunk, ct);
         }
 
         async Task EnqueueForSttAsync(ReadOnlyMemory<byte> sttChunk, ReadOnlyMemory<byte> rawChunk, int tailBudgetBytes)
@@ -535,13 +515,16 @@ public sealed class AudioPipelineCoordinator : IDisposable
             }
             async Task<SmartTurnResult?> RunSmartTurnCheckAsync(int trimTrailingSamples)
             {
+                var checkStart = Stopwatch.GetTimestamp();
+                var budget = TimeSpan.FromMilliseconds(cfg.AudioSmartTurnTimeoutMs);
                 SmartTurnResult? stResult = null;
                 float threshold = Math.Clamp(cfg.AudioSmartTurnThresholdPercent, 20, 95) / 100f;
 
                 // Try Desktop CPU Smart Turn first when awake and enabled (~25-40 ms vs >150 ms N100 timeout).
                 if (desktopSmartTurnEligible)
                 {
-                    var stStart = Stopwatch.GetTimestamp();
+                    // Reserve half the shared deadline for a local retry where possible.
+                    var desktopBudget = smartTurnStage is { IsAvailable: true } ? budget / 2 : budget;
                     bool useDesktopSession = tseSessionId is not null && tseCleanBufferIntact;
                     ReadOnlyMemory<byte> trailingPcm = useDesktopSession
                         ? ReadOnlyMemory<byte>.Empty
@@ -552,11 +535,11 @@ public sealed class AudioPipelineCoordinator : IDisposable
                         useDesktopSession ? tseSessionId : null,
                         trailingPcm,
                         useDesktopSession ? trimTrailingSamples : 0,
-                        TimeSpan.FromMilliseconds(cfg.AudioSmartTurnTimeoutMs),
+                        desktopBudget,
                         ct);
                     if (desktopResp is not null && float.IsFinite(desktopResp.Probability) && desktopResp.Probability is >= 0f and <= 1f)
                     {
-                        double elapsedMs = Math.Round(Stopwatch.GetElapsedTime(stStart).TotalMilliseconds, 2);
+                        double elapsedMs = Math.Round(Stopwatch.GetElapsedTime(checkStart).TotalMilliseconds, 2);
                         var outcome = desktopResp.Probability >= threshold ? SmartTurnOutcome.Complete : SmartTurnOutcome.Incomplete;
                         stResult = new SmartTurnResult(outcome, desktopResp.Probability, elapsedMs);
                         smartTurnBackend = string.IsNullOrWhiteSpace(desktopResp.Backend) ? "desktop_cpu" : desktopResp.Backend;
@@ -568,14 +551,17 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 if (stResult is null && smartTurnStage is { IsAvailable: true })
                 {
                     var audioForSt = BuildTrailingFloats(vadFloats, AudioConstants.SmartTurnMaxWindowSamples, trimTrailingSamples);
-                    stResult = await smartTurnStage.EvaluatePauseAsync(audioForSt, ct);
+                    var remaining = budget - Stopwatch.GetElapsedTime(checkStart);
+                    stResult = remaining > TimeSpan.Zero
+                        ? await smartTurnStage.EvaluatePauseAsync(audioForSt, ct, remaining)
+                        : new SmartTurnResult(SmartTurnOutcome.TimedOut, 0, 0);
                     smartTurnBackend = "proxmox_n100";
                 }
 
+                smartTurnTotalMs = Math.Round((smartTurnTotalMs ?? 0) + Stopwatch.GetElapsedTime(checkStart).TotalMilliseconds, 2);
                 if (stResult is { } evaluated)
                 {
                     if (evaluated.Outcome == SmartTurnOutcome.TimedOut) timeouts++;
-                    smartTurnTotalMs = Math.Round((smartTurnTotalMs ?? 0) + evaluated.ElapsedMs, 2);
                     if (!smartTurnInvoked)
                     {
                         smartTurnInvoked = true;
@@ -608,6 +594,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 {
                     if (smartTurnAvailable)
                     {
+                        if (desktopSttEligible && cfg.AudioDesktopSttGpuEnabled && cfg.VoicePrefillEnabled)
+                            prefillDrain ??= prefill?.BeginDrain();
+
                         // Trim excess trailing silence on the initial check to align with Smart Turn v3.2's
                         // ~200 ms post-speech calibration (removing extra silence from min_silence_ms + chunking).
                         double excessSilenceMs = Math.Max(0, vadUpdate.SilenceDurationMs - Math.Clamp(cfg.AudioSmartTurnTrailingSilenceMs, 0, 1000));
@@ -952,6 +941,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                         (EndpointReasons.SmartTurn or EndpointReasons.SileroSilence or EndpointReasons.SmartTurnMaxWait)
                         ? new EarlyDecode(id, false, cfg.AudioEarlySttReuse) : null,
                     sttSession: sttSession,
+                    prefillDrain: prefillDrain,
                     language: request.Language,
                     cfg: cfg,
                     ct: ct);
@@ -991,6 +981,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 SmartTurnBackend: smartTurnBackend,
                 SmartTurnProbability: lastSmartTurnProbability,
                 SmartTurnEvaluations: smartTurnEvaluations > 0 ? smartTurnEvaluations : null,
+                LastSpeechOffsetMs: vadStage is { IsAvailable: true, HasDetectedSpeech: true }
+                    && !discardTailOnFinish ? lastSpeechAudioMs : null,
                 Pauses: smartTurnInvoked || desktopMisses > 0 ? new(holds, resumes, timeouts, desktopMisses) : null);
 
             byte[]? unprocessedClip = captureAudio && retainedUnprocessed is { Length: > 0 } ? retainedUnprocessed.ToArray() : null;
@@ -1014,6 +1006,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         byte[] fallbackPcm,
         EarlyDecode? early,
         IUpstreamSttSession? sttSession,
+        Task<bool>? prefillDrain,
         string? language,
         RuntimeSettings cfg,
         CancellationToken ct)
@@ -1027,7 +1020,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
             IDisposable? gpuLease = cfg.AudioDesktopSttGpuEnabled ? enterGpuWork?.Invoke() : null;
             try
             {
-                if(prefill!=null && !await prefill.YieldToWhisper(cfg.VoicePrefillYieldMs,raceCts.Token))
+                if(prefill!=null && !await prefill.YieldToWhisper(cfg.VoicePrefillYieldMs,raceCts.Token,prefillDrain))
                     mode="cpu_only";
                 return await tseClient.FinishDesktopSttAsync(
                     desktopEndpoint,
@@ -1080,22 +1073,27 @@ public sealed class AudioPipelineCoordinator : IDisposable
         var n100Task = RunN100Async();
         var first = await Task.WhenAny(desktopTask, n100Task);
         string? n100Text = null;
+        double? wyomingMs = null;
+        double? heldSinceMs = null;
+        SttSelection Selection(double elapsed, string reason) => new(true, true, elapsed, reason, graceMs,
+            wyomingMs, heldSinceMs is double start ? Math.Round(Math.Max(0, elapsed - start), 2) : null);
         bool waitingForDesktop = false;
         if (first == n100Task)
         {
             n100Text = await n100Task;
+            if (n100Text != null) wyomingMs = Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds, 2);
             if (!string.IsNullOrWhiteSpace(n100Text))
             {
                 // Hold a usable backup only. An empty N100 result must never cut desktop short.
                 waitingForDesktop = true;
+                heldSinceMs = wyomingMs;
                 if (graceMs == 0 || await Task.WhenAny(desktopTask, Task.Delay(graceMs, ct)) != desktopTask)
                 {
                     raceCts.Cancel();
                     ObserveBackgroundTask(desktopTask);
                     ct.ThrowIfCancellationRequested();
                     var elapsed = Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds, 2);
-                    return (n100Text.Trim(), "proxmox_n100", new(true, true, elapsed,
-                        graceMs == 0 ? "n100_first" : "desktop_grace_expired", graceMs));
+                    return (n100Text.Trim(), "proxmox_n100", Selection(elapsed, graceMs == 0 ? "n100_first" : "desktop_grace_expired"));
                 }
             }
         }
@@ -1113,15 +1111,16 @@ public sealed class AudioPipelineCoordinator : IDisposable
             string reason = desktop.Reused ? "desktop_preview_reused"
                 : waitingForDesktop ? "desktop_within_grace"
                 : first == desktopTask ? "desktop_first" : "n100_unavailable";
-            return (desktop.Text.Trim(), backend, new(true, true, desktopMs, reason, graceMs));
+            return (desktop.Text.Trim(), backend, Selection(desktopMs, reason));
         }
 
         n100Text ??= await n100Task;
+        if (n100Text != null) wyomingMs ??= Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds, 2);
         string failure = desktop?.Error == "timeout" ? "desktop_timeout"
             : desktop is null || desktop.Error is not null ? "desktop_error" : "desktop_empty";
         string fallback = cfg.AudioDesktopSttGpuEnabled ? "desktop_gpu_fallback_n100" : "desktop_cpu_fallback_n100";
         return (n100Text?.Trim() ?? "", string.IsNullOrWhiteSpace(n100Text) ? "proxmox_n100" : fallback,
-            new(true, true, desktopMs, failure, graceMs));
+            Selection(desktopMs, failure));
     }
 
     private static void ObserveBackgroundTask(Task task)

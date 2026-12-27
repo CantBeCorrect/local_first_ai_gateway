@@ -210,6 +210,9 @@ internal sealed class AudioTseManager : IDisposable
     // A cold load and a GPU transcription cannot both pass admission. Only
     // hold this lock for a real transcription or while changing the lease.
     private readonly SemaphoreSlim gpuGate = new(1,1);
+    private readonly object previewGate = new();
+    private CancellationTokenSource? activePreview;
+    private int waitingFinals;
     private Guid owner;
     private long expires;
     private volatile bool allowConcurrentWhisperDuringLoad;
@@ -701,9 +704,16 @@ internal sealed class AudioTseManager : IDisposable
                         : "gpu_then_cpu";
 
                     bool gpu = preview || requestedMode is "gpu_then_cpu" or "gpu";
+                    using var previewStop = preview ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
                     if (preview)
                     {
-                        if (!await gpuGate.WaitAsync(0, ct))
+                        bool admitted;
+                        lock (previewGate)
+                        {
+                            admitted = waitingFinals == 0 && gpuGate.Wait(0, ct);
+                            if (admitted) activePreview = previewStop;
+                        }
+                        if (!admitted)
                         {
                             await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { error = "preview_busy" }, ct);
                             return;
@@ -711,7 +721,15 @@ internal sealed class AudioTseManager : IDisposable
                     }
                     else if (gpu)
                     {
-                        await gpuGate.WaitAsync(ct);
+                        // Cancel the in-flight HTTP operation before queuing. Waiting
+                        // for the sidecar decoder to do this would leave the final waiting behind the preview.
+                        lock (previewGate)
+                        {
+                            waitingFinals++;
+                            activePreview?.Cancel();
+                        }
+                        try { await gpuGate.WaitAsync(ct); }
+                        finally { lock (previewGate) waitingFinals--; }
                     }
                     try
                     {
@@ -760,12 +778,13 @@ internal sealed class AudioTseManager : IDisposable
                             return;
                         }
                         await ProxyToSidecarAsync(stream, req, effectiveTimeout, freshlyStarted: !wasRunning,
-                            headerOverrides: overrides, ct, onSuccessBody: UpdateWhisperGpuStateFromResponse);
+                            headerOverrides: overrides, previewStop?.Token ?? ct, onSuccessBody: UpdateWhisperGpuStateFromResponse);
                         if (before is long available && whisperGpuLoaded && vramProvider.GetFreeVramMiB() is long remaining && available > remaining)
                             whisperMiB = available - remaining;
                     }
                     finally
                     {
+                        if (preview) lock (previewGate) activePreview = null;
                         if (gpu) gpuGate.Release();
                     }
                     return;
@@ -917,6 +936,11 @@ internal sealed class AudioTseManager : IDisposable
 
             ForwardHeader("x-tse-session-id", "X-Tse-Session-Id");
             ForwardHeader("x-tse-flush", "X-Tse-Flush");
+            if (incoming.Path == "/audio/smart-turn" &&
+                incoming.Headers.TryGetValue("x-smart-turn-trim-samples", out var trim) &&
+                int.TryParse(trim, NumberStyles.None, CultureInfo.InvariantCulture, out var samples) &&
+                samples is > 0 and <= 128000)
+                ForwardHeader("x-smart-turn-trim-samples", "X-Smart-Turn-Trim-Samples");
             ForwardHeader("x-stt-language", "X-Stt-Language");
             ForwardHeader("x-stt-mode", "X-Stt-Mode");
             ForwardHeader("x-stt-preview-id", "X-Stt-Preview-Id");
@@ -941,6 +965,12 @@ internal sealed class AudioTseManager : IDisposable
             var respContentType = resp.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
             await WriteRawResponseAsync(clientStream, (int)resp.StatusCode, resp.ReasonPhrase ?? "OK", respContentType, bodyBytes, ct);
             return resp.IsSuccessStatusCode ? bodyBytes : null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested && incoming.Path == "/stt/preview")
+        {
+            // A superseded preview is normal, not a sidecar failure.
+            await WriteJsonResponseAsync(clientStream, 409, "Conflict", new { error = "preview_superseded" }, CancellationToken.None);
+            return null;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

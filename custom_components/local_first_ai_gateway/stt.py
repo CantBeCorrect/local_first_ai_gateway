@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterable
 from dataclasses import replace
 import time
@@ -140,6 +141,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
         voice_run_id = None
         voice_session_id = None
         claim_token = None
+        timed_run = None
         voice_bridge = getattr(self._entry.runtime_data, "voice_sessions", None)
         if voice_bridge is not None and isinstance(getattr(voice_bridge, "sessions", None), dict):
             # Multi-satellite safe selection (handles arbitration preemption where two satellites
@@ -178,6 +180,10 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                 # Hash satellite identity with entry_id to match VoiceSessionBridge / voice_runs.satellite privacy boundary.
                 satellite = satellite_key(self._entry.entry_id, chosen_entity)
                 self._claimed_runs.add(claim_token)
+                if (voice_run_id and voice_session_id and getattr(voice_bridge, "extended_events", False)
+                        and sum(item[0][0] for item in candidates) == 1
+                        and runs_map[chosen_entity].get("session") == voice_session_id):
+                    timed_run = runs_map[chosen_entity]
 
         total_timeout = max(5, max_listen + stt_timeout + 5)
 
@@ -410,7 +416,19 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
                         except Exception:
                             pass
 
-        outbound_stream = _monitored_stream() if audio_arb_enabled else stream
+        source = _monitored_stream() if audio_arb_enabled else stream
+        # Map the gateway's PCM frame position to HA's monotonic clock. Keep
+        # only chunk boundaries and delivery times, never raw samples.
+        boundaries = deque(maxlen=8192)
+
+        async def timed_stream():
+            position = 0
+            async for chunk in source:
+                boundaries.append((position, position + len(chunk), time.monotonic()))
+                position += len(chunk)
+                yield chunk
+
+        outbound_stream = timed_stream() if timed_run is not None else source
 
         try:
             doc = await self.coordinator.api.stream_audio_stt(
@@ -451,6 +469,18 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             ):
                 # Adapter already emitted duplicate_wake_up_detected; cancel this pipeline silently.
                 raise asyncio.CancelledError()
+
+        offset = doc.get("lastSpeechOffsetMs")
+        if (timed_run is not None and type(offset) in (float, int) and 0 < offset <= 60_000
+                and voice_bridge.runs.get(chosen_entity) is timed_run
+                and timed_run.get("run_id") == voice_run_id and timed_run.get("session") == voice_session_id):
+            frame_end = offset * sample_rate * 2 / 1000
+            for start, end, delivered in reversed(boundaries):
+                if start < frame_end <= end:
+                    mark = delivered - (end - frame_end) / (sample_rate * 2)
+                    if mark >= timed_run["marks"].get("listeningMonotonic", 0):
+                        timed_run["marks"].setdefault("lastSpeechMonotonic", mark)
+                    break
 
         self._last_result_meta = {
             "endpoint_reason": doc.get("endpointReason"),

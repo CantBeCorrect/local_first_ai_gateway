@@ -5,7 +5,11 @@
     agent:'Windows agent',schema:'Entity API',profile:'Profile',model:'Model',digest:'Model digest',
     satellite:'Satellite',load:'Model load',kind:'Request type',tools:'Tools supplied',
     stt:'Transcription',turn:'Smart Turn backend',route:'Answer route'};
-  const timings = {speechToAudio:'Speech end → first audio',endpoint:'End detection',smartTurn:'Smart Turn',
+  const timings = {
+    lastSpeechToPlaybackStart:'Last voiced frame → playback start',
+    lastSpeechToFirstAudio:'Last voiced frame → first audio',
+    lastSpeechToDeviceAction:'Last voiced frame → verified device change',
+    speechToAudio:'Detected end → first audio',endpoint:'End detection',smartTurn:'Smart Turn',
     stt:'Transcription',context:'Entity context',tts:'TTS → first audio',total:'Completed requests',
     toolOffer:'First usable tool offer',budget:'Local first content budget',offerLag:'Local offer after cloud dispatch',
     firstText:'First streamed text',queue:'Queue',load:'Model loading'};

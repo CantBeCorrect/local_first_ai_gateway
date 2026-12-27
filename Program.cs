@@ -447,7 +447,7 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
         voiceHoldRemainingSeconds,
         preparationOutcome = prepOutcome,
         prefillTicket,
-        capabilities = new { protocolVersion = 1, runEvents = true, endpointTiming = true, preparationMode = prepMode, holdSeconds = voiceHoldSeconds }
+        capabilities = new { protocolVersion = 1, runEvents = true, endpointTiming = true, deviceActionTiming = true, preparationMode = prepMode, holdSeconds = voiceHoldSeconds }
     });
 });
 app.MapPost("/gateway/manage/voice/prefill", async (PrefillInput input,CancellationToken ct) => {

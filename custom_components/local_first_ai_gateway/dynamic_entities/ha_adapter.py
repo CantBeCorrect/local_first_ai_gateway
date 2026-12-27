@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import inspect
@@ -23,6 +24,9 @@ from .scope import CallerInfo, PUBLIC_API_ID, STRICT_PRIVATE_MODELS, ScopeKind, 
 from .tools import DynamicToolSuite, enforce_result_byte_budget
 from .verification import expected_outcome
 from .state_query import attribute_reading, finite_number
+
+# Shared by the concurrent operations of a single control invocation.
+_action_marks: ContextVar[dict | None] = ContextVar("voice_action_marks", default=None)
 
 CONF_MODEL = "model"
 CONF_LLM_HASS_API = "llm_hass_api"
@@ -568,12 +572,13 @@ class HaActionExecutor(ActionExecutor):
             "toggle", "increment", "decrement", "volume_up", "volume_down",
             "increase_speed", "decrease_speed", "media_play_pause",
         }
-        before = self._hass.states.get(entity_id) if relative else None
+        marks = _action_marks.get()
+        before = self._hass.states.get(entity_id) if relative or marks is not None else None
         requested = dict(params)
         if "color_name" in requested:
             requested["rgb_color"] = light_color_to_rgb("color_name", requested.pop("color_name"))
         check = expected_outcome(
-            domain, action, requested, before.state if before else None, before.attributes if before else None
+            domain, action, requested, before.state if relative and before else None, before.attributes if relative and before else None
         )
         service_data = {"entity_id": entity_id, **params}
         ctx = Context(user_id=user_id)
@@ -591,7 +596,15 @@ class HaActionExecutor(ActionExecutor):
                 value = current.state if current is not None else None
                 if check is None or value in (None, "unavailable", "unknown"):
                     return False, value
-                return check(value, current.attributes), value
+                verified = check(value, current.attributes)
+                if (verified and marks is not None and "deviceActionMonotonic" not in marks
+                        and before and before.state not in ("unknown", "unavailable")):
+                    try:
+                        if not check(before.state, before.attributes):
+                            marks["deviceActionMonotonic"] = time.monotonic()
+                    except Exception:
+                        _LOGGER.debug("Could not compare prior state for voice timing")
+                return verified, value
             except Exception:  # The service was accepted even if observation fails.
                 _LOGGER.debug("Could not verify Home Assistant state for %s", entity_id)
                 return False, None
@@ -1051,6 +1064,19 @@ def verified_reply(suite, name, args, result, text, language):
 
 if HA_AVAILABLE:
 
+    def _voice_action_marks(hass, caller):
+        try:
+            origin = normalize_url_origin(caller.agent_endpoint_url or "")
+            if origin and caller.device_id and caller.conversation_id:
+                for entry in hass.config_entries.async_entries(DOMAIN):
+                    if entry.state is ConfigEntryState.LOADED and normalize_url_origin(entry.data[CONF_URL]) == origin:
+                        bridge = getattr(entry.runtime_data, "voice_sessions", None)
+                        if bridge and bridge.extended_events:
+                            return bridge.action_marks(caller.device_id, caller.conversation_id, er.async_get(hass))
+        except Exception:
+            _LOGGER.debug("Voice action timing unavailable")
+        return None
+
     def _history_tag(hass: HomeAssistant, caller: CallerInfo, *, acknowledgement=False) -> str:
         # Only send to a gateway that advertises support for stripping diagnostic labels.
         origin = normalize_url_origin(caller.agent_endpoint_url or "")
@@ -1122,13 +1148,18 @@ if HA_AVAILABLE:
             caller = inspect_ollama_caller(hass, llm_context)
             if hasattr(self._suite.state_reader, "async_warm_user"):
                 await self._suite.state_reader.async_warm_user(caller.user_id)
-            result = await self._suite.call_tool(
-                self.name,
-                tool_input.tool_args,
-                caller,
-                invocation_id=getattr(tool_input, "id", None),
-                turn=_user_turn() if self._suite.v2 else None,
-            )
+            marks = _voice_action_marks(hass, caller) if self.name in ("control", "control_entities") else None
+            token = _action_marks.set(marks)
+            try:
+                result = await self._suite.call_tool(
+                    self.name,
+                    tool_input.tool_args,
+                    caller,
+                    invocation_id=getattr(tool_input, "id", None),
+                    turn=_user_turn() if self._suite.v2 else None,
+                )
+            finally:
+                _action_marks.reset(token)
             if self.name in ("control", "control_entities") and caller.agent_model in (
                 "gateway-voice:latest", "gateway-voice-private:latest", "gateway-voice", "gateway-voice-private"
             ):

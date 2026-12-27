@@ -7,6 +7,7 @@ import math
 import re
 import time
 import uuid
+from urllib.parse import urlsplit
 
 ACTIVE = {"wake_detected", "listening", "processing", "responding"}
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -17,7 +18,8 @@ VALID_PIPELINE_PATH = {"native_fast_path", "llm", "unknown"}
 
 # Assist records these events in its bounded in-memory pipeline debug history.
 # Event data can contain private text and audio URLs. Read only the satellite
-# on run-start, HA event times and numeric VAD positions in the audio stream.
+# on run-start, event times and numeric VAD positions. Conversation IDs and
+# TTS URLs are compared locally for attribution, never copied into telemetry.
 _PIPELINE_MARKS = {
     "stt-vad-start": "vadSpeechStartMonotonic",
     "stt-vad-end": "vadSpeechEndMonotonic",
@@ -198,21 +200,83 @@ class VoiceSessionBridge:
         from homeassistant.helpers.event import async_track_state_change_event
         from homeassistant.core import callback
 
-        @callback
-        def changed(event):
-            if self.closed:
-                return
-            state = event.data.get("new_state")
-            if state is not None:
-                self._observe(state.entity_id, state.state, getattr(state, "attributes", None))
+        players = {}
+        if self.extended_events:
+            from .voice_progress_cue import _resolve_sibling_media_player
+            for entity in self.entities:
+                if player := _resolve_sibling_media_player(self.hass, entity):
+                    players[player] = entity if player not in players else None
 
-        self.unsubscribe = async_track_state_change_event(self.hass, list(self.entities), changed)
+        @callback
+        def state_changed(event):
+            new = event.data.get("new_state")
+            if self.closed or new is None:
+                return
+            player = new.entity_id
+            if player not in players:
+                self._observe(new.entity_id, new.state, getattr(new, "attributes", None))
+                return
+            old = event.data.get("old_state")
+            if players[player] and old and old.state != "playing" and new.state == "playing":
+                try:
+                    self._observe_playback(players[player], new.attributes.get("media_content_id"))
+                except Exception:
+                    self.counters["pipeline_timing_errors"] += 1
+
+        self.unsubscribe = async_track_state_change_event(self.hass, [*self.entities, *players], state_changed)
         for entity in self.entities:
             state = self.hass.states.get(entity)
             if state is not None:
                 self._observe(entity, state.state, getattr(state, "attributes", None))
         self.task = self.hass.async_create_background_task(self._loop(), "gateway voice lease heartbeat")
         self.entry.async_on_unload(self.close)
+
+    def _active_pipeline(self, entity):
+        run = self.runs.get(entity)
+        current = self.sessions.get(entity)
+        if (not self.extended_events or not run or not current or run["session"] != current[0]
+                or current[1] not in ("processing", "responding")
+                or run["meta"].get("arbitrationOutcome") in ("rejected", "expired")):
+            return None
+        _assist_pipeline_marks(self.hass, entity, run)
+        if "pipeline_key" not in run:
+            return None
+        pipeline, key = run["pipeline_key"]
+        record = self.hass.data["assist_pipeline"].pipeline_debug.get(pipeline, {}).get(key)
+        return record.events if record else None
+
+    def action_marks(self, device_id, conversation_id, registry):
+        """Return marks for exactly one active satellite and conversation."""
+        if not device_id or not conversation_id or self.closed:
+            return None
+        matches = [entity for entity in self.entities
+                   if (row := registry.async_get(entity)) and row.device_id == device_id]
+        if len(matches) != 1:
+            return None
+        entity = matches[0]
+        events = self._active_pipeline(entity)
+        if events and (events[0].data or {}).get("conversation_id") == conversation_id:
+            return self.runs[entity]["marks"]
+        return None
+
+    def _observe_playback(self, entity, content_id):
+        # Cues and unrelated media must never count as reply playback.
+        if not isinstance(content_id, str) or not content_id:
+            return
+        started = time.monotonic()
+        for event in reversed(self._active_pipeline(entity) or ()):
+            if event.type not in ("tts-end", "run-start"):
+                continue
+            output = (event.data or {}).get("tts_output") or {}
+            # Streaming playback can start before the TTS stage ends.
+            if event.type == "run-start" and not output.get("stream_response"):
+                return
+            url = output.get("url")
+            path = urlsplit(content_id).path
+            if (content_id == output.get("media_id") or content_id == url
+                    or (url and path.startswith("/api/tts_proxy/") and path == urlsplit(url).path)):
+                self.runs[entity]["marks"].setdefault("playbackStartMonotonic", started)
+            return
 
     @staticmethod
     def _safe_id(value):
@@ -442,7 +506,7 @@ class VoiceSessionBridge:
         allowed_marks = {"listeningMonotonic", "respondingMonotonic", "lastSpeechMonotonic",
                          "wakeDetectedMonotonic", "vadSpeechStartMonotonic", "vadSpeechEndMonotonic",
                          "sttFinalMonotonic", "intentStartMonotonic", "intentFirstProgressMonotonic",
-                         "intentEndMonotonic", "ttsStartMonotonic", "firstAudioMonotonic",
+                         "intentEndMonotonic", "ttsStartMonotonic", "firstAudioMonotonic", "deviceActionMonotonic",
                          "playbackStartMonotonic", "playbackFinishMonotonic"}
         allowed_durations = {"haIndexRebuildMs", "haContextBuildMs", "haToolSchemaMs", "haLocalIntentMs"}
         for k, v in stage_marks.items():
@@ -536,6 +600,8 @@ class VoiceSessionBridge:
         if endpoint_timing and "vadSilenceTargetMs" in run["meta"]:
             payload["vadSilenceTargetMs"] = run["meta"]["vadSilenceTargetMs"]
         for key, val in run["marks"].items():
+            if key == "deviceActionMonotonic" and not (self.gateway_capabilities or {}).get("deviceActionTiming"):
+                continue
             if endpoint_timing or key not in _ENDPOINT_FIELDS:
                 payload[key] = val
         if "processing" in run:

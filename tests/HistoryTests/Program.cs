@@ -597,6 +597,7 @@ try {
     if(VoiceRunTelemetryStore.ValidEvent(new("sat","sess","listening",Quality:"high"),out _,out _)) throw new Exception("Invalid quality enum accepted");
     var reqId=Guid.NewGuid();
     if(VoiceRunTelemetryStore.ValidEvent(new("sat","sess","listening",LastSpeechMonotonic:double.PositiveInfinity),out _,out _) ||
+       VoiceRunTelemetryStore.ValidEvent(new("sat","sess","processing",DeviceActionMonotonic:double.NaN),out _,out _) ||
        VoiceRunTelemetryStore.ValidEvent(new("sat","sess","listening",VadSilenceTargetMs:-1),out _,out _))
         throw new Exception("Invalid endpoint timing accepted");
     var listeningEvent=new VoiceRunEventInput("sat-b","sess-b","listening",1,"run-b",1,100.0);
@@ -612,6 +613,20 @@ try {
     if((timing with {HaLastSpeechMonotonic=110}).EndOfUtteranceDetectionMs!=null ||
        (timing with {HaLastSpeechMonotonic=100}).EndOfUtteranceDetectionMs!=null)
         throw new Exception("Reversed speech timing must remain unavailable");
+    var observed = timing with { HaDeviceActionMonotonic=110, HaFirstAudioMonotonic=111, HaPlaybackStartMonotonic=111.25 };
+    if (observed.LastSpeechToDeviceActionMs != null || observed.LastSpeechToFirstAudioMs != null ||
+        observed.LastSpeechToPlaybackStartMs != null)
+        throw new Exception("Detector end substituted for missing last voiced frame");
+    if ((observed with { HaLastSpeechMonotonic=112 }) is not
+        { LastSpeechToDeviceActionMs:null, LastSpeechToFirstAudioMs:null, LastSpeechToPlaybackStartMs:null })
+        throw new Exception("Reversed device or audio timing accepted");
+    var action = voiceStore.ObserveEvent(listeningEvent with {Sequence=4,Phase="responding",
+        LastSpeechMonotonic=109,DeviceActionMonotonic=110},null,null,14,100)!;
+    var playback = voiceStore.ObserveEvent(listeningEvent with {Sequence=5,Phase="idle",
+        DeviceActionMonotonic=111,PlaybackStartMonotonic=111.25},null,null,14,100)!;
+    if (action.LastSpeechToDeviceActionMs!=1000 || playback.LastSpeechToDeviceActionMs!=1000 ||
+        playback.LastSpeechToPlaybackStartMs!=2250 || playback.LastSpeechToFirstAudioMs!=null)
+        throw new Exception("First verified change or independent playback time lost across events");
     voiceStore.Delete(timing.RunKey);
     var ev1=new VoiceRunEventInput("sat-a","sess-1","listening",1,"run-1",1,10.0,voiceClock.Now,"measured","voice","accepted","group-1",WakeDetectedMonotonic:9.5,VadSpeechStartMonotonic:10.2,VadSpeechEndMonotonic:11.0,GatewayRequestId:reqId.ToString());
     var r1=voiceStore.ObserveEvent(ev1,reqId,"started_awake_only",14,100)!;

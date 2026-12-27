@@ -6,6 +6,9 @@ import uuid
 import aiohttp
 
 _VOICE_INTERVALS = (
+    "lastSpeechToPlaybackStartMs",
+    "lastSpeechToFirstAudioMs",
+    "lastSpeechToDeviceActionMs",
     "listeningToProcessingMs", "listeningToSpeechEndMs", "endOfUtteranceDetectionMs",
     "speechEndToSttFinalMs", "processingToRespondingMs", "speechEndToRespondingMs",
     "listeningToRespondingMs", "endToEndSpeechEndToAudioMs",
@@ -21,7 +24,7 @@ def _stt_selection(row):
     selection = row.get("audioSttSelection")
     if not isinstance(selection, dict):
         return {}
-    fields = ("desktopReady", "desktopAttempted", "desktopElapsedMs", "reason", "graceMs")
+    fields = ("desktopReady", "desktopAttempted", "desktopElapsedMs", "reason", "graceMs", "wyomingElapsedMs", "backupHeldMs")
     return {"audioSttSelection": {k: selection[k] for k in fields
                                   if isinstance(selection.get(k), (str, bool, int, float))}}
 
@@ -39,7 +42,7 @@ def voice_timing_summary(data):
     missing = data.get("missingStageCounts")
     if isinstance(missing, dict):
         timing["missingStageCounts"] = numbers(missing, (
-            "lastSpeech", "vadSpeechEnd", "sttFinal", "firstAudio", "playbackStart", "gatewayCorrelation",
+            "lastSpeech", "deviceAction", "vadSpeechEnd", "sttFinal", "firstAudio", "playbackStart", "gatewayCorrelation",
         ))
     stats = data.get("percentiles")
     if isinstance(stats, dict):

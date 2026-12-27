@@ -79,14 +79,24 @@ public sealed class VoicePrefill(TimeProvider? time=null)
         lock(gate) { ticket=null; active?.Cancel(); }
     }
 
+    // Begin draining an active native batch while Smart Turn evaluates the pause.
+    // Preserve the drain outcome even if it completes before final recognition.
+    public Task<bool>? BeginDrain() {
+        lock(gate) {
+            var pending=completion?.Task;
+            if(pending!=null) active?.Cancel();
+            return pending;
+        }
+    }
+
     // Only the desktop leg waits for a decode boundary. Wyoming remains free
     // to finish immediately. A missed deadline forces CPU transcription.
-    public async Task<bool> YieldToWhisper(int milliseconds,CancellationToken ct) {
+    public async Task<bool> YieldToWhisper(int milliseconds,CancellationToken ct,Task<bool>? earlierDrain=null) {
         Task<bool>? released;
         lock(gate) {
             transcribing++;
             Cancel();
-            released=completion?.Task;
+            released=completion?.Task ?? earlierDrain;
         }
         if(released==null) return true;
         try { return await released.WaitAsync(TimeSpan.FromMilliseconds(milliseconds),ct); }

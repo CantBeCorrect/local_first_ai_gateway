@@ -162,6 +162,15 @@ internal static class ComparisonTests
         Check(!await gate.YieldToWhisper(1,default),"CPU fallback on late drain");
         gate.EndWhisper();
         gate.Finish("yielded",0,false);
+        foreach (bool released in new[]{true,false}) {
+            input=input with {Ticket=gate.Offer("a","b",cfg)!.Value};
+            work=gate.Start(input,cfg,default)!;
+            var drain=gate.BeginDrain();
+            Check(work.IsCancellationRequested && drain!=null,"Start draining at pause");
+            gate.Finish("yielded",0,released);
+            Check(await gate.YieldToWhisper(2000,default,drain)==released,"Remember drain outcome");
+            gate.EndWhisper();
+        }
     }
 
     public static async Task Run(string root) {

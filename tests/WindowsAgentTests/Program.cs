@@ -297,8 +297,10 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
     var stReq = new HttpRequestMessage(HttpMethod.Post, "/audio/smart-turn") { Content = new ByteArrayContent([1, 2, 3, 4]) };
     stReq.Headers.TryAddWithoutValidation("X-Tse-Session-Id", "sess-1");
     stReq.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", "200");
+    stReq.Headers.TryAddWithoutValidation("X-Smart-Turn-Trim-Samples", "3200");
     var stResp = await cpuClient.SendAsync(stReq);
     var stBody = await stResp.Content.ReadAsStringAsync();
+    Check(sidecarHandler.TrimSamples == "3200", "Smart Turn lost VoxLock trim");
     Check(stResp.StatusCode == HttpStatusCode.OK && stBody.Contains("\"backend\":\"desktop_cpu\""),
         $"POST /audio/smart-turn must proxy cleanly, got {(int)stResp.StatusCode}: {stBody}");
 
@@ -331,6 +333,15 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
     Check(gpuSttResp.StatusCode == HttpStatusCode.OK && gpuSttBody.Contains("\"backend\":\"desktop_gpu\"") && sttMgr.WhisperGpuLoaded,
         $"Sufficient VRAM /stt/finish must run GPU and mark WhisperGpuLoaded=true, got {(int)gpuSttResp.StatusCode}: {gpuSttBody}");
     Check(sidecarHandler.LastSttMode == "gpu_then_cpu", $"Expected forwarded X-Stt-Mode=gpu_then_cpu, got {sidecarHandler.LastSttMode}");
+
+    sidecarHandler.PreviewEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    var pendingPreview = sttClient.PostAsync("/stt/preview", new ByteArrayContent([1, 2]));
+    await sidecarHandler.PreviewEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    using (var final = await sttClient.PostAsync("/stt/finish", new ByteArrayContent([1, 2])))
+    using (var superseded = await pendingPreview)
+        Check(final.IsSuccessStatusCode && superseded.StatusCode == HttpStatusCode.Conflict,
+            "Final request must preempt an in-flight preview");
+    sidecarHandler.PreviewEntered = null;
 
     var leaseId=Guid.NewGuid();
     async Task<HttpStatusCode> Claim(Guid id,bool release,int peak=2048,bool concurrent=false) {
@@ -563,6 +574,8 @@ sealed class FakeSidecarRuntime : ITseSidecarRuntime
 sealed class FakeSidecarHttpHandler : HttpMessageHandler
 {
     public int DelayMs { get; set; }
+    public string? TrimSamples;
+    public TaskCompletionSource? PreviewEntered;
     public string? LastSttMode { get; private set; }
     public bool RejectRelease;
     public int UnloadGpuCalls { get; private set; }
@@ -592,6 +605,12 @@ sealed class FakeSidecarHttpHandler : HttpMessageHandler
             {
                 Content = new ByteArrayContent([9, 8, 7, 6])
             };
+        if (path == "/stt/preview" && PreviewEntered is not null)
+        {
+            PreviewEntered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+        }
+        if (request.Headers.TryGetValues("X-Smart-Turn-Trim-Samples", out var trim)) TrimSamples = trim.Single();
         if (path == "/audio/smart-turn")
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
