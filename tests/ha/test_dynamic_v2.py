@@ -1139,7 +1139,7 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
 
         exec_obj = ControlledV2Exec()
         suite, reader, _, _, _ = make_fixture(
-            {"dynamic_api_v2": True, "dynamic_action_target_limit": 20},
+            {"dynamic_api_v2": True, "dynamic_action_target_limit": 20, "parallel_light_actions": True},
             executor=exec_obj,
             now=lambda: self.now,
             extra=recs,
