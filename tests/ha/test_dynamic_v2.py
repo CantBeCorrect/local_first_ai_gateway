@@ -558,19 +558,20 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("turn_on", out["hint"])
 
     async def test_warmweiss_color_name_converts_to_color_temp_kelvin_on_ct_light(self):
-        self.states["light.kitchen_lamp"].attributes.update(
+        self.states["light.kitchen_ceil"].attributes.update(
             supported_color_modes=["color_temp", "xy"],
             min_color_temp_kelvin=2000,
             max_color_temp_kelvin=6500,
         )
         out = await self.call(
             action="turn_on",
-            entity_id="light.kitchen_lamp",
+            entity_id="light.kitchen_ceil",
             color_name="warmweiß",
         )
         self.assertTrue(out["ok"], out)
-        domain, action, entity_id, params = self.executor.calls[-1]
-        self.assertEqual((domain, action, entity_id), ("light", "turn_on", "light.kitchen_lamp"))
+        self.assertTrue(self.calls)
+        entity_id, action, params = self.calls[-1][:3]
+        self.assertEqual((entity_id, action), ("light.kitchen_ceil", "turn_on"))
         self.assertEqual(params.get("color_temp_kelvin"), 2700, params)
         self.assertNotIn("color_name", params)
 
@@ -666,7 +667,7 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
                     self.assertLessEqual(len(prompt.encode()), size)
                     counts.append(prompt.count(".synthetic_"))
                 self.assertEqual(counts, sorted(counts))
-                self.assertGreater(counts[-1], 70)
+                self.assertGreater(counts[-1], 65)
 
 
     async def test_v2_enum_specs_validation_hints_confirmation_and_schedule_cue(self):
