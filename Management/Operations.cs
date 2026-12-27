@@ -88,6 +88,7 @@ public sealed class Operations(TimeProvider? clock=null, string? windowsUpdatePa
     private double Remaining(long? at,int duration)=>at is long t?Math.Max(0,duration-time.GetElapsedTime(t).TotalSeconds):0;
     public bool ManualActive=>Remaining(manualAt,manualDuration)>0;
     public bool DeploymentActive=>Remaining(deploymentAt,deploymentDuration)>0;
+    public bool GatewayBlocked=>ManualActive||DeploymentActive;
     public bool Blocked=>ManualActive||DeploymentActive||WindowsUpdateActive;
     public void StartMaintenance(int seconds) { manualAt=time.GetTimestamp(); manualDuration=seconds; }
     public void StopMaintenance()=>manualAt=null;

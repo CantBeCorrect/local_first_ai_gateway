@@ -27,6 +27,71 @@ from .resolver import Policy, View, digest, identity, inherited_policies
 from .scope import TAINT_KEY, TAINT_VALUE, ScopeKind, tool_call_fingerprint
 
 
+_WHOLE_HOME_INTENT_RE = re.compile(
+    r"\b("
+    r"alles|alle|allen|aller|all|everything|every|entire|whole|"
+    r"überall|ueberall|everywhere|"
+    r"ganze[nsrm]?|komplett(?:e[nsrm]?)?|sämtliche[nsrm]?|saemtliche[nsrm]?|"
+    r"haus|hause|zuhause|wohnung|daheim|home|house|"
+    r"gute\s+nacht|good\s+night|schlafenszeit|bedtime|"
+    r"ich\s+gehe|wir\s+gehen|leaving|weggehen|verlasse"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _is_unnamed_whole_home_target(target):
+    return (
+        isinstance(target, dict)
+        and target.get("scope") == "home"
+        and not (target.keys() & {"entity_id", "entity_ids", "query", "reference"})
+    )
+
+
+def _check_whole_home_intent(args, speech):
+    """Reject unnamed scope='home' writes when the user utterance did not request whole-home/all control."""
+    if not isinstance(speech, str) or not speech.strip():
+        return
+    items = args.get("actions", [args])
+    if not any(_is_unnamed_whole_home_target(item.get("target", args)) for item in items):
+        return
+    text = " ".join(speech.casefold().split())
+    if _WHOLE_HOME_INTENT_RE.search(text):
+        return
+    raise Rejected(
+        "broad_scope_mismatch",
+        "correct_parameters",
+        field="scope",
+        dispatched=False,
+        hint=(
+            "scope='home' without a specific target affects devices across the entire home, "
+            "which does not match the user's request. Call find_entities(query=...) or pass "
+            "entity_id, query, or area+domain for the requested device instead."
+        ),
+    )
+
+
+def _is_domainless_whole_home_blast(view, args, commands):
+    """Return True when a domainless scope='home' write hits multiple domains or areas."""
+    if len(commands) <= 1:
+        return False
+    items = args.get("actions", [args])
+    has_domainless_home = any(
+        _is_unnamed_whole_home_target(item.get("target", args))
+        and not item.get("target", args).get("domain")
+        for item in items
+    )
+    if not has_domainless_home:
+        return False
+    domains = {view.records[c["eid"]].domain for c in commands if c["eid"] in view.records}
+    areas = {
+        view.records[c["eid"]].area_id
+        for c in commands
+        if c["eid"] in view.records and view.records[c["eid"]].area_id
+    }
+    return len(domains) > 1 or len(areas) > 1
+
+
 def _check_occurrence(condition, speech):
     """Reject clear contradictions in a single HA user turn. Never rewrite a command."""
     if not isinstance(speech, str):
@@ -266,6 +331,15 @@ class EntityAPI:
             hint_parts.append(f"pending_schedules: {pending_schedules}")
         return priority, "\n".join(hint_parts)
 
+    def _has_pending_confirmation_for_turn(self, caller, turn):
+        if not turn or not caller.conversation_id:
+            return False
+        pending = self.pending.get(caller.conversation_id)
+        if not pending:
+            return False
+        turn_id, _speech, previous_turn = turn
+        return pending[1] == previous_turn and pending[1] != turn_id and pending[2] > self.now()
+
     def confirm(self, view, args, commands, force=False):
         if not force and not any(c["policy"] == Policy.PROTECTED for c in commands):
             return
@@ -504,6 +578,8 @@ class EntityAPI:
             access(claim, view)
             return dict(claim["result"], replayed=True)
         if name == "control":
+            if self.turn and not self._has_pending_confirmation_for_turn(view.caller, self.turn):
+                _check_whole_home_intent(args, self.turn[1])
             if self.turn and args.get("condition"):
                 _check_occurrence(args["condition"], self.turn[1])
             commands, skipped = plan(view, args)
@@ -511,7 +587,8 @@ class EntityAPI:
                 for test in predicates(args.get("condition", {})) if args.get("condition") else ():
                     view.lookup(test["entity_id"])
                 schedule_start(args, self.now())
-            self.confirm(view, args, commands)
+            force_confirm = bool(self.turn) and _is_domainless_whole_home_blast(view, args, commands)
+            self.confirm(view, args, commands, force=force_confirm)
         if name == "undo" and args["operation"] == "capture":
             require(
                 view.caller.user_id or view.caller.device_id and view.caller.conversation_id, "owner_required"

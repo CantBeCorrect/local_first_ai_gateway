@@ -175,14 +175,16 @@ VoxLockEligibility EvaluateVoxLockEligibility(RuntimeSettings cfg) {
     bool hasExplicitOverride = !string.IsNullOrWhiteSpace(configuredAudioTseEndpoint);
     HybridRouter observedRouter;
     bool agentOnline;
+    bool windowsUpdating;
     DesktopProtectionStatus prot;
     lock (admission) {
         observedRouter = router;
         agentOnline = power.AgentOnline(cfg);
         prot = ProtectionStatus();
+        windowsUpdating = operations.WindowsUpdateActive;
     }
     if (!hasExplicitOverride && !agentOnline) return new(false, "pc_asleep", null, null, null);
-    if (prot.BlockLocal) return new(false, "desktop_protected", null, null, null);
+    if (prot.BlockLocal || windowsUpdating) return new(false, "desktop_protected", null, null, null);
     var (tseOnline, agentEndpoint, agentReport) = audioPipeline?.AgentTseState() ?? (false, null, null);
     bool isCpuProvider = !hasExplicitOverride && string.Equals(agentReport?.Provider, "VoxLock-CPU", StringComparison.OrdinalIgnoreCase);
     long? freeVramMiB = null;
@@ -312,10 +314,14 @@ app.Use(async (ctx, next) => {
     var isWork = HttpMethods.IsPost(ctx.Request.Method) && inference.Contains(ctx.Request.Path.Value ?? "");
     bool blocked;
     lock (admission) {
-        blocked = switchingBackend || (isWork && operations.Blocked);
+        blocked = switchingBackend || (isWork && operations.GatewayBlocked);
         if (!blocked) {
             admitted++;
-            if (isWork) { prefill.Cancel(); inferenceAdmitted++; power.ObserveWork(true); }
+            if (isWork) {
+                prefill.Cancel();
+                inferenceAdmitted++;
+                if (!operations.WindowsUpdateActive) power.ObserveWork(true);
+            }
         }
     }
     var observed = CurrentSettings();
@@ -1782,12 +1788,15 @@ app.MapFallback("{**path}", async ctx => {
             profile?.AllowCloud==true && router.CloudEnabled,targetEpoch,allowShare:!ResolvedDeliveryPolicy.IsVoiceProfileName(profile?.Name));
         // Buffered inference has no tool execution and no published stream. Only
         // this explicitly opted-in path can be transparently replayed on preemption.
+        bool windowsUpdatingEarly; lock (admission) windowsUpdatingEarly = operations.WindowsUpdateActive;
         if(settings.PreemptBufferedForInstant && priority!=InferencePriority.Instant && input is not null && body is not null && CanPreemptBuffered(path,input) &&
            profile is null) {
+            if(windowsUpdatingEarly) { await Error(ctx,503,"Gateway is draining or in maintenance mode."); return; }
             await RunPreemptibleGeneration(ctx,body,input,null,priority,observation,ct);
             return;
         }
         if (endpointPolicy.UsesNativeLocalDispatch(profile)) {
+            if(windowsUpdatingEarly) { await Error(ctx,503,"Gateway is draining or in maintenance mode."); return; }
             // Native-only adapters must not call /api/generate to warm an embedding
             // or other non-chat model. Keep the requested protocol intact and let
             // the actual native inference operation load its model if necessary.
@@ -1822,20 +1831,25 @@ app.MapFallback("{**path}", async ctx => {
         var localBody = JsonSerializer.SerializeToUtf8Bytes(local);
         var reason = "local_wait_timeout";
         // A shared warm-up is deliberately independent of the client and the scheduler lease.
-        bool powerTransition; lock (admission) powerTransition = power.Pending;
+        bool powerTransition, windowsUpdating;
+        lock (admission) { powerTransition = power.Pending; windowsUpdating = operations.WindowsUpdateActive; }
+        if (windowsUpdating && (!profile.AllowCloud || !router.CloudEnabled)) {
+            await Error(ctx, 503, "Gateway is draining or in maintenance mode."); return;
+        }
         // An established conversation gets one bounded live recheck if the cached
         // readiness observation is stale. Never wake merely because a request is slow.
-        if(observation?.LocalAffinity==true && !router.ReadyFor(effectiveLocalModel, requiredContext) && !router.ConfirmedUnavailableFor(effectiveLocalModel) && !powerTransition)
+        if(!windowsUpdating && observation?.LocalAffinity==true && !router.ReadyFor(effectiveLocalModel, requiredContext) && !router.ConfirmedUnavailableFor(effectiveLocalModel) && !powerTransition)
             await router.RefreshReadiness(ct);
         // Local-only callers with a cached ready model should recheck an uncertain
         // probe before starting a shared warm-up. Otherwise the zero-wait path can
         // race its own forced warm-up for localGate and reject healthy local work.
         // RefreshReadiness only probes /api/ps; it never wakes or loads a model.
-        if ((!profile.AllowCloud || !router.CloudEnabled) && router.ReadyFor(effectiveLocalModel, requiredContext) && router.ReadinessUncertainFor(effectiveLocalModel) && !powerTransition && !ProtectionStatus().BlockLocal)
+        if (!windowsUpdating && (!profile.AllowCloud || !router.CloudEnabled) && router.ReadyFor(effectiveLocalModel, requiredContext) && router.ReadinessUncertainFor(effectiveLocalModel) && !powerTransition && !ProtectionStatus().BlockLocal)
             await router.RefreshReadiness(ct);
         var protection=ProtectionStatus();
-        bool desktopProtected=protection.BlockLocal && (protection.State!="unknown" || router.ReadyFor(effectiveLocalModel, requiredContext));
-        if(desktopProtected) reason="desktop_"+protection.State;
+        bool desktopProtected=windowsUpdating || (protection.BlockLocal && (protection.State!="unknown" || router.ReadyFor(effectiveLocalModel, requiredContext)));
+        if(windowsUpdating) reason="windows_update";
+        else if(desktopProtected) reason="desktop_"+protection.State;
         var residentPool=settings.Profiles[profile.Name].LocalPool;
         if(residentPool.Length>0 && (path!="/api/chat" || !CanSpeculateChat(path,input!))) { await Error(ctx,400,"Experimental resident model pools support native Ollama chat only."); return; }
         if(residentPool.Length>0 && !desktopProtected && !powerTransition) {
@@ -1910,7 +1924,8 @@ app.MapFallback("{**path}", async ctx => {
             catch { if (held) localGate.Release(); lease?.Dispose(); throw; }
             finally { EndQueue(); EndReady(); }
             try {
-                if(forward && ProtectionStatus().BlockLocal) { forward=false; reason="desktop_"+ProtectionStatus().State; }
+                bool winUpdNow; lock (admission) winUpdNow = operations.WindowsUpdateActive;
+                if(forward && (winUpdNow || ProtectionStatus().BlockLocal)) { forward=false; reason=winUpdNow?"windows_update":"desktop_"+ProtectionStatus().State; }
                 if (forward) {
                     ct.ThrowIfCancellationRequested();
                     lease!.SetStage("forwarding");
@@ -1972,7 +1987,7 @@ app.MapFallback("{**path}", async ctx => {
         if (observation is not null) {
             observation.Reason=reason;
             if(observation.LocalAffinity) {
-                bool resourceFallback=reason.StartsWith("desktop_",StringComparison.Ordinal);
+                bool resourceFallback=reason=="windows_update" || reason.StartsWith("desktop_",StringComparison.Ordinal);
                 bool keep=settings.RetainAffinityOnCloudWin && (resourceFallback || !router.ConfirmedUnavailableFor(effectiveLocalModel) && !powerTransition);
                 observation.AffinityAfter=keep; observation.AffinityFailuresAfter=keep?observation.LocalAffinityFailures:0;
                 observation.AffinityDecision=resourceFallback && keep?"retained_desktop_protected":powerTransition?"power_transition":!router.ReadyForModel(effectiveLocalModel) && router.ConfirmedUnavailableFor(effectiveLocalModel)?"model_unloaded":keep?"retained_after_cloud_win":"retention_disabled";
@@ -3214,6 +3229,8 @@ async Task ForwardLocal(HttpContext ctx, byte[]? body, CancellationToken ct,stri
     }
     // Ownership inspection adds network I/O; check protection again before
     // publishing any bytes. No new GPU operation may begin during gaming.
+    bool winUpdLocal; lock (admission) winUpdLocal = operations.WindowsUpdateActive;
+    if(winUpdLocal) { await Error(ctx,503,"Gateway is draining or in maintenance mode."); return; }
     if(settings.GamingModelEvictionEnabled && ProtectionStatus().BlockLocal) { await Error(ctx,503,"Desktop GPU protected."); return; }
     using var trackedGpuWork=gpuWork.Enter();
     var started = System.Diagnostics.Stopwatch.GetTimestamp(); bool success = false;

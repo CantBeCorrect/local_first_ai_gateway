@@ -170,10 +170,15 @@ public sealed class SileroVadStage
     private bool hasDetectedSpeech;
     private bool pauseNotifiedForCurrentSilence;
     private double pendingSpeechMs;
+    private int pendingDipFrames;
     private double speechDurationMs;
     private double silenceDurationMs;
     private double totalAudioMs;
     private double lastSpeechAudioMs;
+    private double relaxedSpeechMs;
+    private double firstRelaxedSpeechAudioMs = -1;
+    private double lastRelaxedSpeechAudioMs;
+    private float peakProbability;
     private float lastProbability;
     private bool failedOpen;
 
@@ -184,6 +189,10 @@ public sealed class SileroVadStage
     public double SilenceDurationMs => silenceDurationMs;
     public double TotalAudioMs => totalAudioMs;
     public double LastSpeechAudioMs => lastSpeechAudioMs;
+    public double RelaxedSpeechMs => relaxedSpeechMs;
+    public double FirstRelaxedSpeechAudioMs => firstRelaxedSpeechAudioMs;
+    public double LastRelaxedSpeechAudioMs => lastRelaxedSpeechAudioMs;
+    public float PeakProbability => peakProbability;
     public float LastProbability => lastProbability;
 
     public SileroVadStage(
@@ -244,13 +253,24 @@ public sealed class SileroVadStage
                 totalAudioMs += AudioConstants.SileroFrameMs;
                 lastProbability = prob;
                 if (prob > maxProb) maxProb = prob;
+                if (prob > peakProbability) peakProbability = prob;
 
                 float frameRms = minSpeechRms > 0f ? AudioDsp.ComputeRms(pendingFrame) : 1f;
+                float relaxedProbThreshold = MathF.Max(0.25f, threshold * 0.6f);
+                float relaxedMinRms = minSpeechRms * 0.5f;
+                if (prob >= relaxedProbThreshold && frameRms >= relaxedMinRms)
+                {
+                    if (firstRelaxedSpeechAudioMs < 0) firstRelaxedSpeechAudioMs = totalAudioMs;
+                    relaxedSpeechMs += AudioConstants.SileroFrameMs;
+                    lastRelaxedSpeechAudioMs = totalAudioMs;
+                }
+
                 bool isSpeechFrame = prob >= threshold && frameRms >= minSpeechRms;
                 if (isSpeechFrame)
                 {
                     if (!hasDetectedSpeech)
                     {
+                        pendingDipFrames = 0;
                         pendingSpeechMs += AudioConstants.SileroFrameMs;
                         inSpeech = true;
                         if (pendingSpeechMs >= minSpeechMs)
@@ -278,8 +298,17 @@ public sealed class SileroVadStage
                     inSpeech = false;
                     if (!hasDetectedSpeech)
                     {
-                        // Brief click/pop below minSpeechMs resets cleanly and never latches speech.
-                        pendingSpeechMs = 0;
+                        // Tolerate a single isolated 32ms dip (e.g. voiceless consonant or brief AEC dip)
+                        // during onset, while still resetting cleanly on >=2 non-speech frames so brief clicks never latch.
+                        if (pendingSpeechMs > 0)
+                        {
+                            pendingDipFrames++;
+                            if (pendingDipFrames >= 2)
+                            {
+                                pendingSpeechMs = 0;
+                                pendingDipFrames = 0;
+                            }
+                        }
                     }
                     else
                     {

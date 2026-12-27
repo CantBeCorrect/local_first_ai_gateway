@@ -628,10 +628,23 @@ public sealed class AudioPipelineCoordinator : IDisposable
             if (vadUpdate.HasDetectedSpeech)
             {
                 bool smartTurnAvailable = cfg.AudioSmartTurnEnabled && (desktopSmartTurnEligible || smartTurnStage is { IsAvailable: true });
+                int recheckIntervalMs = Math.Clamp(cfg.AudioSmartTurnRecheckIntervalMs, 0, 2000);
+                // Prevent a bare-minimum early noise/word-fragment blip (e.g. 160ms in the first ~1.5s)
+                // from ending the turn via Smart Turn before the user actually starts speaking.
+                bool earlyShortBurst = recheckIntervalMs > 0
+                    && vadUpdate.SpeechDurationMs < 288
+                    && vadUpdate.TotalAudioMs < 1500;
                 if (vadUpdate.PauseThresholdReached)
                 {
                     if (smartTurnAvailable)
                     {
+                        if (earlyShortBurst)
+                        {
+                            smartTurnWaitingForContinuation = true;
+                            lastSmartTurnEvalSilenceMs = -recheckIntervalMs;
+                            return (false, vadUpdate.InSpeech);
+                        }
+
                         if (desktopSttEligible && cfg.AudioDesktopSttGpuEnabled && cfg.VoicePrefillEnabled)
                             prefillDrain ??= prefill?.BeginDrain();
 
@@ -676,8 +689,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
                         return (true, vadUpdate.InSpeech);
                     }
 
-                    int recheckIntervalMs = Math.Clamp(cfg.AudioSmartTurnRecheckIntervalMs, 0, 2000);
-                    if (recheckIntervalMs > 0
+                    if (!earlyShortBurst
+                        && recheckIntervalMs > 0
                         && smartTurnAvailable
                         && (vadUpdate.SilenceDurationMs - lastSmartTurnEvalSilenceMs) >= recheckIntervalMs)
                     {
@@ -956,6 +969,40 @@ public sealed class AudioPipelineCoordinator : IDisposable
             }
 
             if (tseUsed) stagesExecuted.Add("voxlock_tse");
+
+            // Fallback recovery on upstream_eof: if HA's own VAD closed a >=1.5s stream and Silero saw
+            // sustained speech-like activity just below the strict onset gate (e.g. far-field or AEC-dipped
+            // follow-up turns), transcribe the retained speech segment instead of silently returning "".
+            double minRelaxedSpeechMs = Math.Max(320.0, cfg.AudioSileroMinSpeechMs * 2.0);
+            if (endpointReason == EndpointReasons.UpstreamEof
+                && bytesSentToStt == 0
+                && !discardTailOnFinish
+                && vadStage is { IsAvailable: true, HasDetectedSpeech: false }
+                && rawFloats.Count >= AudioConstants.SampleRate * 3 / 2
+                && vadStage.RelaxedSpeechMs >= minRelaxedSpeechMs)
+            {
+                int leadSamples = (int)(320.0 * AudioConstants.SampleRate / 1000.0);
+                int startSample = vadStage.FirstRelaxedSpeechAudioMs > 0
+                    ? Math.Max(0, (int)(vadStage.FirstRelaxedSpeechAudioMs * AudioConstants.SampleRate / 1000.0) - leadSamples)
+                    : 0;
+                int count = rawFloats.Count - startSample;
+                if (count >= AudioConstants.SileroFrameSamples)
+                {
+                    var slice = new float[count];
+                    rawFloats.CopyTo(startSample, slice, 0, count);
+                    var recoveredPcm = AudioDsp.Float32ToPcm16Array(slice);
+                    await EnsureSttOpenAsync();
+                    retainedUnprocessed?.Write(recoveredPcm, 0, recoveredPcm.Length);
+                    retainedProcessed?.Write(recoveredPcm, 0, recoveredPcm.Length);
+                    await SendChunkToSttAsync(recoveredPcm);
+                    lastSpeechAudioMs = vadStage.LastRelaxedSpeechAudioMs;
+                    log.LogInformation(
+                        "Audio STT recovered subthreshold speech on upstream_eof: bytes={Bytes} relaxedSpeechMs={RelaxedMs} peakProb={PeakProb:F3}",
+                        recoveredPcm.Length,
+                        Math.Round(vadStage.RelaxedSpeechMs, 1),
+                        vadStage.PeakProbability);
+                }
+            }
 
             double listenElapsedMs = Math.Round(Stopwatch.GetElapsedTime(turnStarted).TotalMilliseconds, 2);
             double endpointLatencyMs = lastSpeechAudioMs > 0

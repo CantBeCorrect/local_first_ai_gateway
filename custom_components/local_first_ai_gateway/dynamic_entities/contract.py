@@ -42,7 +42,7 @@ HINTS = {
     "include_capabilities": "Include supported actions and parameter ranges.",
     "include_related": "Include related device/area/group entities.",
     "exclude": "Subtract selector, e.g. {area:'Bedroom'}.",
-    "scope": "current_area or home (do not combine with area/floor).",
+    "scope": "current_area or home (do not combine with area/floor; use 'home' ONLY when the user explicitly asks for the whole home/all rooms, never for a single device).",
     "reference": "last_entity, last_selection, last_controlled, last_results, last_area, current_area, remaining_candidates.",
     "actions": "Multi-target batch only: [{target:{...}, action, params?}]. Omit for single target.",
     "action": "HA action, e.g. turn_on, turn_off, set_temperature, rainbow, stop_light_effect.",

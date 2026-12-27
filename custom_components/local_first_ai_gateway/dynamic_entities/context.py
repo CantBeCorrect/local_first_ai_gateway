@@ -201,7 +201,8 @@ def build_static_instructions(
         v2_line = (
             "find_entities=discover (batch in parallel), get_states=read, summarize_states=totals. "
             "After find_entities, call control immediately—never narrate/confirm without it. "
-            "control: for room lights use area+domain='light' (never a single ceiling_1); for all lights use scope='home'+domain='light' (all devices off omits domain); batch multi-action turns in actions:[{target:{...},action:...}]. "
+            "control: for a specific device not in current area, call find_entities(query=...) first—NEVER use scope='home' for a single device. "
+            "For room lights use area+domain='light' (never a single ceiling_1); use scope='home'+domain='light' ONLY when the user asks for all lights in the home (omit domain ONLY when the user explicitly asks to turn off everything in the entire home); batch multi-action turns in actions:[{target:{...},action:...}]. "
             "A little/etwas, normal, much/viel = ±10/25/50%. "
             "reference: last_entity, last_controlled/last_results, remaining_candidates. "
             "Conditional ('when/wenn X, do Y'): resolve targets first, "

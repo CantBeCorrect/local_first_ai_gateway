@@ -56,10 +56,10 @@ try {
     Check(!op.ClaimCheck(cfg with {AutomaticUpdatesEnabled=false}),"Automatic checks disabled");
     op.RequestCheck(); Check(op.ClaimCheck(cfg with {AutomaticUpdatesEnabled=false}),"Manual check remains possible");
     Check(!op.ClaimCheck(cfg with {AutomaticUpdatesEnabled=false}),"Manual request consumed");
-    op.StartMaintenance(30); Check(op.Blocked,"Maintenance blocks admission");
+    op.StartMaintenance(30); Check(op.Blocked && op.GatewayBlocked,"Maintenance blocks admission");
     Check(op.BeginDeployment(30,true) is null,"Busy deployment rejected");
-    clock.Advance(31); Check(!op.Blocked,"Maintenance expires");
-    var lease=op.BeginDeployment(30,false); Check(lease.HasValue && op.Blocked,"Deployment reservation blocks admission");
+    clock.Advance(31); Check(!op.Blocked && !op.GatewayBlocked,"Maintenance expires");
+    var lease=op.BeginDeployment(30,false); Check(lease.HasValue && op.Blocked && op.GatewayBlocked,"Deployment reservation blocks admission");
     Check(op.BeginDeployment(30,false) is null && !op.EndDeployment(Guid.NewGuid()),"Reservation exclusive and lease checked");
     op.StartMaintenance(30); Check(op.EndDeployment(lease!.Value) && op.Blocked,"Releasing deployment preserves maintenance");
     op.StopMaintenance(); Check(!op.Blocked,"Resume clears maintenance");
@@ -73,12 +73,12 @@ try {
     var linuxLease=windows.BeginDeployment(30,false);
     Check(linuxLease.HasValue && !windows.BeginWindowsUpdate(windowsId,false),"Linux deployment excludes Windows update");
     Check(windows.EndDeployment(linuxLease!.Value),"Release Linux deployment");
-    Check(windows.BeginWindowsUpdate(windowsId,false) && windows.Blocked,"Reserve Windows maintenance");
+    Check(windows.BeginWindowsUpdate(windowsId,false) && windows.Blocked && !windows.GatewayBlocked,"Reserve Windows maintenance without blocking Linux gateway cloud fallback");
     Check(windows.BeginWindowsUpdate(windowsId,false),"Idempotent reservation after lost response");
     Check(!windows.BeginWindowsUpdate(Guid.NewGuid(),false) && windows.BeginDeployment(30,false) is null,"Reservation excludes other deployments");
     clock.Advance(7200);
     windows=new Operations(clock,reservationPath);
-    Check(windows.WindowsUpdateActive && windows.Blocked && windows.WindowsLease==windowsId,"Interrupted reservation survives time and restart");
+    Check(windows.WindowsUpdateActive && windows.Blocked && !windows.GatewayBlocked && windows.WindowsLease==windowsId,"Interrupted reservation survives time and restart");
     Check(!windows.EndWindowsUpdate(Guid.NewGuid()),"Wrong ID cannot release");
     Check(windows.EndWindowsUpdate(windowsId) && !windows.Blocked && !new Operations(clock,reservationPath).Blocked,"Verified release persists");
     File.WriteAllText(reservationPath,"corrupt");

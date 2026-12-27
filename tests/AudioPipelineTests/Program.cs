@@ -1349,6 +1349,90 @@ try
             $"-50 dBFS hum must be blocked by min_speech_rms_dbfs=-42 (got bytesOut={resHum.AudioBytesSentToStt}, text='{resHum.Text}')");
     }
 
+    // 25. Silero onset dip tolerance, upstream_eof quiet-speech recovery, and early-blip Smart Turn guard.
+    {
+        // 25a: Single 32ms dip during onset (e.g. voiceless consonant) must NOT reset onset back to zero.
+        var dipPcm = Concat(MakeTonePcm(96, 0.35f, 350), MakeSilencePcm(32), MakeTonePcm(256, 0.35f, 350), MakeSilencePcm(500));
+        using var coordDip = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("mach den fernseher aus"),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(false, "disabled", null, null, null),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]),
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+        var resDip = await coordDip.ProcessAudioStreamAsync(
+            new MemoryStream(dipPcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.kitchen", "conv-dip", "run-dip", null),
+            DefaultAudioSettings(),
+            CancellationToken.None);
+        Check(resDip.AudioBytesSentToStt > 0 && resDip.Text == "mach den fernseher aus",
+            $"Single 32ms onset dip must still latch speech (got bytesOut={resDip.AudioBytesSentToStt}, text='{resDip.Text}')");
+
+        // 25b: Far-field / AEC-attenuated 2.9s utterance (-45 dBFS, just below -42 dBFS strict gate) must recover on upstream_eof.
+        var quietFarFieldPcm = Concat(MakeSilencePcm(1200), MakeTonePcm(1200, 0.008f, 300), MakeSilencePcm(500));
+        using var coordRecover = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("mach den fernseher aus"),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(false, "disabled", null, null, null),
+            NullLogger.Instance,
+            vadEngineFactory: () => new AlwaysSpeechVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]),
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+        var resRecover = await coordRecover.ProcessAudioStreamAsync(
+            new MemoryStream(quietFarFieldPcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.kitchen", "conv-rec", "run-rec", null),
+            DefaultAudioSettings(),
+            CancellationToken.None);
+        Check(resRecover.EndpointReason == EndpointReasons.UpstreamEof && resRecover.AudioBytesSentToStt > 0 && resRecover.Text == "mach den fernseher aus",
+            $"Sustained -45 dBFS speech must recover on upstream_eof (got reason={resRecover.EndpointReason}, bytesOut={resRecover.AudioBytesSentToStt}, text='{resRecover.Text}')");
+
+        // 25c: Early 160ms blip followed by 600ms pause and then real command must NOT cut off before the command.
+        var earlyBlipPcm = Concat(
+            MakeTonePcm(160, 0.35f, 350),   // Brief initial blip ("und")
+            MakeSilencePcm(600),            // Pause > 350ms before user actually starts speaking
+            MakeTonePcm(800, 0.35f, 350),   // Actual spoken command
+            MakeSilencePcm(500));           // End of utterance
+        var blipSmartTurn = new QueueSmartTurnEngine([0.98f]);
+        using var coordBlip = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("mach den fernseher aus"),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(false, "disabled", null, null, null),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => blipSmartTurn,
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+        var resBlip = await coordBlip.ProcessAudioStreamAsync(
+            new MemoryStream(earlyBlipPcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.kitchen", "conv-blip", "run-blip", null),
+            DefaultAudioSettings(),
+            CancellationToken.None);
+        Check(resBlip.EndpointReason == EndpointReasons.SmartTurn && resBlip.AudioBytesReceived >= 1500 * AudioConstants.BytesPerSecond / 1000,
+            $"Early 160ms blip must not terminate turn before real speech arrives (received={resBlip.AudioBytesReceived}, reason={resBlip.EndpointReason})");
+
+        // 25d: Legitimate ultra-short 192ms answer ("Ja") followed by silence still completes via Smart Turn once TotalAudioMs >= 1500ms.
+        var shortYesPcm = Concat(MakeTonePcm(192, 0.35f, 350), MakeSilencePcm(1600));
+        using var coordYes = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("Ja"),
+            new FakeVoxLockClient(),
+            _ => new VoxLockEligibility(false, "disabled", null, null, null),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => new QueueSmartTurnEngine([0.95f]),
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+        var resYes = await coordYes.ProcessAudioStreamAsync(
+            new MemoryStream(shortYesPcm),
+            new AudioStreamRequest("de", 16000, "assist_satellite.kitchen", "conv-yes", "run-yes", null),
+            DefaultAudioSettings(),
+            CancellationToken.None);
+        Check(resYes.EndpointReason == EndpointReasons.SmartTurn && resYes.Text == "Ja",
+            $"Short 'Ja' answer must still complete cleanly via Smart Turn (got reason={resYes.EndpointReason}, text='{resYes.Text}')");
+    }
+
     Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel VoxLock TSE, Desktop Smart Turn, parallel Whisper race, SHA-256, telemetry, and settings tests passed.");
 }
 finally

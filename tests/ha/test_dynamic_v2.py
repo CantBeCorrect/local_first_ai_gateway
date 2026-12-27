@@ -1355,6 +1355,62 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(prompt_before, prompt_after)
 
+    async def test_whole_home_control_guardrails(self):
+        # 1. Single-device utterance with hallucinated scope='home' (domainless or domain-only) is rejected before dispatch.
+        rejected = await self.call(
+            action="turn_off",
+            scope="home",
+            turn=("t-tv-1", "macht den Fernseher aus.", None),
+        )
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertEqual(rejected["error"], "broad_scope_mismatch")
+        self.assertEqual(rejected["next_action"], "correct_parameters")
+        self.assertFalse(rejected["dispatched"])
+        self.assertIn("find_entities", rejected.get("hint", ""))
+        self.assertFalse(self.calls)
+
+        rejected_domain = await self.call(
+            action="turn_off",
+            scope="home",
+            domain="light",
+            turn=("t-tv-2", "macht den Fernseher aus.", None),
+        )
+        self.assertFalse(rejected_domain["ok"], rejected_domain)
+        self.assertEqual(rejected_domain["error"], "broad_scope_mismatch")
+        self.assertFalse(self.calls)
+
+        # 2. Explicit all-lights utterance with scope='home' + domain='light' executes immediately without extra confirmation.
+        all_lights = await self.call(
+            action="turn_off",
+            scope="home",
+            domain="light",
+            turn=("t-all-lights", "Mach alle Lichter aus", None),
+        )
+        self.assertTrue(all_lights["ok"], all_lights)
+        self.assertTrue(self.calls)
+        self.assertTrue(all(c[0].startswith("light.") for c in self.calls))
+        self.calls.clear()
+
+        # 3. Domainless whole-home turn-off matching explicit "alles" requires confirmation before multi-domain/multi-room blast.
+        pending = await self.call(
+            action="turn_off",
+            scope="home",
+            turn=("t-all-1", "Mach alles aus", None),
+        )
+        self.assertFalse(pending["ok"], pending)
+        self.assertEqual(pending["status"], "pending_confirmation")
+        self.assertFalse(self.calls)
+
+        # 4. Confirming on the next turn ("Ja") bypasses whole-home phrasing re-check and executes cleanly.
+        confirmed = await self.call(
+            action="turn_off",
+            scope="home",
+            turn=("t-all-2", "Ja", "t-all-1"),
+        )
+        self.assertTrue(confirmed["ok"], confirmed)
+        self.assertGreater(len(self.calls), 1)
+        self.assertIn("fan.air", {c[0] for c in self.calls})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
