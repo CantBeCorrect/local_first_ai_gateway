@@ -24,8 +24,45 @@ chat.Accept(JsonContentNode(new {choices=new[]{new {finish_reason="tool_calls"}}
 var frames=chat.Finish().ToList();
 Check(frames.Count==2 && frames[0]["message"]!["tool_calls"]![0]!["function"]!["arguments"]!["on"]!.GetValue<bool>() &&
     frames[1]["done"]!.GetValue<bool>(),"Fragmented tool arguments");
+// Verify RuntimeSettings MoE validation and NativeDesktopTransport X-Native-Moe-* header forwarding.
+{
+    var validMoe = new RuntimeSettings {
+        NativeLlamaEnabled = true, NativeLlamaMoeCacheMode = "auto", NativeLlamaMoeCacheMiB = 4096,
+        NativeLlamaMoeCpuLayers = 12, NativeLlamaMoeCacheCpuSharePercent = 30, NativeLlamaMoeVramReserveMiB = 0,
+        NativeLlamaMoeCacheWarmup = false, NativeLlamaMoeDirectIo = "on", LocalPoolHeadroomMiB = 2048,
+        VoiceGpuConcurrentWhisper = true, AudioDesktopSttEnabled = true, AudioDesktopSttGpuEnabled = true, AudioDesktopSttMinFreeVramMiB = 1024
+    };
+    RuntimeSettings.Validate(validMoe);
+    foreach (var bad in new[] {
+        validMoe with { NativeLlamaMoeCacheMode = "bogus" },
+        validMoe with { NativeLlamaMoeCacheMiB = -1 },
+        validMoe with { NativeLlamaMoeCpuLayers = -2 },
+        validMoe with { NativeLlamaMoeCacheCpuSharePercent = 101 },
+        validMoe with { NativeLlamaMoeVramReserveMiB = -1 },
+        validMoe with { NativeLlamaMoeDirectIo = "invalid" }
+    }) {
+        bool rejected = false;
+        try { RuntimeSettings.Validate(bad); } catch (SettingsException) { rejected = true; }
+        Check(rejected, "Invalid MoE setting accepted");
+    }
+    HttpRequestMessage? captured = null;
+    var probeHandler = new NativeDesktopTransport(new Uri("http://127.0.0.1:11434/"), "test-token", () => validMoe) {
+        InnerHandler = new CaptureHandler(req => { captured = req; return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"models\":[]}") }; })
+    };
+    using var probeClient = new HttpClient(probeHandler) { BaseAddress = new Uri("http://127.0.0.1:11434/") };
+    _ = await probeClient.GetAsync("api/ps");
+    Check(captured is not null, "Transport did not dispatch request");
+    Check(captured!.Headers.GetValues("X-Native-Moe-Mode").Single() == "auto", "Missing X-Native-Moe-Mode");
+    Check(captured.Headers.GetValues("X-Native-Moe-Cache-MiB").Single() == "4096", "Missing X-Native-Moe-Cache-MiB");
+    Check(captured.Headers.GetValues("X-Native-Moe-Cpu-Layers").Single() == "12", "Missing X-Native-Moe-Cpu-Layers");
+    Check(captured.Headers.GetValues("X-Native-Moe-Cpu-Share").Single() == "30", "Missing X-Native-Moe-Cpu-Share");
+    Check(captured.Headers.GetValues("X-Native-Moe-Reserve-MiB").Single() == "3072", "Expected headroom(2048)+whisper(1024)=3072 reserve");
+    Check(captured.Headers.GetValues("X-Native-Moe-Warmup").Single() == "0", "Missing X-Native-Moe-Warmup");
+    Check(captured.Headers.GetValues("X-Native-Moe-Direct-Io").Single() == "on", "Missing X-Native-Moe-Direct-Io");
+}
 static JsonNode JsonContentNode(object data) => System.Text.Json.JsonSerializer.SerializeToNode(data)!;
 
+if (args.Length == 1 && args[0] == "--unit") { Console.WriteLine("Native unit checks passed."); return; }
 if (args.Length != 3) throw new ArgumentException("Supply worker executable and synthetic GGUF paths");
 var root=Directory.CreateTempSubdirectory();
 try {
@@ -124,4 +161,9 @@ try {
             await Task.Delay(100);
         }
     }
+}
+
+sealed class CaptureHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler {
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+        Task.FromResult(respond(request));
 }

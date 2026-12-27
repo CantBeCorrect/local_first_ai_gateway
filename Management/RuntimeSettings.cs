@@ -25,6 +25,13 @@ public sealed record RuntimeSettings
     public int NativeLlamaGpuLayers { get; init; } = -1;
     public int NativeLlamaThreads { get; init; } = 0;
     public int NativeLlamaContextTokens { get; init; } = 8192;
+    public string NativeLlamaMoeCacheMode { get; init; } = "auto";
+    public int NativeLlamaMoeCacheMiB { get; init; } = 0;
+    public int NativeLlamaMoeCpuLayers { get; init; } = -1;
+    public int NativeLlamaMoeCacheCpuSharePercent { get; init; } = 0;
+    public int NativeLlamaMoeVramReserveMiB { get; init; } = 0;
+    public bool NativeLlamaMoeCacheWarmup { get; init; } = true;
+    public string NativeLlamaMoeDirectIo { get; init; } = "auto";
     public bool ExclusiveOllamaModelManagement { get; init; } = false;
     public bool LocalPoolIdleEvictionEnabled { get; init; } = false;
     public bool GamingModelEvictionEnabled { get; init; } = false;
@@ -246,6 +253,13 @@ public sealed record RuntimeSettings
             NativeLlamaGpuLayers = r.GetValue("NativeLlamaGpuLayers",-1),
             NativeLlamaThreads = r.GetValue("NativeLlamaThreads",0),
             NativeLlamaContextTokens = r.GetValue("NativeLlamaContextTokens",8192),
+            NativeLlamaMoeCacheMode = (r["NativeLlamaMoeCacheMode"] ?? "auto").Trim().ToLowerInvariant(),
+            NativeLlamaMoeCacheMiB = r.GetValue("NativeLlamaMoeCacheMiB",0),
+            NativeLlamaMoeCpuLayers = r.GetValue("NativeLlamaMoeCpuLayers",-1),
+            NativeLlamaMoeCacheCpuSharePercent = r.GetValue("NativeLlamaMoeCacheCpuSharePercent",0),
+            NativeLlamaMoeVramReserveMiB = r.GetValue("NativeLlamaMoeVramReserveMiB",0),
+            NativeLlamaMoeCacheWarmup = r.GetValue("NativeLlamaMoeCacheWarmup",true),
+            NativeLlamaMoeDirectIo = (r["NativeLlamaMoeDirectIo"] ?? "auto").Trim().ToLowerInvariant(),
             LocalModel = (r["LocalModel"] ?? "").Trim(), CloudEnabled = r.GetValue("CloudEnabled",false), KeepAliveSeconds = r.GetValue("KeepAliveSeconds",60), WarmupContextTokens=r.GetValue("WarmupContextTokens",0),
             WarmupTimeoutSeconds = r.GetValue("WarmupTimeoutSeconds",180), WarmupCooldownSeconds = r.GetValue("WarmupCooldownSeconds",10), ReadinessPollSeconds = r.GetValue("ReadinessPollSeconds",2), CloudTimeoutSeconds = r.GetValue("CloudTimeoutSeconds",90), CloudConcurrency = r.GetValue("CloudConcurrency",4), SpeculativeHandoverEnabled = r.GetValue("SpeculativeHandoverEnabled",true),
             VoiceRoutingMode = (r["VoiceRoutingMode"] ?? "speculative").Trim(), VoiceFirstContentMilliseconds = r.GetValue("VoiceFirstContentMilliseconds",750), VoiceAdaptiveFirstContentEnabled = r.GetValue("VoiceAdaptiveFirstContentEnabled",true), VoiceAdaptiveFirstContentMaxMilliseconds = r.GetValue("VoiceAdaptiveFirstContentMaxMilliseconds",2000), VoiceProgressExtensionScope = (r["VoiceProgressExtensionScope"] ?? "local_affinity").Trim(), VoiceActiveProgressMaxMilliseconds = r.GetValue("VoiceActiveProgressMaxMilliseconds",4500), VoiceDeliveryMode = (r["VoiceDeliveryMode"] ?? "adaptive").Trim(), VoiceDuplicateUtteranceWindowMilliseconds = r.GetValue("VoiceDuplicateUtteranceWindowMilliseconds",4000),
@@ -322,6 +336,12 @@ public sealed record RuntimeSettings
         Range(s.NativeLlamaGpuLayers,-1,1024,nameof(s.NativeLlamaGpuLayers));
         Range(s.NativeLlamaThreads,0,256,nameof(s.NativeLlamaThreads));
         Range(s.NativeLlamaContextTokens,128,2097152,nameof(s.NativeLlamaContextTokens));
+        if(s.NativeLlamaMoeCacheMode is not ("auto" or "cuda_only" or "manual" or "off")) throw new SettingsException("Native llama MoE cache mode must be auto, cuda_only, manual or off.");
+        Range(s.NativeLlamaMoeCacheMiB,0,131072,nameof(s.NativeLlamaMoeCacheMiB));
+        Range(s.NativeLlamaMoeCpuLayers,-1,1024,nameof(s.NativeLlamaMoeCpuLayers));
+        Range(s.NativeLlamaMoeCacheCpuSharePercent,0,100,nameof(s.NativeLlamaMoeCacheCpuSharePercent));
+        Range(s.NativeLlamaMoeVramReserveMiB,0,131072,nameof(s.NativeLlamaMoeVramReserveMiB));
+        if(s.NativeLlamaMoeDirectIo is not ("auto" or "on" or "off")) throw new SettingsException("Native llama MoE direct IO must be auto, on or off.");
         Range(s.WarmupContextTokens,0,2097152,nameof(s.WarmupContextTokens)); Range(s.KeepAliveSeconds,1,3600,nameof(s.KeepAliveSeconds)); Range(s.WarmupTimeoutSeconds,1,1800,nameof(s.WarmupTimeoutSeconds)); Range(s.WarmupCooldownSeconds,0,3600,nameof(s.WarmupCooldownSeconds));
         Range(s.ReadinessPollSeconds,1,60,nameof(s.ReadinessPollSeconds)); Range(s.CloudTimeoutSeconds,1,3600,nameof(s.CloudTimeoutSeconds)); Range(s.CloudConcurrency,1,64,nameof(s.CloudConcurrency));
         Range(s.CloudPenaltyPercent,0,100,nameof(s.CloudPenaltyPercent)); Range(s.MaxCloudGraceMilliseconds,0,10000,nameof(s.MaxCloudGraceMilliseconds));
@@ -478,6 +498,13 @@ public sealed class SettingsStore
             NativeLlamaGpuLayers = Has(nameof(s.NativeLlamaGpuLayers)) ? s.NativeLlamaGpuLayers : fallback.NativeLlamaGpuLayers,
             NativeLlamaThreads = Has(nameof(s.NativeLlamaThreads)) ? s.NativeLlamaThreads : fallback.NativeLlamaThreads,
             NativeLlamaContextTokens = Has(nameof(s.NativeLlamaContextTokens)) ? s.NativeLlamaContextTokens : fallback.NativeLlamaContextTokens,
+            NativeLlamaMoeCacheMode = Has(nameof(s.NativeLlamaMoeCacheMode)) ? s.NativeLlamaMoeCacheMode : fallback.NativeLlamaMoeCacheMode,
+            NativeLlamaMoeCacheMiB = Has(nameof(s.NativeLlamaMoeCacheMiB)) ? s.NativeLlamaMoeCacheMiB : fallback.NativeLlamaMoeCacheMiB,
+            NativeLlamaMoeCpuLayers = Has(nameof(s.NativeLlamaMoeCpuLayers)) ? s.NativeLlamaMoeCpuLayers : fallback.NativeLlamaMoeCpuLayers,
+            NativeLlamaMoeCacheCpuSharePercent = Has(nameof(s.NativeLlamaMoeCacheCpuSharePercent)) ? s.NativeLlamaMoeCacheCpuSharePercent : fallback.NativeLlamaMoeCacheCpuSharePercent,
+            NativeLlamaMoeVramReserveMiB = Has(nameof(s.NativeLlamaMoeVramReserveMiB)) ? s.NativeLlamaMoeVramReserveMiB : fallback.NativeLlamaMoeVramReserveMiB,
+            NativeLlamaMoeCacheWarmup = Has(nameof(s.NativeLlamaMoeCacheWarmup)) ? s.NativeLlamaMoeCacheWarmup : fallback.NativeLlamaMoeCacheWarmup,
+            NativeLlamaMoeDirectIo = Has(nameof(s.NativeLlamaMoeDirectIo)) ? s.NativeLlamaMoeDirectIo : fallback.NativeLlamaMoeDirectIo,
             PerformanceRetentionDays = Has(nameof(s.PerformanceRetentionDays)) ? s.PerformanceRetentionDays : fallback.PerformanceRetentionDays,
             AudioClipQueueCapacity = Has(nameof(s.AudioClipQueueCapacity)) ? s.AudioClipQueueCapacity : fallback.AudioClipQueueCapacity,
             AudioClipQueueMiB = Has(nameof(s.AudioClipQueueMiB)) ? s.AudioClipQueueMiB : fallback.AudioClipQueueMiB

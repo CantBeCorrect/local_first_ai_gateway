@@ -58,6 +58,13 @@ Find these controls under **Desktop & GPU Protection** in the pipeline card. App
 | Native llama GPU layers | −1 | Automatic placement. Set 0 for CPU only, or 1–1024 for a requested layer count. Verify actual GPU use under the Windows service account. |
 | Native llama CPU threads | 0 | Automatic selection, or 1–256 threads. |
 | Native llama context tokens | 8192 | Fallback context, 128–2097152. An explicit request takes precedence, followed by a nonzero warmup context. |
+| Native llama MoE cache mode | `auto` | Dynamic VRAM LRU cache for overflowing Mixture-of-Experts GGUFs (`auto`, `cuda_only`, `manual`, `off`). No-op for dense or VRAM-fitting models, with automatic fallback to static offload on load error. |
+| Native llama MoE cache MiB | 0 | Explicit VRAM budget in MiB for cached MoE experts (0 auto-sizes from free VRAM above the reserve). |
+| Native llama MoE VRAM reserve MiB | 0 | VRAM safety margin for Windows WDDM, desktop apps and concurrent Whisper (0 inherits `Local pool headroom MiB`, floored at 1536 MiB). |
+| Native llama MoE CPU layers | −1 | Number of MoE layers whose routed experts stay in host RAM (−1 = auto / all overflowing MoE layers, 0 = keep experts on GPU, 1–1024 = explicit layer count). |
+| Native llama MoE CPU share percent | 0 | Percentage (0–100%) of MoE cache misses computed concurrently on CPU instead of waiting for PCIe upload. |
+| Native llama MoE cache warmup | On | Pre-populates the MoE expert cache during model load for smoother first-turn latency; turn off for faster Wake-on-LAN cold loads. |
+| Native llama MoE direct IO | `auto` | Controls Windows unbuffered overlapped Direct I/O for host experts larger than available RAM (`auto`, `on`, `off`). |
 
 ### Sharing downloads with Ollama
 

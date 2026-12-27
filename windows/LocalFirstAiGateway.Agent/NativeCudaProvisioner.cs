@@ -2,12 +2,12 @@ using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
-// Downloads and verifies the pinned official ggml-org/llama.cpp b13368 CUDA plugin
+// Downloads and verifies the pinned official ggml-org/llama.cpp b13731 CUDA plugin
 // + CUDA runtime DLLs once on NVIDIA desktops, keeping the signed release zip small
 // and leaving non-NVIDIA desktops on the bundled Vulkan plugin.
 internal sealed class NativeCudaProvisioner
 {
-    internal const string LlamaTag = "b13368";
+    internal const string LlamaTag = "b13731";
 
     internal sealed record CudaPack(
         string Id,
@@ -21,7 +21,7 @@ internal sealed class NativeCudaProvisioner
         "cu135",
         13000,
         $"https://github.com/ggml-org/llama.cpp/releases/download/{LlamaTag}/llama-{LlamaTag}-bin-win-cuda-13.5-x64.zip",
-        "587ec596e095bfdfa796197e47a8cd7116e580bf654d853f46fa5dd6e4efe70e",
+        "9076385622126be5a4873b7b21a8c64fa8c083122e18fa7d08bfb452d78ff98d",
         $"https://github.com/ggml-org/llama.cpp/releases/download/{LlamaTag}/cudart-llama-bin-win-cuda-13.5-x64.zip",
         "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba");
 
@@ -29,7 +29,7 @@ internal sealed class NativeCudaProvisioner
         "cu124",
         12040,
         $"https://github.com/ggml-org/llama.cpp/releases/download/{LlamaTag}/llama-{LlamaTag}-bin-win-cuda-12.4-x64.zip",
-        "3295675782a69300436556f588fc56c3bd09200c6c9a259aca1114c0bcd56654",
+        "fc090533096551e597aec8947f83932a5a1ffe227f75972a5061d6e8798f442c",
         $"https://github.com/ggml-org/llama.cpp/releases/download/{LlamaTag}/cudart-llama-bin-win-cuda-12.4-x64.zip",
         "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6");
 

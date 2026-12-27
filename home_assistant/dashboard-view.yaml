@@ -817,6 +817,13 @@ views:
         - number.local_first_ai_gateway_native_llama_gpu_layers
         - number.local_first_ai_gateway_native_llama_cpu_threads
         - number.local_first_ai_gateway_native_llama_context_tokens
+        - select.local_first_ai_gateway_native_llama_moe_cache_mode
+        - number.local_first_ai_gateway_native_llama_moe_cache_mib
+        - number.local_first_ai_gateway_native_llama_moe_cpu_layers
+        - number.local_first_ai_gateway_native_llama_moe_cpu_share_percent
+        - number.local_first_ai_gateway_native_llama_moe_vram_reserve_mib
+        - switch.local_first_ai_gateway_native_llama_moe_cache_warmup
+        - select.local_first_ai_gateway_native_llama_moe_direct_io
         - switch.local_first_ai_gateway_exclusive_ollama_model_management
         - switch.local_first_ai_gateway_local_pool_idle_eviction_enabled
         - switch.local_first_ai_gateway_gaming_model_eviction_enabled

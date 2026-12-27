@@ -23,10 +23,13 @@ internal sealed class NativeDesktop : IAsyncDisposable
     readonly Timer expiry;
     readonly CancellationTokenSource stopping = new();
     sealed class NativeRequestRejectedException(string message) : Exception(message);
-    sealed record Load(NativeModel Model,int Context,int Layers,int Threads,string Mode="chat",string? CudaDir=null);
+    sealed record MoeConfig(string Mode,int CacheMiB,int CpuLayers,int CpuSharePercent,int ReserveMiB,bool Warmup,string DirectIo);
+    static readonly MoeConfig MoeInactive=new("off",0,-1,0,0,true,"auto");
+    sealed record Load(NativeModel Model,int Context,int Layers,int Threads,string Mode="chat",string? CudaDir=null,MoeConfig? Moe=null);
     volatile Load? resident;
     Process? worker;
     bool supportsTools,generated;
+    long activeMoeCacheMiB;
     long idleUntil;
 
     NativeDesktop(IPAddress address,int port,string root,string binary,string verifierPath,HttpMessageHandler? downloadHandler=null,OllamaSharing? sharing=null,Func<string?>? cudaDir=null,Action<string>? log=null) {
@@ -88,6 +91,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
 
     bool Stop() {
         resident=null;
+        activeMoeCacheMiB=0;
         if (worker is null) return true;
         try {
             if (!worker.HasExited) {
@@ -110,6 +114,30 @@ internal sealed class NativeDesktop : IAsyncDisposable
 
     static int Number(HttpRequest req,string key,int min,int max) =>
         int.TryParse(req.Headers["X-Native-"+key],out var n) && n>=min && n<=max ? n : throw new InvalidDataException();
+
+    static int OptionalNumber(HttpRequest req,string key,int fallback,int min,int max) {
+        var raw=req.Headers["X-Native-"+key].ToString();
+        if (string.IsNullOrEmpty(raw)) return fallback;
+        return int.TryParse(raw,out var n) && n>=min && n<=max ? n : throw new InvalidDataException();
+    }
+
+    static string OptionalChoice(HttpRequest req,string key,string fallback,params string[] choices) {
+        var raw=req.Headers["X-Native-"+key].ToString();
+        if (string.IsNullOrEmpty(raw)) return fallback;
+        return choices.Contains(raw,StringComparer.Ordinal) ? raw : throw new InvalidDataException();
+    }
+
+    static MoeConfig ParseMoe(HttpRequest req,string mode,int layers) {
+        if (mode!="chat" || layers==0) return MoeInactive;
+        var cacheMode=OptionalChoice(req,"Moe-Mode","off","auto","cuda_only","manual","off");
+        var cacheMiB=OptionalNumber(req,"Moe-Cache-MiB",0,0,131072);
+        var cpuLayers=OptionalNumber(req,"Moe-Cpu-Layers",-1,-1,1024);
+        var cpuShare=OptionalNumber(req,"Moe-Cpu-Share",0,0,100);
+        var reserveMiB=OptionalNumber(req,"Moe-Reserve-MiB",0,0,131072);
+        var warmup=OptionalNumber(req,"Moe-Warmup",1,0,1)==1;
+        var directIo=OptionalChoice(req,"Moe-Direct-Io","auto","auto","on","off");
+        return new(cacheMode,cacheMiB,cpuLayers,cpuShare,reserveMiB,warmup,directIo);
+    }
 
     static int Context(HttpRequest req,JsonObject body) {
         if (body["options"]?["num_ctx"] is not JsonValue val) return Number(req,"Context",1,2097152);
@@ -136,7 +164,8 @@ internal sealed class NativeDesktop : IAsyncDisposable
         var chat=new NativeChat("/api/chat",body);
         var layers=Number(req,"Layers",-1,1024);
         var activeCuda=layers==0 ? null : cudaDir?.Invoke();
-        var target=new Load(library.Find(chat.Model),Context(req,body),layers,Number(req,"Threads",0,256),"chat",activeCuda);
+        var moe=ParseMoe(req,"chat",layers);
+        var target=new Load(library.Find(chat.Model),Context(req,body),layers,Number(req,"Threads",0,256),"chat",activeCuda,moe);
         var command="P"+JsonSerializer.Serialize(new {chat=JsonNode.Parse(chat.Command()[1..]),
             limit=Number(req,"Limit",64,65536),batch=Number(req,"Batch",32,2048)});
         bool freshOnly=Number(req,"Fresh",0,1)==1;
@@ -191,7 +220,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
             if (!Authorized(req)) { res.StatusCode=401; return; }
             var path=req.Path.Value!;
             if (HttpMethods.IsGet(req.Method)) {
-                if (path=="/api/version") { await res.WriteAsJsonAsync(new {version="llama.cpp-b13368"},ct); return; }
+                if (path=="/api/version") { await res.WriteAsJsonAsync(new {version="llama.cpp-b13731"},ct); return; }
                 if (path=="/api/tags") {
                     await res.WriteAsJsonAsync(new {models=library.List().Select(m=>new {
                         name=m.Tag,model=m.Tag,size=m.Size,digest=m.Digest,source=m.Source,ollamaShare=sharing?.Status(m),
@@ -206,10 +235,13 @@ internal sealed class NativeDesktop : IAsyncDisposable
                 }
                 if (path!="/api/ps") { res.StatusCode=404; return; }
                 var item=resident;
+                var psLayers=Number(req,"Layers",-1,1024);
+                var psThreads=Number(req,"Threads",0,256);
+                var reqMoe=ParseMoe(req,"chat",psLayers);
                 // Do not queue readiness polls behind generation.
-                object[] models=item is null || item.Layers!=Number(req,"Layers",-1,1024) ||
-                    item.Threads!=Number(req,"Threads",0,256) ? [] :
-                    [new {name=item.Model.Tag,model=item.Model.Tag,digest=item.Model.Digest,size=item.Model.Size,context_length=item.Context}];
+                object[] models=item is null || item.Layers!=psLayers || item.Threads!=psThreads ||
+                    (item.Mode=="chat" && item.Layers!=0 && item.Moe!=reqMoe) ? [] :
+                    [new {name=item.Model.Tag,model=item.Model.Tag,digest=item.Model.Digest,size=item.Model.Size,context_length=item.Context,moe_cache_mib=activeMoeCacheMiB}];
                 await res.WriteAsJsonAsync(new {models},ct);
                 return;
             }
@@ -282,7 +314,8 @@ internal sealed class NativeDesktop : IAsyncDisposable
             string mode=embed ? ((await library.Inspect(model,ct))["pooled"]!.GetValue<bool>() ? "pooled" : "embed") : "chat";
             var layers=Number(req,"Layers",-1,1024);
             var activeCuda=layers==0 ? null : cudaDir?.Invoke();
-            var target=new Load(model,Context(req,body),layers,Number(req,"Threads",0,256),mode,activeCuda);
+            var moe=ParseMoe(req,mode,layers);
+            var target=new Load(model,Context(req,body),layers,Number(req,"Threads",0,256),mode,activeCuda,moe);
             var command=embed ? EmbeddingRequest(body,path) : chat.Residency ? null : chat.Command();
             await gate.WaitAsync(ct);
             try {
@@ -345,19 +378,29 @@ internal sealed class NativeDesktop : IAsyncDisposable
         if (!string.IsNullOrEmpty(target.CudaDir)) psi.Environment["LFAG_CUDA_DIR"]=target.CudaDir;
         bool useDraft=target.Mode=="chat" && !string.IsNullOrEmpty(target.Model.DraftFileName) && File.Exists(target.Model.DraftFileName);
         if (useDraft) psi.Environment["LFAG_DRAFT_MODEL"]=target.Model.DraftFileName!;
+        if (target.Mode=="chat" && target.Layers!=0 && target.Moe is {} moe) {
+            psi.Environment["LFAG_MOE_CACHE_MODE"]=moe.Mode;
+            psi.Environment["LFAG_MOE_CACHE_MIB"]=moe.CacheMiB.ToString();
+            psi.Environment["LFAG_MOE_CPU_LAYERS"]=moe.CpuLayers.ToString();
+            psi.Environment["LFAG_MOE_CPU_SHARE_PCT"]=moe.CpuSharePercent.ToString();
+            if (moe.ReserveMiB>0) psi.Environment["LFAG_MOE_VRAM_RESERVE_MIB"]=moe.ReserveMiB.ToString();
+            psi.Environment["LLAMA_MOE_CACHE_WARMUP"]=moe.Warmup ? "1" : "0";
+            if (moe.DirectIo!="auto") psi.Environment["LLAMA_MOE_CACHE_DIRECT_IO"]=moe.DirectIo=="on" ? "1" : "0";
+        }
         worker=Process.Start(psi) ?? throw new IOException();
         // Native diagnostics can contain prompts. Drain without recording them.
         worker.BeginErrorReadLine();
         using var interrupt=Interrupt(worker,ct);
         var ready=await worker.StandardOutput.ReadLineAsync(ct);
         var fields=ready?.Split(' ');
-        if (fields is not ["READY",_,"tools" or "text",..] || fields.Length>4 || !int.TryParse(fields[1],out var actual) || actual<target.Context)
+        if (fields is not ["READY",_,"tools" or "text",..] || fields.Length>5 || !int.TryParse(fields[1],out var actual) || actual<target.Context)
             throw new IOException();
         supportsTools=fields[2]=="tools";
         var mtp=fields.Length>=4 ? fields[3] : (useDraft ? "external" : "none");
+        activeMoeCacheMiB=fields.Length>=5 && long.TryParse(fields[4],out var moeMiB) && moeMiB>=0 ? moeMiB : 0;
         generated=false;
         resident=target;
-        log?.Invoke($"Native llama.cpp worker ready (model={target.Model.Tag}, ctx={target.Context}, backend={(string.IsNullOrEmpty(target.CudaDir) ? "Vulkan" : "CUDA")}, mtp={mtp}).");
+        log?.Invoke($"Native llama.cpp worker ready (model={target.Model.Tag}, ctx={target.Context}, backend={(string.IsNullOrEmpty(target.CudaDir) ? "Vulkan" : "CUDA")}, mtp={mtp}, moe_cache_mib={activeMoeCacheMiB}).");
     }
 
     static string EmbeddingRequest(JsonObject body,string path) {

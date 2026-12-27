@@ -130,9 +130,11 @@ internal sealed class NativeLibraryStore(string root,string binary,HttpClient hu
         if (info["completion"]!.GetValue<bool>()) capabilities.Add("completion");
         if (info["tools"]!.GetValue<bool>()) capabilities.Add("tools");
         if (info["pooled"]!.GetValue<bool>() || capabilities.Count==0) capabilities.Add("embedding");
-        return new {details=Details(model,info),template=info["template"],capabilities,
-            model_info=new Dictionary<string,object?> {["general.architecture"]=arch,
-                [arch+".context_length"]=info["context"],[arch+".embedding_length"]=info["dimension"]}};
+        var modelInfo=new Dictionary<string,object?> {["general.architecture"]=arch,
+            [arch+".context_length"]=info["context"],[arch+".embedding_length"]=info["dimension"]};
+        if (info["expert_count"]?.GetValue<long>() is long ec && ec>0) modelInfo[arch+".expert_count"]=ec;
+        if (info["expert_used_count"]?.GetValue<long>() is long euc && euc>0) modelInfo[arch+".expert_used_count"]=euc;
+        return new {details=Details(model,info),template=info["template"],capabilities,model_info=modelInfo};
     }
 
     public async Task<bool> Pull(string tag,Func<long,long,Task> progress,CancellationToken ct) {

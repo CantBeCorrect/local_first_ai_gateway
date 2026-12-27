@@ -3,6 +3,7 @@
 #include "server-context.h"
 #include "common/chat.h"
 #include "gguf.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -23,41 +24,63 @@
 #include <windows.h>
 #endif
 
-// Header-only check for embedded NextN/MTP draft weights inside the main GGUF
-// (e.g. Qwen4, DeepSeek, Qwen3.5 full GGUFs). Verifies both the metadata layer
-// count and the first NextN projection tensor so trunk-only GGUFs that retain
-// nextn_predict_layers metadata are not misidentified.
-static bool has_embedded_mtp(const char * path) {
+static bool read_gguf_u32(struct gguf_context * ctx, const std::string & key, uint32_t & out) {
+    int64_t id = gguf_find_key(ctx, key.c_str());
+    if (id < 0) return false;
+    constexpr uint64_t u32_max = std::numeric_limits<uint32_t>::max();
+    switch (gguf_get_kv_type(ctx, id)) {
+        case GGUF_TYPE_UINT32: out = gguf_get_val_u32(ctx, id); return true;
+        case GGUF_TYPE_INT32:  { auto v = gguf_get_val_i32(ctx, id); if (v < 0) return false; out = (uint32_t)v; return true; }
+        case GGUF_TYPE_UINT64: { auto v = gguf_get_val_u64(ctx, id); if (v > u32_max) return false; out = (uint32_t)v; return true; }
+        case GGUF_TYPE_INT64:  { auto v = gguf_get_val_i64(ctx, id); if (v < 0 || (uint64_t)v > u32_max) return false; out = (uint32_t)v; return true; }
+        default: return false;
+    }
+}
+
+// Header-only check for embedded NextN/MTP draft weights and MoE architecture metadata.
+// Verifies both the metadata layer count and the first NextN projection tensor so
+// trunk-only GGUFs that retain nextn_predict_layers metadata are not misidentified.
+struct gguf_probe_info {
+    bool has_embedded_mtp = false;
+    uint32_t expert_count = 0;
+    uint32_t expert_used_count = 0;
+};
+
+static gguf_probe_info probe_gguf(const char * path) {
+    gguf_probe_info info;
     struct gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
     struct gguf_context * ctx = gguf_init_from_file(path, gp);
-    if (!ctx) return false;
-    auto read_u32 = [&](const std::string & key, uint32_t & out) -> bool {
-        int64_t id = gguf_find_key(ctx, key.c_str());
-        if (id < 0) return false;
-        constexpr uint64_t u32_max = std::numeric_limits<uint32_t>::max();
-        switch (gguf_get_kv_type(ctx, id)) {
-            case GGUF_TYPE_UINT32: out = gguf_get_val_u32(ctx, id); return true;
-            case GGUF_TYPE_INT32:  { auto v = gguf_get_val_i32(ctx, id); if (v < 0) return false; out = (uint32_t)v; return true; }
-            case GGUF_TYPE_UINT64: { auto v = gguf_get_val_u64(ctx, id); if (v > u32_max) return false; out = (uint32_t)v; return true; }
-            case GGUF_TYPE_INT64:  { auto v = gguf_get_val_i64(ctx, id); if (v < 0 || (uint64_t)v > u32_max) return false; out = (uint32_t)v; return true; }
-            default: return false;
-        }
-    };
-    bool result = false;
+    if (!ctx) return info;
     int64_t arch_id = gguf_find_key(ctx, "general.architecture");
     if (arch_id >= 0 && gguf_get_kv_type(ctx, arch_id) == GGUF_TYPE_STRING) {
         std::string arch = gguf_get_val_str(ctx, arch_id);
         uint32_t n_layer_all = 0, n_layer_nextn = 0;
-        if (read_u32(arch + ".block_count", n_layer_all) &&
-            read_u32(arch + ".nextn_predict_layers", n_layer_nextn) &&
+        if (read_gguf_u32(ctx, arch + ".block_count", n_layer_all) &&
+            read_gguf_u32(ctx, arch + ".nextn_predict_layers", n_layer_nextn) &&
             n_layer_nextn > 0 && n_layer_nextn < n_layer_all) {
             uint32_t first_mtp = n_layer_all - n_layer_nextn;
             std::string probe = "blk." + std::to_string(first_mtp) + ".nextn.eh_proj.weight";
-            result = gguf_find_tensor(ctx, probe.c_str()) >= 0;
+            info.has_embedded_mtp = gguf_find_tensor(ctx, probe.c_str()) >= 0;
         }
+        read_gguf_u32(ctx, arch + ".expert_count", info.expert_count);
+        read_gguf_u32(ctx, arch + ".expert_used_count", info.expert_used_count);
     }
     gguf_free(ctx);
-    return result;
+    return info;
+}
+
+static int env_int(const char * name, int fallback, int min_v, int max_v) {
+    const char * raw = std::getenv(name);
+    if (!raw || raw[0] == '\0') return fallback;
+    char * end = nullptr;
+    long v = std::strtol(raw, &end, 10);
+    if (end == raw || (end && *end != '\0') || v < min_v || v > max_v) return fallback;
+    return (int) v;
+}
+
+static std::string env_str(const char * name, const char * fallback) {
+    const char * raw = std::getenv(name);
+    return (raw && raw[0] != '\0') ? std::string(raw) : std::string(fallback);
 }
 
 // Use the same template and tokenizer as the authoritative chat. Comparing
@@ -114,6 +137,7 @@ int main(int argc, char ** argv) {
 #endif
     common_init();
     ggml_backend_load_all();
+    bool cuda_active = false;
 #ifdef _WIN32
     if (!inspect) {
         if (const char * cuda_dir = std::getenv("LFAG_CUDA_DIR"); cuda_dir && cuda_dir[0] != '\0') {
@@ -125,6 +149,7 @@ int main(int argc, char ** argv) {
                 SetDllDirectoryW(wdir.c_str());
                 auto * cuda_reg = ggml_backend_load(plugin.string().c_str());
                 if (cuda_reg && ggml_backend_reg_dev_count(cuda_reg) > 0) {
+                    cuda_active = true;
                     if (auto * vk = ggml_backend_reg_by_name("Vulkan")) {
                         ggml_backend_unload(vk);
                     }
@@ -166,6 +191,7 @@ int main(int argc, char ** argv) {
         }
         json info = {{"architecture", arch}, {"context", numeric(".context_length")},
             {"dimension", numeric(".embedding_length")}, {"parameters",size},
+            {"expert_count", numeric(".expert_count")}, {"expert_used_count", numeric(".expert_used_count")},
             {"template",tmpl ? tmpl : ""}, {"tools", tools}, {"pooled",pooled},
             {"completion",llama_model_has_decoder(model) && (!pooled || tmpl != nullptr)}};
         std::cout << info.dump() << std::endl;
@@ -189,10 +215,11 @@ int main(int argc, char ** argv) {
     params.model.path = argv[1];
     params.n_ctx = std::stoi(argv[2]);
     params.n_gpu_layers = std::stoi(argv[3]);
-    params.cpuparams.n_threads = std::stoi(argv[4]);
-    if (params.cpuparams.n_threads == 0) params.cpuparams.n_threads = -1;
+    const int requested_threads = std::stoi(argv[4]);
+    params.cpuparams.n_threads = requested_threads == 0 ? -1 : requested_threads;
     postprocess_cpu_params(params.cpuparams, nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
+    const gguf_probe_info probed = params.embedding ? gguf_probe_info{} : probe_gguf(argv[1]);
     bool auto_embedded_mtp = false;
     std::string mtp_mode = "none";
     if (!params.embedding) {
@@ -208,7 +235,7 @@ int main(int argc, char ** argv) {
                 params.speculative.draft.cpuparams_batch = params.cpuparams_batch;
                 mtp_mode = "external";
             }
-        } else if (has_embedded_mtp(argv[1])) {
+        } else if (probed.has_embedded_mtp) {
             params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
             params.speculative.draft.n_max = 4;
             params.speculative.draft.backend_sampling = true;
@@ -219,22 +246,93 @@ int main(int argc, char ** argv) {
             mtp_mode = "embedded";
         }
     }
+    const size_t ntbo = llama_max_tensor_buft_overrides();
+    bool moe_cache_attempted = false;
+    if (!params.embedding) {
+        const int reserve_mib = env_int("LFAG_MOE_VRAM_RESERVE_MIB", 0, 0, 131072);
+        if (reserve_mib > 0) {
+            params.fit_params_target.assign(llama_max_devices(), (size_t) reserve_mib * 1024ULL * 1024ULL);
+        }
+        // Keep our bounded 1024 batch/ubatch ceiling for cooperative voice prefill yields.
+        params.moe_cache_fit_keep.n_batch = true;
+        params.moe_cache_fit_keep.threads = requested_threads > 0;
+        params.moe_cache_fit_keep.threads_batch = requested_threads > 0;
+        params.moe_cache_fit_keep.load_mode = false;
+        const std::string moe_mode = env_str("LFAG_MOE_CACHE_MODE", "off");
+        const int moe_cache_mib = env_int("LFAG_MOE_CACHE_MIB", 0, 0, 131072);
+        const int moe_cpu_layers = env_int("LFAG_MOE_CPU_LAYERS", -1, -1, 1024);
+        const int moe_cpu_share_pct = env_int("LFAG_MOE_CPU_SHARE_PCT", 0, 0, 100);
+        const bool mode_allowed = moe_mode == "auto" || moe_mode == "manual" || (moe_mode == "cuda_only" && cuda_active);
+        if (mode_allowed && params.n_gpu_layers != 0 && probed.expert_count > 0 && moe_cpu_layers != 0) {
+            if (moe_cpu_layers > 0 && ntbo > 1) {
+                const int capped_layers = std::min<int>(moe_cpu_layers, (int) (ntbo - 1));
+                llm_add_n_cpu_ffn_overrides(capped_layers, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
+            }
+            if (moe_cpu_share_pct > 0) {
+                params.moe_cache_cpu_share = (float) moe_cpu_share_pct / 100.0f;
+                params.moe_cache_fit_keep.cpu_share = true;
+            }
+            if (moe_mode == "manual") {
+                if (moe_cache_mib > 0) {
+                    if (moe_cpu_layers < 0) {
+                        params.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
+                    }
+                    params.moe_cache_size = (size_t) moe_cache_mib * 1024ULL * 1024ULL;
+                    moe_cache_attempted = true;
+                } else if (moe_cpu_layers > 0) {
+                    moe_cache_attempted = true;
+                }
+            } else {
+                if (moe_cache_mib > 0) {
+                    params.moe_cache_size = (size_t) moe_cache_mib * 1024ULL * 1024ULL;
+                }
+                params.moe_cache_fit = true;
+                moe_cache_attempted = true;
+            }
+        }
+    }
     // Pre-allocate tensor_buft_overrides for common_fit_params (matching common/arg.cpp).
     // Without this buffer, common_fit_params aborts on models larger than free VRAM (e.g. MoE
     // models), leaving all layers on GPU and causing slow Windows WDDM shared-memory paging.
-    const size_t ntbo = llama_max_tensor_buft_overrides();
-    while (params.tensor_buft_overrides.size() < ntbo) {
-        params.tensor_buft_overrides.push_back({nullptr, nullptr});
-    }
+    auto pad_tbo = [&]() {
+        while (params.tensor_buft_overrides.size() < ntbo) {
+            params.tensor_buft_overrides.push_back({nullptr, nullptr});
+        }
+        if (params.tensor_buft_overrides.empty() || params.tensor_buft_overrides.back().pattern != nullptr) {
+            params.tensor_buft_overrides.push_back({nullptr, nullptr});
+        }
+    };
+    pad_tbo();
     params.n_parallel = 1;
     params.cache_ram_mib = 0;
     params.cache_idle_slots = false;
     params.offline = true;
     params.use_jinja = true;
+    if (params.moe_cache_fit) {
+        // Resolve MoE cache size once up front so READY reports the actual allocated MiB.
+        common_moe_cache_fit(params);
+        pad_tbo();
+    }
     auto ctx = std::make_unique<server_context>();
     auto routes = std::make_unique<server_routes>(params, *ctx);
-    if (!ctx->load_model(params)) {
-        if (!auto_embedded_mtp) return 3;
+    bool loaded = ctx->load_model(params);
+    if (!loaded && moe_cache_attempted) {
+        // Fallback: retry with standard static offload if the backend/driver rejects dynamic MoE caching.
+        routes.reset();
+        ctx.reset();
+        params.moe_cache_fit = false;
+        params.moe_cache_size = 0;
+        params.moe_cache_cpu_share = 0.0f;
+#ifdef _WIN32
+        params.load_mode = LLAMA_LOAD_MODE_NONE;
+#endif
+        params.tensor_buft_overrides.assign(ntbo, {nullptr, nullptr});
+        moe_cache_attempted = false;
+        ctx = std::make_unique<server_context>();
+        routes = std::make_unique<server_routes>(params, *ctx);
+        loaded = ctx->load_model(params);
+    }
+    if (!loaded && auto_embedded_mtp) {
         // Fallback: retry without embedded MTP if an architecture has NextN weights but cannot open an MTP context.
         routes.reset();
         ctx.reset();
@@ -243,14 +341,16 @@ int main(int argc, char ** argv) {
         mtp_mode = "none";
         ctx = std::make_unique<server_context>();
         routes = std::make_unique<server_routes>(params, *ctx);
-        if (!ctx->load_model(params)) return 3;
+        loaded = ctx->load_model(params);
     }
+    if (!loaded) return 3;
     routes->update_meta(*ctx);
     std::thread loop([&] { ctx->start_loop(); });
     const auto meta = ctx->get_meta();
     const auto & caps = meta.chat_template_caps;
     bool tools = caps.value("supports_tools", false) && caps.value("supports_tool_calls", false);
-    std::cout << "READY " << meta.slot_n_ctx << " " << (tools ? "tools" : "text") << " " << mtp_mode << std::endl;
+    const size_t active_moe_cache_mib = params.moe_cache_size / (1024ULL * 1024ULL);
+    std::cout << "READY " << meta.slot_n_ctx << " " << (tools ? "tools" : "text") << " " << mtp_mode << " " << active_moe_cache_mib << std::endl;
     const std::function<bool()> stop = [] { return false; };
     std::string input;
     while (std::getline(std::cin, input)) {

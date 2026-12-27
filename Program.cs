@@ -712,7 +712,11 @@ IResult CommitSettings(SettingsDocument updated) {
     var next = updated.Settings;
     if (settings.NativeLlamaEnabled != next.NativeLlamaEnabled ||
         (settings.NativeLlamaEnabled && (settings.NativeLlamaGpuLayers != next.NativeLlamaGpuLayers ||
-         settings.NativeLlamaThreads != next.NativeLlamaThreads || settings.NativeLlamaContextTokens != next.NativeLlamaContextTokens))) {
+         settings.NativeLlamaThreads != next.NativeLlamaThreads || settings.NativeLlamaContextTokens != next.NativeLlamaContextTokens ||
+         settings.NativeLlamaMoeCacheMode != next.NativeLlamaMoeCacheMode || settings.NativeLlamaMoeCacheMiB != next.NativeLlamaMoeCacheMiB ||
+         settings.NativeLlamaMoeCpuLayers != next.NativeLlamaMoeCpuLayers || settings.NativeLlamaMoeCacheCpuSharePercent != next.NativeLlamaMoeCacheCpuSharePercent ||
+         settings.NativeLlamaMoeVramReserveMiB != next.NativeLlamaMoeVramReserveMiB || settings.NativeLlamaMoeCacheWarmup != next.NativeLlamaMoeCacheWarmup ||
+         settings.NativeLlamaMoeDirectIo != next.NativeLlamaMoeDirectIo))) {
         localLatency.Clear();
         voiceLatency.Clear();
     } else nextRouter.PreserveCalibrationFrom(router, localLatency, voiceLatency);
@@ -732,7 +736,7 @@ IResult CommitSettings(SettingsDocument updated) {
 app.MapGet("/gateway/manage/models", async (CancellationToken ct) => {
     var cfg=CurrentSettings(); ModelLibrary.Model[] local=[]; bool online=false;
     try { local=await models.Local(ct); online=true; } catch(Exception e) when(e is HttpRequestException or SettingsException or OperationCanceledException or JsonException or InvalidOperationException) { }
-    return Results.Json(new {online,canBenchmarkVoice=!string.IsNullOrEmpty(agentToken),canCompareBackends=upstream.Port!=11437 && !string.IsNullOrEmpty(agentToken),nativeLlamaEnabled=cfg.NativeLlamaEnabled,local=online?local:models.CachedInventory,activeModel=cfg.LocalModel,
+    return Results.Json(new {online,canBenchmarkVoice=!string.IsNullOrEmpty(agentToken),canCompareBackends=upstream.Port!=11437 && !string.IsNullOrEmpty(agentToken),nativeLlamaEnabled=cfg.NativeLlamaEnabled,nativeLlamaMoeCacheMode=cfg.NativeLlamaMoeCacheMode,local=online?local:models.CachedInventory,activeModel=cfg.LocalModel,
         overrides=cfg.Profiles.Where(p=>!string.IsNullOrWhiteSpace(p.Value.LocalModelOverride)).ToDictionary(p=>p.Key,p=>ModelLibrary.Canonical(p.Value.LocalModelOverride)),
         jobs=models.Jobs,
         providers=ModelLibrary.Providers.Select(p=>new {p.Id,p.Name,keyConfigured=cfg.Providers.Any(x=>x.Endpoint==p.Endpoint && ModelLibrary.ValidKey(x.ApiKey))}),

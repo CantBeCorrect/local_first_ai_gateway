@@ -551,8 +551,11 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
             $"Expected verified MTP draft blob {draftPath}, got {resolvedMtp.DraftFileName}");
 
         // NativeCudaProvisioner pack selection: >=13000 -> cu135, 12040..12999 -> cu124, <12040 -> null.
+        Check(NativeCudaProvisioner.LlamaTag == "b13731", "Expected pinned llama.cpp tag b13731");
         Check(NativeCudaProvisioner.SelectPack(13050)?.Id == "cu135", "Expected CUDA 13.5 pack for driver 13050");
         Check(NativeCudaProvisioner.SelectPack(12080)?.Id == "cu124", "Expected CUDA 12.4 pack for driver 12080");
+        Check(NativeCudaProvisioner.SelectPack(13050)!.LlamaZipUrl.Contains("b13731"), "Expected b13731 CUDA 13.5 asset URL");
+        Check(NativeCudaProvisioner.SelectPack(12080)!.LlamaZipUrl.Contains("b13731"), "Expected b13731 CUDA 12.4 asset URL");
         Check(NativeCudaProvisioner.SelectPack(12000) is null && NativeCudaProvisioner.SelectPack(0) is null, "Expected null CUDA pack for unsupported driver");
     }
     finally

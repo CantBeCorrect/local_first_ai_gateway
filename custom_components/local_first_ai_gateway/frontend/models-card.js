@@ -845,7 +845,12 @@ class GatewayModelsCard extends HTMLElement {
           section.append(elem('p', gb(m.bytes) + ' download · ' + gb(m.bytes) + ' weights before context, cache and runtime overhead', 'muted'));
           if (sample?.diskFreeBytes != null && m.bytes > sample.diskFreeBytes) section.append(elem('p', 'Insufficient free disk space.'));
           if (sample?.ramFreeBytes != null && m.bytes > sample.ramFreeBytes) section.append(elem('p', 'Weights exceed free system RAM.'));
-          if (free && m.bytes > free) section.append(elem('p', 'Weights exceed free VRAM. Partial GPU offload may be needed.'));
+          if (free && m.bytes > free) {
+            const moeHint = this.doc.nativeLlamaMoeCacheMode && this.doc.nativeLlamaMoeCacheMode !== 'off'
+              ? 'Weights exceed free VRAM. MoE models can use dynamic VRAM expert caching and RAM/Direct I/O offload; dense models will use partial offload.'
+              : 'Weights exceed free VRAM. Partial GPU offload may be needed.';
+            section.append(elem('p', moeHint));
+          }
           row.append(
             this.button('Download GGUF', () => this.job('pull', m.id)),
             this.button('Select / install', () => this.job('select', m.id), 'primary'),
@@ -1076,7 +1081,11 @@ class GatewayModelsCard extends HTMLElement {
       section.append(elem('strong', m.id));
       this.chips(section, [
         ...this.sharingChips(m),
-        ...(m.running ? [{ text: 'Loaded', cls: 'ok' }, ...(m.loadedContext ? [`Context ${m.loadedContext}`] : [])] : []),
+        ...(m.running ? [
+          { text: 'Loaded', cls: 'ok' },
+          ...(m.loadedContext ? [`Context ${m.loadedContext}`] : []),
+          ...(m.moeCacheMiB > 0 ? [{ text: `MoE cache ${m.moeCacheMiB} MiB`, cls: 'info' }] : []),
+        ] : []),
         `${gb(m.bytes)} disk`,
         m.vramBytes === null || m.vramBytes === undefined ? 'VRAM unknown / not loaded' : `${gb(m.vramBytes)} reported VRAM`,
         m.parameters || 'Parameters unknown',
@@ -1091,7 +1100,10 @@ class GatewayModelsCard extends HTMLElement {
         this.button('Select', () => this.job('select', m.id), 'primary'),
         this.button('Details', () => this.run(async () => {
           const d = await this.ws('detail', { model: m.id });
-          section.append(elem('p', `Context: ${d.context ?? 'Unknown'} · Capabilities: ${(d.capabilities || []).join(', ') || 'Unknown'}`, 'muted'));
+          const moeText = d.expertCount > 0
+            ? ` · MoE: ${d.expertCount} experts${d.expertUsedCount > 0 ? ` (${d.expertUsedCount} active)` : ''}`
+            : '';
+          section.append(elem('p', `Context: ${d.context ?? 'Unknown'} · Capabilities: ${(d.capabilities || []).join(', ') || 'Unknown'}${moeText}`, 'muted'));
         })),
         this.button('Benchmark', () => this.job('benchmark', m.id)),
         this.button('Calibrate VRAM', () => this.calibrate(m.id)),

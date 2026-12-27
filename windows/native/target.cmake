@@ -1,4 +1,4 @@
-# LFAG zero generation for the pinned b13368 server. It documents n_predict=0
+# LFAG zero generation for the pinned b13731 server. It documents n_predict=0
 # but only checks the budget *after* sampling. Stop at the completed prompt,
 # retaining the ordinary slot KV and token-prefix comparison on the next task.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/server-context.cpp" lfag_context)

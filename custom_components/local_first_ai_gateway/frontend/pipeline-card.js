@@ -408,6 +408,13 @@ const ALL_SEARCHABLE_GROUPS = [
       [`number.${PFX}native_llama_gpu_layers`, 'Native llama GPU layers'],
       [`number.${PFX}native_llama_cpu_threads`, 'Native llama CPU threads'],
       [`number.${PFX}native_llama_context_tokens`, 'Native llama context tokens'],
+      [`select.${PFX}native_llama_moe_cache_mode`, 'MoE expert cache mode'],
+      [`number.${PFX}native_llama_moe_cache_mib`, 'MoE expert cache size'],
+      [`number.${PFX}native_llama_moe_vram_reserve_mib`, 'MoE VRAM safety reserve'],
+      [`number.${PFX}native_llama_moe_cpu_layers`, 'MoE CPU-offloaded layers'],
+      [`number.${PFX}native_llama_moe_cpu_share_percent`, 'MoE CPU miss share'],
+      [`switch.${PFX}native_llama_moe_cache_warmup`, 'MoE cache load warmup'],
+      [`select.${PFX}native_llama_moe_direct_io`, 'MoE Direct I/O streaming'],
       [`switch.${PFX}exclusive_ollama_model_management`, 'Exclusive Ollama model management'],
       [`switch.${PFX}gaming_model_eviction_enabled`, 'Gaming model eviction'],
       [`switch.${PFX}local_pool_idle_eviction_enabled`, 'Idle pool eviction'],
@@ -597,6 +604,13 @@ const DEFAULTS = {
   "native_llama_context_tokens": 8192,
   "native_llama_cpu_threads": 0,
   "native_llama_gpu_layers": -1,
+  "native_llama_moe_cache_mib": 0,
+  "native_llama_moe_cache_mode": "auto",
+  "native_llama_moe_cache_warmup": true,
+  "native_llama_moe_cpu_layers": -1,
+  "native_llama_moe_cpu_share_percent": 0,
+  "native_llama_moe_direct_io": "auto",
+  "native_llama_moe_vram_reserve_mib": 0,
   "performance_retention_days": 90,
   "power_agent_poll_seconds": 2,
   "power_idle_seconds": 300,
@@ -836,6 +850,10 @@ const DRAWER_BY_KEY = new Map([
   ['satellite_arbitration_audio_noise_floor_dbfs', 'arb-audio-adv'],
   ['gpu_attribution_max_age_seconds', 'gpu-adv'],
   ['local_pool_cold_load_plans', 'gpu-adv'],
+  ['native_llama_moe_cpu_layers', 'moe-adv'],
+  ['native_llama_moe_cpu_share_percent', 'moe-adv'],
+  ['native_llama_moe_cache_warmup', 'moe-adv'],
+  ['native_llama_moe_direct_io', 'moe-adv'],
   ['power_agent_poll_seconds', 'pwr-adv'],
   ['power_lease_seconds', 'pwr-adv'],
   ['power_wake_claim_seconds', 'pwr-adv'],
@@ -1114,9 +1132,16 @@ const HELP = {
   external_gpu_threshold_percent: 'GPU usage by other applications that triggers desktop protection.',
   desktop_recovery_seconds: 'Wait this long after GPU load subsides before resuming local work.',
   use_native_llama_cpp: 'Switch inference, embeddings, downloads and health checks to llama.cpp. Keep this on for standalone desktops. On dual desktops, switch while online and idle. This unloads the previous models and restores the selected backend’s model choices. Unload unrelated Ollama models first unless exclusive management is enabled.',
-  native_llama_gpu_layers: 'Layers to offload to Vulkan. Use -1 for automatic placement or 0 for CPU only.',
+  native_llama_gpu_layers: 'Layers to offload to GPU (CUDA or Vulkan). Use -1 for automatic placement or 0 for CPU only.',
   native_llama_cpu_threads: 'CPU threads for llama.cpp. Zero selects automatically.',
   native_llama_context_tokens: 'Default native context when the request and warmup settings specify no size. Larger windows require more memory.',
+  native_llama_moe_cache_mode: 'Dynamic VRAM LRU cache for Mixture-of-Experts models that exceed free VRAM. Auto enables llama.cpp auto-fit with automatic fallback and does nothing for dense or VRAM-fitting models. Use cuda_only to restrict caching to NVIDIA CUDA, manual for explicit sizing, or off for static offload.',
+  native_llama_moe_cache_mib: 'GPU VRAM budget in MiB for hot MoE experts kept in host RAM. Use 0 to auto-size from free VRAM minus the reserve margin.',
+  native_llama_moe_vram_reserve_mib: 'VRAM safety margin in MiB left free for Windows WDDM, desktop apps and concurrent Whisper. Use 0 to inherit VRAM headroom (minimum 1536 MiB).',
+  native_llama_moe_cpu_layers: 'Number of MoE layers whose routed experts stay in host RAM. Use -1 for automatic placement (all overflowing MoE experts), 0 to keep experts on GPU, or a positive count.',
+  native_llama_moe_cpu_share_percent: 'Percentage of MoE cache misses computed concurrently on the CPU instead of waiting for PCIe upload. Leave at 0 on fast PCIe links; try 20–50% if PCIe bandwidth bottlenecks.',
+  native_llama_moe_cache_warmup: 'Pre-populate the VRAM MoE expert cache during model load for smoother first-turn latency. Turn off for faster cold model loads on Wake-on-LAN.',
+  native_llama_moe_direct_io: 'Windows unbuffered overlapped Direct I/O for MoE experts larger than available RAM. Auto enables Direct I/O automatically when host experts exceed 1.2x free RAM.',
   exclusive_ollama_model_management: 'Allow the gateway to manage model loading and unloading. Use only with a dedicated Ollama instance.',
   gaming_model_eviction_enabled: 'Free GPU memory by unloading eligible models when gaming is detected.',
   local_pool_idle_eviction_enabled: 'Allow idle pool models to be unloaded to make room. Requires exclusive management.',
@@ -2958,6 +2983,32 @@ class GatewayPipelineCard extends HTMLElement {
     );
     grid.append(p2);
     wrap.append(grid);
+
+    const nativeOn = this._enabled(`switch.${PFX}use_native_llama_cpp`);
+    const moePanel = el('div', null, `panel${nativeOn ? '' : ' dim'}`);
+    moePanel.style.marginTop = '14px';
+    moePanel.append(
+      el('div', 'Native llama.cpp · MoE Expert Offloading', 'panel-title'),
+      el('p', nativeOn
+        ? 'Keeps attention, KV cache and hot MoE experts in VRAM while streaming cold routed experts from system RAM or Direct I/O. Dense and VRAM-fitting models stay untouched.'
+        : 'Enable Use native llama.cpp to activate dynamic MoE VRAM expert caching on overflowing Mixture-of-Experts GGUFs.', 'muted'),
+    );
+    const moeGrid = el('div', null, 'fields-grid');
+    moeGrid.append(
+      this._renderField(`select.${PFX}native_llama_moe_cache_mode`, 'MoE expert cache mode'),
+      this._renderField(`number.${PFX}native_llama_moe_cache_mib`, 'MoE expert cache size (0 auto)'),
+      this._renderField(`number.${PFX}native_llama_moe_vram_reserve_mib`, 'MoE VRAM safety reserve (0 inherits)'),
+    );
+    moePanel.append(
+      moeGrid,
+      this._renderDrawer('moe-adv', 'MoE expert placement, CPU miss share & Direct I/O', [
+        [`number.${PFX}native_llama_moe_cpu_layers`, 'MoE CPU-offloaded layers (-1 auto)'],
+        [`number.${PFX}native_llama_moe_cpu_share_percent`, 'MoE CPU miss share'],
+        [`switch.${PFX}native_llama_moe_cache_warmup`, 'MoE cache load warmup'],
+        [`select.${PFX}native_llama_moe_direct_io`, 'MoE Direct I/O streaming'],
+      ]),
+    );
+    wrap.append(moePanel);
 
     wrap.append(this._renderDrawer('gpu-adv', 'Cold-load VRAM plans & attribution staleness', [
       [`number.${PFX}gpu_attribution_max_age_seconds`, 'GPU attribution max age'],

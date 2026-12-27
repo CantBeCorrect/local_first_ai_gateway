@@ -14,6 +14,13 @@ These are default entity IDs for one device named `Local First AI Gateway`. Home
 | `number.local_first_ai_gateway_native_llama_gpu_layers` | `nativeLlamaGpuLayers` | −1 automatic, 0 CPU, 1–1024 offload layers |
 | `number.local_first_ai_gateway_native_llama_cpu_threads` | `nativeLlamaThreads` | 0 automatic, 1–256 threads |
 | `number.local_first_ai_gateway_native_llama_context_tokens` | `nativeLlamaContextTokens` | 128–2097152 tokens, default 8192 |
+| `select.local_first_ai_gateway_native_llama_moe_cache_mode` | `nativeLlamaMoeCacheMode` | `auto`, `cuda_only`, `manual`, `off` (default `auto`) |
+| `number.local_first_ai_gateway_native_llama_moe_cache_mib` | `nativeLlamaMoeCacheMiB` | 0–131072 MiB, 0 = auto |
+| `number.local_first_ai_gateway_native_llama_moe_cpu_layers` | `nativeLlamaMoeCpuLayers` | −1–1024 (−1 = auto / all overflowing MoE experts, 0 = GPU) |
+| `number.local_first_ai_gateway_native_llama_moe_cpu_share_percent` | `nativeLlamaMoeCacheCpuSharePercent` | 0–100%, CPU share of MoE cache misses |
+| `number.local_first_ai_gateway_native_llama_moe_vram_reserve_mib` | `nativeLlamaMoeVramReserveMiB` | 0–131072 MiB, 0 = inherit VRAM headroom (min 1536 MiB) |
+| `switch.local_first_ai_gateway_native_llama_moe_cache_warmup` | `nativeLlamaMoeCacheWarmup` | On/off (default on), pre-populates MoE cache on load |
+| `select.local_first_ai_gateway_native_llama_moe_direct_io` | `nativeLlamaMoeDirectIo` | `auto`, `on`, `off` (Windows overlapped Direct I/O for models > RAM) |
 | `number.local_first_ai_gateway_metadata_cache_seconds` | `metadataCacheSeconds` | 0–86400 s |
 | `number.local_first_ai_gateway_probe_timeout_seconds` | `probeTimeoutSeconds` | 1–60 s |
 | `number.local_first_ai_gateway_metadata_timeout_seconds` | `metadataTimeoutSeconds` | 1–60 s |
@@ -485,6 +492,13 @@ Resident pools are comma-separated exact local tags. Leave empty to retain the l
 - `number.local_first_ai_gateway_native_llama_gpu_layers`
 - `number.local_first_ai_gateway_native_llama_cpu_threads`
 - `number.local_first_ai_gateway_native_llama_context_tokens`
+- `select.local_first_ai_gateway_native_llama_moe_cache_mode`
+- `number.local_first_ai_gateway_native_llama_moe_cache_mib`
+- `number.local_first_ai_gateway_native_llama_moe_cpu_layers`
+- `number.local_first_ai_gateway_native_llama_moe_cpu_share_percent`
+- `number.local_first_ai_gateway_native_llama_moe_vram_reserve_mib`
+- `switch.local_first_ai_gateway_native_llama_moe_cache_warmup`
+- `select.local_first_ai_gateway_native_llama_moe_direct_io`
 - `switch.local_first_ai_gateway_exclusive_ollama_model_management`
 - `switch.local_first_ai_gateway_local_pool_idle_eviction_enabled`
 - `switch.local_first_ai_gateway_gaming_model_eviction_enabled`

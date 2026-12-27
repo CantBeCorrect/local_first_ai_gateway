@@ -45,16 +45,36 @@ internal sealed class NativeDesktopTransport(Uri upstream, string? token, Func<R
             uri.AbsolutePath.TrimEnd('/') is "/api/chat" or "/api/generate" or "/v1/chat/completions" or "/v1/completions"
                 or "/api/embed" or "/api/embeddings" or "/v1/embeddings"
             ? await Gpu.ForRequest(request,native,cfg,ct) : null;
+        void SetHeader(string name, string value) {
+            request.Headers.Remove(name);
+            request.Headers.Add(name, value);
+        }
+        void SetInt(string name, int value) => SetHeader(name, value.ToString(CultureInfo.InvariantCulture));
+        void SetMoeHeaders() {
+            int baseReserve = cfg.NativeLlamaMoeVramReserveMiB > 0
+                ? cfg.NativeLlamaMoeVramReserveMiB
+                : Math.Max(1536, cfg.LocalPoolHeadroomMiB);
+            int whisperCushion = cfg.VoiceGpuConcurrentWhisper && cfg.AudioDesktopSttEnabled && cfg.AudioDesktopSttGpuEnabled
+                ? cfg.AudioDesktopSttMinFreeVramMiB : 0;
+            int effectiveReserve = Math.Clamp(baseReserve + whisperCushion, 1024, 131072);
+            SetHeader("X-Native-Moe-Mode", cfg.NativeLlamaMoeCacheMode);
+            SetInt("X-Native-Moe-Cache-MiB", cfg.NativeLlamaMoeCacheMiB);
+            SetInt("X-Native-Moe-Cpu-Layers", cfg.NativeLlamaMoeCpuLayers);
+            SetInt("X-Native-Moe-Cpu-Share", cfg.NativeLlamaMoeCacheCpuSharePercent);
+            SetInt("X-Native-Moe-Reserve-MiB", effectiveReserve);
+            SetInt("X-Native-Moe-Warmup", cfg.NativeLlamaMoeCacheWarmup ? 1 : 0);
+            SetHeader("X-Native-Moe-Direct-Io", cfg.NativeLlamaMoeDirectIo);
+        }
         if (uri.AbsolutePath=="/native/prefill" && request.Method==HttpMethod.Post &&
             request.Options.TryGetValue(ModelLibrary.NativePrefill,out bool benchmark)) {
             if(!benchmark && (!cfg.NativeLlamaEnabled || !cfg.VoicePrefillEnabled)) throw new HttpRequestException("Native prefill disabled.");
             Target(request,uri.AbsolutePath);
-            void Header(string key,int value)=>request.Headers.Add("X-Native-"+key,value.ToString(CultureInfo.InvariantCulture));
-            Header("Threads",cfg.NativeLlamaThreads);
-            Header("Layers",cfg.NativeLlamaGpuLayers);
-            Header("Limit",cfg.VoicePrefillMaxTokens);
-            Header("Batch",cfg.VoicePrefillBatchTokens);
-            Header("Fresh",!benchmark && cfg.VoicePrefillColdOnly ? 1 : 0);
+            SetInt("X-Native-Threads",cfg.NativeLlamaThreads);
+            SetInt("X-Native-Layers",cfg.NativeLlamaGpuLayers);
+            SetInt("X-Native-Limit",cfg.VoicePrefillMaxTokens);
+            SetInt("X-Native-Batch",cfg.VoicePrefillBatchTokens);
+            SetInt("X-Native-Fresh",!benchmark && cfg.VoicePrefillColdOnly ? 1 : 0);
+            SetMoeHeaders();
             return await base.SendAsync(request,ct);
         }
         if (native) {
@@ -63,14 +83,11 @@ internal sealed class NativeDesktopTransport(Uri upstream, string? token, Func<R
                 or "/api/tags" or "/api/show" or "/api/pull" or "/api/delete" or "/v1/models"
                 or "/api/embed" or "/api/embeddings" or "/v1/embeddings" || path.StartsWith("/v1/models/",StringComparison.Ordinal)) {
                 Target(request, path);
-                void Set(string name, int value) {
-                    request.Headers.Remove(name);
-                    request.Headers.Add(name, value.ToString(CultureInfo.InvariantCulture));
-                }
-                Set("X-Native-Layers", cfg.NativeLlamaGpuLayers);
-                Set("X-Native-Threads", cfg.NativeLlamaThreads);
-                Set("X-Native-Context", cfg.WarmupContextTokens > 0 ? cfg.WarmupContextTokens : cfg.NativeLlamaContextTokens);
-                Set("X-Native-Keep", cfg.KeepAliveSeconds);
+                SetInt("X-Native-Layers", cfg.NativeLlamaGpuLayers);
+                SetInt("X-Native-Threads", cfg.NativeLlamaThreads);
+                SetInt("X-Native-Context", cfg.WarmupContextTokens > 0 ? cfg.WarmupContextTokens : cfg.NativeLlamaContextTokens);
+                SetInt("X-Native-Keep", cfg.KeepAliveSeconds);
+                SetMoeHeaders();
             } else if (path == "/v1/responses") {
                 return new HttpResponseMessage(System.Net.HttpStatusCode.NotImplemented) {
                     Content = JsonContent.Create(new {error="Use chat completions with native llama.cpp."})

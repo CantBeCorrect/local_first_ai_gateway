@@ -34,6 +34,13 @@ def check_search_scroll(browser, mobile):
           'number.local_first_ai_gateway_native_llama_gpu_layers':{state:'-1', attributes:{min:-1,max:1024}},
           'number.local_first_ai_gateway_native_llama_cpu_threads':{state:'0', attributes:{min:0,max:256}},
           'number.local_first_ai_gateway_native_llama_context_tokens':{state:'8192', attributes:{min:128,max:2097152}},
+          'select.local_first_ai_gateway_native_llama_moe_cache_mode':{state:'auto', attributes:{options:['auto','cuda_only','manual','off']}},
+          'number.local_first_ai_gateway_native_llama_moe_cache_mib':{state:'0', attributes:{min:0,max:131072}},
+          'number.local_first_ai_gateway_native_llama_moe_cpu_layers':{state:'-1', attributes:{min:-1,max:1024}},
+          'number.local_first_ai_gateway_native_llama_moe_cpu_share_percent':{state:'0', attributes:{min:0,max:100}},
+          'number.local_first_ai_gateway_native_llama_moe_vram_reserve_mib':{state:'0', attributes:{min:0,max:131072}},
+          'switch.local_first_ai_gateway_native_llama_moe_cache_warmup':{state:'on'},
+          'select.local_first_ai_gateway_native_llama_moe_direct_io':{state:'auto', attributes:{options:['auto','on','off']}},
           'switch.local_first_ai_gateway_audio_clip_retention_enabled':{state:'off'},
           'number.local_first_ai_gateway_audio_clip_queue_capacity':{state:'8', attributes:{min:1,max:64}}
         }};
@@ -71,6 +78,18 @@ def check_search_scroll(browser, mobile):
     for key, expected in (("gpu_layers", "-1"), ("cpu_threads", "0"), ("context_tokens", "8192")):
         field = card.locator(f'.field[data-setting$="native_llama_{key}"]')
         assert field.get_by_role("spinbutton").input_value() == expected
+    search.fill("native_llama_moe_cpu_share_percent")
+    moe_opt = card.locator('.search-option[data-setting$="native_llama_moe_cpu_share_percent"]')
+    if mobile:
+        moe_opt.tap()
+    else:
+        moe_opt.click()
+    moe_field = card.locator('.field.search-highlight.arrived[data-setting$="native_llama_moe_cpu_share_percent"]')
+    moe_field.wait_for(timeout=6000)
+    assert moe_field.get_by_role("spinbutton").input_value() == "0"
+    assert card.locator('.field[data-setting$="native_llama_moe_cache_mode"] select').input_value() == "auto"
+    assert card.locator('.field[data-setting$="native_llama_moe_direct_io"] select').input_value() == "auto"
+    assert card.get_by_role("switch", name="MoE cache load warmup").get_attribute("aria-checked") == "true"
     search.fill("voice_prefill_enabled")
     card.locator('.search-option[data-setting$="voice_prefill_enabled"]').click()
     card.get_by_role("switch", name="Voice speculative prefill").wait_for()

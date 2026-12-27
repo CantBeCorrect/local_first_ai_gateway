@@ -21,7 +21,7 @@ def main():
               return {response:{}};
             }
             switch(req.operation){
-            case 'detail':return {capabilities:['completion','tools']};
+            case 'detail':return {capabilities:['completion','tools'],context:32768,expertCount:128,expertUsedCount:8};
             case 'list':return doc;
             case 'discover':return {models:[{id:'org/model',context:8192,inputPrice:1,outputPrice:2,capabilities:['tools'],priceSource:'provider_reported'},{id:'<img src=x onerror=alert(1)>',capabilities:[]}]};
             case 'add':doc.providers[0].keyConfigured=true;doc.configured=[{providerPreset:'openrouter',model:req.model}];return {added:true};
@@ -92,8 +92,11 @@ def main():
         page.evaluate('''() => {doc.hardware.stale=true;doc.online=false;return card.refresh();}''')
         page.get_by_text('Available VRAM unknown',exact=False).wait_for()
         assert page.get_by_role('button',name='Review assignment · fake:latest').is_disabled()
-        page.evaluate('() => { doc.nativeLlamaEnabled=true; doc.local[0].ollamaShare="shared"; return card.refresh(); }')
+        page.evaluate('() => { doc.nativeLlamaEnabled=true; doc.nativeLlamaMoeCacheMode="auto"; doc.local[0].ollamaShare="shared"; doc.local[0].moeCacheMiB=4096; return card.refresh(); }')
         page.get_by_text('Shared with Ollama',exact=True).wait_for()
+        page.get_by_text('MoE cache 4096 MiB',exact=True).wait_for()
+        page.get_by_role('button',name='Details').first.click()
+        page.get_by_text('MoE: 128 experts (8 active)',exact=False).wait_for()
         page.evaluate('() => { doc.local[0].ollamaShare="conflict"; return card.refresh(); }')
         page.get_by_text('Ollama tag already in use',exact=True).wait_for()
         page.get_by_role('button',name='Search Hugging Face').click()

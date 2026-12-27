@@ -2,15 +2,15 @@
 param([Parameter(Mandatory=$true)][string]$Destination)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
-$tag='b13368'
+$tag='b13731'
 $work=Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $Destination,$work -Force | Out-Null
 function Get-PinnedFile($url,$file,$hash) {
     Invoke-WebRequest -Uri $url -OutFile $file
     if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch for $url" }
 }
-Get-PinnedFile "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/$tag" "$work/src.tgz" '81e1232e7d10e175aeb1fcde4457c8f560475883c227639f18e7a7d995039f19'
-Get-PinnedFile "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-win-vulkan-x64.zip" "$work/win.zip" '77549767d85ad0fa04d8c5823394baad7b24ee032e2f444b065c65d51e125a07'
+Get-PinnedFile "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/$tag" "$work/src.tgz" '504054df832b591b86cb9ca10d73cc17b99e6de767c37bc9491fc217d4d25ac4'
+Get-PinnedFile "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-win-vulkan-x64.zip" "$work/win.zip" '6491e2f8e19dd9f1f6acf2c5944e01a6ff76cb9330ce0b915489d0b8aba68d19'
 tar -xzf "$work/src.tgz" -C $work
 if ($LASTEXITCODE) { throw 'Source extraction failed' }
 Expand-Archive "$work/win.zip" "$work/plugins"
