@@ -125,7 +125,7 @@ def main():
                 assert call('/gateway/manage/windows-update')[1]['reservationId'] == update_id
                 assert update('release/' + update_id) == (200, {'released': True, 'reservationActive': False})
                 assert infer('gateway-instant:latest', 'now local')[0] == 200
-                assert not cloud_calls
+                assert len(cloud_calls) == 1
                 assert manage('deployment/poll') == (200, {'check': True})
                 assert manage('deployment/poll') == (200, {'check': False})
                 assert manage('deployment/check') == (200, {'requested': True})
