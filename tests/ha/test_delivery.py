@@ -82,7 +82,7 @@ other_top_level: keep
         self.assertFalse(views[0].get('subview', False))
         self.assertTrue(all(v.get('subview') for v in views[1:]))
         ids = set(inventory())
-        self.assertEqual(len(ids), 461)
+        self.assertEqual(len(ids), 482)
         options = option_specs()
         self.assertEqual(len(options), 88)
         self.assertEqual(len({s.key for s in options}), len(options))
