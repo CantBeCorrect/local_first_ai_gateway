@@ -1158,7 +1158,10 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
 
         eids = [r.entity_id for r in recs]
         task = asyncio.create_task(suite.call_tool(
-            "control", {"action": "turn_off", "entity_ids": eids}, self.caller, invocation_id="v2-par-8"
+            "control_entities",
+            {"action": "turn_off", "entity_ids": eids, "group_intent": True},
+            self.caller,
+            invocation_id="v2-par-8",
         ))
         await asyncio.wait_for(asyncio.gather(*(entered[e].wait() for e in eids[:4])), timeout=1.0)
         self.assertEqual(peak, 4)
