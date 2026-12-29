@@ -176,7 +176,7 @@ def main():
         assert page.evaluate("statsCard.getGridOptions().columns === 'full'")
 
         # Combined Today cost = 0.0500 local + 0.1500 cloud = €0.2000; Month = 1.25 + 3.75 = €5.00
-        card.get_by_text("€0.2000", exact=True).wait_for()
+        card.get_by_text("€0.2000", exact=True).first.wait_for()
         card.get_by_text("This month: €5.00", exact=True).wait_for()
         card.get_by_text("25% local · 75% cloud", exact=True).wait_for()
         card.get_by_text("80% local · 20% cloud", exact=True).wait_for()
