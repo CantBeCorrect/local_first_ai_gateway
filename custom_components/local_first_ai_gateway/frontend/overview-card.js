@@ -22,6 +22,7 @@ const el = (tag, text, cls) => {
 // Existing HA installations retain their registered IDs when the friendly name changes.
 const previousAudioIds = new Map([
   [`binary_sensor.${PFX}audio_voxlock_active`, `binary_sensor.${PFX}audio_gpu_tse_active`],
+  [`sensor.${PFX}electricity_status`, `sensor.${PFX}local_electricity_tracking`],
 ]);
 function registeredId(hass, eid) {
   const prior = previousAudioIds.get(eid);
@@ -41,7 +42,8 @@ const fmtGib = (bytes) => (typeof bytes === 'number' && Number.isFinite(bytes) ?
 const fmtCost = (hass, eid, currency) => {
   const v = numVal(hass, eid);
   if (v === null) return '—';
-  const sym = currency === 'EUR' ? '€' : '$';
+  const c = String(currency || 'USD').toUpperCase();
+  const sym = c === 'EUR' ? '€' : c === 'USD' ? '$' : c === 'GBP' ? '£' : `${c} `;
   if (v === 0) return `${sym}0.00`;
   if (Math.abs(v) < 0.01) return `${sym}${v.toFixed(4)}`;
   return `${sym}${v.toFixed(2)}`;
@@ -631,6 +633,9 @@ class GatewayOverviewCard extends HTMLElement {
       `sensor.${PFX}cloud_today_known_cost_usd`,
       `sensor.${PFX}cloud_today_known_cost_eur`,
       `sensor.${PFX}cloud_today_unknown_cost`,
+      `sensor.${PFX}electricity_status`,
+      `sensor.${PFX}local_today_total_electricity_cost`,
+      `sensor.${PFX}local_today_total_kwh`,
       `sensor.${PFX}deferred_waiting`,
       `sensor.${PFX}voice_session_count`,
       `sensor.${PFX}voice_hold_remaining_seconds`,
@@ -1019,6 +1024,11 @@ class GatewayOverviewCard extends HTMLElement {
       el('span', `Context: ${loadedCtx && loadedCtx !== 'unknown' && loadedCtx !== 'unavailable' ? loadedCtx : '—'}`),
       el('span', `Agent: ${isOn(hass, `binary_sensor.${PFX}agent_online`) ? 'online' : 'offline'}`),
     );
+    if (stVal(hass, `sensor.${PFX}electricity_status`) === 'configured') {
+      const localCostEid = `sensor.${PFX}local_today_total_electricity_cost`;
+      const localCur = stObj(hass, localCostEid)?.attributes?.unit_of_measurement || stAttr(hass, `sensor.${PFX}electricity_status`, 'currency') || (stVal(hass, `select.${PFX}currency`) === 'EUR' ? 'EUR' : 'USD');
+      s2Meta.append(el('span', `Local cost today: ${fmtCost(hass, localCostEid, localCur)}`));
+    }
     s2.append(s2Meta);
     flow.append(s2, el('div', '›', 'flow-arrow'));
 

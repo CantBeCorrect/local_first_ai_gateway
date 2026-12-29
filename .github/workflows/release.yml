@@ -149,6 +149,7 @@ jobs:
           python tests/ha/test_performance_card.py
           python tests/ha/test_models_card.py
           python tests/ha/test_pipeline_cards.py
+          python tests/ha/test_statistics_card.py
   windows_agent:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-validation/v1.5.0' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/'))
     runs-on: windows-latest

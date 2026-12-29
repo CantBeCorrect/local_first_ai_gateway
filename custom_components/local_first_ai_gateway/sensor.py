@@ -98,9 +98,9 @@ def usage_value(period, route, key):
     return lambda d: d.get("usage", {}).get(period, {}).get(route, {}).get(key)
 
 
-def usage_attributes(d):
-    today = d.get("usage", {}).get("today", {})
-    return {"models": today.get("models", []), "fallback_reasons": today.get("fallbackReasons", {})}
+def usage_attributes(d, period="today"):
+    data = d.get("usage", {}).get(period, {})
+    return {"models": data.get("models", []), "fallback_reasons": data.get("fallbackReasons", {})}
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -141,7 +141,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
             ("inputTokens", "input_tokens", None, 0, "mdi:text-box-outline"),
             ("outputTokens", "output_tokens", None, 0, "mdi:text-box-check-outline"),
         ):
-            stats.append(GatewaySensor(entry, "status", f"cloud_{period}_{suffix}", f"Cloud {period} {suffix.replace('_', ' ')}", usage_value(period, "cloud", key), usage_attributes if period == "today" and key in ("knownCostUsd", "knownCostEur") else None, unit, precision=prec, icon=ico))
+            stats.append(GatewaySensor(entry, "status", f"cloud_{period}_{suffix}", f"Cloud {period} {suffix.replace('_', ' ')}", usage_value(period, "cloud", key), (usage_attributes if period == "today" else (lambda d: usage_attributes(d, "month"))) if key in ("knownCostUsd", "knownCostEur") else None, unit, precision=prec, icon=ico))
     for key, name, ico in (
         ("waiting", "Waiting", "mdi:clock-outline"),
         ("running", "Running", "mdi:play-circle-outline"),

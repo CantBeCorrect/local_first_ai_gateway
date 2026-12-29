@@ -161,6 +161,18 @@ views:
         columns: 6
         rows: 1
     - type: tile
+      entity: sensor.local_first_ai_gateway_local_today_total_electricity_cost
+      name: Local cost today
+      icon: mdi:lightning-bolt
+      color: green
+      visibility:
+      - condition: state
+        entity: sensor.local_first_ai_gateway_electricity_status
+        state: configured
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
       entity: sensor.local_first_ai_gateway_voice_p50_gateway_ms
       name: Voice p50 latency
       icon: mdi:microphone-outline
@@ -392,376 +404,64 @@ views:
         columns: full
         rows: auto
   - type: grid
-    column_span: 1
+    column_span: 3
     cards:
-    - type: heading
-      heading: Today (UTC)
-      heading_style: subtitle
-    - type: tile
-      entity: sensor.local_first_ai_gateway_local_today_successes
-      name: Local ok
-      icon: mdi:chip
-      color: green
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: sensor.local_first_ai_gateway_cloud_today_successes
-      name: Cloud ok
-      icon: mdi:cloud-check-outline
-      color: blue
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: sensor.local_first_ai_gateway_local_today_average_latency_seconds
-      name: Local avg
-      icon: mdi:timer-outline
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: sensor.local_first_ai_gateway_cloud_today_average_latency_seconds
-      name: Cloud avg
-      icon: mdi:timer-outline
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: entities
-      title: Today breakdown
-      show_header_toggle: false
+    - type: custom:local-first-ai-gateway-statistics
+      title: Statistics & Costs
       entities:
-      - entity: sensor.local_first_ai_gateway_local_today_attempts
-        name: Local attempts
-      - entity: sensor.local_first_ai_gateway_local_today_failures
-        name: Local failures
-      - entity: sensor.local_first_ai_gateway_cloud_today_attempts
-        name: Cloud attempts
-      - entity: sensor.local_first_ai_gateway_cloud_today_failures
-        name: Cloud failures
-      - type: conditional
-        conditions:
-        - entity: select.local_first_ai_gateway_currency
-          state: USD
-        row:
-          entity: sensor.local_first_ai_gateway_cloud_today_known_cost_usd
-          name: Cloud cost (USD)
-      - type: conditional
-        conditions:
-        - entity: select.local_first_ai_gateway_currency
-          state: EUR
-        row:
-          entity: sensor.local_first_ai_gateway_cloud_today_known_cost_eur
-          name: Cloud cost (EUR)
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_today_active_electricity_cost
-          name: Local active inference cost
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_today_wake_cooldown_electricity_cost
-          name: Local wake & cooldown cost
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_today_base_price_share
-          name: Local base-price share (daily)
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_today_total_electricity_cost
-          name: Local total electricity cost
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_today_total_kwh
-          name: Local energy used (today)
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_today_active_kwh
-          name: Local active energy (today)
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_today_wake_cooldown_kwh
-          name: Local wake & cooldown energy (today)
-      - entity: sensor.local_first_ai_gateway_cloud_today_unknown_cost
-        name: Unknown-cost calls
-      - entity: sensor.local_first_ai_gateway_cloud_today_input_tokens
-        name: Cloud input tokens
-      - entity: sensor.local_first_ai_gateway_cloud_today_output_tokens
-        name: Cloud output tokens
+        today:
+        - sensor.local_first_ai_gateway_local_today_attempts
+        - sensor.local_first_ai_gateway_local_today_successes
+        - sensor.local_first_ai_gateway_local_today_failures
+        - sensor.local_first_ai_gateway_local_today_average_latency_seconds
+        - sensor.local_first_ai_gateway_local_today_active_electricity_cost
+        - sensor.local_first_ai_gateway_local_today_wake_cooldown_electricity_cost
+        - sensor.local_first_ai_gateway_local_today_base_price_share
+        - sensor.local_first_ai_gateway_local_today_total_electricity_cost
+        - sensor.local_first_ai_gateway_local_today_active_kwh
+        - sensor.local_first_ai_gateway_local_today_wake_cooldown_kwh
+        - sensor.local_first_ai_gateway_local_today_total_kwh
+        - sensor.local_first_ai_gateway_cloud_today_attempts
+        - sensor.local_first_ai_gateway_cloud_today_successes
+        - sensor.local_first_ai_gateway_cloud_today_failures
+        - sensor.local_first_ai_gateway_cloud_today_average_latency_seconds
+        - sensor.local_first_ai_gateway_cloud_today_known_cost_usd
+        - sensor.local_first_ai_gateway_cloud_today_known_cost_eur
+        - sensor.local_first_ai_gateway_cloud_today_unknown_cost
+        - sensor.local_first_ai_gateway_cloud_today_input_tokens
+        - sensor.local_first_ai_gateway_cloud_today_output_tokens
+        month:
+        - sensor.local_first_ai_gateway_local_month_attempts
+        - sensor.local_first_ai_gateway_local_month_successes
+        - sensor.local_first_ai_gateway_local_month_failures
+        - sensor.local_first_ai_gateway_local_month_average_latency_seconds
+        - sensor.local_first_ai_gateway_local_month_active_electricity_cost
+        - sensor.local_first_ai_gateway_local_month_wake_cooldown_electricity_cost
+        - sensor.local_first_ai_gateway_local_month_base_price_share
+        - sensor.local_first_ai_gateway_local_month_total_electricity_cost
+        - sensor.local_first_ai_gateway_local_month_active_kwh
+        - sensor.local_first_ai_gateway_local_month_wake_cooldown_kwh
+        - sensor.local_first_ai_gateway_local_month_total_kwh
+        - sensor.local_first_ai_gateway_cloud_month_attempts
+        - sensor.local_first_ai_gateway_cloud_month_successes
+        - sensor.local_first_ai_gateway_cloud_month_failures
+        - sensor.local_first_ai_gateway_cloud_month_average_latency_seconds
+        - sensor.local_first_ai_gateway_cloud_month_known_cost_usd
+        - sensor.local_first_ai_gateway_cloud_month_known_cost_eur
+        - sensor.local_first_ai_gateway_cloud_month_unknown_cost
+        - sensor.local_first_ai_gateway_cloud_month_input_tokens
+        - sensor.local_first_ai_gateway_cloud_month_output_tokens
+        budgets_and_pricing:
+        - binary_sensor.local_first_ai_gateway_usage_ledger_healthy
+        - binary_sensor.local_first_ai_gateway_cloud_daily_budget_reached
+        - binary_sensor.local_first_ai_gateway_cloud_monthly_budget_reached
+        - sensor.local_first_ai_gateway_electricity_status
+        - sensor.local_first_ai_gateway_pricing_unknown_models
+        - sensor.local_first_ai_gateway_pricing_stale_models
+        - sensor.local_first_ai_gateway_usd_to_eur_rate
+        - button.local_first_ai_gateway_refresh_prices
       grid_options:
-        columns: 12
-        rows: auto
-    - type: history-graph
-      title: Average latency (24h)
-      hours_to_show: 24
-      entities:
-      - entity: sensor.local_first_ai_gateway_local_today_average_latency_seconds
-        name: Local
-      - entity: sensor.local_first_ai_gateway_cloud_today_average_latency_seconds
-        name: Cloud
-      grid_options:
-        columns: 12
-        rows: auto
-  - type: grid
-    column_span: 1
-    cards:
-    - type: heading
-      heading: This month (UTC)
-      heading_style: subtitle
-    - type: tile
-      entity: sensor.local_first_ai_gateway_local_month_successes
-      name: Local ok
-      icon: mdi:chip
-      color: green
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: sensor.local_first_ai_gateway_cloud_month_successes
-      name: Cloud ok
-      icon: mdi:cloud-check-outline
-      color: blue
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: sensor.local_first_ai_gateway_cloud_month_known_cost_usd
-      name: Month cost (USD)
-      icon: mdi:currency-usd
-      color: amber
-      visibility:
-      - condition: state
-        entity: select.local_first_ai_gateway_currency
-        state: USD
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: sensor.local_first_ai_gateway_cloud_month_known_cost_eur
-      name: Month cost (EUR)
-      icon: mdi:currency-eur
-      color: amber
-      visibility:
-      - condition: state
-        entity: select.local_first_ai_gateway_currency
-        state: EUR
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: binary_sensor.local_first_ai_gateway_usage_ledger_healthy
-      name: Usage ledger
-      icon: mdi:database-check-outline
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: entities
-      title: Month breakdown
-      show_header_toggle: false
-      entities:
-      - entity: sensor.local_first_ai_gateway_local_month_attempts
-        name: Local attempts
-      - entity: sensor.local_first_ai_gateway_local_month_failures
-        name: Local failures
-      - entity: sensor.local_first_ai_gateway_local_month_average_latency_seconds
-        name: Local avg latency
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_month_active_electricity_cost
-          name: Local active inference cost
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_month_wake_cooldown_electricity_cost
-          name: Local wake & cooldown cost
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_month_base_price_share
-          name: Local base-price share (month)
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_month_total_electricity_cost
-          name: Local total electricity cost
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_month_total_kwh
-          name: Local energy used (month)
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_month_active_kwh
-          name: Local active energy (month)
-      - type: conditional
-        conditions:
-        - entity: sensor.local_first_ai_gateway_electricity_status
-          state: configured
-        row:
-          entity: sensor.local_first_ai_gateway_local_month_wake_cooldown_kwh
-          name: Local wake & cooldown energy (month)
-      - entity: number.local_first_ai_gateway_electricity_psu_efficiency_percent
-        name: PSU efficiency (%)
-      - entity: text.local_first_ai_gateway_electricity_desktop_energy_entity
-        name: Desktop cumulative energy sensor
-      - entity: text.local_first_ai_gateway_electricity_desktop_power_entity
-        name: Desktop power sensor
-      - entity: text.local_first_ai_gateway_electricity_base_price_entity
-        name: Monthly base price entity
-      - entity: text.local_first_ai_gateway_electricity_price_entity
-        name: Price per kWh entity
-      - entity: text.local_first_ai_gateway_electricity_house_daily_energy_entity
-        name: House daily energy sensor
-      - entity: sensor.local_first_ai_gateway_cloud_month_attempts
-        name: Cloud attempts
-      - entity: sensor.local_first_ai_gateway_cloud_month_failures
-        name: Cloud failures
-      - entity: sensor.local_first_ai_gateway_cloud_month_average_latency_seconds
-        name: Cloud avg latency
-      - entity: sensor.local_first_ai_gateway_cloud_month_unknown_cost
-        name: Unknown-cost calls
-      - entity: sensor.local_first_ai_gateway_cloud_month_input_tokens
-        name: Cloud input tokens
-      - entity: sensor.local_first_ai_gateway_cloud_month_output_tokens
-        name: Cloud output tokens
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: history-graph
-      title: Estimated cloud cost (USD · 24h)
-      hours_to_show: 24
-      entities:
-      - entity: sensor.local_first_ai_gateway_cloud_today_known_cost_usd
-        name: Today
-      - entity: sensor.local_first_ai_gateway_cloud_month_known_cost_usd
-        name: Month
-      visibility:
-      - condition: state
-        entity: select.local_first_ai_gateway_currency
-        state: USD
-      grid_options:
-        columns: 12
-        rows: auto
-    - type: history-graph
-      title: Estimated cloud cost (EUR · 24h)
-      hours_to_show: 24
-      entities:
-      - entity: sensor.local_first_ai_gateway_cloud_today_known_cost_eur
-        name: Today
-      - entity: sensor.local_first_ai_gateway_cloud_month_known_cost_eur
-        name: Month
-      visibility:
-      - condition: state
-        entity: select.local_first_ai_gateway_currency
-        state: EUR
-      grid_options:
-        columns: 12
-        rows: auto
-  - type: grid
-    column_span: 1
-    cards:
-    - type: heading
-      heading: Budgets & effective prices
-      heading_style: subtitle
-    - type: tile
-      entity: binary_sensor.local_first_ai_gateway_cloud_daily_budget_reached
-      name: Daily cap
-      icon: mdi:cash-lock
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: binary_sensor.local_first_ai_gateway_cloud_monthly_budget_reached
-      name: Monthly cap
-      icon: mdi:cash-lock
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: sensor.local_first_ai_gateway_pricing_unknown_models
-      name: Unknown prices
-      icon: mdi:tag-off-outline
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: sensor.local_first_ai_gateway_pricing_stale_models
-      name: Stale prices
-      icon: mdi:tag-alert-outline
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: sensor.local_first_ai_gateway_usd_to_eur_rate
-      name: USD → EUR rate
-      icon: mdi:swap-horizontal
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: tile
-      entity: button.local_first_ai_gateway_refresh_prices
-      name: Refresh prices
-      icon: mdi:refresh
-      tap_action:
-        action: perform-action
-        perform_action: button.press
-        target:
-          entity_id: button.local_first_ai_gateway_refresh_prices
-      grid_options:
-        columns: 6
-        rows: 1
-    - type: markdown
-      title: Model prices per million tokens
-      content: |
-        {% set entity = 'sensor.local_first_ai_gateway_pricing_unknown_models' %}
-        {% for m in state_attr(entity, 'models') or [] %}
-        {% set q = m.displayQuote or {} %}
-        - **{{ m.provider | e }}/{{ m.model | e }}**: {% if q.input is defined and q.input is not none and q.output is not none %}{{ '%.4f' | format(q.input) }} / {{ '%.4f' | format(q.output) }} {{ q.currency | e }}{% else %}Unknown{% endif %} ({{ m.quote.source | e }}{% if m.quote.stale %}, stale{% endif %})
-        {% else %}
-        No pricing data available.
-        {% endfor %}
-
-        {% for src in state_attr(entity, 'sources') or [] %}
-        - {{ src.source | e }}: {% if src.lastSuccess %}{{ src.lastSuccess[:16] | replace('T', ' ') }} UTC{% else %}never refreshed{% endif %}{% if src.error %} · failed{% endif %}
-        {% endfor %}
-
-        *Cloud costs are estimated from token usage. Local electricity cost (active inference, amortized wake & cooldown, and daily base-price share) is shown when optional electricity sensors are configured in Configuration → Power, Budgets & Ops.*
-      grid_options:
-        columns: 12
+        columns: full
         rows: auto
 
 - title: AI Gateway · Configuration
@@ -1031,6 +731,12 @@ views:
         - switch.local_first_ai_gateway_automatic_pricing_enabled
         - number.local_first_ai_gateway_pricing_refresh_hours
         - number.local_first_ai_gateway_pricing_max_age_hours
+        - text.local_first_ai_gateway_electricity_price_entity
+        - text.local_first_ai_gateway_electricity_base_price_entity
+        - text.local_first_ai_gateway_electricity_desktop_power_entity
+        - text.local_first_ai_gateway_electricity_desktop_energy_entity
+        - text.local_first_ai_gateway_electricity_house_daily_energy_entity
+        - number.local_first_ai_gateway_electricity_psu_efficiency_percent
         - switch.local_first_ai_gateway_automatic_updates_enabled
         - switch.local_first_ai_gateway_windows_automatic_updates_enabled
         - switch.local_first_ai_gateway_windows_update_before_restore

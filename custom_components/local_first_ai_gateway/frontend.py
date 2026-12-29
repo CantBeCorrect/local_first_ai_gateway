@@ -14,6 +14,7 @@ DYNAMIC_ENTITIES_URL = "/local_first_ai_gateway/frontend/dynamic-entities-card.j
 OVERVIEW_URL = "/local_first_ai_gateway/frontend/overview-card.js"
 PIPELINE_URL = "/local_first_ai_gateway/frontend/pipeline-card.js"
 LEARNED_SENTENCES_URL = "/local_first_ai_gateway/frontend/learned-sentences-card.js"
+STATISTICS_URL = "/local_first_ai_gateway/frontend/statistics-card.js"
 
 _VERSION: str | None = None
 MODULE_URL = URL
@@ -23,6 +24,7 @@ DYNAMIC_ENTITIES_MODULE_URL = DYNAMIC_ENTITIES_URL
 OVERVIEW_MODULE_URL = OVERVIEW_URL
 PIPELINE_MODULE_URL = PIPELINE_URL
 LEARNED_SENTENCES_MODULE_URL = LEARNED_SENTENCES_URL
+STATISTICS_MODULE_URL = STATISTICS_URL
 
 
 def _read_manifest_version() -> str:
@@ -30,7 +32,7 @@ def _read_manifest_version() -> str:
 
 
 def _set_version(version: str) -> str:
-    global _VERSION, MODULE_URL, PROVIDERS_MODULE_URL, MODELS_MODULE_URL, DYNAMIC_ENTITIES_MODULE_URL, OVERVIEW_MODULE_URL, PIPELINE_MODULE_URL, LEARNED_SENTENCES_MODULE_URL
+    global _VERSION, MODULE_URL, PROVIDERS_MODULE_URL, MODELS_MODULE_URL, DYNAMIC_ENTITIES_MODULE_URL, OVERVIEW_MODULE_URL, PIPELINE_MODULE_URL, LEARNED_SENTENCES_MODULE_URL, STATISTICS_MODULE_URL
     _VERSION = version
     MODULE_URL = URL + "?v=" + version
     PROVIDERS_MODULE_URL = PROVIDERS_URL + "?v=" + version
@@ -39,6 +41,7 @@ def _set_version(version: str) -> str:
     OVERVIEW_MODULE_URL = OVERVIEW_URL + "?v=" + version
     PIPELINE_MODULE_URL = PIPELINE_URL + "?v=" + version
     LEARNED_SENTENCES_MODULE_URL = LEARNED_SENTENCES_URL + "?v=" + version
+    STATISTICS_MODULE_URL = STATISTICS_URL + "?v=" + version
     return version
 
 
@@ -68,6 +71,7 @@ async def async_register_frontend(hass):
         StaticPathConfig(OVERVIEW_URL, str(path.with_name("overview-card.js")), False),
         StaticPathConfig(PIPELINE_URL, str(path.with_name("pipeline-card.js")), False),
         StaticPathConfig(LEARNED_SENTENCES_URL, str(path.with_name("learned-sentences-card.js")), False),
+        StaticPathConfig(STATISTICS_URL, str(path.with_name("statistics-card.js")), False),
     ])
     add_extra_js_url(hass, PERFORMANCE_URL + "?v=" + get_version())
     add_extra_js_url(hass, MODULE_URL)
@@ -77,9 +81,10 @@ async def async_register_frontend(hass):
     add_extra_js_url(hass, OVERVIEW_MODULE_URL)
     add_extra_js_url(hass, PIPELINE_MODULE_URL)
     add_extra_js_url(hass, LEARNED_SENTENCES_MODULE_URL)
+    add_extra_js_url(hass, STATISTICS_MODULE_URL)
     hass.data[marker] = True
     import logging
     logging.getLogger(__name__).info(
-        "Registered gateway frontend modules: %s, %s, %s, %s, %s, %s",
-        MODULE_URL, PROVIDERS_MODULE_URL, MODELS_MODULE_URL, DYNAMIC_ENTITIES_MODULE_URL, OVERVIEW_MODULE_URL, PIPELINE_MODULE_URL,
+        "Registered gateway frontend modules: %s, %s, %s, %s, %s, %s, %s",
+        MODULE_URL, PROVIDERS_MODULE_URL, MODELS_MODULE_URL, DYNAMIC_ENTITIES_MODULE_URL, OVERVIEW_MODULE_URL, PIPELINE_MODULE_URL, STATISTICS_MODULE_URL,
     )
