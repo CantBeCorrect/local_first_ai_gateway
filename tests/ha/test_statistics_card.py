@@ -214,7 +214,7 @@ def main():
 
         # Switch to This Month (UTC) and 7d window
         card.get_by_role("tab", name="This Month (UTC)").click()
-        card.get_by_text("€5.00", exact=True).wait_for()
+        card.get_by_text("€5.00", exact=True).first.wait_for()
         card.get_by_text("€1.25", exact=True).first.wait_for()
         card.get_by_text("wake timeout × 12", exact=True).wait_for()
         card.get_by_role("button", name="7d", exact=True).click()
