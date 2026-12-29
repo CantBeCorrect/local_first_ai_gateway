@@ -13,6 +13,7 @@ using LocalFirstAiGateway.Routing;
 using LocalFirstAiGateway.Management;
 using LocalFirstAiGateway.Scheduling;
 using LocalFirstAiGateway.Power;
+using LocalFirstAiGateway.Web;
 using Microsoft.AspNetCore.Http.Features;
 
 // Explicit offline recovery command: never print or overwrite plaintext credentials.
@@ -326,10 +327,15 @@ app.Use(async (ctx, next) => {
     }
     var observed = CurrentSettings();
     var requestStamp = Stamp();
+    bool isZeroLog = ConversationPrivacy.IsZeroLog(ctx.Request.Headers);
+    if (isZeroLog) {
+        ctx.Response.Headers.CacheControl = "no-store";
+        ctx.Response.Headers[ConversationPrivacy.ScopeHeaderName] = ConversationPrivacy.ZeroLogHeaderValue;
+    }
     RequestObservation? observation = null;
-    var voiceSession = isWork ? scheduler.VoiceProcessingSession() : null;
-    var voiceCorrelation = isWork ? scheduler.VoiceCorrelationSession() : null;
-    if (isWork && (voiceSession is not null || voiceCorrelation is not null || observed.HistoryEnabled || ctx.Request.Path == "/api/chat" || ctx.Request.Path == "/v1/chat/completions")) {
+    var voiceSession = isWork && !isZeroLog ? scheduler.VoiceProcessingSession() : null;
+    var voiceCorrelation = isWork && !isZeroLog ? scheduler.VoiceCorrelationSession() : null;
+    if (isWork && !isZeroLog && (voiceSession is not null || voiceCorrelation is not null || observed.HistoryEnabled || ctx.Request.Path == "/api/chat" || ctx.Request.Path == "/v1/chat/completions")) {
         observation = new RequestObservation(ctx, observed.HistoryEnabled && observed.HistoryContentEnabled);
         observation.SetToolRouteObserver((route, calls) => toolRouteLedger.RecordFromToolCalls(route, calls));
         if (voiceCorrelation is not null) {
@@ -1428,6 +1434,7 @@ app.MapPost("/gateway/agent/heartbeat",
 app.MapPost("/gateway/agent/restore",
     (Func<HttpContext, Task<IResult>>)(ctx => AgentEndpoint(ctx, true)));
 app.MapGet("/", () => Results.Text("Ollama is running"));
+app.MapGet("/private", PrivateChatPage.WriteAsync);
 app.MapGet("/health", () => Results.Json(new { status = "ok", service = "local-first-ai-gateway" }));
 app.MapGet("/gateway/status", async (CancellationToken ct) => {
     var reachable = await Probe(ct);
@@ -1592,12 +1599,17 @@ app.MapFallback("{**path}", async ctx => {
                 await Error(ctx, 400, "Invalid inference JSON."); return;
             }
         }
-        bool localOnly=ctx.Request.Headers.TryGetValue("X-Gateway-Privacy", out var privacy);
-        if (localOnly && (privacy.Count != 1 || privacy.ToString() != "local-only")) { await Error(ctx, 400, "X-Gateway-Privacy only accepts local-only."); return; }
-        bool inputTainted = ConversationPrivacy.HasLocalOnlyTaint(input);
+        if (!ConversationPrivacy.TryParsePrivacyHeader(ctx.Request.Headers, out bool localOnly, out bool zeroLog)) {
+            await Error(ctx, 400, "X-Gateway-Privacy only accepts local-only or zero-log."); return;
+        }
+        if (zeroLog) {
+            ctx.Response.Headers.CacheControl = "no-store";
+            ctx.Response.Headers[ConversationPrivacy.ScopeHeaderName] = ConversationPrivacy.ZeroLogHeaderValue;
+        }
+        bool inputTainted = !zeroLog && ConversationPrivacy.HasLocalOnlyTaint(input);
         if (inputTainted) localOnly = true;
-        var observation = RequestObservation.Get(ctx);
-        var assist = input is not null && path == "/api/chat" ? AssistContext.Extract(input) : null;
+        var observation = zeroLog ? null : RequestObservation.Get(ctx);
+        var assist = !zeroLog && input is not null && path == "/api/chat" ? AssistContext.Extract(input) : null;
         if (assist is not null) {
             body = JsonSerializer.SerializeToUtf8Bytes(input);
             if (observation is not null) {
@@ -1609,18 +1621,19 @@ app.MapFallback("{**path}", async ctx => {
         }
         var endpointPolicy=EndpointPolicy.For(path);
         int privateFallbackWait = settings.Profiles.TryGetValue(profile?.Name is "instant" or "voice" ? "voice-private" : "private-interactive", out var privProf) ? privProf.LocalWaitSeconds : 180;
-        (profile,priority)=endpointPolicy.ResolveAdmission(profile,priority,ctx.Request.Headers.ContainsKey("X-Gateway-Priority"),localOnly,inputTainted ? privateFallbackWait : 0);
+        (profile,priority)=endpointPolicy.ResolveAdmission(profile,priority,ctx.Request.Headers.ContainsKey("X-Gateway-Priority"),localOnly,(inputTainted || zeroLog) ? privateFallbackWait : 0);
         long configRevision; lock(admission) configRevision=store.Current.Revision;
         var target = router.ResolveTarget(profile, input, configRevision, alias);
         observation?.ApplyTarget(target);
         if(profile?.Name=="eventually") {
+            if (zeroLog) { await Error(ctx, 400, "Zero-log privacy mode cannot use the deferred eventually profile."); return; }
             ReconcileBackground(path,null,null,priority,false,router.ResidencyEpoch);
             if(!endpointPolicy.DurableText) { await Error(ctx,400,"Eventually is not supported for this endpoint; use a synchronous profile or an explicit local model."); return; }
             await SubmitSynchronousEventually(ctx,input!,profile,alias!,observation,ct); return;
         }
         // A voice hint is only an opt-in presentation preference. It cannot grant
         // cloud permission or change priority, and raw/private profiles are untouched.
-        if(input is not null && path=="/api/chat" && profile?.Name=="instant" && settings.VoiceResponseTargetWords>0 &&
+        if(!zeroLog && input is not null && path=="/api/chat" && profile?.Name=="instant" && settings.VoiceResponseTargetWords>0 &&
             (ctx.Request.Headers.TryGetValue("X-Gateway-Source",out var voiceSource) && voiceSource.Count==1 && voiceSource.ToString()=="voice" || scheduler.VoiceProcessingSession() is not null))
             VoiceResponsePolicy.Apply(input,settings.VoiceResponseTargetWords);
         if (observation is not null) {
@@ -1652,7 +1665,8 @@ app.MapFallback("{**path}", async ctx => {
         // Evidence-based voice duplicate suppression and clarification (zero GPU work, €0 cloud cost).
         // Diagnostic [lfag-v1:...] labels never authorize wake ownership; only authenticated one-use
         // arbitration references ([lfag-arb-v1:...]) carry shared-wake decisions.
-        bool isVoiceDedupEligible = settings.VoiceDuplicateUtteranceWindowMilliseconds > 0
+        bool isVoiceDedupEligible = !zeroLog
+            && settings.VoiceDuplicateUtteranceWindowMilliseconds > 0
             && path == "/api/chat"
             && input is not null
             && (profile?.Name is "voice" or "voice-private"
@@ -1739,7 +1753,7 @@ app.MapFallback("{**path}", async ctx => {
                 return;
             }
         }
-        if (settings.VoiceLocalAcknowledgements && profile?.Name is ("voice" or "voice-private") &&
+        if (!zeroLog && settings.VoiceLocalAcknowledgements && profile?.Name is ("voice" or "voice-private") &&
             assist?.Satellite is string ackSatellite && scheduler.VoiceSessionFor(ackSatellite) is {} ackSession &&
             acknowledgements.Consume(input!, assist, ackSession.Id) is string reply) {
             const string route = "verified_acknowledgement";
@@ -1766,7 +1780,7 @@ app.MapFallback("{**path}", async ctx => {
             bool stabilized = observation?.StabilizeSystemTimestamp(input) ?? PromptCacheNormalizer.StabilizeSystemTimestamp(input);
             if (stabilized) {
                 body = JsonSerializer.SerializeToUtf8Bytes(input);
-            } else if (profile?.Name is "voice" or "voice-private" && PromptCacheNormalizer.FindUnstabilizedTimeOffset(input) is int timeOffset) {
+            } else if (!zeroLog && profile?.Name is "voice" or "voice-private" && PromptCacheNormalizer.FindUnstabilizedTimeOffset(input) is int timeOffset) {
                 log.LogInformation("PromptCacheNormalizer found unstabilized clock-like pattern in voice system prompt at charOffset={Offset}", timeOffset);
             }
         }
@@ -1789,7 +1803,7 @@ app.MapFallback("{**path}", async ctx => {
         // Buffered inference has no tool execution and no published stream. Only
         // this explicitly opted-in path can be transparently replayed on preemption.
         bool windowsUpdatingEarly; lock (admission) windowsUpdatingEarly = operations.WindowsUpdateActive;
-        if(settings.PreemptBufferedForInstant && priority!=InferencePriority.Instant && input is not null && body is not null && CanPreemptBuffered(path,input) &&
+        if(!zeroLog && settings.PreemptBufferedForInstant && priority!=InferencePriority.Instant && input is not null && body is not null && CanPreemptBuffered(path,input) &&
            profile is null) {
             if(windowsUpdatingEarly) { await Error(ctx,503,"Gateway is draining or in maintenance mode."); return; }
             await RunPreemptibleGeneration(ctx,body,input,null,priority,observation,ct);
@@ -1813,7 +1827,7 @@ app.MapFallback("{**path}", async ctx => {
         // UsesNativeLocalDispatch is true for every raw model.
         if(profile is null) throw new InvalidOperationException("Missing hybrid routing profile.");
         var id = observation?.Id ?? Guid.NewGuid();
-        ctx.Response.Headers["X-Gateway-Request-Id"] = id.ToString();
+        if (!zeroLog) ctx.Response.Headers["X-Gateway-Request-Id"] = id.ToString();
         var effectiveLocalModel = !string.IsNullOrEmpty(target.CanonicalModel) ? target.CanonicalModel : router.LocalModel;
         var local = (JsonObject)input!.DeepClone(); local["model"] = effectiveLocalModel;
         if(scheduler.Snapshot().VoiceSessionCount>0 && priority==InferencePriority.Instant && (path is "/api/chat" or "/api/generate") && local["keep_alive"] is null) {
@@ -1867,11 +1881,11 @@ app.MapFallback("{**path}", async ctx => {
         bool isVoiceProfile=ResolvedDeliveryPolicy.IsVoiceProfileName(profile.Name);
         bool speculativeProfile=(settings.SpeculativeHandoverEnabled && profile.AllowCloud && router.CloudEnabled && profile.Name is "instant" or "interactive" or "voice")
             || (isVoiceProfile && path=="/api/chat");
-        if (!coldInstant && !desktopProtected && speculativeProfile && endpointPolicy.ChatArbitration && CanSpeculateChat(path,input!) && router.ReadyFor(effectiveLocalModel, requiredContext) && !powerTransition) {
+        if (!zeroLog && !coldInstant && !desktopProtected && speculativeProfile && endpointPolicy.ChatArbitration && CanSpeculateChat(path,input!) && router.ReadyFor(effectiveLocalModel, requiredContext) && !powerTransition) {
             await SpeculateChat(ctx,input!,localBody,alias!,profile,priority,id,observation,ct,contextSelection:contextSelection,target:target,deliveryPolicy:deliveryPolicy);
             return;
         }
-        var replayable=settings.PreemptBufferedForInstant && priority!=InferencePriority.Instant && endpointPolicy.BufferedReplay && CanPreemptBuffered(path,input!);
+        var replayable=!zeroLog && settings.PreemptBufferedForInstant && priority!=InferencePriority.Instant && endpointPolicy.BufferedReplay && CanPreemptBuffered(path,input!);
         var localMaxExecSeconds=settings.LocalMaximumExecutionSecondsFor(profile.Name);
         var original=System.Diagnostics.Stopwatch.GetTimestamp(); var submitted=DateTimeOffset.UtcNow; int preemptions=0;
         using var requestDeadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -1993,6 +2007,10 @@ app.MapFallback("{**path}", async ctx => {
                 observation.AffinityDecision=resourceFallback && keep?"retained_desktop_protected":powerTransition?"power_transition":!router.ReadyForModel(effectiveLocalModel) && router.ConfirmedUnavailableFor(effectiveLocalModel)?"model_unloaded":keep?"retained_after_cloud_win":"retention_disabled";
             }
         }
+        if (zeroLog) {
+            await Error(ctx, 503, "Local execution unavailable; cloud fallback is prohibited in zero-log privacy mode.");
+            return;
+        }
         await router.CloudAsync(ctx, input!, alias!, profile, id, reason, ct, deliveryPolicy: deliveryPolicy);
         if(observation?.LocalAffinity==true) observation.Handover=new HandoverMetrics("local_affinity",null,observation.ExecutionSeconds,settings.HandoverPolicyFor(profile.Name).CloudPenaltyPercent,true,
             observation.AffinityAfter==true && observation.DispatchSucceeded==true,false,observation.Attempts>0,observation.EstimatedApiCostUsd,
@@ -2003,7 +2021,8 @@ app.MapFallback("{**path}", async ctx => {
     } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
         // Client disconnected. Disposing upstream response/request cancels proxy work.
     } catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or SocketException) {
-        log.LogWarning(ex, "Upstream request failed for {Path}", path);
+        if (!ConversationPrivacy.IsZeroLog(ctx.Request.Headers))
+            log.LogWarning(ex, "Upstream request failed for {Path}", path);
         if (!ctx.Response.HasStarted) { ctx.Response.Clear(); await Error(ctx, 502, "Ollama upstream unavailable."); }
         else ctx.Abort();
     }
@@ -3186,7 +3205,7 @@ async Task DispatchNativeLocal(HttpContext ctx,byte[]? body,RoutingProfile? prof
         lease=await pending;
         if(observation is not null) observation.QueueWaitSeconds=System.Diagnostics.Stopwatch.GetElapsedTime(queueStart).TotalSeconds;
         if(lease is null) { await Error(ctx,profile is null?429:503,"Inference queue is full."); return; }
-        ctx.Response.Headers["X-Gateway-Request-Id"]=lease.Id.ToString();
+        if(!ConversationPrivacy.IsZeroLog(ctx.Request.Headers)) ctx.Response.Headers["X-Gateway-Request-Id"]=lease.Id.ToString();
         ctx.Response.Headers["X-Gateway-Route"]="local";
         if(immediate) held=await localGate.WaitAsync(0,budget.Token);
         else { await localGate.WaitAsync(budget.Token); held=true; }
@@ -3254,7 +3273,7 @@ async Task ForwardLocal(HttpContext ctx, byte[]? body, CancellationToken ct,stri
         var elapsedSec = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
         string ownState; Guid? ownWake;
         lock(admission) { ownState = power.OwnershipState; ownWake = power.CurrentWakeId; }
-        var localElec = observation is not null ? electricity.RecordLocalTurn(observation.Id, started, elapsedSec, settings, ownState, ownWake) : null;
+        var localElec = electricity.RecordLocalTurn(observation?.Id ?? Guid.Empty, started, elapsedSec, settings, ownState, ownWake);
         if(observation is not null && localElec is not null) observation.LocalElectricityCost = localElec;
         observation?.FinishDispatch(success,observation.InputTokens,observation.OutputTokens,0m);
         var curElec = electricity.CurrentTelemetry;

@@ -361,16 +361,19 @@ public sealed class ElectricityTracker(TimeProvider? clock = null)
                 double totalKwh = activeKwh + perTurnOverheadKwh;
                 decimal activeCost = (decimal)activeKwh * rate;
                 decimal overheadCost = (decimal)perTurnOverheadKwh * rate;
-                updates[turn.Id] = new LocalElectricityCost(
-                    ActiveKwh: activeKwh,
-                    WakeCooldownKwh: perTurnOverheadKwh,
-                    TotalKwh: totalKwh,
-                    ActiveCost: activeCost,
-                    WakeCooldownCost: overheadCost,
-                    TotalCost: activeCost + overheadCost,
-                    Currency: turnCurrency,
-                    AttributionMode: "owned_wake",
-                    PendingAmortization: false);
+                if (turn.Id != Guid.Empty)
+                {
+                    updates[turn.Id] = new LocalElectricityCost(
+                        ActiveKwh: activeKwh,
+                        WakeCooldownKwh: perTurnOverheadKwh,
+                        TotalKwh: totalKwh,
+                        ActiveCost: activeCost,
+                        WakeCooldownCost: overheadCost,
+                        TotalCost: activeCost + overheadCost,
+                        Currency: turnCurrency,
+                        AttributionMode: "owned_wake",
+                        PendingAmortization: false);
+                }
             }
         }
 

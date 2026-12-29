@@ -8,8 +8,36 @@ namespace LocalFirstAiGateway.Routing;
 
 public static class ConversationPrivacy
 {
+    public const string HeaderName = "X-Gateway-Privacy";
+    public const string ScopeHeaderName = "X-Gateway-Privacy-Scope";
+    public const string LocalOnlyHeaderValue = "local-only";
+    public const string ZeroLogHeaderValue = "zero-log";
     public const string TaintKey = "_gateway_privacy";
     public const string TaintValue = "local_only";
+
+    public static bool TryParsePrivacyHeader(IHeaderDictionary headers, out bool localOnly, out bool zeroLog)
+    {
+        localOnly = false;
+        zeroLog = false;
+        if (!headers.TryGetValue(HeaderName, out var values)) return true;
+        if (values.Count != 1) return false;
+        var raw = values.ToString();
+        if (raw == LocalOnlyHeaderValue)
+        {
+            localOnly = true;
+            return true;
+        }
+        if (raw == ZeroLogHeaderValue)
+        {
+            localOnly = true;
+            zeroLog = true;
+            return true;
+        }
+        return false;
+    }
+
+    public static bool IsZeroLog(IHeaderDictionary headers)
+        => TryParsePrivacyHeader(headers, out _, out var zeroLog) && zeroLog;
 
     private static readonly JsonSerializerOptions CanonicalJsonOptions = new()
     {
