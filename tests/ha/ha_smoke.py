@@ -542,7 +542,7 @@ async def validate_web_lookup():
                 rec = index.EntityRecord("switch.pump", "switch", "Pump", registry_id="reg-pump",
                                          labels=("ai_gateway_protected",))
                 suite.index = index.EntityMetadataIndex(lambda: [rec])
-                suite.policy = dynamic.ScopePolicy(replace(config, v2=True))
+                suite.policy = dynamic.ScopePolicy(replace(config, v2=True, tool_schema="extended"))
                 suite.state_reader = SimpleNamespace(
                     is_exposed=lambda *_: True, can_read=lambda *_: True, can_control=lambda *_: True,
                     get_state=lambda eid: tools.LiveEntityState(eid, "on"),
