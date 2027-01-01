@@ -538,7 +538,7 @@ def main():
         card.get_by_role("switch", name="Stage 4 · VoxLock TSE (Windows CPU)", exact=True).click()
         assert page.evaluate("serviceCalls.some(c=>c.data.entity_id==='switch.local_first_ai_gateway_audio_gpu_tse_enabled' && c.service==='turn_off')")
         card.get_by_role("button", name="Basic", exact=True).click()
-        page.get_by_label("Desktop Whisper GGML model", exact=True).select_option("medium-q5_0")
+        page.get_by_label("Desktop STT model (Whisper / Parakeet / Canary)", exact=True).select_option("medium-q5_0")
         assert page.evaluate("serviceCalls.some(c => c.domain==='select' && c.data.option==='medium-q5_0')")
         page.get_by_role("switch", name="Desktop Whisper GPU acceleration", exact=True).click()
         assert page.evaluate("serviceCalls.some(c => c.domain==='switch' && c.service==='turn_off' && c.data.entity_id==='switch.local_first_ai_gateway_audio_desktop_stt_gpu_enabled')")
