@@ -791,6 +791,14 @@ views:
         - number.local_first_ai_gateway_dynamic_history_max_hours
         - number.local_first_ai_gateway_dynamic_history_max_entities
         - select.local_first_ai_gateway_dynamic_tool_schema
+        - select.local_first_ai_gateway_background_dynamic_tool_schema
+        - select.local_first_ai_gateway_balanced_dynamic_tool_schema
+        - select.local_first_ai_gateway_eventually_dynamic_tool_schema
+        - select.local_first_ai_gateway_instant_dynamic_tool_schema
+        - select.local_first_ai_gateway_private_dynamic_tool_schema
+        - select.local_first_ai_gateway_private_interactive_dynamic_tool_schema
+        - select.local_first_ai_gateway_voice_dynamic_tool_schema
+        - select.local_first_ai_gateway_voice_private_dynamic_tool_schema
         - number.local_first_ai_gateway_dynamic_reference_minutes
         - text.local_first_ai_gateway_dynamic_label_explicit_only
         - text.local_first_ai_gateway_dynamic_label_protected
