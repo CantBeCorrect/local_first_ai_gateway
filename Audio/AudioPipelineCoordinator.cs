@@ -447,8 +447,10 @@ public sealed class AudioPipelineCoordinator : IDisposable
         bool discardTailOnFinish = false;
 
         // A preview never closes a VoxLock session or competes in the STT race.
-        bool canPreview = !desktopUsesOnnxCpu && cfg.AudioEarlySttEnabled && desktopSttEligible && cfg.AudioDesktopSttGpuEnabled
-            && agentReport is { WhisperPreview: true, WhisperGpuLoaded: true, SidecarRunning: true };
+        // ONNX CPU engines (Canary/Parakeet) use 0 MiB VRAM and support pause-triggered preview reuse too.
+        bool canPreview = cfg.AudioEarlySttEnabled && desktopSttEligible
+            && agentReport is { WhisperPreview: true, SidecarRunning: true }
+            && (desktopUsesOnnxCpu || (cfg.AudioDesktopSttGpuEnabled && agentReport.WhisperGpuLoaded));
         using var previewStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         CancellationTokenSource? inFlightPreviewCts = null;
         Task? previewJob = null;
@@ -471,15 +473,20 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 catch { }
                 if (previewCt.IsCancellationRequested) return;
             }
-            if (prefill != null && !prefill.TryBeginWhisperPreview()) return;
+            bool acquiredPrefillGate = false;
+            if (!desktopUsesOnnxCpu && prefill != null)
+            {
+                if (!prefill.TryBeginWhisperPreview()) return;
+                acquiredPrefillGate = true;
+            }
             var previewStarted = Stopwatch.GetTimestamp();
             previewAttempts++;
             firstPreviewStartOffsetMs ??= Math.Round(Stopwatch.GetElapsedTime(turnStarted, previewStarted).TotalMilliseconds, 2);
             try
             {
-                using var lease = enterGpuWork?.Invoke();
+                using var lease = desktopUsesOnnxCpu ? null : enterGpuWork?.Invoke();
                 var res = await tseClient.FinishDesktopSttAsync(desktopEndpoint!, desktopToken, session, snapshot,
-                    request.Language, "gpu_then_cpu", cfg.AudioDesktopSttModel, cfg.AudioDesktopSttMinFreeVramMiB,
+                    request.Language, desktopUsesOnnxCpu ? "cpu" : "gpu_then_cpu", cfg.AudioDesktopSttModel, cfg.AudioDesktopSttMinFreeVramMiB,
                     TimeSpan.FromMilliseconds(cfg.AudioDesktopSttTimeoutMs), previewCt, new(id, true));
                 if (res is { Error: null })
                 {
@@ -489,7 +496,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 }
             }
             catch (Exception ex) { log.LogDebug("Preview skipped ({Type})", ex.GetType().Name); }
-            finally { prefill?.EndWhisper(); }
+            finally { if (acquiredPrefillGate) prefill?.EndWhisper(); }
         }
 
         void ConsiderPreview(VadUpdate vad)
@@ -506,7 +513,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 superseded = previewJob;
                 inFlightPreviewCts?.Cancel();
             }
-            else if (!pause && (!vad.InSpeech || vad.TotalAudioMs < 1000 || vad.TotalAudioMs - previewAt < 500))
+            else if (!pause && (desktopUsesOnnxCpu || !vad.InSpeech || vad.TotalAudioMs < 1000 || vad.TotalAudioMs - previewAt < 500))
             {
                 return;
             }
@@ -1094,11 +1101,12 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 async Task<EarlyDecode?> ResolveEarlyDecodeAsync(CancellationToken raceCt)
                 {
                     if (!previewEligibleEndpoint) return null;
-                    // If a pause preview covering the final speech is already almost done on GPU,
-                    // wait briefly instead of cancelling it at 90% and re-decoding from scratch.
+                    // If a pause preview covering the final speech is already in flight,
+                    // wait briefly instead of cancelling it mid-decode and re-decoding from scratch.
                     if (previewJob is { IsCompleted: false } pending && inFlightPreviewAt >= lastSpeechAudioMs)
                     {
-                        try { await Task.WhenAny(pending, Task.Delay(200, raceCt)); }
+                        int waitMs = desktopUsesOnnxCpu ? Math.Min(cfg.AudioDesktopSttTimeoutMs, 650) : 200;
+                        try { await Task.WhenAny(pending, Task.Delay(waitMs, raceCt)); }
                         catch (OperationCanceledException) { }
                     }
                     return completedCandidate is Guid id && completedPreviewAt >= lastSpeechAudioMs

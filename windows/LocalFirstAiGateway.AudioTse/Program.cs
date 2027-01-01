@@ -405,8 +405,6 @@ app.MapPost("/stt/finish", (Func<HttpContext, Task<IResult>>)(ctx => RecognizeAs
 async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
 {
     bool tagged = Guid.TryParseExact(ctx.Request.Headers["X-Stt-Preview-Id"].ToString(), "N", out var id);
-    if (preview && (!tagged || !whisperEngine.IsGpuLoaded))
-        return Results.StatusCode(503);
     var sessionId = ctx.Request.Headers["X-Tse-Session-Id"].ToString().Trim();
     var language = ctx.Request.Headers["X-Stt-Language"].ToString().Trim();
     var mode = ctx.Request.Headers["X-Stt-Mode"].ToString().Trim().ToLowerInvariant();
@@ -415,6 +413,9 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
     if (string.IsNullOrEmpty(mode)) mode = "gpu_then_cpu";
     bool allowGpu = mode is "gpu_then_cpu" or "gpu";
     string modelKey = string.IsNullOrEmpty(requestedModel) ? activeWhisperModelKey : requestedModel;
+    bool isOnnxModel = TseModelManager.IsParakeetModelKey(modelKey) || TseModelManager.IsCanaryModelKey(modelKey);
+    if (preview && (!tagged || (!isOnnxModel && !whisperEngine.IsGpuLoaded)))
+        return Results.StatusCode(503);
 
     var whisperModel = modelManager.InspectWhisper(modelKey);
     if (!whisperModel.Ready || !whisperModel.Verified)
@@ -447,7 +448,21 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
     {
         if (TseModelManager.IsParakeetModelKey(whisperModel.Key))
         {
-            if (preview) return Results.StatusCode(503);
+            var pkEntry = tagged && !preview && previewCache.TryTake(id, sessionId, out var pkCached) ? pkCached : null;
+            var pkEvalId = pkEntry is not null && !string.IsNullOrEmpty(sessionId)
+                && string.Equals(pkEntry.Session, sessionId, StringComparison.Ordinal)
+                ? pkEntry.Id
+                : id;
+            var pkCoverage = pkEntry is not null
+                ? pkEntry.EvaluateCoverage(pkEvalId, sessionId, language, whisperModel.Key, audio)
+                : new PreviewCoverageResult(false, "missing", 0f, 0f);
+            if (pkCoverage.Covered && ctx.Request.Headers["X-Stt-Reuse"] == "1")
+            {
+                logger.LogInformation("Parakeet preview reused after endpoint validation (tailSamples={TailSamples} tailPeak={TailPeak:F4} tailRms={TailRms:F4})",
+                    audio.Length - pkEntry!.Samples.Length, pkCoverage.MaxPeak, pkCoverage.MaxRms);
+                return Results.Json(new { text = pkEntry!.Text, backend = "desktop_parakeet_cpu", elapsedMs = 0, reused = true, model = whisperModel.Key, previewReason = "ok" });
+            }
+
             var pkRes = await parakeetEngine.TranscribeAsync(
                 audio,
                 modelManager.ParakeetPreprocessorPath,
@@ -460,6 +475,14 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
             if (pkRes is null)
                 return Results.Json(new { error = "parakeet_transcription_failed" }, statusCode: 503);
 
+            if (preview)
+            {
+                if (!string.IsNullOrWhiteSpace(pkRes.Text))
+                    previewCache.Store(new WhisperPreview(id, sessionId, language,
+                        whisperModel.Key, audio, pkRes.Text, Environment.TickCount64));
+                return Results.Json(new { backend = "desktop_parakeet_cpu", elapsedMs = pkRes.ElapsedMs });
+            }
+
             logger.LogInformation("AudioTse /stt/finish completed: backend=desktop_parakeet_cpu model={Model} elapsedMs={ElapsedMs} samples={Samples} textLen={TextLen}",
                 whisperModel.Key, pkRes.ElapsedMs, audio.Length, pkRes.Text.Length);
             return Results.Json(new
@@ -468,12 +491,26 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
                 backend = "desktop_parakeet_cpu",
                 elapsedMs = pkRes.ElapsedMs,
                 model = whisperModel.Key,
-                previewReason = (string?)null
+                previewReason = tagged ? pkCoverage.Reason : null
             });
         }
         if (TseModelManager.IsCanaryModelKey(whisperModel.Key))
         {
-            if (preview) return Results.StatusCode(503);
+            var cnEntry = tagged && !preview && previewCache.TryTake(id, sessionId, out var cnCached) ? cnCached : null;
+            var cnEvalId = cnEntry is not null && !string.IsNullOrEmpty(sessionId)
+                && string.Equals(cnEntry.Session, sessionId, StringComparison.Ordinal)
+                ? cnEntry.Id
+                : id;
+            var cnCoverage = cnEntry is not null
+                ? cnEntry.EvaluateCoverage(cnEvalId, sessionId, language, whisperModel.Key, audio)
+                : new PreviewCoverageResult(false, "missing", 0f, 0f);
+            if (cnCoverage.Covered && ctx.Request.Headers["X-Stt-Reuse"] == "1")
+            {
+                logger.LogInformation("Canary preview reused after endpoint validation (tailSamples={TailSamples} tailPeak={TailPeak:F4} tailRms={TailRms:F4})",
+                    audio.Length - cnEntry!.Samples.Length, cnCoverage.MaxPeak, cnCoverage.MaxRms);
+                return Results.Json(new { text = cnEntry!.Text, backend = "desktop_canary_cpu", elapsedMs = 0, reused = true, model = whisperModel.Key, previewReason = "ok" });
+            }
+
             var cRes = await canaryEngine.TranscribeAsync(
                 audio,
                 string.IsNullOrEmpty(language) ? null : language,
@@ -487,6 +524,14 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
             if (cRes is null)
                 return Results.Json(new { error = "canary_transcription_failed" }, statusCode: 503);
 
+            if (preview)
+            {
+                if (!string.IsNullOrWhiteSpace(cRes.Text))
+                    previewCache.Store(new WhisperPreview(id, sessionId, language,
+                        whisperModel.Key, audio, cRes.Text, Environment.TickCount64));
+                return Results.Json(new { backend = "desktop_canary_cpu", elapsedMs = cRes.ElapsedMs });
+            }
+
             logger.LogInformation("AudioTse /stt/finish completed: backend=desktop_canary_cpu model={Model} elapsedMs={ElapsedMs} samples={Samples} textLen={TextLen}",
                 whisperModel.Key, cRes.ElapsedMs, audio.Length, cRes.Text.Length);
             return Results.Json(new
@@ -495,7 +540,7 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
                 backend = "desktop_canary_cpu",
                 elapsedMs = cRes.ElapsedMs,
                 model = whisperModel.Key,
-                previewReason = (string?)null
+                previewReason = tagged ? cnCoverage.Reason : null
             });
         }
 

@@ -54,6 +54,7 @@ public static class VoiceNarrationClassifier
         "in welchem raum sich",
         "finde sie im bereich",
         "einen moment",
+        "moment mal",
         "moment, ich",
         "let me search",
         "let me look",
@@ -388,6 +389,7 @@ public static class VoiceNarrationClassifier
         "erledigt",
         "das ist seltsam",
         "das tut mir leid",
+        "es tut mir leid",
         "tut mir leid",
         "entschuldigung",
         "entschuldige",
@@ -402,6 +404,9 @@ public static class VoiceNarrationClassifier
         "ok, ",
         "alright, ",
         "sorry",
+        "i'm sorry",
+        "i am sorry",
+        "i apologize",
         "i'm sorry",
         "i am sorry",
         "i apologize",
@@ -504,12 +509,34 @@ public static class VoiceNarrationClassifier
     {
         foreach (var lead in FalseCompletionLeadIns)
         {
-            int idx = norm.IndexOf(lead, StringComparison.Ordinal);
-            if (idx < 0) continue;
-            var tail = norm[(idx + lead.Length)..];
-            foreach (var part in ControlPastParticiples)
+            int searchFrom = 0;
+            while (searchFrom < norm.Length)
             {
-                if (tail.Contains(part, StringComparison.Ordinal)) return true;
+                int idx = norm.IndexOf(lead, searchFrom, StringComparison.Ordinal);
+                if (idx < 0) break;
+                int tailStart = idx + lead.Length;
+                searchFrom = tailStart;
+                bool allowLeadingComma = lead is "done" or "fertig" or "erledigt";
+                if (allowLeadingComma)
+                {
+                    while (tailStart < norm.Length && (norm[tailStart] == ',' || char.IsWhiteSpace(norm[tailStart])))
+                        tailStart++;
+                }
+                int clauseEnd = norm.IndexOfAny(allowLeadingComma ? ['.', '!', '?', ';'] : ['.', '!', '?', ';', ','], tailStart);
+                var tail = clauseEnd >= 0 ? norm[tailStart..clauseEnd] : norm[tailStart..];
+                foreach (var part in ControlPastParticiples)
+                {
+                    int pIdx = tail.IndexOf(part, StringComparison.Ordinal);
+                    if (pIdx < 0) continue;
+                    var after = tail[(pIdx + part.Length)..];
+                    // Past-state descriptions like "eingeschaltet war" / "ausgeschaltet gewesen"
+                    // report historical device state rather than claiming an executed control action.
+                    if (after.StartsWith(" war", StringComparison.Ordinal) ||
+                        after.StartsWith(" waren", StringComparison.Ordinal) ||
+                        after.StartsWith(" gewesen", StringComparison.Ordinal))
+                        continue;
+                    return true;
+                }
             }
         }
         return false;

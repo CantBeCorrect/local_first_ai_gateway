@@ -28,6 +28,7 @@ _PIPELINE_MARKS = {
     "intent-progress": "intentFirstProgressMonotonic",
     "intent-end": "intentEndMonotonic",
     "tts-start": "ttsStartMonotonic",
+    "tts-end": "firstAudioMonotonic",
 }
 # Older gateways strictly reject unknown keys. Send additions only after
 # capability negotiation, including on the next phase of the first turn.
@@ -716,6 +717,19 @@ class VoiceSessionBridge:
             except Exception:
                 # The internal debug format is optional and may vary by HA version.
                 self.counters["pipeline_timing_errors"] += 1
+        if (
+            wire_phase == "idle"
+            and entity not in self.estimate_only
+            and "playbackFinishMonotonic" not in run["marks"]
+            and "playbackStartMonotonic" not in run["marks"]
+            and "respondingMonotonic" in run["marks"]
+            and ("ttsStartMonotonic" in run["marks"] or "firstAudioMonotonic" in run["marks"])
+        ):
+            # Assist satellites that stream TTS directly (e.g. Voice PE / ESPHome) do not emit
+            # media_player media_content_id updates; fall back to firstAudio/responding start.
+            start_mark = run["marks"].get("firstAudioMonotonic") or run["marks"]["respondingMonotonic"]
+            run["marks"]["playbackStartMonotonic"] = max(run["marks"]["respondingMonotonic"], start_mark)
+            run["marks"]["playbackFinishMonotonic"] = run.get("monotonic_time", time.monotonic())
         endpoint_timing = (self.gateway_capabilities or {}).get("endpointTiming")
         if endpoint_timing and "vadSilenceTargetMs" in run["meta"]:
             payload["vadSilenceTargetMs"] = run["meta"]["vadSilenceTargetMs"]

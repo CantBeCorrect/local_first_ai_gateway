@@ -370,6 +370,25 @@ try {
         throw new Exception("Zero-tool nudge should preserve both discovery and control tools");
     if(VoiceNarrationClassifier.TryBuildActionNudge(zeroToolInput,"Welche Lampe meinst du genau?",out _))
         throw new Exception("Clarification question on Round 1 must not trigger zero-tool nudge");
+    var pastStateMetaReply="Ich habe das Tool get_history verwendet, um die Gesamtdauer abzufragen, in der der Fernseher heute im Zustand eingeschaltet war. Die Abfrage hat jedoch keine Daten geliefert, weshalb ich die Information nicht nennen konnte.";
+    if(VoiceNarrationClassifier.IsUnexecutedActionPromise(zeroToolInput,pastStateMetaReply) ||
+       VoiceNarrationClassifier.TryBuildActionNudge(zeroToolInput,pastStateMetaReply,out _))
+        throw new Exception("Past-state meta-answer mentioning 'eingeschaltet war' in a subordinate clause must not trigger false-completion nudge");
+
+    // Apology lead-in ("Es tut mir leid, ...") followed by an unexecuted check/retry promise must
+    // be held in adaptive streaming so the first sentence is not flushed early and nudge can recover.
+    var tvRetryApology="Es tut mir leid, dass der Fernseher nicht eingeschaltet wurde.";
+    if(!VoiceNarrationClassifier.IsAmbiguousLeadIn(tvRetryApology))
+        throw new Exception("'Es tut mir leid' must be treated as an ambiguous lead-in in adaptive mode");
+    var tvRetryScanner=new NativeChatStreamScanner(allowTools:true,adaptiveBuffering:true,holdTextUntilTerminal:false,holdFalseCompletion:true);
+    var firstSentenceEv=tvRetryScanner.FeedLine(Encoding.UTF8.GetBytes("""{"model":"gemma4:12b","message":{"role":"assistant","content":"Es tut mir leid, dass der Fernseher nicht eingeschaltet wurde."},"done":false}"""));
+    if(firstSentenceEv is not null || tvRetryScanner.UsableVisibleText)
+        throw new Exception("Adaptive scanner must hold short 'Es tut mir leid' sentence instead of flushing early");
+    var promiseEv=tvRetryScanner.FeedLine(Encoding.UTF8.GetBytes("""{"model":"gemma4:12b","message":{"role":"assistant","content":" Ich schaue mir das sofort an. Moment mal, ich prüfe den aktuellen Status des Geräts und versuche es erneut."},"done":false}"""));
+    if(promiseEv is not null || tvRetryScanner.UsableVisibleText)
+        throw new Exception("Adaptive scanner must continue holding once narration/promise tokens arrive");
+    if(!VoiceNarrationClassifier.IsUnexecutedActionPromise(zeroToolInput,tvRetryScanner.AccumulatedVisibleText))
+        throw new Exception("TV apology + check/retry promise must be detected as unexecuted action promise");
 
     // V1 tool schemas (search_entities + control_entities) receive tool-name-accurate nudges.
     var v1ToolsInput=JsonNode.Parse("""{"model":"gateway-voice:latest","stream":true,"messages":[{"role":"user","content":"Mach Hue Go an"}],"tools":[{"type":"function","function":{"name":"search_entities","parameters":{"type":"object"}}},{"type":"function","function":{"name":"control_entities","parameters":{"type":"object"}}}]}""")!.AsObject();

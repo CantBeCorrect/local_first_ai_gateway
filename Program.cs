@@ -529,13 +529,20 @@ app.MapPost("/gateway/manage/voice/prefill", async (PrefillInput input,Cancellat
         if(body==null) return Results.BadRequest();
         // Let normal voice preparation finish. Never load a model, change
         // context, wake a desktop or queue behind a foreground request here.
+        long lastReadinessProbe = 0;
         while(true) {
             work.Token.ThrowIfCancellationRequested();
+            bool readyNow;
             lock(admission) {
                 if(!Allowed()) { outcome="busy"; reason="not_allowed_while_waiting"; return Results.Json(new {outcome,reason}); }
-                if(selected.ReadyFor(model,input.Context) && localGate.Wait(0)) {
+                readyNow = selected.ReadyFor(model,input.Context);
+                if(readyNow && localGate.Wait(0)) {
                     held=true; admitted++; power.ObserveWork(true); break;
                 }
+            }
+            if(!readyNow && (lastReadinessProbe==0 || System.Diagnostics.Stopwatch.GetElapsedTime(lastReadinessProbe).TotalMilliseconds >= 250)) {
+                lastReadinessProbe = System.Diagnostics.Stopwatch.GetTimestamp();
+                try { await selected.RefreshReadiness(work.Token); } catch (Exception) when (!work.Token.IsCancellationRequested) { }
             }
             await Task.Delay(25,work.Token);
         }

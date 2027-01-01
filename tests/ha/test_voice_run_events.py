@@ -238,13 +238,32 @@ class VoiceRunEventBridgeTests(unittest.IsolatedAsyncioTestCase):
             bridge._observe(entity, "idle")
             await hass.drain()
             data = api.calls[-1][1]["data"]
+            self.assertEqual(data["firstAudioMonotonic"], 105.2)
             self.assertEqual(data["playbackStartMonotonic"], 105.4)
+            self.assertEqual(data["playbackFinishMonotonic"], 105.9)
             self.assertEqual(data["deviceActionMonotonic"], 104.5)
             self.assertNotIn("secret", repr(data))
             advance(6)
             bridge._observe(entity, "listening")
             await hass.drain()
             self.assertNotIn("vadSpeechEndMonotonic", api.calls[-1][1]["data"])
+
+            # Direct Assist satellite playback without media_player media_content_id falls back to firstAudio/responding -> idle.
+            events2 = [event("run-start", 6.0, satellite_id=entity, conversation_id="conv2"),
+                       event("stt-start", 6.0),
+                       event("tts-start", 7.1)]
+            hass.data["assist_pipeline"].pipeline_debug["pipeline"]["r2"] = types.SimpleNamespace(events=events2)
+            advance(7.1)
+            bridge._observe(entity, "responding")
+            await hass.drain()
+            events2.append(event("tts-end", 7.3))
+            advance(9.5)
+            bridge._observe(entity, "idle")
+            await hass.drain()
+            data2 = api.calls[-1][1]["data"]
+            self.assertEqual(data2["firstAudioMonotonic"], 107.3)
+            self.assertEqual(data2["playbackStartMonotonic"], 107.3)
+            self.assertEqual(data2["playbackFinishMonotonic"], 109.5)
 
     def test_vad_audio_positions_are_optional_and_independent_of_wall_clock(self):
         for start, end, seconds, expected in [

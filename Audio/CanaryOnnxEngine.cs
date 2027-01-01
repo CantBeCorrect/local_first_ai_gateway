@@ -161,7 +161,7 @@ public sealed class CanaryOnnxEngine : IDisposable
 
         using var prepOpts = CreateSessionOptions(Math.Min(2, intraOpThreads));
         using var encOpts = CreateSessionOptions(intraOpThreads);
-        using var decOpts = CreateSessionOptions(Math.Min(4, intraOpThreads));
+        using var decOpts = CreateSessionOptions(Math.Min(6, intraOpThreads));
 
         InferenceSession? prep = null, enc = null, dec = null;
         try
@@ -198,6 +198,10 @@ public sealed class CanaryOnnxEngine : IDisposable
             LogSeverityLevel = OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR
         };
 
+    private static readonly string[] PrepOutputNames = ["features", "features_lens"];
+    private static readonly string[] EncOutputNames = ["encoder_embeddings", "encoder_mask"];
+    private static readonly string[] DecOutputNames = ["logits", "decoder_hidden_states"];
+
     private string RunInferenceLocked(float[] pcm16k, string? language, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -207,40 +211,31 @@ public sealed class CanaryOnnxEngine : IDisposable
         var tokensVocab = vocab!;
         var map = tokenToId!;
 
+        using var runOpts = new RunOptions();
+
         // 1. Preprocessor: waveforms [1, N], waveforms_lens [1] -> features [1, 128, T], features_lens [1]
-        var waveTensor = new DenseTensor<float>(pcm16k, [1, pcm16k.Length]);
-        var waveLenTensor = new DenseTensor<long>(new long[] { pcm16k.Length }, [1]);
-        using var prepResults = prep.Run([
-            NamedOnnxValue.CreateFromTensor("waveforms", waveTensor),
-            NamedOnnxValue.CreateFromTensor("waveforms_lens", waveLenTensor)
-        ]);
-
-        var featuresVal = prepResults.First(v => v.Name == "features").AsTensor<float>();
-        var featuresLensVal = prepResults.First(v => v.Name == "features_lens").AsTensor<long>();
-        int featBins = featuresVal.Dimensions[1];
-        int featFrames = featuresVal.Dimensions[2];
-        long featLen = featuresLensVal[0];
-
-        var featData = featuresVal is DenseTensor<float> fd ? fd.Buffer.ToArray() : featuresVal.ToArray();
-        var encInputTensor = new DenseTensor<float>(featData, [1, featBins, featFrames]);
-        var encLenTensor = new DenseTensor<long>(new long[] { featLen }, [1]);
+        long[] waveLenArr = [pcm16k.Length];
+        using var waveOrt = OrtValue.CreateTensorValueFromMemory(pcm16k, [1, pcm16k.Length]);
+        using var waveLenOrt = OrtValue.CreateTensorValueFromMemory(waveLenArr, [1]);
+        var prepInputs = new Dictionary<string, OrtValue>(2)
+        {
+            ["waveforms"] = waveOrt,
+            ["waveforms_lens"] = waveLenOrt
+        };
+        using var prepOutputs = prep.Run(runOpts, prepInputs, PrepOutputNames);
 
         ct.ThrowIfCancellationRequested();
 
-        // 2. Encoder: audio_signal [1, 128, T], length [1] -> encoder_embeddings [1, T_enc, 16384], encoder_mask [1, T_enc]
-        using var encResults = enc.Run([
-            NamedOnnxValue.CreateFromTensor("audio_signal", encInputTensor),
-            NamedOnnxValue.CreateFromTensor("length", encLenTensor)
-        ]);
-
-        var encEmbRaw = encResults.First(v => v.Name == "encoder_embeddings").AsTensor<float>();
-        var encMaskRaw = encResults.First(v => v.Name == "encoder_mask").AsTensor<long>();
-        var encEmbDims = encEmbRaw.Dimensions.ToArray();
-        var encMaskDims = encMaskRaw.Dimensions.ToArray();
-        var encEmbTensor = new DenseTensor<float>(
-            encEmbRaw is DenseTensor<float> ed ? ed.Buffer.ToArray() : encEmbRaw.ToArray(), encEmbDims);
-        var encMaskTensor = new DenseTensor<long>(
-            encMaskRaw is DenseTensor<long> md ? md.Buffer.ToArray() : encMaskRaw.ToArray(), encMaskDims);
+        // 2. Encoder (zero-copy OrtValue handoff from preprocessor):
+        // audio_signal [1, 128, T], length [1] -> encoder_embeddings [1, T_enc, D], encoder_mask [1, T_enc]
+        var encInputs = new Dictionary<string, OrtValue>(2)
+        {
+            ["audio_signal"] = prepOutputs[0],
+            ["length"] = prepOutputs[1]
+        };
+        using var encOutputs = enc.Run(runOpts, encInputs, EncOutputNames);
+        var encEmbOrt = encOutputs[0];
+        var encMaskOrt = encOutputs[1];
 
         // 3. Build Canary v2 prompt: [prefix?, <|startofcontext|>, <|startoftranscript|>, <|emo:undefined|>, <|lang|>, <|lang|>, <|pnc|>, <|noitn|>, <|notimestamp|>, <|nodiarize|>]
         string langCode = NormalizeLanguage(language, map);
@@ -256,52 +251,78 @@ public sealed class CanaryOnnxEngine : IDisposable
         promptList.Add(map["<|notimestamp|>"]);
         promptList.Add(map["<|nodiarize|>"]);
 
-        // 4. Autoregressive greedy decoding with KV-cache (decoder_mems [16, 1, mems_len, 1024])
+        // 4. Autoregressive greedy decoding with zero-copy OrtValue KV-cache (decoder_mems [16, 1, mems_len, 1024])
         var emitted = new List<int>(64);
-        long[] currentIds = promptList.ToArray();
-        var memsTensor = new DenseTensor<float>(Array.Empty<float>(), [CacheSlots, 1, 0, KvHiddenSize]);
+        long[] promptIds = promptList.ToArray();
+        long[] singleId = new long[1];
+        OrtValue memsOrt = OrtValue.CreateTensorValueFromMemory(Array.Empty<float>(), [CacheSlots, 1, 0, KvHiddenSize]);
         int maxSteps = Math.Max(1, MaxSequenceLength - promptList.Count);
-
-        for (int step = 0; step < maxSteps; step++)
+        var decInputs = new Dictionary<string, OrtValue>(4)
         {
-            ct.ThrowIfCancellationRequested();
-            var idsTensor = new DenseTensor<long>(currentIds, [1, currentIds.Length]);
-            using var decResults = dec.Run([
-                NamedOnnxValue.CreateFromTensor("input_ids", idsTensor),
-                NamedOnnxValue.CreateFromTensor("encoder_embeddings", encEmbTensor),
-                NamedOnnxValue.CreateFromTensor("encoder_mask", encMaskTensor),
-                NamedOnnxValue.CreateFromTensor("decoder_mems", memsTensor)
-            ]);
+            ["encoder_embeddings"] = encEmbOrt,
+            ["encoder_mask"] = encMaskOrt
+        };
 
-            var logitsTensor = decResults.First(v => v.Name == "logits").AsTensor<float>();
-            var logitsDims = logitsTensor.Dimensions;
-            int vocabLen = logitsDims[^1];
-            int lastPosOffset = (logitsDims.Length >= 2 ? (logitsDims[1] - 1) : 0) * vocabLen;
-            var logitsFlat = logitsTensor is DenseTensor<float> ld ? ld.Buffer.Span : logitsTensor.ToArray().AsSpan();
-            var lastSlice = logitsFlat.Slice(lastPosOffset, vocabLen);
-
-            int bestToken = 0;
-            float bestVal = float.NegativeInfinity;
-            for (int i = 0; i < vocabLen; i++)
+        try
+        {
+            for (int step = 0; step < maxSteps; step++)
             {
-                float v = lastSlice[i];
-                if (v > bestVal)
+                ct.ThrowIfCancellationRequested();
+                long[] curIds = step == 0 ? promptIds : singleId;
+                using var idsOrt = OrtValue.CreateTensorValueFromMemory(curIds, [1, curIds.Length]);
+                decInputs["input_ids"] = idsOrt;
+                decInputs["decoder_mems"] = memsOrt;
+
+                var decOutputs = dec.Run(runOpts, decInputs, DecOutputNames);
+                OrtValue logitsOrt = decOutputs[0];
+                OrtValue nextMemsOrt = decOutputs[1];
+                try
                 {
-                    bestVal = v;
-                    bestToken = i;
+                    var logitsDims = logitsOrt.GetTensorTypeAndShape().Shape;
+                    int vocabLen = (int)logitsDims[^1];
+                    int lastPosOffset = (logitsDims.Length >= 2 ? ((int)logitsDims[1] - 1) : 0) * vocabLen;
+                    var logitsSpan = logitsOrt.GetTensorDataAsSpan<float>();
+                    var lastSlice = logitsSpan.Slice(lastPosOffset, vocabLen);
+
+                    int bestToken = 0;
+                    float bestVal = float.NegativeInfinity;
+                    for (int i = 0; i < vocabLen; i++)
+                    {
+                        float v = lastSlice[i];
+                        if (v > bestVal)
+                        {
+                            bestVal = v;
+                            bestToken = i;
+                        }
+                    }
+
+                    if (bestToken == eosTokenId)
+                    {
+                        nextMemsOrt.Dispose();
+                        break;
+                    }
+
+                    emitted.Add(bestToken);
+                    singleId[0] = bestToken;
+
+                    // Hand off nextMemsOrt directly to the next step without copying.
+                    memsOrt.Dispose();
+                    memsOrt = nextMemsOrt;
+                }
+                catch
+                {
+                    nextMemsOrt.Dispose();
+                    throw;
+                }
+                finally
+                {
+                    logitsOrt.Dispose();
                 }
             }
-
-            if (bestToken == eosTokenId)
-                break;
-
-            emitted.Add(bestToken);
-            currentIds = [bestToken];
-
-            var nextMems = decResults.First(v => v.Name == "decoder_hidden_states").AsTensor<float>();
-            var nextDims = nextMems.Dimensions.ToArray();
-            memsTensor = new DenseTensor<float>(
-                nextMems is DenseTensor<float> nd ? nd.Buffer.ToArray() : nextMems.ToArray(), nextDims);
+        }
+        finally
+        {
+            memsOrt.Dispose();
         }
 
         return DecodeTokens(emitted, tokensVocab);
