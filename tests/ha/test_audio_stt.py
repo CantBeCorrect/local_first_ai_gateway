@@ -108,7 +108,7 @@ async def validate_smart_stt_and_audio_entities():
     batch = audio_settings["audio_voxlock_chunk_ms"]
     assert (batch.minimum, batch.maximum, batch.step) == (50, 250, 10)
     assert audio_settings["audio_speaker_anchor_mode"].choices == ("onset_only", "enrolled_preferred", "enrolled_only")
-    assert audio_settings["audio_desktop_stt_model"].choices == ("large-v3-turbo-q5_0", "medium-q5_0", "small-q5_1")
+    assert audio_settings["audio_desktop_stt_model"].choices == ("large-v3-turbo-q5_0", "medium-q5_0", "small-q5_1", "parakeet-tdt-0.6b-v3", "canary-1b-v2")
     assert (audio_settings["audio_desktop_stt_grace_ms"].minimum, audio_settings["audio_desktop_stt_grace_ms"].maximum, audio_settings["audio_desktop_stt_grace_ms"].step) == (0, 5000, 100)
     assert (audio_settings["audio_desktop_stt_timeout_ms"].minimum, audio_settings["audio_desktop_stt_timeout_ms"].maximum, audio_settings["audio_desktop_stt_timeout_ms"].step) == (500, 10000, 100)
     assert (audio_settings["audio_desktop_stt_min_free_vram_mib"].minimum, audio_settings["audio_desktop_stt_min_free_vram_mib"].maximum, audio_settings["audio_desktop_stt_min_free_vram_mib"].step) == (512, 16384, 256)
