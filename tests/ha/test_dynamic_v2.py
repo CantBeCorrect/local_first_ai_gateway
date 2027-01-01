@@ -1411,6 +1411,315 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(self.calls), 1)
         self.assertIn("fan.air", {c[0] for c in self.calls})
 
+    async def test_extended_compact_schema_help_and_context(self):
+        from local_first_ai_gateway.dynamic_entities.contract import (
+            COMPACT_DESCRIPTIONS,
+            DESCRIPTIONS,
+            TOOL_HELP_TOPICS,
+            compact_specs,
+        )
+
+        # Config resolution: extended_compact enables v2 and disables v1 parallel light actions.
+        cfg = scope_mod.DynamicEntitiesConfig.from_options(
+            {"dynamic_tool_schema": "extended_compact", "dynamic_parallel_light_actions": True, "dynamic_history_enabled": True}
+        )
+        self.assertTrue(cfg.v2)
+        self.assertEqual(cfg.tool_schema, "extended_compact")
+        self.assertFalse(cfg.parallel_light_actions)
+
+        # Full extended does NOT expose get_tool_help.
+        self.assertNotIn("get_tool_help", self.engine.names())
+        unavail = await self.call("get_tool_help", topic="control_advanced")
+        self.assertFalse(unavail["ok"])
+        self.assertEqual(unavail["error"], "tool_unavailable")
+
+        # Build a compact v2 fixture.
+        compact_suite, compact_reader, compact_exec, *_ = make_fixture(
+            {"dynamic_tool_schema": "extended_compact", "dynamic_action_target_limit": 100, "dynamic_history_enabled": True},
+            now=lambda: self.now,
+            extra=[
+                device("fan.air"),
+                device("binary_sensor.front_door", "hall", device_class="door"),
+            ],
+        )
+        compact_reader.states["fan.air"] = tools_mod.LiveEntityState("fan.air", "off")
+        compact_reader.states["binary_sensor.front_door"] = tools_mod.LiveEntityState("binary_sensor.front_door", "off")
+        compact_calls = []
+
+        async def compact_execute(eid, domain, action, params, *, user_id=None):
+            compact_calls.append((eid, action, params))
+            return act_mod.ActionInvocationOutcome(True, True, "on" if action == "turn_on" else "off")
+
+        compact_exec.execute = compact_execute
+        compact_engine = EntityAPI(compact_suite, storage=Store())
+        await compact_engine.open()
+
+        self.assertIn("get_tool_help", compact_engine.names())
+        self.assertEqual(set(compact_engine.names()), set(compact_specs()))
+        self.assertEqual(set(compact_engine.names()), set(COMPACT_DESCRIPTIONS))
+
+        # Verify compact specs are substantially smaller than full extended specs.
+        full_specs = contract()[1]
+        full_param_count = sum(len(full_specs[n]) for n in DESCRIPTIONS)
+        compact_param_count = sum(len(compact_specs()[n]) for n in compact_engine.names())
+        self.assertLess(compact_param_count, full_param_count * 0.4)
+
+        # All official topics and forgiving aliases succeed without tainting.
+        for topic in TOOL_HELP_TOPICS:
+            res = await compact_suite.call_tool("get_tool_help", {"topic": topic}, self.caller)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["topic"], topic)
+            self.assertNotIn(TAINT_KEY, res)
+
+        for alias, expected in (
+            ("condition", "control_advanced"),
+            ("batch", "control_advanced"),
+            ("get_history", "history"),
+            ("snapshot", "undo"),
+            ("manage_schedules", "schedules"),
+            ("selectors", "filters"),
+        ):
+            res = await compact_suite.call_tool("get_tool_help", {"topic": alias}, self.caller)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["topic"], expected)
+
+        fallback = await compact_suite.call_tool("get_tool_help", {"topic": "something_else"}, self.caller)
+        self.assertTrue(fallback["ok"])
+        self.assertEqual(set(fallback["available_topics"]), set(TOOL_HELP_TOPICS))
+
+        # Static instructions for extended_compact are shorter than extended and point to get_tool_help.
+        snap = compact_suite.index.snapshot
+        visible = lambda _r: True
+        for lang in ("en", "de"):
+            ext_prompt, _ = ctx_mod.build_static_instructions(
+                snap, self.s.policy.config, self.s.scope, is_visible=visible, language=lang
+            )
+            cmp_prompt, _ = ctx_mod.build_static_instructions(
+                snap, compact_suite.policy.config, compact_suite.scope, is_visible=visible, language=lang
+            )
+            self.assertIn("get_tool_help", cmp_prompt)
+            self.assertNotIn("get_tool_help", ext_prompt)
+            self.assertLess(len(cmp_prompt), len(ext_prompt))
+
+        # Advanced conditional control still works seamlessly via dict passthrough on extended_compact.
+        cond_res = await compact_suite.call_tool(
+            "control",
+            {
+                "entity_id": "fan.air",
+                "action": "turn_on",
+                "condition": {"entity_id": "binary_sensor.front_door", "state": "open", "trigger": "on_crossing"},
+            },
+            self.caller,
+            invocation_id="cmp-cond-1",
+        )
+        self.assertTrue(cond_res["ok"], cond_res)
+        self.assertIn("job_id", cond_res)
+
+    async def test_lenient_canonicalization_and_self_healing_hints(self):
+        # 1. Selector & command aliases: room -> area, service -> action, brightness -> brightness_pct, params hoisting.
+        res = await self.call(
+            "control",
+            room="office",
+            domain="light",
+            service="light.turn_on",
+            params={"brightness_pct": "65"},
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.calls[-1][0], "light.desk_lamp")
+        self.assertEqual(self.calls[-1][2].get("brightness_pct"), 65)
+
+        delayed_res = await self.call(
+            "control",
+            entity="fan.air",
+            service="fan.turn_on",
+            params={"delay_seconds": "30"},
+        )
+        self.assertTrue(delayed_res["ok"], delayed_res)
+        self.assertIn("job_id", delayed_res)
+
+        # 2. Condition aliases + hoisting for_seconds out of condition.
+        self.set("sensor.heat", "21", unit_of_measurement="°C")
+        cond_res = await self.call(
+            "control",
+            entity="fan.air",
+            action="turn_on",
+            condition={"sensor": "sensor.heat", "above": "25", "unit": "°C", "for_seconds": "10", "count": "1"},
+        )
+        self.assertTrue(cond_res["ok"], cond_res)
+        job_id = cond_res["job_id"]
+
+        # 3. manage_schedules aliases: action="delete", id=job_id -> operation="cancel", job_id=job_id.
+        cancel_res = await self.call("manage_schedules", action="delete", id=job_id)
+        self.assertTrue(cancel_res["ok"], cancel_res)
+
+        # 4. Single dict passed to actions is wrapped into a list.
+        batch_res = await self.call(
+            "control",
+            actions={"entity_id": "fan.air", "service": "turn_on"},
+        )
+        self.assertTrue(batch_res["ok"], batch_res)
+        self.assertEqual(self.calls[-1][0], "fan.air")
+
+        # 5. summarize_states aliases: metric="avg" -> aggregation="average".
+        sum_res = await self.call("summarize_states", metric="avg", domain="sensor", device_class="temperature")
+        self.assertTrue(sum_res["ok"], sum_res)
+
+        # 6. undo aliases: action="save" + flat selector wrapped into target, then action="rollback".
+        cap_res = await self.call("undo", action="save", name="Desk", entity_id="fan.air")
+        self.assertTrue(cap_res["ok"], cap_res)
+        self.assertIn("snapshot_id", cap_res)
+        disc_res = await self.call("undo", action="remove", id=cap_res["snapshot_id"])
+        self.assertTrue(disc_res["ok"], disc_res)
+
+        # 7. get_history aliases: range -> period (including space/hyphen normalization), metric -> aggregation.
+        from local_first_ai_gateway.dynamic_entities.contract import canonicalize_arguments
+
+        self.assertEqual(
+            canonicalize_arguments("get_history", {"entity": "sensor.heat", "range": "last week"})["period"],
+            "last_week",
+        )
+        hist_res = await self.call("get_history", entity="sensor.heat", lookback_hours="6", metric="summary")
+        self.assertEqual(hist_res["aggregation"], "summary")
+        self.assertEqual(hist_res["interval_hours"], 6.0)
+        self.assertEqual(hist_res["entities"][0]["entity_id"], "sensor.heat")
+
+        # 8. Self-healing corrective hints on genuinely missing/invalid arguments.
+        bad_hist = await self.call("get_history", period="today")
+        self.assertFalse(bad_hist["ok"])
+        self.assertIn("selector", bad_hist.get("hint", ""))
+
+        bad_sum = await self.call("summarize_states", domain="light")
+        self.assertFalse(bad_sum["ok"])
+        self.assertIn("aggregation", bad_sum.get("hint", ""))
+
+        bad_sched = await self.call("manage_schedules", operation="reschedule", job_id="x")
+        self.assertFalse(bad_sched["ok"])
+        self.assertIn("delay_seconds", bad_sched.get("hint", ""))
+
+        bad_undo = await self.call("undo", operation="capture", name="NoTarget")
+        self.assertFalse(bad_undo["ok"])
+        self.assertIn("target", bad_undo.get("hint", ""))
+
+        bad_for = await self.call("control", entity_id="fan.air", action="turn_on", for_seconds=10)
+        self.assertFalse(bad_for["ok"])
+        self.assertIn("condition", bad_for.get("hint", ""))
+
+        bad_extra = await self.call("control", entity_id="fan.air", action="turn_on", bogus_field=123)
+        self.assertFalse(bad_extra["ok"])
+        self.assertIn("get_tool_help", bad_extra.get("hint", ""))
+
+    async def test_per_profile_tool_schema_overrides(self):
+        # Global extended, voice & interactive -> extended_compact, background -> simple, eventually -> inherit (extended).
+        suite, reader, executor, *_ = make_fixture(
+            {
+                "dynamic_tool_schema": "extended",
+                "dynamic_tool_schema_voice": "extended_compact",
+                "dynamic_tool_schema_balanced": "extended_compact",
+                "dynamic_tool_schema_background": "simple",
+                "dynamic_tool_schema_eventually": "inherit",
+                "dynamic_history_enabled": True,
+            },
+            now=lambda: self.now,
+            extra=[device("fan.air")],
+        )
+        reader.states["fan.air"] = tools_mod.LiveEntityState("fan.air", "off")
+        engine = EntityAPI(suite, storage=Store())
+        await engine.open()
+
+        cfg = suite.policy.config
+        self.assertTrue(cfg.v2)
+        self.assertEqual(cfg.profile_tool_schemas["voice"], "extended_compact")
+        self.assertEqual(cfg.profile_tool_schemas["interactive"], "extended_compact")
+        self.assertEqual(cfg.profile_tool_schemas["background"], "simple")
+        self.assertNotIn("eventually", cfg.profile_tool_schemas)
+
+        voice_caller = replace(self.caller, agent_model="gateway-voice:latest")
+        balanced_caller = replace(self.caller, agent_model="gateway-balanced:latest")
+        eventually_caller = replace(self.caller, agent_model="gateway-eventually:latest")
+        bg_caller = replace(self.caller, agent_model="gateway-background:latest")
+
+        self.assertEqual(cfg.tool_schema_for_caller(voice_caller), "extended_compact")
+        self.assertEqual(cfg.tool_schema_for_caller(balanced_caller), "extended_compact")
+        self.assertEqual(cfg.tool_schema_for_caller(eventually_caller), "extended")
+        self.assertEqual(cfg.tool_schema_for_caller(bg_caller), "simple")
+
+        # Tool visibility per profile: voice gets get_tool_help, eventually gets full v2 without get_tool_help, background gets v1.
+        self.assertIn("get_tool_help", suite.available_tool_names(voice_caller))
+        self.assertNotIn("get_tool_help", suite.available_tool_names(eventually_caller))
+        self.assertIn("control", suite.available_tool_names(eventually_caller))
+        self.assertIn("control_entities", suite.available_tool_names(bg_caller))
+        self.assertNotIn("control", suite.available_tool_names(bg_caller))
+
+        # get_tool_help works for voice/balanced (extended_compact) and is unavailable for eventually (extended).
+        voice_help = await suite.call_tool("get_tool_help", {"topic": "control_advanced"}, voice_caller)
+        self.assertTrue(voice_help["ok"], voice_help)
+        ev_help = await suite.call_tool("get_tool_help", {"topic": "control_advanced"}, eventually_caller)
+        self.assertFalse(ev_help["ok"])
+        self.assertEqual(ev_help["error"], "tool_unavailable")
+
+        # Mixed v1 + v2: background caller (simple v1) can call search_entities on the same suite.
+        bg_search = await suite.call_tool("search_entities", {"query": "air"}, bg_caller)
+        self.assertTrue(bg_search["ok"], bg_search)
+        self.assertTrue(any(m["entity_id"] == "fan.air" for m in bg_search["matches"]))
+
+    async def test_extra_lenient_canonicalizations(self):
+        # 1. Unwrap {"arguments": {...}}, parse "%", "K", "m" durations, German domain word, and implicit turn_on.
+        res = await self.call(
+            "control",
+            arguments={
+                "room": "office",
+                "domain": "Lichter",
+                "brightness": "40%",
+                "kelvin": "2700K",
+            },
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.calls[-1][0], "light.desk_lamp")
+        self.assertEqual(self.calls[-1][1], "turn_on")
+        self.assertEqual(self.calls[-1][2].get("brightness_pct"), 40)
+        self.assertEqual(self.calls[-1][2].get("color_temp_kelvin"), 2700)
+
+        # 2. Implicit action on dim / relative_brightness_pct with "%" and "5m" delay.
+        rel = await self.call(
+            "control",
+            entity_id="fan.air",
+            action="on",
+            delay="5m",
+            off_after_seconds="10 min",
+        )
+        self.assertTrue(rel["ok"], rel)
+        self.assertIn("job_id", rel)
+
+        # 3. Cover verb synonym: "close" -> "close_cover" on cover target.
+        cov = await self.call("control", entity_id="cover.blind", action="close")
+        self.assertTrue(cov["ok"], cov)
+        self.assertEqual(self.calls[-1][1], "close_cover")
+
+        # 4. Operator-style numeric condition + trigger synonym ("crossing").
+        op_cond = await self.call(
+            "control",
+            entity_id="fan.air",
+            action="turn_on",
+            condition={"entity_id": "sensor.heat", "operator": ">", "value": "24", "unit": "°C", "trigger": "crossing"},
+        )
+        self.assertTrue(op_cond["ok"], op_cond)
+
+        # 5. Scalar & list exclude on scope='home' light turn_off.
+        self.calls.clear()
+        excl = await self.call(
+            "control",
+            domain="lights",
+            scope="home",
+            exclude=["light.desk_lamp", "light.living_1"],
+            action="off",
+        )
+        self.assertTrue(excl["ok"], excl)
+        self.assertEqual({c[0] for c in self.calls}, {"light.kitchen_ceil", "light.living_2"})
+
+        # 6. Boolean state + order synonym on get_states.
+        st = await self.call("get_states", domain="lights", state=False, order="descending")
+        self.assertTrue(st["ok"], st)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

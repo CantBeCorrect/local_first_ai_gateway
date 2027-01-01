@@ -116,6 +116,7 @@ from .const import (
     CONF_DYNAMIC_TOOL_SCHEMA,
     DEFAULT_DYNAMIC_TOOL_SCHEMA,
     DYNAMIC_TOOL_SCHEMAS,
+    PROFILE_DYNAMIC_TOOL_SCHEMAS,
     CONF_DYNAMIC_CONTEXT_MODE,
     CONF_DYNAMIC_SEARCH_LIMIT,
     CONF_DYNAMIC_INITIAL_CONTEXT_BYTES,
@@ -137,7 +138,7 @@ from .const import (
     CONF_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS,
     DEFAULT_DYNAMIC_CONVERSATION_IDLE_RESET_SECONDS,
 )
-from .dynamic_entities.scope import BROAD_OFF_DOMAINS, PROTECTION_LABELS, effective_dynamic_tool_schema
+from .dynamic_entities.scope import BROAD_OFF_DOMAINS, PROTECTION_LABELS, effective_dynamic_tool_schema, is_v2_tool_schema
 
 
 @dataclass(frozen=True)
@@ -434,6 +435,17 @@ OPTION_SETTINGS = [
     OptionSetting("arbitration_preferred_satellites", "Preferred satellites", CONF_ARBITRATION_PREFERRED_SATELLITES, "text", (), 1, 255),
     OptionSetting("dynamic_entity_api_enabled", "Dynamic entity discovery enabled", CONF_DYNAMIC_ENTITY_API_ENABLED, "switch", False),
     OptionSetting("dynamic_tool_schema", "Dynamic tool schema", CONF_DYNAMIC_TOOL_SCHEMA, "select", DEFAULT_DYNAMIC_TOOL_SCHEMA, choices=DYNAMIC_TOOL_SCHEMAS),
+    *[
+        OptionSetting(
+            f"{('balanced' if profile == 'interactive' else profile).replace('-', '_')}_dynamic_tool_schema",
+            f"{('balanced' if profile == 'interactive' else profile).replace('-', ' ').capitalize()} dynamic tool schema",
+            f"dynamic_tool_schema_{profile.replace('-', '_')}",
+            "select",
+            "inherit",
+            choices=PROFILE_DYNAMIC_TOOL_SCHEMAS,
+        )
+        for profile in PROFILE_NAMES
+    ],
     OptionSetting("dynamic_reference_minutes", "Dynamic reference minutes", "dynamic_reference_minutes", "number", 20, 15, 30, "min"),
     OptionSetting("dynamic_presence_entity", "Dynamic presence entity", CONF_DYNAMIC_PRESENCE_ENTITY, "text", "", 0, 255),
     OptionSetting("electricity_price_entity", "Electricity price entity", CONF_ELECTRICITY_PRICE_ENTITY, "text", "", 0, 255),
@@ -545,7 +557,7 @@ class OptionSettingEntity(Entity):
     def available(self):
         if (
             self.spec.option_key == CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS
-            and effective_dynamic_tool_schema(self._entry.options) == "extended"
+            and is_v2_tool_schema(effective_dynamic_tool_schema(self._entry.options))
         ):
             return False
         return super().available
@@ -554,7 +566,7 @@ class OptionSettingEntity(Entity):
     def extra_state_attributes(self):
         if self.spec.option_key == CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS:
             schema = effective_dynamic_tool_schema(self._entry.options)
-            disabled = schema == "extended"
+            disabled = is_v2_tool_schema(schema)
             return {
                 "applies_to_schemas": ["simple", "standard"],
                 "active_tool_schema": schema,
@@ -575,7 +587,7 @@ class OptionSettingEntity(Entity):
             return effective_arbitration_mode(options)
         if key == CONF_DYNAMIC_TOOL_SCHEMA:
             return effective_dynamic_tool_schema(options)
-        if key == CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS and effective_dynamic_tool_schema(options) == "extended":
+        if key == CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS and is_v2_tool_schema(effective_dynamic_tool_schema(options)):
             return False
         if self.spec.member is not None:
             return self.spec.member in options.get(key, BROAD_OFF_DOMAINS[:3])
@@ -601,11 +613,12 @@ class OptionSettingEntity(Entity):
         # administrator check for edits made by signed-in users.
         if (
             key in (CONF_DYNAMIC_TOOL_SCHEMA, "dynamic_api_v2", "dynamic_broad_off")
+            or key.startswith("dynamic_tool_schema_")
             or key.startswith("dynamic_label_")
             or key.startswith("learned_sentences_")
         ):
             await self._require_admin()
-        if key == CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS and value and effective_dynamic_tool_schema(self._entry.options) == "extended":
+        if key == CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS and value and is_v2_tool_schema(effective_dynamic_tool_schema(self._entry.options)):
             raise HomeAssistantError(
                 "Parallel light actions only applies to Simple and Standard (v1) tool schemas. "
                 "Extended (v2) already dispatches control actions in parallel."
@@ -622,8 +635,8 @@ class OptionSettingEntity(Entity):
         if key == CONF_ARBITRATION_MODE:
             updated[CONF_ARBITRATION_DRY_RUN] = value == "dry_run"
         if key == CONF_DYNAMIC_TOOL_SCHEMA:
-            updated["dynamic_api_v2"] = value == "extended"
-            if value == "extended":
+            updated["dynamic_api_v2"] = is_v2_tool_schema(value)
+            if is_v2_tool_schema(value):
                 updated[CONF_DYNAMIC_PARALLEL_LIGHT_ACTIONS] = False
         updated[key] = value
         self.hass.config_entries.async_update_entry(self._entry, options=updated)

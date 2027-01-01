@@ -260,10 +260,18 @@ public sealed class TseModelManager
                 }
             }
 
+            if (TryReadVerifiedSidecar(path, info.Length, ticks, expectedSha256))
+            {
+                lock (verifyCacheGate)
+                    verifiedCache[path] = (info.Length, ticks, expectedSha256);
+                return (true, info.Length, expectedSha256, null);
+            }
+
             string actual = ComputeSha256(path);
             if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
                 return (false, info.Length, actual, "sha256_mismatch");
 
+            TryWriteVerifiedSidecar(path, info.Length, ticks, actual);
             lock (verifyCacheGate)
                 verifiedCache[path] = (info.Length, ticks, actual);
 
@@ -319,6 +327,7 @@ public sealed class TseModelManager
             File.Move(temp, dest, overwrite: true);
             await File.WriteAllTextAsync(dest + ".sha256", $"{actual}  {fileName}\n", ct);
             var info = new FileInfo(dest);
+            TryWriteVerifiedSidecar(dest, info.Length, info.LastWriteTimeUtc.Ticks, actual);
             lock (verifyCacheGate)
                 verifiedCache[dest] = (info.Length, info.LastWriteTimeUtc.Ticks, actual);
 
@@ -332,6 +341,36 @@ public sealed class TseModelManager
         {
             try { if (File.Exists(temp)) File.Delete(temp); } catch { }
         }
+    }
+
+    private static bool TryReadVerifiedSidecar(string path, long expectedLength, long expectedTicks, string expectedSha256)
+    {
+        try
+        {
+            var sidecar = path + ".verified";
+            if (!File.Exists(sidecar)) return false;
+            var parts = File.ReadAllText(sidecar).Trim().Split('|');
+            return parts.Length == 3 &&
+                   long.TryParse(parts[0], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var len) &&
+                   long.TryParse(parts[1], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var ticks) &&
+                   len == expectedLength &&
+                   ticks == expectedTicks &&
+                   string.Equals(parts[2], expectedSha256, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryWriteVerifiedSidecar(string path, long length, long ticks, string sha256)
+    {
+        try
+        {
+            var content = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{length}|{ticks}|{sha256.ToLowerInvariant()}\n");
+            File.WriteAllText(path + ".verified", content);
+        }
+        catch { }
     }
 
     public static string ComputeSha256(string path)

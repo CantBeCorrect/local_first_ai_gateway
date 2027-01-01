@@ -2135,6 +2135,40 @@ class SatelliteArbitrationCoordinator:
                 return rec
         return None
 
+    def _presence_rank_for(
+        self,
+        satellite_key: str,
+        ps: PresenceSignal | None,
+        now: float,
+    ) -> int:
+        sat_cfg = self._config.satellites.get(satellite_key)
+        if ps is None or sat_cfg is None:
+            return 0
+        age = now - ps.observed_monotonic
+        if age < 0 or age > self._config.presence_stale_seconds:
+            return 0
+        if ps.area_id and sat_cfg.area_id and ps.area_id == sat_cfg.area_id:
+            return 3 if ps.is_instant_occupancy else 2
+        if ps.floor_id and sat_cfg.floor_id and ps.floor_id == sat_cfg.floor_id:
+            return 1
+        return 0
+
+    def _is_delayed_present_wake_after_non_present_grant_locked(
+        self,
+        candidate: ArbitrationCandidate,
+        grant: _RecentGrant,
+        now: float,
+    ) -> bool:
+        if candidate.trigger_type != "wake_word" or candidate.presence_signal is None:
+            return False
+        cand_onset = candidate.onset_monotonic if candidate.onset_monotonic is not None else candidate.monotonic_arrival
+        if abs(cand_onset - grant.onset_monotonic) <= self._config.wake_overlap_window_seconds:
+            return False
+        return (
+            self._presence_rank_for(candidate.satellite_key, candidate.presence_signal, now) >= 2
+            and self._presence_rank_for(grant.winner_satellite_key, candidate.presence_signal, now) < 2
+        )
+
     def _find_processing_grant_locked(
         self,
         candidate: ArbitrationCandidate,
@@ -2147,6 +2181,8 @@ class SatelliteArbitrationCoordinator:
             if grant.winner_satellite_key == candidate.satellite_key:
                 continue
             if grant.winner_processing_started_at is None:
+                continue
+            if self._is_delayed_present_wake_after_non_present_grant_locked(candidate, grant, now):
                 continue
             if grant.winner_finished_at is None and (now - grant.granted_at) <= 30.0:
                 return grant
@@ -2689,6 +2725,8 @@ class SatelliteArbitrationCoordinator:
                 and (active_listening or onset_delta <= self._config.listening_overlap_window_seconds)
             ):
                 if grant.winner_processing_started_at is not None:
+                    if self._is_delayed_present_wake_after_non_present_grant_locked(candidate, grant, now):
+                        return grant, "uncertain_independent", "present_satellite_after_non_present_processing", False, None
                     return grant, "duplicate", "winner_already_processing", False, None
                 preempt_reason, a_comp, a_skip = self._check_listening_preemption_locked(grant, candidate, group_key, now)
                 if preempt_reason is not None:
@@ -3178,18 +3216,7 @@ class SatelliteArbitrationCoordinator:
             effective_audio_by_run[rec.candidate.run_id] = sig
 
         def presence_rank(rec: _CandidateRecord) -> int:
-            ps = rec.candidate.presence_signal
-            sat_cfg = self._config.satellites.get(rec.candidate.satellite_key)
-            if ps is None or sat_cfg is None:
-                return 0
-            age = now - ps.observed_monotonic
-            if age < 0 or age > self._config.presence_stale_seconds:
-                return 0
-            if ps.area_id and sat_cfg.area_id and ps.area_id == sat_cfg.area_id:
-                return 3 if ps.is_instant_occupancy else 2
-            if ps.floor_id and sat_cfg.floor_id and ps.floor_id == sat_cfg.floor_id:
-                return 1
-            return 0
+            return self._presence_rank_for(rec.candidate.satellite_key, rec.candidate.presence_signal, now)
 
         def priority_of(rec: _CandidateRecord) -> int:
             sat_cfg = self._config.satellites.get(rec.candidate.satellite_key)

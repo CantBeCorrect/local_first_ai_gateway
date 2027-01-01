@@ -564,6 +564,74 @@ Console.WriteLine("Windows agent diagnostics, buffered log, log tailer, PDH pars
     }
 }
 
+// 10. AudioTseManager.NotifyResume() immediately wakes ReportLoopAsync (no 10s sleep) and
+//     CPU-only mode preserves the sidecar across desktop protection / suspend while unloading Whisper GPU.
+{
+    const string testToken = "agent-test-token-123456789012345678901234567890";
+    var reportCount = 0;
+    var reportReceived = new SemaphoreSlim(0, 10);
+    using var gwListener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+    gwListener.Start();
+    int gwPort = ((IPEndPoint)gwListener.LocalEndpoint).Port;
+    using var gwCts = new CancellationTokenSource();
+    var gwTask = Task.Run(async () =>
+    {
+        while (!gwCts.IsCancellationRequested)
+        {
+            try
+            {
+                using var c = await gwListener.AcceptTcpClientAsync(gwCts.Token);
+                await using var s = c.GetStream();
+                var buf = new byte[4096];
+                _ = await s.ReadAsync(buf, gwCts.Token);
+                Interlocked.Increment(ref reportCount);
+                reportReceived.Release();
+                var resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"u8.ToArray();
+                await s.WriteAsync(resp, gwCts.Token);
+            }
+            catch { break; }
+        }
+    });
+
+    bool protectedNow = false;
+    var sidecar = new FakeSidecarRuntime();
+    sidecar.TryEnsureStarted(testToken, out _);
+    var handler = new FakeSidecarHttpHandler { HealthWhisperGpuLoaded = true };
+    using var sidecarHttp = new HttpClient(handler);
+
+    using var resumeMgr = new AudioTseManager(
+        IPAddress.Loopback, 0, testToken,
+        new FakeVramProvider { FreeVramMiB = 8192 },
+        sidecar,
+        isDesktopProtected: () => protectedNow,
+        sidecarHttp: sidecarHttp,
+        isModelReady: () => true,
+        requireGpuVram: false);
+    resumeMgr.Start();
+
+    using var loopCts = new CancellationTokenSource();
+    var loopTask = resumeMgr.ReportLoopAsync(new AgentConfig($"http://127.0.0.1:{gwPort}", testToken, "127.0.0.1"), loopCts.Token);
+
+    Check(await reportReceived.WaitAsync(TimeSpan.FromSeconds(3)), "Expected initial AudioTse status report");
+    Check(resumeMgr.WhisperGpuLoaded, "Expected initial health probe to observe Whisper GPU loaded");
+
+    // Simulate suspend/protection: sidecar stays running in CPU mode, Whisper GPU is unloaded.
+    protectedNow = true;
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    resumeMgr.NotifyResume();
+    Check(await reportReceived.WaitAsync(TimeSpan.FromSeconds(2)), "NotifyResume must wake ReportLoopAsync immediately instead of waiting 10s");
+    sw.Stop();
+    Check(sw.Elapsed < TimeSpan.FromSeconds(2), $"Expected wake report in <2s, took {sw.ElapsedMilliseconds}ms");
+    Check(sidecar.IsRunning && sidecar.StopCalls == 0, "CPU AudioTse sidecar must stay running across suspend/protection");
+    Check(!resumeMgr.WhisperGpuLoaded && handler.UnloadGpuCalls >= 1, "Whisper GPU must be unloaded when suspended/protected");
+
+    loopCts.Cancel();
+    gwCts.Cancel();
+    gwListener.Stop();
+    await loopTask;
+    await gwTask;
+}
+
 Console.WriteLine("Windows AudioTseManager VRAM gating, unload cleanup, desktop protection, timeout, WhisperPreview, and NativeModel v2 digest tests passed.");
 
 sealed record AgentConfig(string GatewayUrl, string Token, string ListenAddress);
@@ -614,6 +682,7 @@ sealed class FakeSidecarHttpHandler : HttpMessageHandler
     public TaskCompletionSource? PreviewEntered;
     public string? LastSttMode { get; private set; }
     public bool RejectRelease;
+    public bool HealthWhisperGpuLoaded;
     public int UnloadGpuCalls { get; private set; }
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -624,7 +693,7 @@ sealed class FakeSidecarHttpHandler : HttpMessageHandler
         if (path == "/health")
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("{\"status\":\"ok\",\"modelLoaded\":true,\"modelReady\":true,\"smartTurnReady\":true,\"whisperReady\":true,\"whisperModel\":\"large-v3-turbo-q5_0\",\"whisperGpuLoaded\":false}", Encoding.UTF8, "application/json")
+                Content = new StringContent($"{{\"status\":\"ok\",\"modelLoaded\":true,\"modelReady\":true,\"smartTurnReady\":true,\"whisperReady\":true,\"whisperModel\":\"large-v3-turbo-q5_0\",\"whisperGpuLoaded\":{(HealthWhisperGpuLoaded ? "true" : "false")}}}", Encoding.UTF8, "application/json")
             };
         if (path == "/models/download")
             return new HttpResponseMessage(HttpStatusCode.OK)
@@ -665,6 +734,7 @@ sealed class FakeSidecarHttpHandler : HttpMessageHandler
         {
             UnloadGpuCalls++;
             if(RejectRelease) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            HealthWhisperGpuLoaded = false;
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent("{\"unloaded\":true,\"whisperGpuLoaded\":false}", Encoding.UTF8, "application/json")

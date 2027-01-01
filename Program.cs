@@ -99,6 +99,9 @@ if (!string.IsNullOrEmpty(inferenceToken) && (inferenceToken.Length < 32 || infe
     throw new InvalidOperationException("Inference token must be distinct, at least 32 characters and contain no whitespace.");
 var inferenceHash = string.IsNullOrEmpty(inferenceToken) ? null : SHA256.HashData(Encoding.UTF8.GetBytes(inferenceToken));
 using var wakeLock = new SemaphoreSlim(1);
+using var wakeProbeSignal = new SemaphoreSlim(0, 1);
+using var gpuAttributionSignal = new SemaphoreSlim(0, 1);
+void PulseSignal(SemaphoreSlim signal) { try { if (signal.CurrentCount == 0) signal.Release(); } catch (ObjectDisposedException) { } catch (SemaphoreFullException) { } }
 var app = builder.Build();
 var log = app.Logger;
 var power = new PowerCoordinator(agentHash is not null, log: message => log.LogInformation("{PowerDecision}",message));
@@ -296,7 +299,7 @@ app.Use(async (ctx, next) => {
         }
         var version = ctx.Request.Headers["X-Gateway-Integration"].ToString();
         var schema = ctx.Request.Headers["X-Gateway-Entity-Schema"].ToString();
-        if (Operations.ValidRelease(version) && schema is "simple" or "standard" or "extended" or "off")
+        if (Operations.ValidRelease(version) && schema is "simple" or "standard" or "extended" or "extended_compact" or "off")
             lock (admission) Volatile.Write(ref activeStamp,activeStamp with { Integration=version, Schema=schema });
         await next(ctx); return;
     }
@@ -417,7 +420,8 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
             bool isNonCapture = report.IsAnnouncement == true || report.ContinuousListening == true || report.IsWakeWordStartup == true;
             bool blocked = switchingBackend || operations.Blocked;
             bool powerPending = power.Pending;
-            bool protectionBlocked = ProtectionStatus().BlockLocal;
+            var protection = ProtectionStatus();
+            bool protectionBlocked = protection.BlockLocal && !(settings.VoicePreparationMode == "wake_and_prepare" && settings.WakeEnabled && protection.State == "unknown");
             bool alreadyReady = !string.IsNullOrWhiteSpace(targetModel) && router.ReadyFor(targetModel, prepCtx);
             bool alreadyWarming = !string.IsNullOrWhiteSpace(targetModel) && router.IsModelPreparing(targetModel);
             bool busyReal = inferenceAdmitted > 0 || scheduler.Snapshot().Active;
@@ -1348,6 +1352,8 @@ app.MapPost("/gateway/agent/gpu-attribution", (GpuAttribution sample) => {
             : audioPipeline.NotifyModelLoadStartingAsync(cfg, "desktop_protection_external_busy", app.Lifetime.ApplicationStopping);
     }
     electricity.ObserveGpuPower(sample.GpuPowerMilliwatts, localWorkActive);
+    PulseSignal(gpuAttributionSignal);
+    PulseSignal(wakeProbeSignal);
     return Results.Json(new {received=true});
 });
 app.MapPost("/gateway/agent/audio-tse", (HttpContext ctx, AgentAudioTseReport report) => {
@@ -2551,7 +2557,7 @@ async Task<bool> WaitForGpuCapacity(CancellationToken ct) {
         ct.ThrowIfCancellationRequested(); var state=ProtectionStatus();
         if(!state.BlockLocal) return true;
         if(state.State!="unknown" || System.Diagnostics.Stopwatch.GetElapsedTime(start)>TimeSpan.FromSeconds(8)) return false;
-        await Task.Delay(250,ct);
+        await gpuAttributionSignal.WaitAsync(TimeSpan.FromMilliseconds(250),ct);
     }
 }
 async Task WaitForPowerTransition(CancellationToken ct) {
@@ -2588,6 +2594,7 @@ async Task<IResult> AgentEndpoint(HttpContext ctx, bool authorize) {
                 syncOwnState=power.OwnershipState; syncWakeId=power.CurrentWakeId; syncCfg=settings;
                 operations.ObserveProtocol(true);
                 deferredLocalSignal.Pulse();
+                PulseSignal(wakeProbeSignal);
                 if (Operations.ValidRelease(report.AgentVersion)) Volatile.Write(ref activeStamp,activeStamp with { Agent=report.AgentVersion });
                 var notify=operations.ShouldNotifyWindows(settings,installedVersion,report.AgentVersion,directive.RestoreAction=="none");
                 // Do not delay or cancel already authorized power operations for a mere check.
@@ -2653,7 +2660,7 @@ async Task<bool> EnsureAwake(CancellationToken ct, InferenceScheduler.Lease? lea
                     nextWake = DateTimeOffset.UtcNow.AddSeconds(settings.WakeRetrySeconds);
                 }
                 if (await Probe(token)) { log.LogInformation("Ollama is available"); return true; }
-                await Task.Delay(TimeSpan.FromSeconds(settings.WakePollSeconds), token);
+                await wakeProbeSignal.WaitAsync(TimeSpan.FromSeconds(settings.WakePollSeconds), token);
             }
         } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; }
     } finally { wakeLock.Release(); }

@@ -1033,6 +1033,104 @@ class SatelliteArbitrationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(d_vpe4.admitted)
 
+    async def test_delayed_present_wake_not_suppressed_by_non_present_processing_winner(self) -> None:
+        """A fresh wake word in the user's present room (> wake_overlap_window) is not killed by a non-present room already processing."""
+        for timing_mode in ("first_to_endpoint", "mid_speech"):
+            clock = VirtualClock(3000.0)
+            adapter = adapters.SimulatedNativeGateAdapter()
+            cfg = arb.ArbitrationConfig(
+                enabled=True,
+                dry_run=False,
+                timing_mode=timing_mode,
+                collection_window_ms=20,
+                audio_metric_wait_ms=0,
+                wake_overlap_window_seconds=0.35,
+                listening_overlap_window_seconds=3.0,
+                groups={
+                    "default": arb.OverlapGroupConfig(
+                        group_key="default",
+                        satellites=("assist_satellite.kitchen", "assist_satellite.livingroom"),
+                        enabled=True,
+                    ),
+                },
+                satellites={
+                    "assist_satellite.kitchen": arb.SatelliteConfig(
+                        satellite_key="assist_satellite.kitchen",
+                        entity_id="assist_satellite.kitchen",
+                        group_key="default",
+                        area_id="kitchen",
+                        priority=1,
+                    ),
+                    "assist_satellite.livingroom": arb.SatelliteConfig(
+                        satellite_key="assist_satellite.livingroom",
+                        entity_id="assist_satellite.livingroom",
+                        group_key="default",
+                        area_id="livingroom",
+                        priority=1,
+                    ),
+                },
+            )
+            coord = arb.SatelliteArbitrationCoordinator(cfg, adapter=adapter, clock=clock, sleep_fn=clock.sleep)
+
+            # 1. Kitchen wakes alone (e.g. Livingroom wake was rejected as confusable) and enters processing.
+            d_k1 = await coord.submit_and_wait(
+                arb.ArbitrationCandidate(
+                    "r-k1", "assist_satellite.kitchen", clock(), 1,
+                    entity_id="assist_satellite.kitchen", trigger_type="wake_word",
+                )
+            )
+            self.assertTrue(d_k1.admitted)
+            if timing_mode == "first_to_endpoint":
+                ep_k1 = await coord.resolve_endpoint_arbitration("assist_satellite.kitchen", run_id="r-k1")
+                self.assertIsNotNone(ep_k1)
+                self.assertTrue(ep_k1.admitted)
+            else:
+                self.assertTrue(await coord.mark_processing("r-k1"))
+
+            # 2. Within wake_overlap_window (0.2s): Livingroom is still suppressed as duplicate even with presence.
+            clock.advance(0.2)
+            living_ps = arb.PresenceSignal(area_id="livingroom", observed_monotonic=clock())
+            d_l_early = await coord.submit_and_wait(
+                arb.ArbitrationCandidate(
+                    "r-l-early", "assist_satellite.livingroom", clock(), 1,
+                    entity_id="assist_satellite.livingroom", trigger_type="wake_word",
+                    presence_signal=living_ps,
+                )
+            )
+            self.assertFalse(d_l_early.admitted)
+
+            # 3. After wake_overlap_window (2.0s total): user repeats wake word in present Livingroom -> admitted!
+            clock.advance(1.8)
+            living_ps2 = arb.PresenceSignal(area_id="livingroom", observed_monotonic=clock())
+            d_l_repeat = await coord.submit_and_wait(
+                arb.ArbitrationCandidate(
+                    "r-l-repeat", "assist_satellite.livingroom", clock(), 2,
+                    entity_id="assist_satellite.livingroom", trigger_type="wake_word",
+                    presence_signal=living_ps2,
+                )
+            )
+            self.assertTrue(d_l_repeat.admitted, f"{timing_mode}: {d_l_repeat}")
+            if timing_mode == "first_to_endpoint":
+                ep_l = await coord.resolve_endpoint_arbitration("assist_satellite.livingroom", run_id="r-l-repeat")
+                self.assertIsNotNone(ep_l)
+                self.assertTrue(ep_l.admitted, f"{timing_mode}: {ep_l}")
+            else:
+                self.assertIn("present_satellite_after_non_present_processing", d_l_repeat.reason)
+            await coord.release_run("r-l-repeat", reason="finished")
+
+            # 4. If presence matches the processing winner (Kitchen) instead, Livingroom is still suppressed.
+            kitchen_ps = arb.PresenceSignal(area_id="kitchen", observed_monotonic=clock())
+            d_l_wrong = await coord.submit_and_wait(
+                arb.ArbitrationCandidate(
+                    "r-l-wrong", "assist_satellite.livingroom", clock(), 3,
+                    entity_id="assist_satellite.livingroom", trigger_type="wake_word",
+                    presence_signal=kitchen_ps,
+                )
+            )
+            self.assertFalse(d_l_wrong.admitted, f"{timing_mode}: {d_l_wrong}")
+            self.assertIn("winner_already_processing", d_l_wrong.reason)
+            await coord.release_run("r-k1", reason="finished")
+
     async def test_three_satellite_overlap_with_echo_spot_and_chained_preemption(self) -> None:
         """3+ satellites (VACA + Echo Spot techo5 + Voice PE): exactly 1 winner, 2 cancelled."""
         clock = VirtualClock(2500.0)

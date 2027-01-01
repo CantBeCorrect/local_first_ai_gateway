@@ -46,32 +46,9 @@ using var whisperEngine = new DesktopWhisperEngine();
 
 string activeWhisperModelKey = modelManager.FindFirstReadyWhisperModelKey() ?? TseModelManager.DefaultWhisperModelKey;
 
-// Best-effort preload if VoxLock 16 kHz and Smart Turn v3.2 models are already verified on disk.
-// Whisper GPU is loaded lazily on first GPU /stt/finish so idle VRAM remains 0 MiB until needed;
-// Whisper CPU is preloaded into system RAM in the background after startup so llm_reservation
-// GPU->CPU downgrades never hit a ~9 s cold CPU model load.
-var initialStatus = modelManager.Inspect();
-if (initialStatus.Ready && initialStatus.Verified)
-{
-    if (engine.TryLoadVoxLock(initialStatus.EnrollPath, initialStatus.ChunkPath))
-        logger.LogInformation("AudioTse VoxLock 16kHz preloaded via provider={Provider}, adapter={Adapter}", engine.Provider, engine.AdapterName ?? "unknown");
-    else
-        logger.LogWarning("AudioTse VoxLock preload failed (provider={Provider})", engine.Provider);
-}
-else
-{
-    logger.LogWarning("AudioTse VoxLock models not ready at startup: error={Error}", initialStatus.Error ?? "missing");
-}
-
-var initialSmartTurn = modelManager.InspectSmartTurn();
-if (initialSmartTurn.Ready && initialSmartTurn.Verified)
-{
-    if (smartTurnEngine.TryLoad(initialSmartTurn.Path))
-        logger.LogInformation("AudioTse SmartTurn-CPU preloaded.");
-    else
-        logger.LogWarning("AudioTse SmartTurn-CPU preload failed.");
-}
-
+// Best-effort parallel preload after Kestrel binds so /health responds immediately and
+// VoxLock 16 kHz, Smart Turn v3.2, and Whisper-CPU load concurrently on cold start.
+// Whisper GPU is loaded lazily on first GPU /stt/finish so idle VRAM remains 0 MiB until needed.
 void StartWhisperCpuPreload(string modelKey, string modelPath)
 {
     _ = Task.Run(async () =>
@@ -83,6 +60,35 @@ void StartWhisperCpuPreload(string modelKey, string modelPath)
 
 app.Lifetime.ApplicationStarted.Register(() =>
 {
+    var ct = app.Lifetime.ApplicationStopping;
+    _ = Task.Run(() =>
+    {
+        var initialStatus = modelManager.Inspect();
+        if (initialStatus.Ready && initialStatus.Verified)
+        {
+            if (engine.TryLoadVoxLock(initialStatus.EnrollPath, initialStatus.ChunkPath))
+                logger.LogInformation("AudioTse VoxLock 16kHz preloaded via provider={Provider}, adapter={Adapter}", engine.Provider, engine.AdapterName ?? "unknown");
+            else
+                logger.LogWarning("AudioTse VoxLock preload failed (provider={Provider})", engine.Provider);
+        }
+        else
+        {
+            logger.LogWarning("AudioTse VoxLock models not ready at startup: error={Error}", initialStatus.Error ?? "missing");
+        }
+    }, ct);
+
+    _ = Task.Run(() =>
+    {
+        var initialSmartTurn = modelManager.InspectSmartTurn();
+        if (initialSmartTurn.Ready && initialSmartTurn.Verified)
+        {
+            if (smartTurnEngine.TryLoad(initialSmartTurn.Path))
+                logger.LogInformation("AudioTse SmartTurn-CPU preloaded.");
+            else
+                logger.LogWarning("AudioTse SmartTurn-CPU preload failed.");
+        }
+    }, ct);
+
     var initialCpuWhisper = modelManager.ResolveCpuFallbackWhisper(activeWhisperModelKey);
     if (initialCpuWhisper.Ready && initialCpuWhisper.Verified)
         StartWhisperCpuPreload(initialCpuWhisper.Key, initialCpuWhisper.Path);

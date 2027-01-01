@@ -9,7 +9,7 @@ import re
 from time import perf_counter
 from uuid import uuid4
 
-from .contract import DESCRIPTIONS, WRITES, Rejected, canonicalize_arguments, contract, require, validate
+from .contract import DESCRIPTIONS, WRITES, Rejected, canonicalize_arguments, contract, require, tool_help, validate
 from .durable import (
     WAITING,
     Journal,
@@ -197,7 +197,7 @@ class EntityAPI:
             self.sessions.clear()
             self.pending.clear()
 
-    def names(self):
+    def names(self, *, compact: bool | None = None):
         names = list(DESCRIPTIONS)
         if not self.suite.history_service or not (
             self.cfg.history_enabled_private or self.cfg.history_enabled_public
@@ -205,6 +205,16 @@ class EntityAPI:
             names.remove("get_history")
         if self.journal.failed:
             names = [name for name in names if name not in WRITES]
+        use_compact = (
+            compact
+            if compact is not None
+            else (
+                self.cfg.tool_schema == "extended_compact"
+                or "extended_compact" in self.cfg.profile_tool_schemas.values()
+            )
+        )
+        if use_compact:
+            names.append("get_tool_help")
         return tuple(names)
 
     def hidden(self, rec):
@@ -404,6 +414,8 @@ class EntityAPI:
         )
 
     def _may_touch_private(self, caller, name, args):
+        if name == "get_tool_help":
+            return False
         if not (self.cfg.private_entities or self.cfg.quarantined_entity_ids or self.cfg.private_label):
             return False
         snap = self.suite.index.snapshot
@@ -478,29 +490,33 @@ class EntityAPI:
                 resumed_key = None
                 try:
                     require(not self.closed, "disabled")
-                    require(name in self.names(), "tool_unavailable")
-                    raw_args = args
-                    args = canonicalize_arguments(name, args)
-                    validate(name, args)
-                    await self.refresh()
-                    local = native or await self.local_route(caller, name, raw_args)
-                    await self.warm(caller)
-                    memory, started_private, resumed_key = self._lookup_session(caller, local)
-                    view = View(self.suite, caller, local, deepcopy(memory))
-                    self.turn = turn
-                    if name in WRITES:
-                        result = await self.write(view, name, args, invocation)
+                    caller_schema = self.cfg.tool_schema_for_caller(caller)
+                    require(name in self.names(compact=(caller_schema == "extended_compact")), "tool_unavailable")
+                    if name == "get_tool_help":
+                        result = tool_help(args if isinstance(args, dict) else {})
                     else:
-                        result = await query(view, name, args)
-                    await self.warm(caller)
-                    if self.closed or not view.current():
-                        raise Rejected()
-                    if result.get("ok") or result.get("status") == "partial":
-                        if result.get("ok"):
-                            result = page(view, name, args, result)
-                        memory.clear()
-                        memory.update(view.memory, time=self.now())
-                        self._save_session(caller, memory, bool(view.private or started_private), resumed_key)
+                        raw_args = args
+                        args = canonicalize_arguments(name, args)
+                        validate(name, args)
+                        await self.refresh()
+                        local = native or await self.local_route(caller, name, raw_args)
+                        await self.warm(caller)
+                        memory, started_private, resumed_key = self._lookup_session(caller, local)
+                        view = View(self.suite, caller, local, deepcopy(memory))
+                        self.turn = turn
+                        if name in WRITES:
+                            result = await self.write(view, name, args, invocation)
+                        else:
+                            result = await query(view, name, args)
+                        await self.warm(caller)
+                        if self.closed or not view.current():
+                            raise Rejected()
+                        if result.get("ok") or result.get("status") == "partial":
+                            if result.get("ok"):
+                                result = page(view, name, args, result)
+                            memory.clear()
+                            memory.update(view.memory, time=self.now())
+                            self._save_session(caller, memory, bool(view.private or started_private), resumed_key)
                 except Rejected as exc:
                     result = exc.result
                     if view and result.get("candidates") and view.current():

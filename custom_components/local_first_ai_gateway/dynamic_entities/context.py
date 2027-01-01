@@ -168,7 +168,18 @@ def build_static_instructions(
     if not has_entities:
         return "\n".join(static_parts) + "\nNo entities are currently available in this scope.", False
     if any(rec.domain == "light" and is_visible(rec) for rec in snapshot.sorted_records):
-        if config.v2:
+        if config.v2 and config.tool_schema == "extended_compact":
+            if german:
+                static_parts.append(
+                    "Licht via control (Sekunden): delay_seconds=„in/nach“, off_after_seconds=„für X anlassen“, "
+                    "relative_brightness_pct (±) vs brightness_pct; Farbtemperatur über params.color_temp_kelvin (2200–2700 warm, 4000 neutral, 5500–6500 kalt)."
+                )
+            else:
+                static_parts.append(
+                    "Lights via control (seconds): delay_seconds='in/after', off_after_seconds='for X', "
+                    "relative_brightness_pct (±) vs brightness_pct; white warmth via params.color_temp_kelvin (2200–2700 warm, 4000 neutral, 5500–6500 cool)."
+                )
+        elif config.v2:
             if german:
                 static_parts.append(
                     "Licht/Timer via control (Sekunden): „in/nach“=delay_seconds, „über/innerhalb“=transition, "
@@ -198,18 +209,30 @@ def build_static_instructions(
         static_parts = [part.replace("control_entities", "control").replace(
             "Never retry actions automatically.", "Never retry dispatched actions.")
                         for part in static_parts]
-        v2_line = (
-            "find_entities=discover (batch in parallel), get_states=read, summarize_states=totals. "
-            "After find_entities, call control immediately—never narrate/confirm without it. "
-            "control: for a specific device not in current area, call find_entities(query=...) first—NEVER use scope='home' for a single device. "
-            "For room lights use area+domain='light' (never a single ceiling_1); use scope='home'+domain='light' ONLY when the user asks for all lights in the home (omit domain ONLY when the user explicitly asks to turn off everything in the entire home); batch multi-action turns in actions:[{target:{...},action:...}]. "
-            "A little/etwas, normal, much/viel = ±10/25/50%. "
-            "reference: last_entity, last_controlled/last_results, remaining_candidates. "
-            "Conditional ('when/wenn X, do Y'): resolve targets first, "
-            "call control with condition (window/door open='on', closed='off', trigger='on_crossing', occurrence: 1=next/nächstes Mal, 2=übernächstes Mal, 3=drittes Mal, after=ISO); confirm only ok=true calls—never claim an ok=false call succeeded. "
-            "Recurring needs HA automations. Correct entity_id once only if dispatched=false. "
-            "pending_confirmation: ask exact plan and wait. Mention observations after execution."
-        )
+        if config.tool_schema == "extended_compact":
+            v2_line = (
+                "find_entities=discover (batch in parallel), get_states=read, control=act. "
+                "After find_entities, call control immediately—never narrate/confirm without it. "
+                "For a specific device not in current area, call find_entities(query=...) first—NEVER use scope='home' for a single device. "
+                "For room lights use area+domain='light' (never a single ceiling_1). "
+                "A little/etwas, normal, much/viel = ±10/25/50%. "
+                "Call get_tool_help(topic=...) first (can run in parallel with find_entities) for conditions ('when/wenn'), "
+                "multi-action batches (actions[]), exclusions, references, fades, history, summaries, schedules, or snapshots. "
+                "Confirm only ok=true calls. pending_confirmation: ask exact plan and wait. Mention observations after execution."
+            )
+        else:
+            v2_line = (
+                "find_entities=discover (batch in parallel), get_states=read, summarize_states=totals. "
+                "After find_entities, call control immediately—never narrate/confirm without it. "
+                "control: for a specific device not in current area, call find_entities(query=...) first—NEVER use scope='home' for a single device. "
+                "For room lights use area+domain='light' (never a single ceiling_1); use scope='home'+domain='light' ONLY when the user asks for all lights in the home (omit domain ONLY when the user explicitly asks to turn off everything in the entire home); batch multi-action turns in actions:[{target:{...},action:...}]. "
+                "A little/etwas, normal, much/viel = ±10/25/50%. "
+                "reference: last_entity, last_controlled/last_results, remaining_candidates. "
+                "Conditional ('when/wenn X, do Y'): resolve targets first, "
+                "call control with condition (window/door open='on', closed='off', trigger='on_crossing', occurrence: 1=next/nächstes Mal, 2=übernächstes Mal, 3=drittes Mal, after=ISO); confirm only ok=true calls—never claim an ok=false call succeeded. "
+                "Recurring needs HA automations. Correct entity_id once only if dispatched=false. "
+                "pending_confirmation: ask exact plan and wait. Mention observations after execution."
+            )
         static_parts.append(v2_line)
     else:
         static_parts.append(
@@ -298,9 +321,13 @@ def build_initial_context(
             if (rec := snapshot.records_by_id.get(pin_id)) is not None and is_visible(rec)
         ]
 
-        emitted_ids: set[str] = set()
+        pinned_emitted_ids: set[str] = set()
 
-        # Priority 2 + 4 (when satellite area exists): Current area header & current-room entities + aliases.
+        # Pre-build the per-satellite Current area block so its byte budget is reserved
+        # ahead of the general catalog, but append it AFTER the shared home-wide sections
+        # so the static prefix (instructions + pinned + areas + catalog) stays KV-cacheable
+        # across satellites in different rooms.
+        area_section: str | None = None
         if area_display:
             area_header = f"Current area: {area_display}"
             if used_bytes() + 2 + len(area_header.encode("utf-8")) <= max_bytes:
@@ -326,23 +353,26 @@ def build_initial_context(
                             short_bytes = len(short_entry.encode("utf-8")) + 1
                             if cur_bytes + short_bytes <= room_budget:
                                 selected_area_entries.append(((rec.name.casefold(), rec.entity_id), short_entry))
-                                emitted_ids.add(rec.entity_id)
                                 cur_bytes += short_bytes
                                 truncated_any = True
                                 continue
                         truncated_any = True
                         break
                     selected_area_entries.append(((rec.name.casefold(), rec.entity_id), entry))
-                    emitted_ids.add(rec.entity_id)
                     cur_bytes += entry_bytes
                 selected_area_entries.sort(key=lambda pair: pair[0])
                 area_block_lines.extend(entry for _, entry in selected_area_entries)
-                sections.append("\n".join(area_block_lines))
+                area_section = "\n".join(area_block_lines)
+
+        area_overhead = (len(area_section.encode("utf-8")) + 2) if area_section else 0
+
+        def used_bytes_with_area() -> int:
+            return used_bytes() + area_overhead
 
         # Priority 3: Explicitly pinned entities (with aliases when budget allows).
         if pinned_records:
             pin_header = "Pinned entities:"
-            cur_bytes = used_bytes() + 2 + len(pin_header.encode("utf-8"))
+            cur_bytes = used_bytes_with_area() + 2 + len(pin_header.encode("utf-8"))
             if cur_bytes < max_bytes:
                 pin_lines: list[str] = []
                 for rec in pinned_records:
@@ -353,34 +383,34 @@ def build_initial_context(
                         short_bytes = len(short_entry.encode("utf-8")) + 1
                         if cur_bytes + short_bytes <= max_bytes:
                             pin_lines.append(short_entry)
-                            emitted_ids.add(rec.entity_id)
+                            pinned_emitted_ids.add(rec.entity_id)
                             cur_bytes += short_bytes
                             truncated_any = True
                             continue
                         truncated_any = True
                         break
                     pin_lines.append(entry)
-                    emitted_ids.add(rec.entity_id)
+                    pinned_emitted_ids.add(rec.entity_id)
                     cur_bytes += entry_bytes
                 if pin_lines:
                     sections.append(pin_header + "\n" + "\n".join(pin_lines))
 
-        # Priority 5 & 6: Remaining visible entities (recently referenced & frequently used first via priority)
-        # followed by compact Areas & domains summary.
-        remaining_records = [rec for rec in visible_records if rec.entity_id not in emitted_ids]
+        # Priority 5 & 6: Shared Areas & domains summary followed by satellite-independent
+        # visible entity directory so switching rooms preserves the KV-cached prefix.
+        remaining_records = [rec for rec in visible_records if rec.entity_id not in pinned_emitted_ids]
         if priority:
             remaining_records.sort(key=priority)
 
-        # Include Areas & domains summary before or alongside remaining entities so room inventory stays visible.
+        # Include Areas & domains summary before remaining entities so room inventory stays visible.
         area_lines = _format_area_summary(visible_records)
         if area_lines:
             areas_header = "Areas & domains:"
             areas_block = areas_header + "\n" + "\n".join(area_lines)
-            if used_bytes() + 2 + len(areas_block.encode("utf-8")) <= max_bytes:
+            if used_bytes_with_area() + 2 + len(areas_block.encode("utf-8")) <= max_bytes:
                 sections.append(areas_block)
             else:
                 fitted_areas: list[str] = []
-                cur_bytes = used_bytes() + 2 + len(areas_header.encode("utf-8")) + 14
+                cur_bytes = used_bytes_with_area() + 2 + len(areas_header.encode("utf-8")) + 14
                 for line in area_lines:
                     lb = len(line.encode("utf-8")) + 1
                     if cur_bytes + lb > max_bytes:
@@ -396,7 +426,7 @@ def build_initial_context(
             partial_header = f"Entities (partial; use {search} for more):"
             complete_header = "Entities (complete static directory):"
             header_overhead = max(len(partial_header.encode("utf-8")), len(complete_header.encode("utf-8")))
-            cur_bytes = used_bytes() + 2 + header_overhead
+            cur_bytes = used_bytes_with_area() + 2 + header_overhead
             if cur_bytes < max_bytes:
                 selected_catalog_entries: list[tuple[tuple[str, str], str]] = []
                 truncated_catalog = False
@@ -429,6 +459,11 @@ def build_initial_context(
                     sections.append(header + "\n" + "\n".join(catalog_lines))
             else:
                 truncated_any = True
+
+        # Append per-satellite Current area block last (just before late hints) to maximize
+        # cross-satellite KV-cache prefix reuse.
+        if area_section:
+            sections.append(area_section)
 
     if late_lines:
         sections.append(late_block)

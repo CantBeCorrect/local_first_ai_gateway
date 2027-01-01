@@ -61,8 +61,65 @@ class PrivateEntityRef:
 
 PROTECTION_LABELS = ("explicit_only", "protected", "read_only", "hidden")
 BROAD_OFF_DOMAINS = ("light", "fan", "media_player", "switch", "input_boolean", "climate", "remote")
-DYNAMIC_TOOL_SCHEMAS = ("simple", "standard", "extended")
+DYNAMIC_TOOL_SCHEMAS = ("simple", "standard", "extended", "extended_compact")
+PROFILE_DYNAMIC_TOOL_SCHEMAS = ("inherit", *DYNAMIC_TOOL_SCHEMAS)
 DEFAULT_DYNAMIC_TOOL_SCHEMA = "standard"
+TOOL_SCHEMA_PROFILES = (
+    "instant",
+    "interactive",
+    "voice",
+    "voice-private",
+    "background",
+    "eventually",
+    "private",
+    "private-interactive",
+)
+
+
+def is_v2_tool_schema(schema: str | None) -> bool:
+    """Return True when the active dynamic tool schema uses the v2 engine."""
+    return schema in ("extended", "extended_compact")
+
+
+def profile_from_model(model: str | None) -> str | None:
+    """Map a gateway Ollama model alias (e.g. gateway-voice:latest, gateway-balanced) to its profile name."""
+    if not isinstance(model, str):
+        return None
+    base = model.strip().casefold().split(":", 1)[0]
+    if base.startswith("gateway-"):
+        base = base[len("gateway-"):]
+    if base == "balanced":
+        return "interactive"
+    if base in TOOL_SCHEMA_PROFILES:
+        return base
+    return None
+
+
+def effective_profile_tool_schemas(options: Mapping[str, Any] | None) -> dict[str, str]:
+    """Extract explicit per-profile tool schema overrides (omitting 'inherit' and invalid values)."""
+    raw = options or {}
+    overrides: dict[str, str] = {}
+    nested = raw.get("dynamic_profile_tool_schemas")
+    if isinstance(nested, Mapping):
+        for k, v in nested.items():
+            prof = "interactive" if str(k).strip().casefold() == "balanced" else str(k).strip().casefold().replace("_", "-")
+            schema = str(v or "").strip().casefold()
+            if prof in TOOL_SCHEMA_PROFILES and schema in DYNAMIC_TOOL_SCHEMAS:
+                overrides[prof] = schema
+    for prof in TOOL_SCHEMA_PROFILES:
+        opt_keys = [f"dynamic_tool_schema_{prof.replace('-', '_')}"]
+        if prof == "interactive":
+            opt_keys.append("dynamic_tool_schema_balanced")
+        for opt_key in opt_keys:
+            if opt_key not in raw:
+                continue
+            val = str(raw.get(opt_key) or "").strip().casefold()
+            if val in DYNAMIC_TOOL_SCHEMAS:
+                overrides[prof] = val
+            elif val == "inherit":
+                overrides.pop(prof, None)
+            break
+    return overrides
 
 
 def effective_dynamic_tool_schema(options: Mapping[str, Any] | None) -> str:
@@ -89,6 +146,7 @@ class DynamicEntitiesConfig:
     action_target_limit: int = 100
     v2: bool = False
     tool_schema: str = DEFAULT_DYNAMIC_TOOL_SCHEMA
+    profile_tool_schemas: Mapping[str, str] = field(default_factory=dict)
     protection_labels: tuple[str, ...] = tuple("ai_gateway_" + name for name in PROTECTION_LABELS)
     reference_minutes: int = 20
     broad_off: tuple[str, ...] = ("light", "fan", "media_player")
@@ -194,10 +252,14 @@ class DynamicEntitiesConfig:
             quarantined.update(str(x).strip() for x in q_raw if ENTITY_ID_RE.match(str(x).strip()))
 
         tool_schema = effective_dynamic_tool_schema(raw)
+        profile_tool_schemas = effective_profile_tool_schemas(raw)
+        any_v2 = is_v2_tool_schema(tool_schema) or any(
+            is_v2_tool_schema(s) for s in profile_tool_schemas.values()
+        )
 
         group_actions = bool(raw.get("dynamic_group_actions", True))
         parallel_light_actions = (
-            False if tool_schema == "extended" else bool(raw.get("dynamic_parallel_light_actions", False))
+            False if is_v2_tool_schema(tool_schema) else bool(raw.get("dynamic_parallel_light_actions", False))
         )
         parallel_light_max_concurrent = _coerce_int(raw.get("dynamic_parallel_light_max_concurrent", 4), 4, 1, 4)
         parallel_light_per_bridge = _coerce_int(raw.get("dynamic_parallel_light_per_bridge", 1), 1, 1, 4)
@@ -214,8 +276,9 @@ class DynamicEntitiesConfig:
             result_bytes=result_bytes,
             action_target_limit=target_limit,
             protection_labels=tuple(str(raw.get("dynamic_label_" + label) or "ai_gateway_" + label).strip() for label in PROTECTION_LABELS),
-            v2=tool_schema == "extended",
+            v2=any_v2,
             tool_schema=tool_schema,
+            profile_tool_schemas=profile_tool_schemas,
             reference_minutes=_coerce_int(raw.get("dynamic_reference_minutes", 20), 20, 15, 30),
             broad_off=tuple(d for d in BROAD_OFF_DOMAINS if d in raw.get("dynamic_broad_off", BROAD_OFF_DOMAINS[:3])),
             area_hints=area_hints,
@@ -249,6 +312,25 @@ class DynamicEntitiesConfig:
             config_valid=priv_err is None,
             validation_error=priv_err,
         )
+
+    def tool_schema_for_caller(
+        self,
+        caller: "CallerInfo | None" = None,
+        *,
+        profile: str | None = None,
+    ) -> str:
+        """Resolve the effective tool schema for a caller's gateway profile, falling back to global tool_schema."""
+        prof = profile
+        if prof is None and caller is not None:
+            prof = profile_from_model(caller.agent_model)
+        elif isinstance(prof, str):
+            norm = prof.strip().casefold().replace("_", "-")
+            prof = "interactive" if norm == "balanced" else norm
+        if prof and self.profile_tool_schemas:
+            override = self.profile_tool_schemas.get(prof)
+            if override in DYNAMIC_TOOL_SCHEMAS:
+                return override
+        return self.tool_schema
 
 
 def _coerce_int(value: Any, default: int, low: int, high: int) -> int:

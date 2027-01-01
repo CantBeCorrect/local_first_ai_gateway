@@ -284,6 +284,7 @@ class DynamicEntityRuntime:
             "enabled": self.config.enabled,
             "contract_version": 2 if self.config.v2 else 1,
             "tool_schema": self.config.tool_schema,
+            "profile_tool_schemas": dict(self.config.profile_tool_schemas),
             "storage_error": bool(self.v2 and self.v2.journal.failed),
             "dynamic_taint_enabled": self._route_checker is not None,
             "context_mode": self.config.context_mode,

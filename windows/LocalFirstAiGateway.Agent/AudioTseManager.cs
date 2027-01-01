@@ -234,10 +234,20 @@ internal sealed class AudioTseManager : IDisposable
     private volatile bool lastSmartTurnReady;
     private volatile bool lastWhisperReady;
     private volatile string? lastWhisperModel;
+    private readonly SemaphoreSlim reportWake = new(0, 1);
+    private long resumeBurstUntil;
 
     public int BoundPort => boundPort;
     public bool SidecarRunning => sidecar.IsRunning;
     public bool WhisperGpuLoaded => whisperGpuLoaded;
+
+    public void NotifyResume()
+    {
+        Interlocked.Exchange(ref resumeBurstUntil, Stopwatch.GetTimestamp() + Stopwatch.Frequency * 8L);
+        try { if (reportWake.CurrentCount == 0) reportWake.Release(); }
+        catch (ObjectDisposedException) { }
+        catch (SemaphoreFullException) { }
+    }
 
     private static string DefaultAudioModelsDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -432,6 +442,7 @@ internal sealed class AudioTseManager : IDisposable
             while (!stopping.IsCancellationRequested)
             {
                 bool quickRetry = false;
+                bool reportOk = false;
                 try
                 {
                     var diskWhisper = FindVerifiedDefaultWhisperModelOnDisk();
@@ -440,7 +451,10 @@ internal sealed class AudioTseManager : IDisposable
 
                     if (isDesktopProtected() && sidecar.IsRunning)
                     {
-                        await UnloadNowAsync("desktop_protection_active", stopping);
+                        if (requireGpuVram)
+                            await UnloadNowAsync("desktop_protection_active", stopping);
+                        else if (whisperGpuLoaded)
+                            await UnloadWhisperGpuNowAsync("desktop_protection_active", stopping);
                     }
                     else if (!requireGpuVram && !isDesktopProtected() && anyAudioModelReady && !sidecar.IsRunning)
                     {
@@ -504,7 +518,7 @@ internal sealed class AudioTseManager : IDisposable
                     };
                     req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfg.Token);
                     using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, stopping);
-                    if (resp.IsSuccessStatusCode) errors.RecordSuccess("audio_tse", "Audio TSE status reporting restored.");
+                    if (resp.IsSuccessStatusCode) { reportOk = true; errors.RecordSuccess("audio_tse", "Audio TSE status reporting restored."); }
                     else if (resp.StatusCode != HttpStatusCode.NotFound)
                     {
                         quickRetry = true;
@@ -516,7 +530,11 @@ internal sealed class AudioTseManager : IDisposable
                     quickRetry = true;
                     errors.RecordError("audio_tse", ex.GetType().Name, $"Audio TSE status error: {ex.GetType().Name}.");
                 }
-                await Task.Delay(TimeSpan.FromSeconds(quickRetry ? 2 : 10), stopping);
+                bool inResumeBurst = Stopwatch.GetTimestamp() < Interlocked.Read(ref resumeBurstUntil);
+                var delay = !reportOk && inResumeBurst
+                    ? TimeSpan.FromMilliseconds(250)
+                    : TimeSpan.FromSeconds(quickRetry ? 2 : 10);
+                await reportWake.WaitAsync(delay, stopping);
             }
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
@@ -1076,6 +1094,7 @@ internal sealed class AudioTseManager : IDisposable
         try { acceptLoop?.Wait(TimeSpan.FromSeconds(2)); } catch { }
         sidecar.Dispose();
         vramProvider.Dispose();
+        reportWake.Dispose();
         serverCts?.Dispose();
     }
 }

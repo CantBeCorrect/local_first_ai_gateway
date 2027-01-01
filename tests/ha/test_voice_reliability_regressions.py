@@ -233,8 +233,21 @@ class VoiceReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         # Hidden and private entities must never leak in public prompt.
         self.assertNotIn("light.secret_vault", prompt)
         self.assertNotIn("light.private_office", prompt)
-        # Current area block appears before general remaining entities.
-        self.assertLess(prompt.index("Current area: Home Office"), prompt.index("Areas & domains:"))
+        # Shared home-wide catalog appears before the per-satellite Current area block
+        # so switching rooms preserves the KV-cached prefix.
+        self.assertLess(prompt.index("Areas & domains:"), prompt.index("Current area: Home Office"))
+        prompt_other_room, _ = ctx_mod.build_initial_context(
+            snap,
+            cfg,
+            scope_mod.ScopeKind.PUBLIC,
+            is_visible=self.suite._visibility_checker(self.caller),
+            language="de",
+            satellite_area_id="living_room",
+            satellite_area_name="Living Room",
+        )
+        shared_prefix_office = prompt[:prompt.index("Current area: Home Office")]
+        shared_prefix_living = prompt_other_room[:prompt_other_room.index("Current area: Living Room")]
+        self.assertEqual(shared_prefix_office, shared_prefix_living)
 
     async def test_phase1_label_misuse_recovery_never_authorizes_control_or_leaks(self):
         # Reproduces Trace 5: find_entities(area="Home Office", label="Fenster Office") & label="You Go"

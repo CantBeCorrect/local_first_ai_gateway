@@ -57,6 +57,7 @@ const PROFILES = [
       [`switch.${PFX}voice_allow_cloud`, 'Allow cloud fallback'],
       [`select.${PFX}voice_selection_strategy`, 'Cloud selection strategy'],
       [`number.${PFX}voice_cloud_timeout_seconds`, 'Cloud timeout (0 inherits)'],
+      [`select.${PFX}voice_dynamic_tool_schema`, 'Tool schema (inherit uses global)'],
     ],
     advanced: [
       [`number.${PFX}voice_cloud_penalty_percent`, 'Cloud penalty (-1 inherits)'],
@@ -75,6 +76,7 @@ const PROFILES = [
       [`select.${PFX}voice_private_priority`, 'Priority'],
       [`number.${PFX}voice_private_local_wait_seconds`, 'Local wait budget'],
       [`number.${PFX}voice_private_local_maximum_execution_seconds`, 'Local max execution (0 inherits)'],
+      [`select.${PFX}voice_private_dynamic_tool_schema`, 'Tool schema (inherit uses global)'],
     ],
     advanced: [
       [`number.${PFX}voice_private_cloud_penalty_percent`, 'Cloud penalty (-1 inherits)'],
@@ -96,6 +98,7 @@ const PROFILES = [
       [`switch.${PFX}instant_allow_cloud`, 'Allow cloud fallback'],
       [`select.${PFX}instant_selection_strategy`, 'Cloud selection strategy'],
       [`number.${PFX}instant_cloud_timeout_seconds`, 'Cloud timeout (0 inherits)'],
+      [`select.${PFX}instant_dynamic_tool_schema`, 'Tool schema (inherit uses global)'],
     ],
     advanced: [
       [`number.${PFX}instant_cloud_penalty_percent`, 'Cloud penalty (-1 inherits)'],
@@ -117,6 +120,7 @@ const PROFILES = [
       [`switch.${PFX}balanced_allow_cloud`, 'Allow cloud fallback'],
       [`select.${PFX}balanced_selection_strategy`, 'Cloud selection strategy'],
       [`number.${PFX}balanced_cloud_timeout_seconds`, 'Cloud timeout (0 inherits)'],
+      [`select.${PFX}balanced_dynamic_tool_schema`, 'Tool schema (inherit uses global)'],
     ],
     advanced: [
       [`number.${PFX}balanced_cloud_penalty_percent`, 'Cloud penalty (-1 inherits)'],
@@ -138,6 +142,7 @@ const PROFILES = [
       [`switch.${PFX}background_allow_cloud`, 'Allow cloud fallback'],
       [`select.${PFX}background_selection_strategy`, 'Cloud selection strategy'],
       [`number.${PFX}background_cloud_timeout_seconds`, 'Cloud timeout (0 inherits)'],
+      [`select.${PFX}background_dynamic_tool_schema`, 'Tool schema (inherit uses global)'],
     ],
     advanced: [],
   },
@@ -152,6 +157,7 @@ const PROFILES = [
       [`number.${PFX}eventually_passive_seconds`, 'Passive wait (0 inherits)'],
       [`number.${PFX}eventually_grace_seconds`, 'Local grace (0 inherits)'],
       [`number.${PFX}eventually_completion_seconds`, 'Completion budget (0 inherits)'],
+      [`select.${PFX}eventually_dynamic_tool_schema`, 'Tool schema (inherit uses global)'],
     ],
     advanced: [],
   },
@@ -164,6 +170,7 @@ const PROFILES = [
       [`select.${PFX}private_priority`, 'Priority'],
       [`number.${PFX}private_local_wait_seconds`, 'Local wait budget'],
       [`number.${PFX}private_local_maximum_execution_seconds`, 'Local max execution (0 inherits)'],
+      [`select.${PFX}private_dynamic_tool_schema`, 'Tool schema (inherit uses global)'],
     ],
     advanced: [],
   },
@@ -176,6 +183,7 @@ const PROFILES = [
       [`select.${PFX}private_interactive_priority`, 'Priority'],
       [`number.${PFX}private_interactive_local_wait_seconds`, 'Local wait budget'],
       [`number.${PFX}private_interactive_local_maximum_execution_seconds`, 'Local max execution (0 inherits)'],
+      [`select.${PFX}private_interactive_dynamic_tool_schema`, 'Tool schema (inherit uses global)'],
     ],
     advanced: [],
   },
@@ -733,6 +741,14 @@ const OPTION_DEFAULTS = {
   "performance_moderate_min_matches": 8,
   "dynamic_entity_discovery_enabled": false,
   "dynamic_tool_schema": "standard",
+  "voice_dynamic_tool_schema": "inherit",
+  "voice_private_dynamic_tool_schema": "inherit",
+  "instant_dynamic_tool_schema": "inherit",
+  "balanced_dynamic_tool_schema": "inherit",
+  "background_dynamic_tool_schema": "inherit",
+  "eventually_dynamic_tool_schema": "inherit",
+  "private_dynamic_tool_schema": "inherit",
+  "private_interactive_dynamic_tool_schema": "inherit",
   "dynamic_reference_minutes": 20,
   "dynamic_presence_entity": "",
   "dynamic_label_explicit_only": "ai_gateway_explicit_only",
@@ -1244,7 +1260,7 @@ const HELP = {
   dynamic_entity_history_enabled: 'Allow bounded read-only history queries for eligible entities.',
   dynamic_history_max_hours: 'Maximum lookback window for dynamic entity history queries.',
   dynamic_history_max_entities: 'Maximum entities included in a single history query.',
-  dynamic_tool_schema: 'Choose tool schema complexity: simple (compact v1 for smaller/faster models), standard (expanded v1 state/history filters), or extended (v2 with protection labels, durable schedules, undo, and built-in parallel control actions).',
+  dynamic_tool_schema: 'Choose tool schema complexity: simple (compact v1 for smaller/faster models), standard (expanded v1 state/history filters), extended (full v2 with protection labels, durable schedules, undo, and built-in parallel control actions), or extended_compact (slim v2 schemas with on-demand get_tool_help for faster initial prompt eval).',
   dynamic_reference_minutes: 'Remember conversational entity references across turns for this many minutes (v2).',
   dynamic_label_explicit_only: 'Home Assistant label ID requiring explicit entity targeting (v2).',
   dynamic_label_protected: 'Home Assistant label ID requiring conversational confirmation before acting (v2).',
@@ -1292,7 +1308,8 @@ function fieldHelp(eid) {
   const suffix = key.replace(/^(voice_private|voice|private_interactive|private|instant|balanced|background|eventually)_/, '');
   const inheritsNeg = ['cloud_penalty_percent', 'max_cloud_grace_milliseconds', 'handover_queue_wait_milliseconds', 'local_fallback_milliseconds'].includes(suffix);
   const inheritsZero = ['local_maximum_execution_seconds', 'cloud_timeout_seconds'].includes(suffix);
-  return HELP[suffix] ? HELP[suffix] + (inheritsNeg ? ' Use -1 for the global value.' : inheritsZero ? ' Use 0 for the global value.' : '') : '';
+  const inheritsChoice = suffix === 'dynamic_tool_schema';
+  return HELP[suffix] ? HELP[suffix] + (inheritsNeg ? ' Use -1 for the global value.' : inheritsZero ? ' Use 0 for the global value.' : inheritsChoice ? ' Use inherit for the global tool schema.' : '') : '';
 }
 
 const SEARCH_CATALOG = (() => {
@@ -1983,7 +2000,8 @@ class GatewayPipelineCard extends HTMLElement {
   }
 
   _isParallelLightsSchemaDisabled() {
-    return this._value(`select.${PFX}dynamic_tool_schema`) === 'extended';
+    const schema = this._value(`select.${PFX}dynamic_tool_schema`);
+    return schema === 'extended' || schema === 'extended_compact';
   }
 
   _stage(eid, value) {
@@ -1993,7 +2011,7 @@ class GatewayPipelineCard extends HTMLElement {
     this._setChange(eid, same ? null : { phase: 'draft', value, message: 'Unsaved changes' });
     if (eid === `select.${PFX}dynamic_tool_schema`) {
       const parallelEid = `switch.${PFX}dynamic_parallel_light_actions`;
-      if (value === 'extended' && this.changes.has(parallelEid)) {
+      if ((value === 'extended' || value === 'extended_compact') && this.changes.has(parallelEid)) {
         this._setChange(parallelEid, null);
       } else {
         const parallelRow = this.shadowRoot?.querySelector(`[data-setting="${parallelEid}"]`);
@@ -2068,7 +2086,7 @@ class GatewayPipelineCard extends HTMLElement {
       if (changed.has(cloud) && value(cloud) === 'off') notes.push(label + ' will also lose its cloud model order.');
       if (changed.has(cloud) && value(cloud) === 'on' && value('cloud_enabled') === 'off') notes.push(label + ' stays local while global cloud fallback is off.');
     }
-    if (changed.has('dynamic_tool_schema') && value('dynamic_tool_schema') === 'extended' &&
+    if (changed.has('dynamic_tool_schema') && (value('dynamic_tool_schema') === 'extended' || value('dynamic_tool_schema') === 'extended_compact') &&
         stVal(this._hass, `switch.${PFX}dynamic_parallel_light_actions`) === 'on') {
       notes.push('Parallel room light actions (v1) will be turned off and disabled on Extended (v2) because Extended already dispatches control actions in parallel.');
     }
@@ -2913,13 +2931,14 @@ class GatewayPipelineCard extends HTMLElement {
     grid.append(p1);
 
     const schemaMode = this._value(`select.${PFX}dynamic_tool_schema`) || 'standard';
-    const schemaLabel = schemaMode === 'extended' ? 'Extended (v2)' : schemaMode === 'simple' ? 'Simple (v1)' : 'Standard (v1)';
+    const isV2Schema = schemaMode === 'extended' || schemaMode === 'extended_compact';
+    const schemaLabel = schemaMode === 'extended_compact' ? 'Extended Compact (v2)' : schemaMode === 'extended' ? 'Extended (v2)' : schemaMode === 'simple' ? 'Simple (v1)' : 'Standard (v1)';
     const p2 = el('div', null, 'panel');
     const p2h = el('div', null, 'panel-hdr');
-    p2h.append(el('span', 'Dynamic Tool Schema & Protections', 'panel-title'), el('span', schemaLabel, `pill ${schemaMode === 'extended' ? 'warn' : ''}`));
+    p2h.append(el('span', 'Dynamic Tool Schema & Protections', 'panel-title'), el('span', schemaLabel, `pill ${isV2Schema ? 'warn' : ''}`));
     p2.append(
       p2h,
-      el('p', 'Changes the tools available to Assist. Simple uses compact v1 schemas for smaller models; Standard adds v1 state/history filters; Extended enables API v2 with durable schedules, undo, and label protections. Let v1 timers finish before switching to/from Extended.', 'muted'),
+      el('p', 'Changes the tools available to Assist. Simple uses compact v1 schemas for smaller models; Standard adds v1 state/history filters; Extended enables API v2 with durable schedules, undo, and label protections; Extended Compact uses slim v2 schemas plus on-demand get_tool_help for faster initial prompt eval. Let v1 timers finish before switching to/from Extended.', 'muted'),
       this._renderField(`select.${PFX}dynamic_tool_schema`, 'Tool schema'),
       this._renderField(`number.${PFX}dynamic_reference_minutes`, 'Remember references'),
       this._renderField(`text.${PFX}dynamic_label_explicit_only`, 'Explicit targets only'),

@@ -26,6 +26,7 @@ from .scope import (
     ConversationTaintTracker,
     ScopeKind,
     ScopePolicy,
+    is_v2_tool_schema,
     tool_call_fingerprint,
 )
 
@@ -224,9 +225,12 @@ class DynamicToolSuite:
         else:
             self._now = now_provider
 
-    def available_tool_names(self) -> tuple[str, ...]:
-        if self.v2:
-            return self.v2.names() + ("get_todo_items", "get_calendar_events", "get_weather_forecast")
+    def available_tool_names(self, caller: CallerInfo | None = None) -> tuple[str, ...]:
+        caller_schema = self.policy.config.tool_schema_for_caller(caller)
+        if self.v2 and is_v2_tool_schema(caller_schema):
+            return self.v2.names(compact=(caller_schema == "extended_compact")) + (
+                "get_todo_items", "get_calendar_events", "get_weather_forecast"
+            )
         names = ["search_entities", "get_area_entities", "get_entity_states", "control_entities", "get_todo_items", "get_calendar_events"]
         names.append("get_weather_forecast")
         history_on = (
@@ -433,10 +437,12 @@ class DynamicToolSuite:
         if snap is None:
             return self._finalize({"ok": False, "error": "index_not_ready"})
 
-        if self.v2 and args is not None and not isinstance(args, Mapping):
+        caller_schema = self.policy.config.tool_schema_for_caller(caller)
+        use_v2 = self.v2 is not None and is_v2_tool_schema(caller_schema)
+        if use_v2 and args is not None and not isinstance(args, Mapping):
             return self._finalize({"ok": False, "error": "invalid_arguments", "next_action": "correct_parameters"})
         clean_args = dict(args or {})
-        if self.v2 and tool_name not in ("get_todo_items", "get_calendar_events", "get_weather_forecast"):
+        if use_v2 and tool_name not in ("get_todo_items", "get_calendar_events", "get_weather_forecast"):
             start = time.perf_counter()
             result = await self.v2.call(tool_name, clean_args, caller, invocation_id, turn=turn)
             elapsed = (time.perf_counter() - start) * 1000
@@ -448,7 +454,7 @@ class DynamicToolSuite:
                 self.metrics.record_history(elapsed)
             elif tool_name in ("control", "manage_schedules", "undo"):
                 self.metrics.record_action(elapsed)
-            else:
+            elif tool_name != "get_tool_help":
                 self.metrics.record_state(elapsed)
             return result
 

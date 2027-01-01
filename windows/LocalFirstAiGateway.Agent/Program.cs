@@ -25,6 +25,9 @@ sealed class DesktopService : ServiceBase
     private readonly string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "LocalFirstAiGatewayAgent");
     private readonly object sync = new();
     private readonly ManualResetEventSlim stop = new(false);
+    private readonly AutoResetEvent heartbeatWake = new(false);
+    private readonly SemaphoreSlim attributionWake = new(0, 1);
+    private long resumeBurstUntil;
     private readonly CancellationTokenSource cancellation = new();
     private readonly DateTimeOffset bootAt = DateTimeOffset.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64);
     private Guid transition = Guid.NewGuid();
@@ -97,7 +100,7 @@ sealed class DesktopService : ServiceBase
         hardwareWorker=Task.WhenAll(
             Task.Run(()=>NativeProvisioning.Ensure(cfg,Log)),
             Task.Run(()=>HardwareReporter.Run(cfg,cancellation.Token,Log)),
-            Task.Run(()=>HardwareReporter.RunAttribution(cfg,cancellation.Token,Log)),
+            Task.Run(()=>HardwareReporter.RunAttribution(cfg,cancellation.Token,Log,attributionWake,()=>IsInResumeBurst())),
             Task.Run(()=>LogShipper.Run(cfg,cancellation.Token,Log)),
             audioTse is not null ? Task.Run(()=>audioTse.ReportLoopAsync(cfg,cancellation.Token)) : Task.CompletedTask);
     }
@@ -112,7 +115,16 @@ sealed class DesktopService : ServiceBase
         try { hardwareWorker?.Wait(TimeSpan.FromSeconds(5)); } catch(AggregateException) { }
         try { audioTse?.Dispose(); audioTse = null; } catch { }
         cancellation.Dispose();
+        heartbeatWake.Dispose();
+        attributionWake.Dispose();
         stop.Dispose();
+    }
+    private bool IsInResumeBurst() => Stopwatch.GetTimestamp() < Interlocked.Read(ref resumeBurstUntil);
+    private void SignalResumeWake() {
+        Interlocked.Exchange(ref resumeBurstUntil, Stopwatch.GetTimestamp() + Stopwatch.Frequency * 8L);
+        try { heartbeatWake.Set(); } catch (ObjectDisposedException) { }
+        try { if (attributionWake.CurrentCount == 0) attributionWake.Release(); } catch (ObjectDisposedException) { } catch (SemaphoreFullException) { }
+        audioTse?.NotifyResume();
     }
     private void Disarm(string reason) {
         if(!disarmed || unsafeReason!=reason) Log($"Automatic restore disarmed: {reason}; transition={transition}");
@@ -121,15 +133,18 @@ sealed class DesktopService : ServiceBase
     protected override bool OnPowerEvent(PowerBroadcastStatus status) {
         lock(sync) {
             Log($"Windows power event: {status}; transition={transition}");
-            if(status==PowerBroadcastStatus.Suspend) { activityRevision++; suspended=true; Disarm("suspended"); _ = audioTse?.UnloadNowAsync("windows_suspend"); }
+            if(status==PowerBroadcastStatus.Suspend) { activityRevision++; suspended=true; Disarm("suspended"); _ = audioTse?.UnloadWhisperGpuNowAsync("windows_suspend"); }
             else if(status is PowerBroadcastStatus.ResumeAutomatic or PowerBroadcastStatus.ResumeSuspend or PowerBroadcastStatus.ResumeCritical) {
+                bool wokeFromSleep = false;
                 if(suspended) {
                     activityRevision++; transition=Guid.NewGuid(); previous="sleep"; transitionAt=Stopwatch.GetTimestamp(); initialAge=0;
                     disarmed=false; unsafeReason="none"; suspended=false;
                     automaticResumeObserved=status==PowerBroadcastStatus.ResumeAutomatic;
                     resumeAdvisoryAtSeconds=null;
+                    wokeFromSleep = true;
                     Log($"New sleep transition: {transition}");
                 }
+                if (wokeFromSleep) SignalResumeWake();
                 // Some firmware emits ResumeSuspend immediately after an automatic WOL resume,
                 // even while the user session remains locked. Only that bounded paired sequence
                 // is advisory. Real session activity and late/unpaired events still disarm.
@@ -201,14 +216,17 @@ sealed class DesktopService : ServiceBase
         } catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { Log("Desktop configuration unavailable."); }
         var probe = new BackendProbe(cfg.ListenAddress,cfg.Token,standalone);
         long leaseStart = 0; int leaseSeconds = 0, pollSeconds = 2;
+        var waitHandles = new WaitHandle[] { stop.WaitHandle, heartbeatWake };
         try {
             while (!stop.IsSet) {
+                bool heartbeatOk = false;
                 try {
                     probedNative = probe.Native;
                     using var request = probe.Request();
                     ollamaReachable = Probe(probeHttp,request);
                     var reply = Post<AgentDirective>(http,gateway+"/gateway/agent/heartbeat",Report());
                     if (reply.PollSeconds is <1 or >10 || reply.LeaseSeconds is <15 or >300 || reply.LeaseSeconds < 3*reply.PollSeconds+5 || reply.RestoreAction is not ("none" or "sleep" or "shutdown" or "manual_sleep" or "manual_shutdown")) throw new InvalidDataException();
+                    heartbeatOk = true;
                     errors.RecordSuccess("heartbeat","Gateway heartbeat restored.");
                     if(reply.CheckForUpdate || reply.MinimumProtocol>2 || reply.MaximumProtocol<2) TriggerUpdater();
                     if(reply.MinimumProtocol>2 || reply.MaximumProtocol<2) throw new InvalidDataException("Incompatible gateway protocol.");
@@ -228,7 +246,12 @@ sealed class DesktopService : ServiceBase
                                 activityRevision++; Disarm("action_authorized");
                             }
                             SetInhibition(false); leaseStart=0;
-                            try { audioTse?.UnloadNowAsync("power_restore_" + authorized.Action).GetAwaiter().GetResult(); } catch { }
+                            try {
+                                if (authorized.Action is "sleep" or "manual_sleep")
+                                    audioTse?.UnloadWhisperGpuNowAsync("power_restore_" + authorized.Action).GetAwaiter().GetResult();
+                                else
+                                    audioTse?.UnloadNowAsync("power_restore_" + authorized.Action).GetAwaiter().GetResult();
+                            } catch { }
                             Log("Broker authorized "+authorized.Action+".");
                             if(authorized.Action is "sleep" or "manual_sleep") {
                                 if(!WindowsPower.TrySleep()) Log("Windows refused sleep.");
@@ -247,7 +270,10 @@ sealed class DesktopService : ServiceBase
                     var detail = ex is HttpRequestException hre2 && hre2.StatusCode is { } st ? $"HTTP {(int)st}" : ex.GetType().Name;
                     errors.RecordError("heartbeat", key, "Agent heartbeat error: " + detail);
                 }
-                stop.Wait(TimeSpan.FromSeconds(pollSeconds));
+                var waitDuration = !heartbeatOk && IsInResumeBurst()
+                    ? TimeSpan.FromMilliseconds(250)
+                    : TimeSpan.FromSeconds(pollSeconds);
+                WaitHandle.WaitAny(waitHandles, waitDuration);
             }
         } finally { SetInhibition(false); }
     }

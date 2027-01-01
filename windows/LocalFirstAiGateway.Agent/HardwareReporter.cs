@@ -42,7 +42,7 @@ static class HardwareReporter
         } catch(OperationCanceledException) when(stopping.IsCancellationRequested) { }
     }
 
-    public static async Task RunAttribution(AgentConfig cfg,CancellationToken stopping,Action<string>? log=null) {
+    public static async Task RunAttribution(AgentConfig cfg,CancellationToken stopping,Action<string>? log=null,SemaphoreSlim? wakeSignal=null,Func<bool>? isInResumeBurst=null) {
         using var sampler=new GpuEngineSampler();
         using var nvml=new NvmlGpuReader();
         using var http=new HttpClient(new SocketsHttpHandler { AllowAutoRedirect=false,UseProxy=false,UseCookies=false }) {Timeout=TimeSpan.FromSeconds(2)};
@@ -52,6 +52,7 @@ static class HardwareReporter
         bool hadReliable=false;
         int consecutiveUnreliable=0;
         try { while(!stopping.IsCancellationRequested) {
+            bool postedOk=false;
             try {
                 var observedAt=Stopwatch.GetTimestamp();
                 var sample=sampler.Sample();
@@ -94,12 +95,16 @@ static class HardwareReporter
                 using var request=new HttpRequestMessage(HttpMethod.Post,cfg.GatewayUrl.TrimEnd('/')+"/gateway/agent/gpu-attribution") {Content=JsonContent.Create(sample)};
                 request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",cfg.Token);
                 using var response=await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,stopping);
-                if(response.IsSuccessStatusCode) errors.RecordSuccess("attribution","GPU attribution reporting restored.");
+                if(response.IsSuccessStatusCode) { postedOk=true; errors.RecordSuccess("attribution","GPU attribution reporting restored."); }
                 else if(response.StatusCode!=HttpStatusCode.NotFound) errors.RecordError("attribution",$"http_{(int)response.StatusCode}",$"GPU attribution rejected: HTTP {(int)response.StatusCode}.");
             } catch(Exception e) when(e is not OperationCanceledException || !stopping.IsCancellationRequested) {
                 errors.RecordError("attribution",e.GetType().Name,$"GPU attribution error: {e.GetType().Name}.");
             }
-            await Task.Delay(TimeSpan.FromSeconds(2),stopping);
+            var delay = !postedOk && isInResumeBurst?.Invoke() == true
+                ? TimeSpan.FromMilliseconds(250)
+                : TimeSpan.FromSeconds(2);
+            if(wakeSignal is not null) await wakeSignal.WaitAsync(delay,stopping);
+            else await Task.Delay(delay,stopping);
         } } catch(OperationCanceledException) when(stopping.IsCancellationRequested) { }
     }
 

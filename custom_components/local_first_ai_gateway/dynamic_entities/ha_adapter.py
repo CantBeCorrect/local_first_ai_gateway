@@ -21,7 +21,7 @@ from .forecast import daily_forecast, forecast_day
 from .history import HistoryProvider, HistorySample, RecorderUnavailableError
 from .index import EntityRecord
 from .presence import PresenceReading, resolve_presence_hint
-from .scope import CallerInfo, PUBLIC_API_ID, STRICT_PRIVATE_MODELS, ScopeKind, normalize_url_origin
+from .scope import CallerInfo, PUBLIC_API_ID, STRICT_PRIVATE_MODELS, ScopeKind, is_v2_tool_schema, normalize_url_origin
 from .tools import DynamicToolSuite, enforce_result_byte_budget
 from .verification import expected_outcome
 from .state_query import attribute_reading, finite_number
@@ -1447,14 +1447,21 @@ if HA_AVAILABLE:
             language = caller.language or self.hass.config.language
             web_search_enabled = bool(_brave_search_key(self.hass, self._suite, caller))
             tag = _history_tag(self.hass, caller)
+            caller_schema = cfg.tool_schema_for_caller(caller)
+            caller_v2 = is_v2_tool_schema(caller_schema) and self._suite.v2 is not None
+            effective_cfg = (
+                replace(cfg, tool_schema=caller_schema, v2=caller_v2)
+                if (caller_schema != cfg.tool_schema or caller_v2 != cfg.v2)
+                else cfg
+            )
             priority, hint = self._suite.v2.context(
                 caller, sat_area_id, prompt_scope is ScopeKind.PRIVATE, _visible
-            ) if self._suite.v2 else (None, "")
+            ) if caller_v2 else (None, "")
             prefix_key = (
                 snap.generation,
                 cfg.policy_generation,
-                cfg.v2,
-                cfg.tool_schema,
+                effective_cfg.v2,
+                effective_cfg.tool_schema,
                 cfg.history_enabled_public,
                 cfg.history_enabled_private,
                 prompt_scope,
@@ -1471,7 +1478,7 @@ if HA_AVAILABLE:
                     self._static_prefix_cache.clear()
                 cached_prefix = build_static_instructions(
                     snap,
-                    cfg,
+                    effective_cfg,
                     prompt_scope,
                     is_visible=_visible,
                     language=language,
@@ -1480,7 +1487,7 @@ if HA_AVAILABLE:
                 self._static_prefix_cache[prefix_key] = cached_prefix
             prompt, _ = build_initial_context(
                 snap,
-                replace(cfg, initial_context_bytes=cfg.initial_context_bytes - len(tag)) if tag else cfg,
+                replace(effective_cfg, initial_context_bytes=effective_cfg.initial_context_bytes - len(tag)) if tag else effective_cfg,
                 prompt_scope,
                 is_visible=_visible,
                 language=language,
@@ -1498,9 +1505,11 @@ if HA_AVAILABLE:
             self._suite.metrics.last_initial_context_bytes = len(prompt.encode("utf-8"))
 
             t_schema = time.perf_counter()
-            if engine := self._suite.v2:
-                from .contract import DESCRIPTIONS, WRITES, contract
-                specs = contract()[1]
+            if caller_v2 and (engine := self._suite.v2):
+                from .contract import COMPACT_DESCRIPTIONS, DESCRIPTIONS, WRITES, compact_specs, contract
+                compact_v2 = caller_schema == "extended_compact"
+                specs = compact_specs() if compact_v2 else contract()[1]
+                descriptions = COMPACT_DESCRIPTIONS if compact_v2 else DESCRIPTIONS
                 v2_controllable_domains = {
                     rec.domain
                     for rec in snap.sorted_records
@@ -1513,7 +1522,7 @@ if HA_AVAILABLE:
                     _DynamicTool(
                         self._suite,
                         name,
-                        DESCRIPTIONS[name],
+                        descriptions[name],
                         _build_schema(
                             _v2_scoped_control_spec(specs[name], v2_controllable_domains) if name == "control" else specs[name],
                             metrics=self._suite.metrics,
@@ -1521,13 +1530,13 @@ if HA_AVAILABLE:
                         ),
                         read_only=name not in WRITES,
                     )
-                    for name in engine.names()
+                    for name in engine.names(compact=compact_v2)
                     if (name != "get_history" or (cfg.history_enabled_private if prompt_scope is ScopeKind.PRIVATE
                                                   else cfg.history_enabled_public))
                     and (name != "control" or bool(v2_controllable_domains))
                 ]
             else:
-                simple_schema = cfg.tool_schema == "simple"
+                simple_schema = caller_schema == "simple"
                 states_description, states_spec = _v1_states_tool_spec(simple_schema)
                 controllable_domains = {
                     rec.domain
@@ -1633,8 +1642,8 @@ if HA_AVAILABLE:
                     }, metrics=self._suite.metrics),
                     read_only=True,
                 ))
-            if not self._suite.v2 and "get_entity_history" in self._suite.available_tool_names():
-                history_description, history_spec = _v1_history_tool_spec(cfg, cfg.tool_schema == "simple")
+            if not caller_v2 and "get_entity_history" in self._suite.available_tool_names(caller):
+                history_description, history_spec = _v1_history_tool_spec(cfg, caller_schema == "simple")
                 tools.append(
                     _DynamicTool(
                         self._suite,

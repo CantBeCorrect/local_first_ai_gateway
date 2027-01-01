@@ -548,6 +548,37 @@ def main():
                 with lock:
                     assert residency_changes.count(('load', 'qwen3.5:9b-mtp-q4_K_M', 16384)) == 1, residency_changes
 
+                # 12b. When PC is asleep (stale/unknown desktop protection telemetry), wake_and_prepare MUST still allow WoL
+                # on listening start, while awake_only stays blocked_protection.
+                with lock:
+                    loaded.clear()
+                    residency_changes.clear()
+                until(lambda: not call('/gateway/queue')[1]['active'] and not any(m['ready'] for m in call('/gateway/status')[1]['runnerContext']['models']))
+                code, body = update(lambda s: s.update(gpuAttributionMaxAgeSeconds=3, wakeEnabled=True, voicePreparationMode='awake_only'))
+                assert code == 200, (code, body)
+                ollama_reachable.clear()
+                try:
+                    until(lambda: call('/gateway/status')[1]['desktopProtection']['state'] == 'unknown', 10)
+                    c_awake, r_awake, _ = call('/gateway/manage/voice/session', {
+                        'satellite': 'sat-sleep-1', 'session': 's-sleep-awake', 'phase': 'listening',
+                        'eventVersion': 1, 'runId': 'run-sleep-awake', 'sequence': 1,
+                    }, token=admin)
+                    assert c_awake == 200 and r_awake['preparationOutcome'] == 'blocked_protection', r_awake
+
+                    code, _ = update(lambda s: s.update(voicePreparationMode='wake_and_prepare'))
+                    assert code == 200
+                    c_wake, r_wake, _ = call('/gateway/manage/voice/session', {
+                        'satellite': 'sat-sleep-2', 'session': 's-sleep-wake', 'phase': 'listening',
+                        'eventVersion': 1, 'runId': 'run-sleep-wake', 'sequence': 1,
+                    }, token=admin)
+                    assert c_wake == 200 and r_wake['preparationOutcome'] == 'started_wake_and_prepare', r_wake
+                finally:
+                    ollama_reachable.set()
+                    call('/gateway/manage/voice/session', {
+                        'satellite': 'sat-sleep-2', 'session': 's-sleep-wake', 'phase': 'idle',
+                        'eventVersion': 1, 'runId': 'run-sleep-wake', 'sequence': 2,
+                    }, token=admin)
+
                 # 13. Delete voice telemetry runs with explicit confirmation
                 assert call('/gateway/manage/voice/runs?confirm=true', method='DELETE', token=admin)[0] == 200
                 assert call('/gateway/manage/voice/runs', token=admin)[1]['runs'] == []

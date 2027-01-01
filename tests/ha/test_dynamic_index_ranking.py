@@ -271,6 +271,31 @@ class DynamicIndexRankingTests(unittest.TestCase):
         self.assertFalse(net_truncated)
         self.assertLessEqual(len(net_prompt.encode("utf-8")), 2048)
 
+        # Cross-satellite KV-cache prefix reuse: shared home catalog precedes per-satellite Current area block.
+        big_cfg = scope_mod.DynamicEntitiesConfig.from_options({
+            "dynamic_entity_api_enabled": True,
+            "dynamic_context_mode": "hybrid",
+            "dynamic_initial_context_bytes": 8192,
+        })
+        p_office, t_office = ctx_mod.build_initial_context(
+            net_snap, big_cfg, scope_mod.ScopeKind.PUBLIC,
+            is_visible=lambda r: r.entity_id != "light.hostile",
+            language="de", satellite_area_id="office", satellite_area_name="Büro",
+        )
+        p_kitchen, t_kitchen = ctx_mod.build_initial_context(
+            net_snap, big_cfg, scope_mod.ScopeKind.PUBLIC,
+            is_visible=lambda r: r.entity_id != "light.hostile",
+            language="de", satellite_area_id="kitchen", satellite_area_name="Küche",
+        )
+        self.assertFalse(t_office)
+        self.assertFalse(t_kitchen)
+        self.assertLess(p_office.index("Areas & domains:"), p_office.index("Current area: Büro"))
+        self.assertLess(p_office.index("Entities (complete static directory):"), p_office.index("Current area: Büro"))
+        self.assertEqual(
+            p_office[:p_office.index("Current area: Büro")],
+            p_kitchen[:p_kitchen.index("Current area: Küche")],
+        )
+
         for q, expected_eid in (
             ("aktueller Ping", "sensor.1_1_1_1_round_trip_time_average"),
             ("Ping", "sensor.1_1_1_1_round_trip_time_average"),

@@ -210,7 +210,7 @@ internal sealed class NativeDesktop : IAsyncDisposable
                 return;
             }
             var prefixHash=PrefixHash(body);
-            if(freshOnly && generated && string.Equals(lastPrefixHash,prefixHash,StringComparison.Ordinal)) {await Reject(409,"already_warm");return;}
+            if(freshOnly && generated) {await Reject(409,"already_warm");return;}
             if(chat.RequiresTools && !supportsTools) {await Reject(409,"tools_unsupported");return;}
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(60));
