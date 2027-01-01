@@ -100,6 +100,9 @@ async def validate_smart_stt_and_audio_entities():
         "audio_clip_queue_capacity",
         "audio_clip_queue_mib",
         "audio_clip_max_seconds",
+        "audio_local_stt_engine",
+        "audio_smart_turn_cold_boost_turns",
+        "audio_smart_turn_cold_boost_ms",
     }
     assert set(audio_settings) == expected_keys, set(audio_settings) ^ expected_keys
     batch = audio_settings["audio_voxlock_chunk_ms"]
