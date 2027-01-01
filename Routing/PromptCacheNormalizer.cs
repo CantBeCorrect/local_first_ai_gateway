@@ -26,6 +26,11 @@ public static partial class PromptCacheNormalizer
     [GeneratedRegex(@"\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\b", RegexOptions.CultureInvariant)]
     private static partial Regex ClockLikePattern();
 
+    [GeneratedRegex(
+        @"(?:^|(?<=\n))[ \t]*((?:reference=last_selection\b|Presence area hint:|pending_schedules:)[^\r\n]*)[ \t]*(?:\r?\n)?",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex VolatileDynamicHintLine();
+
     public static int? FindUnstabilizedTimeOffset(JsonObject input)
     {
         if (input["messages"] is not JsonArray { Count: > 0 } messages) return null;
@@ -61,9 +66,15 @@ public static partial class PromptCacheNormalizer
             if (i == 0) leadingSystem = sysText;
 
             var matches = VolatileTimeDate().Matches(sysText);
-            if (matches.Count == 0) continue;
+            var hintMatches = VolatileDynamicHintLine().Matches(sysText);
+            if (matches.Count == 0 && hintMatches.Count == 0) continue;
 
             foreach (Match m in matches)
+            {
+                var clause = m.Groups[1].Value.Trim();
+                if (!string.IsNullOrEmpty(clause)) extracted.Add(clause);
+            }
+            foreach (Match m in hintMatches)
             {
                 var clause = m.Groups[1].Value.Trim();
                 if (!string.IsNullOrEmpty(clause)) extracted.Add(clause);
@@ -75,7 +86,10 @@ public static partial class PromptCacheNormalizer
                 if (!inlineStart) return "";
                 if (m.Value.EndsWith('\n')) return "\n";
                 return m.Index + m.Length < sysText.Length ? " " : "";
-            }).Trim();
+            });
+            if (hintMatches.Count > 0)
+                cleaned = VolatileDynamicHintLine().Replace(cleaned, "");
+            cleaned = cleaned.Trim();
             if (string.IsNullOrWhiteSpace(cleaned) && !hasTools) return false;
             pendingSystemUpdates.Add((msg, cleaned));
         }

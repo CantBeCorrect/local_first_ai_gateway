@@ -100,6 +100,14 @@ public interface IDesktopAudioClient
         TimeSpan timeout,
         CancellationToken ct, EarlyDecode? early = null) => Task.FromResult<DesktopSttResult?>(null);
 
+    Task<bool> PreloadDesktopWhisperGpuAsync(
+        string endpointUrl,
+        string? bearerToken,
+        string model,
+        int minFreeVramMiB,
+        TimeSpan timeout,
+        CancellationToken ct) => Task.FromResult(false);
+
     Task UnloadDesktopWhisperGpuAsync(
         string endpointUrl,
         string? bearerToken,
@@ -142,7 +150,7 @@ public sealed class HttpDesktopAudioClient(HttpClient http) : IDesktopAudioClien
             if (!string.IsNullOrEmpty(bearerToken))
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
             req.Headers.TryAddWithoutValidation("X-Tse-Min-Free-Vram-MiB", minFreeVramMiB.ToString());
-            req.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", Math.Clamp((int)timeout.TotalMilliseconds, 30, 1000).ToString());
+            req.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", Math.Clamp((int)timeout.TotalMilliseconds, 30, 2000).ToString());
 
             using var resp = await http.SendAsync(req, cts.Token);
             if (!resp.IsSuccessStatusCode) return null;
@@ -180,7 +188,7 @@ public sealed class HttpDesktopAudioClient(HttpClient http) : IDesktopAudioClien
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
             req.Headers.TryAddWithoutValidation("X-Tse-Session-Id", sessionId);
             req.Headers.TryAddWithoutValidation("X-Tse-Min-Free-Vram-MiB", minFreeVramMiB.ToString());
-            req.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", Math.Clamp((int)timeout.TotalMilliseconds, 30, 1000).ToString());
+            req.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", Math.Clamp((int)timeout.TotalMilliseconds, 30, 2000).ToString());
 
             using var resp = await http.SendAsync(req, cts.Token);
             if (resp.StatusCode == HttpStatusCode.ServiceUnavailable)
@@ -248,7 +256,7 @@ public sealed class HttpDesktopAudioClient(HttpClient http) : IDesktopAudioClien
                 req.Headers.TryAddWithoutValidation("X-Tse-Session-Id", sessionId);
             if (trimTrailingSamples > 0)
                 req.Headers.TryAddWithoutValidation("X-Smart-Turn-Trim-Samples", trimTrailingSamples.ToString());
-            req.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", Math.Clamp((int)timeout.TotalMilliseconds, 30, 1000).ToString());
+            req.Headers.TryAddWithoutValidation("X-Tse-Timeout-Ms", Math.Clamp((int)timeout.TotalMilliseconds, 30, 2000).ToString());
 
             using var resp = await http.SendAsync(req, cts.Token);
             if (!resp.IsSuccessStatusCode) return null;
@@ -371,6 +379,35 @@ public sealed class HttpDesktopAudioClient(HttpClient http) : IDesktopAudioClien
         catch
         {
             // Best-effort unload; never block Ollama model swaps.
+        }
+    }
+
+    public async Task<bool> PreloadDesktopWhisperGpuAsync(
+        string endpointUrl,
+        string? bearerToken,
+        string model,
+        int minFreeVramMiB,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpointUrl.TrimEnd('/') + "/stt/preload-gpu");
+            if (!string.IsNullOrEmpty(bearerToken))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+            if (!string.IsNullOrWhiteSpace(model))
+                req.Headers.TryAddWithoutValidation("X-Whisper-Model", model);
+            req.Headers.TryAddWithoutValidation("X-Tse-Min-Free-Vram-MiB", minFreeVramMiB.ToString());
+            using var resp = await http.SendAsync(req, cts.Token);
+            if (!resp.IsSuccessStatusCode) return false;
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(cts.Token));
+            return doc.RootElement.TryGetProperty("whisperGpuLoaded", out var wg) && wg.ValueKind == JsonValueKind.True;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return false;
         }
     }
 

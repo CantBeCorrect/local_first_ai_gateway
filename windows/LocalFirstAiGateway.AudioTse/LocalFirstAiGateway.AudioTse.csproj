@@ -8,6 +8,10 @@
     <AssemblyName>LocalFirstAiGateway.AudioTse</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\..\Audio\ParakeetTdtOnnxEngine.cs" Link="ParakeetTdtOnnxEngine.cs" />
+    <Compile Include="..\..\Audio\CanaryOnnxEngine.cs" Link="CanaryOnnxEngine.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
     <PackageReference Include="Whisper.net" Version="1.9.0" />
     <PackageReference Include="Whisper.net.Runtime.Vulkan" Version="1.9.0" />

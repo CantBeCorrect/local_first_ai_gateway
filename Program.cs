@@ -128,6 +128,7 @@ var voiceRuns = new VoiceRunTelemetryStore(builder.Configuration["Management:Voi
 var voiceAudioClips = new VoiceAudioClipStore(builder.Configuration["Management:VoiceAudioClipsFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".voice-audio-clips.sqlite3", log);
 await using var clipWriter = new VoiceClipWriter(voiceAudioClips,log);
 var voicePrep = new VoicePreparationCoordinator();
+Guid? whisperPreloadedForWakeId = null;
 var prefill = new VoicePrefill();
 var deferred = new DeferredStore(builder.Configuration["Management:DeferredFile"] ?? Path.TrimEndingDirectorySeparator(cacheDir) + ".deferred.json", log);
 // Active durable attempts stay registered until their transport drains. Guarded by admission.
@@ -436,6 +437,19 @@ app.MapPost("/gateway/manage/voice/session", async (HttpContext ctx) => {
                     bool ok = false;
                     try {
                         ok = await activeRouter.StartWarmupForModel(targetModel, force: false, observer: null, requiredContext: prepCtx, learnContext: prepCtx is not null, allowWakeOverride: decision.AllowWake, isProactivePrep: true, instant: instantPrep, ttl: ttl, externalCancel: prepCancel);
+                        if (ok) {
+                            RuntimeSettings? preloadCfg = null;
+                            lock (admission) {
+                                // Only preload Whisper GPU after a gateway-initiated wake (never on manual PC wakes).
+                                if (power.OwnershipState == "claimed" && power.CurrentWakeId is Guid wakeId &&
+                                    wakeId != whisperPreloadedForWakeId && !ProtectionStatus().BlockLocal && !operations.Blocked) {
+                                    whisperPreloadedForWakeId = wakeId;
+                                    preloadCfg = settings;
+                                }
+                            }
+                            if (preloadCfg is not null)
+                                _ = audioPipeline.PreloadDesktopWhisperGpuAsync(preloadCfg, "gateway_wake_voice_prep", app.Lifetime.ApplicationStopping);
+                        }
                     } finally {
                         voicePrep.CompleteAttempt(ok, activeRouter.WarmupStage);
                     }
@@ -1385,7 +1399,7 @@ app.MapPost("/gateway/agent/audio-tse", (HttpContext ctx, AgentAudioTseReport re
 app.MapGet("/gateway/manage/audio/status", () => Results.Json(audioPipeline.Status(CurrentSettings())));
 app.MapPost("/gateway/manage/audio/models/download", async (CancellationToken ct) => {
     var cfg = CurrentSettings();
-    var modelsResult = await audioModelManager.EnsureModelsDownloadedAsync(ct);
+    var modelsResult = await audioModelManager.EnsureModelsDownloadedAsync(ct, includeParakeet: cfg.AudioLocalSttEngine == "parakeet_tdt_v3", includeCanary: cfg.AudioLocalSttEngine == "canary_1b_v2");
     var winTseModel = await audioPipeline.DownloadWindowsTseModelAsync(configuredAudioTseEndpoint, agentToken, ct, cfg.AudioDesktopSttModel);
     return Results.Json(new { models = modelsResult, windowsTseModel = winTseModel, status = audioPipeline.Status(CurrentSettings()) });
 });
@@ -2628,12 +2642,16 @@ async Task SendWakePacket(CancellationToken ct) {
 }
 async Task<bool> EnsureAwake(CancellationToken ct, InferenceScheduler.Lease? lease) {
     await WaitForPowerTransition(ct);
-    if (await Probe(ct)) return true;
-    if (!settings.WakeEnabled) return false;
+    bool knownAsleep;
+    lock (admission) knownAsleep = power.Configured && !power.AgentOnline(settings);
+    if (!knownAsleep && await Probe(ct)) return true;
+    if (!settings.WakeEnabled) return knownAsleep && await Probe(ct);
     lease?.SetStage("waiting_for_upstream");
-    await wakeLock.WaitAsync(ct);
+    bool waitedForLock = !wakeLock.Wait(0);
+    if (waitedForLock) await wakeLock.WaitAsync(ct);
     try {
-        if (await Probe(ct)) return true;
+        // Only re-probe inside wakeLock if another caller held the lock (it may have woken the PC).
+        if (waitedForLock && await Probe(ct)) return true;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(settings.WakeTimeoutSeconds));
         var token = timeout.Token;

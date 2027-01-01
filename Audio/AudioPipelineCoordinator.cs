@@ -50,6 +50,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
     private InferenceSession? cachedSileroSession;
     private OnnxSmartTurnEngine? cachedSmartTurnEngine;
     private OnnxSpeakerEmbeddingEngine? cachedSpeakerEngine;
+    private ParakeetTdtOnnxEngine? cachedParakeetEngine;
+    private CanaryOnnxEngine? cachedCanaryEngine;
 
     private readonly object statusGate = new();
     private string? lastEndpointReason;
@@ -60,6 +62,9 @@ public sealed class AudioPipelineCoordinator : IDisposable
     private AgentAudioTseReport? lastAgentTseReport;
     private long? lastAgentTseStamp;
     private string? lastAgentTseEndpoint;
+    private int desktopSmartTurnWarmTurns;
+    private int localSmartTurnWarmTurns;
+    private bool lastDesktopSmartTurnOnline;
 
     public AudioModelManager Models => modelManager;
 
@@ -96,6 +101,11 @@ public sealed class AudioPipelineCoordinator : IDisposable
     {
         lock (statusGate)
         {
+            bool nowOnline = report.Available && report.SmartTurnReady;
+            bool wasStale = lastAgentTseStamp is not long prevStamp || clock.GetElapsedTime(prevStamp) > TimeSpan.FromSeconds(30);
+            if (nowOnline && (!lastDesktopSmartTurnOnline || wasStale))
+                desktopSmartTurnWarmTurns = 0;
+            lastDesktopSmartTurnOnline = nowOnline;
             lastAgentTseReport = report;
             lastAgentTseStamp = clock.GetTimestamp();
             lastAgentTseEndpoint = endpointUrl;
@@ -163,6 +173,37 @@ public sealed class AudioPipelineCoordinator : IDisposable
     /// Releases ONLY Desktop Whisper's Vulkan GPU context on Windows without killing AudioTse.exe,
     /// leaving CPU-based VoxLock TSE and Smart Turn warm while freeing 100% of Whisper VRAM.
     /// </summary>
+    public async Task<bool> PreloadDesktopWhisperGpuAsync(RuntimeSettings cfg, string reason, CancellationToken ct = default)
+    {
+        if (!cfg.AudioPipelineEnabled || !cfg.AudioDesktopSttEnabled || !cfg.AudioDesktopSttGpuEnabled)
+            return false;
+        if (string.Equals(cfg.AudioDesktopSttModel, ParakeetTdtOnnxEngine.ModelKey, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(cfg.AudioDesktopSttModel, CanaryOnnxEngine.ModelKey, StringComparison.OrdinalIgnoreCase))
+            return false;
+        var (online, agentEndpoint, report) = AgentTseState();
+        if (!online || string.IsNullOrWhiteSpace(agentEndpoint) || report is not { WhisperReady: true })
+            return false;
+        if (report.WhisperGpuLoaded) return true;
+
+        var eligibility = tseEligibilityProvider(cfg with { AudioGpuTseEnabled = true });
+        if (eligibility.SkipReason is "pipeline_disabled" or "pc_asleep" or "desktop_protected")
+            return false;
+
+        var token = eligibility.BearerToken ?? agentBearerTokenProvider?.Invoke();
+        log.LogInformation("Requesting Windows Desktop Whisper GPU preload ({Reason}, model={Model})", reason, cfg.AudioDesktopSttModel);
+        using var lease = enterGpuWork?.Invoke();
+        bool loaded = await tseClient.PreloadDesktopWhisperGpuAsync(
+            agentEndpoint,
+            token,
+            cfg.AudioDesktopSttModel,
+            cfg.AudioDesktopSttMinFreeVramMiB,
+            TimeSpan.FromSeconds(5),
+            ct);
+        if (loaded)
+            ReportAgentTseStatus(report with { WhisperGpuLoaded = true, SidecarRunning = true }, agentEndpoint);
+        return loaded;
+    }
+
     public async Task UnloadDesktopWhisperGpuAsync(RuntimeSettings cfg, string reason, CancellationToken ct = default)
     {
         var (online, agentEndpoint, report) = AgentTseState();
@@ -290,10 +331,6 @@ public sealed class AudioPipelineCoordinator : IDisposable
             : null;
         if (vadStage is { IsAvailable: true }) stagesExecuted.Add("silero_vad");
 
-        var smartTurnStage = cfg.AudioSmartTurnEnabled
-            ? new SmartTurnStage(smartTurnEngineFactory(), cfg.AudioSmartTurnThresholdPercent, cfg.AudioSmartTurnTimeoutMs)
-            : null;
-
         var enrolledPrints = cfg.AudioSpeakerGateEnabled && cfg.AudioSpeakerAnchorMode != "onset_only"
             ? modelManager.LoadEnrolledVoiceprints()
             : [];
@@ -330,6 +367,16 @@ public sealed class AudioPipelineCoordinator : IDisposable
             && !string.IsNullOrWhiteSpace(desktopEndpoint)
             && agentOnline
             && agentReport is { SmartTurnReady: true };
+        int effectiveSmartTurnTimeoutMs;
+        lock (statusGate)
+        {
+            int warmTurns = desktopSmartTurnEligible ? desktopSmartTurnWarmTurns : localSmartTurnWarmTurns;
+            bool applyColdBoost = cfg.AudioSmartTurnColdBoostMs > 0 && warmTurns < cfg.AudioSmartTurnColdBoostTurns;
+            effectiveSmartTurnTimeoutMs = cfg.AudioSmartTurnTimeoutMs + (applyColdBoost ? cfg.AudioSmartTurnColdBoostMs : 0);
+        }
+        var smartTurnStage = cfg.AudioSmartTurnEnabled
+            ? new SmartTurnStage(smartTurnEngineFactory(), cfg.AudioSmartTurnThresholdPercent, effectiveSmartTurnTimeoutMs)
+            : null;
         bool desktopReady = agentOnline && agentReport is { WhisperReady: true };
         string? desktopSkip = !cfg.AudioDesktopSttEnabled ? "desktop_disabled"
             : !desktopAuxAllowed ? desktopAuxEligibility.SkipReason
@@ -337,6 +384,16 @@ public sealed class AudioPipelineCoordinator : IDisposable
             : string.IsNullOrWhiteSpace(desktopEndpoint) ? "missing_endpoint"
             : !desktopReady ? "whisper_not_ready" : null;
         bool desktopSttEligible = desktopSkip is null;
+        bool desktopUsesOnnxCpu = string.Equals(cfg.AudioDesktopSttModel, ParakeetTdtOnnxEngine.ModelKey, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(cfg.AudioDesktopSttModel, CanaryOnnxEngine.ModelKey, StringComparison.OrdinalIgnoreCase);
+        string pkPrepPath = "", pkEncPath = "", pkDecPath = "", pkVocabPath = "";
+        bool localParakeetActive = string.Equals(cfg.AudioLocalSttEngine, "parakeet_tdt_v3", StringComparison.OrdinalIgnoreCase)
+            && modelManager.TryGetVerifiedParakeetPaths(out pkPrepPath, out pkEncPath, out pkDecPath, out pkVocabPath);
+        string cnPrepPath = "", cnEncPath = "", cnDecPath = "", cnVocabPath = "";
+        bool localCanaryActive = !localParakeetActive
+            && string.Equals(cfg.AudioLocalSttEngine, "canary_1b_v2", StringComparison.OrdinalIgnoreCase)
+            && modelManager.TryGetVerifiedCanaryPaths(out cnPrepPath, out cnEncPath, out cnDecPath, out cnVocabPath);
+        bool localOnnxSttActive = localParakeetActive || localCanaryActive;
 
         string? tseSessionId = null;
         bool tseUsed = false;
@@ -359,9 +416,8 @@ public sealed class AudioPipelineCoordinator : IDisposable
         var unprocessedRollingTail = captureAudio ? new List<byte>(Math.Max(4096, cpuTailBudgetBytes + 4096)) : null;
         using var retainedUnprocessed = captureAudio ? new MemoryStream() : null;
         using var retainedProcessed = captureAudio ? new MemoryStream() : null;
-        // Accumulates the exact PCM sent to STT whenever Desktop Whisper is eligible, so even if
-        // Stage 4 VoxLock is off or had a mid-turn fallback chunk, Desktop Whisper has the full audio.
-        using var desktopSttAccumulator = desktopSttEligible ? new MemoryStream() : null;
+        // Accumulates the exact PCM sent to STT whenever Desktop STT or local ONNX STT is active.
+        using var desktopSttAccumulator = (desktopSttEligible || localOnnxSttActive) ? new MemoryStream() : null;
         long bytesReceivedTotal = 0;
         long bytesSentToStt = 0;
 
@@ -391,7 +447,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
         bool discardTailOnFinish = false;
 
         // A preview never closes a VoxLock session or competes in the STT race.
-        bool canPreview = cfg.AudioEarlySttEnabled && desktopSttEligible && cfg.AudioDesktopSttGpuEnabled
+        bool canPreview = !desktopUsesOnnxCpu && cfg.AudioEarlySttEnabled && desktopSttEligible && cfg.AudioDesktopSttGpuEnabled
             && agentReport is { WhisperPreview: true, WhisperGpuLoaded: true, SidecarRunning: true };
         using var previewStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         CancellationTokenSource? inFlightPreviewCts = null;
@@ -471,6 +527,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
 
         async Task EnsureSttOpenAsync()
         {
+            if (localOnnxSttActive && !desktopSttEligible) return;
             sttSession ??= desktopSttEligible
                 ? new QueuedSttSession(sttClient, request.Language, upstreamEndpoint, sttTimeout, log, ct)
                 : await sttClient.StartSessionAsync(request.Language, upstreamEndpoint, sttTimeout, ct);
@@ -554,15 +611,18 @@ public sealed class AudioPipelineCoordinator : IDisposable
             async Task<SmartTurnResult?> RunSmartTurnCheckAsync(int trimTrailingSamples)
             {
                 var checkStart = Stopwatch.GetTimestamp();
-                var budget = TimeSpan.FromMilliseconds(cfg.AudioSmartTurnTimeoutMs);
+                var budget = TimeSpan.FromMilliseconds(effectiveSmartTurnTimeoutMs);
                 SmartTurnResult? stResult = null;
                 float threshold = Math.Clamp(cfg.AudioSmartTurnThresholdPercent, 20, 95) / 100f;
 
-                // Try Desktop CPU Smart Turn first when awake and enabled (~25-40 ms vs >150 ms N100 timeout).
+                // Try Desktop CPU Smart Turn first when awake and enabled (~25-40 ms warm, slightly longer right after wake).
+                // Give Desktop 80% of the shared budget (e.g. 120 ms warm / 168 ms cold-boosted) instead of halving it to 75 ms,
+                // while still leaving headroom in the shared deadline for N100 fallback if Desktop misses.
                 if (desktopSmartTurnEligible)
                 {
-                    // Reserve half the shared deadline for a local retry where possible.
-                    var desktopBudget = smartTurnStage is { IsAvailable: true } ? budget / 2 : budget;
+                    var desktopBudget = smartTurnStage is { IsAvailable: true }
+                        ? TimeSpan.FromMilliseconds(Math.Max(1, effectiveSmartTurnTimeoutMs * 0.8))
+                        : budget;
                     bool useDesktopSession = tseSessionId is not null && tseCleanBufferIntact;
                     ReadOnlyMemory<byte> trailingPcm = useDesktopSession
                         ? ReadOnlyMemory<byte>.Empty
@@ -604,6 +664,17 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     {
                         smartTurnInvoked = true;
                         stagesExecuted.Add("smart_turn");
+                        lock (statusGate)
+                        {
+                            if (desktopSmartTurnEligible)
+                            {
+                                if (desktopSmartTurnWarmTurns < int.MaxValue) desktopSmartTurnWarmTurns++;
+                            }
+                            else
+                            {
+                                if (localSmartTurnWarmTurns < int.MaxValue) localSmartTurnWarmTurns++;
+                            }
+                        }
                     }
 
                     if (evaluated.Outcome is SmartTurnOutcome.Complete or SmartTurnOutcome.Incomplete &&
@@ -1047,8 +1118,32 @@ public sealed class AudioPipelineCoordinator : IDisposable
                     language: request.Language,
                     cfg: cfg,
                     ct: ct);
-                if (sttBackend is "desktop_gpu" or "desktop_cpu")
+                if (sttBackend is "desktop_gpu" or "desktop_cpu" or "desktop_parakeet_cpu" or "desktop_canary_cpu")
                     stagesExecuted.Add(sttBackend);
+            }
+            else if (localParakeetActive && desktopSttAccumulator is { Length: >= 2 })
+            {
+                var pcmBytes = desktopSttAccumulator.ToArray();
+                var pcmFloat = new float[pcmBytes.Length / 2];
+                AudioDsp.Pcm16ToFloat32(pcmBytes, pcmFloat);
+                var pkRes = await GetOrCreateParakeetEngine().TranscribeAsync(
+                    pcmFloat, pkPrepPath, pkEncPath, pkDecPath, pkVocabPath, ct);
+                transcript = pkRes?.Text ?? "";
+                sttBackend = "proxmox_parakeet_cpu";
+                stagesExecuted.Add(sttBackend);
+                selection = new(desktopReady, false, null, desktopSkip ?? "local_parakeet", cfg.AudioDesktopSttGraceMs);
+            }
+            else if (localCanaryActive && desktopSttAccumulator is { Length: >= 2 })
+            {
+                var pcmBytes = desktopSttAccumulator.ToArray();
+                var pcmFloat = new float[pcmBytes.Length / 2];
+                AudioDsp.Pcm16ToFloat32(pcmBytes, pcmFloat);
+                var cRes = await GetOrCreateCanaryEngine().TranscribeAsync(
+                    pcmFloat, request.Language, cnPrepPath, cnEncPath, cnDecPath, cnVocabPath, ct);
+                transcript = cRes?.Text ?? "";
+                sttBackend = "proxmox_canary_cpu";
+                stagesExecuted.Add(sttBackend);
+                selection = new(desktopReady, false, null, desktopSkip ?? "local_canary", cfg.AudioDesktopSttGraceMs);
             }
             else
             {
@@ -1119,15 +1214,17 @@ public sealed class AudioPipelineCoordinator : IDisposable
         CancellationToken ct)
     {
         using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        string mode = cfg.AudioDesktopSttGpuEnabled ? "gpu_then_cpu" : "cpu_only";
+        bool isOnnxCpuModel = string.Equals(cfg.AudioDesktopSttModel, ParakeetTdtOnnxEngine.ModelKey, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(cfg.AudioDesktopSttModel, CanaryOnnxEngine.ModelKey, StringComparison.OrdinalIgnoreCase);
+        string mode = !isOnnxCpuModel && cfg.AudioDesktopSttGpuEnabled ? "gpu_then_cpu" : "cpu_only";
         var desktopTimeout = TimeSpan.FromMilliseconds(cfg.AudioDesktopSttTimeoutMs);
 
         async Task<DesktopSttResult?> RunDesktopAsync()
         {
-            IDisposable? gpuLease = cfg.AudioDesktopSttGpuEnabled ? enterGpuWork?.Invoke() : null;
+            IDisposable? gpuLease = !isOnnxCpuModel && cfg.AudioDesktopSttGpuEnabled ? enterGpuWork?.Invoke() : null;
             try
             {
-                if(prefill!=null && !await prefill.YieldToWhisper(cfg.VoicePrefillYieldMs,raceCts.Token,prefillDrain))
+                if(!isOnnxCpuModel && prefill!=null && !await prefill.YieldToWhisper(cfg.VoicePrefillYieldMs,raceCts.Token,prefillDrain))
                     mode="cpu_only";
                 var early = await resolveEarly(raceCts.Token);
                 return await tseClient.FinishDesktopSttAsync(
@@ -1339,6 +1436,24 @@ public sealed class AudioPipelineCoordinator : IDisposable
         }
     }
 
+    private ParakeetTdtOnnxEngine GetOrCreateParakeetEngine()
+    {
+        lock (sessionGate)
+        {
+            cachedParakeetEngine ??= new ParakeetTdtOnnxEngine();
+            return cachedParakeetEngine;
+        }
+    }
+
+    private CanaryOnnxEngine GetOrCreateCanaryEngine()
+    {
+        lock (sessionGate)
+        {
+            cachedCanaryEngine ??= new CanaryOnnxEngine();
+            return cachedCanaryEngine;
+        }
+    }
+
     public void Dispose()
     {
         lock (sessionGate)
@@ -1349,6 +1464,10 @@ public sealed class AudioPipelineCoordinator : IDisposable
             cachedSmartTurnEngine = null;
             cachedSpeakerEngine?.Dispose();
             cachedSpeakerEngine = null;
+            cachedParakeetEngine?.Dispose();
+            cachedParakeetEngine = null;
+            cachedCanaryEngine?.Dispose();
+            cachedCanaryEngine = null;
         }
     }
 }

@@ -66,6 +66,7 @@ public sealed record RuntimeSettings
     public bool AudioDesktopSttEnabled { get; init; } = true;
     public bool AudioDesktopSttGpuEnabled { get; init; } = true;
     public string AudioDesktopSttModel { get; init; } = "large-v3-turbo-q5_0";
+    public string AudioLocalSttEngine { get; init; } = "wyoming";
     public int AudioDesktopSttGraceMs { get; init; } = 500;
     public int AudioDesktopSttTimeoutMs { get; init; } = 2000;
     public int AudioDesktopSttMinFreeVramMiB { get; init; } = 1536;
@@ -79,6 +80,8 @@ public sealed record RuntimeSettings
     public int AudioSmartTurnTrailingSilenceMs { get; init; } = 200;
     public int AudioSmartTurnRecheckIntervalMs { get; init; } = 300;
     public int AudioSmartTurnTimeoutMs { get; init; } = 150;
+    public int AudioSmartTurnColdBoostMs { get; init; } = 60;
+    public int AudioSmartTurnColdBoostTurns { get; init; } = 2;
     public int AudioSpeakerGateThresholdPercent { get; init; } = 55;
     public int AudioSpeakerGateAnchorMs { get; init; } = 800;
     public int AudioSpeakerGateMismatchMs { get; init; } = 600;
@@ -302,6 +305,8 @@ public sealed record RuntimeSettings
         Range(s.AudioSmartTurnTrailingSilenceMs,0,1000,nameof(s.AudioSmartTurnTrailingSilenceMs));
         Range(s.AudioSmartTurnRecheckIntervalMs,0,2000,nameof(s.AudioSmartTurnRecheckIntervalMs));
         Range(s.AudioSmartTurnTimeoutMs,30,1000,nameof(s.AudioSmartTurnTimeoutMs));
+        Range(s.AudioSmartTurnColdBoostMs,0,1000,nameof(s.AudioSmartTurnColdBoostMs));
+        Range(s.AudioSmartTurnColdBoostTurns,0,20,nameof(s.AudioSmartTurnColdBoostTurns));
         Range(s.AudioSpeakerGateThresholdPercent,20,90,nameof(s.AudioSpeakerGateThresholdPercent));
         Range(s.AudioSpeakerGateAnchorMs,400,2000,nameof(s.AudioSpeakerGateAnchorMs));
         Range(s.AudioSpeakerGateMismatchMs,200,2000,nameof(s.AudioSpeakerGateMismatchMs));
@@ -313,7 +318,8 @@ public sealed record RuntimeSettings
         Range(s.AudioDesktopSttGraceMs,0,5000,nameof(s.AudioDesktopSttGraceMs));
         Range(s.AudioDesktopSttTimeoutMs,500,10000,nameof(s.AudioDesktopSttTimeoutMs));
         Range(s.AudioDesktopSttMinFreeVramMiB,512,16384,nameof(s.AudioDesktopSttMinFreeVramMiB));
-        if(s.AudioDesktopSttModel is not ("large-v3-turbo-q5_0" or "medium-q5_0" or "small-q5_1")) throw new SettingsException("Audio desktop STT model must be large-v3-turbo-q5_0, medium-q5_0 or small-q5_1.");
+        if(s.AudioDesktopSttModel is not ("large-v3-turbo-q5_0" or "medium-q5_0" or "small-q5_1" or "parakeet-tdt-0.6b-v3" or "canary-1b-v2")) throw new SettingsException("Audio desktop STT model must be large-v3-turbo-q5_0, medium-q5_0, small-q5_1, parakeet-tdt-0.6b-v3 or canary-1b-v2.");
+        if(s.AudioLocalSttEngine is not ("wyoming" or "parakeet_tdt_v3" or "canary_1b_v2")) throw new SettingsException("Audio local STT engine must be wyoming, parakeet_tdt_v3 or canary_1b_v2.");
         Range(s.AudioUpstreamSttTimeoutSeconds,2,30,nameof(s.AudioUpstreamSttTimeoutSeconds));
         Range(s.AudioClipRetentionDays,1,365,nameof(s.AudioClipRetentionDays));
         Range(s.AudioClipMaxCount,10,5000,nameof(s.AudioClipMaxCount));

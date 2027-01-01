@@ -593,6 +593,7 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `switch.local_first_ai_gateway_audio_desktop_stt_enabled`
 - `switch.local_first_ai_gateway_audio_desktop_stt_gpu_enabled`
 - `select.local_first_ai_gateway_audio_desktop_stt_model`
+- `select.local_first_ai_gateway_audio_local_stt_engine`
 - `number.local_first_ai_gateway_audio_desktop_stt_grace_ms`
 - `number.local_first_ai_gateway_audio_desktop_stt_timeout_ms`
 - `number.local_first_ai_gateway_audio_desktop_stt_min_free_vram_mib`
@@ -606,6 +607,8 @@ Queue diagnostics include process-local Instant displacement and rejection count
 - `number.local_first_ai_gateway_audio_smart_turn_trailing_silence_ms`
 - `number.local_first_ai_gateway_audio_smart_turn_recheck_interval_ms`
 - `number.local_first_ai_gateway_audio_smart_turn_timeout_ms`
+- `number.local_first_ai_gateway_audio_smart_turn_cold_boost_ms`
+- `number.local_first_ai_gateway_audio_smart_turn_cold_boost_turns`
 - `number.local_first_ai_gateway_audio_speaker_gate_threshold_percent`
 - `number.local_first_ai_gateway_audio_speaker_gate_anchor_ms`
 - `number.local_first_ai_gateway_audio_speaker_gate_mismatch_ms`

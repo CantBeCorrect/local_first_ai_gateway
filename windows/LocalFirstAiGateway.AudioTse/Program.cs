@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using LocalFirstAiGateway.Audio;
 using LocalFirstAiGateway.AudioTse;
 using Microsoft.AspNetCore.Http.Features;
 
@@ -43,8 +44,38 @@ var modelManager = new TseModelManager(modelsDir);
 using var engine = new TseEngine();
 using var smartTurnEngine = new DesktopSmartTurnEngine();
 using var whisperEngine = new DesktopWhisperEngine();
+using var parakeetEngine = new ParakeetTdtOnnxEngine();
+using var canaryEngine = new CanaryOnnxEngine();
 
 string activeWhisperModelKey = modelManager.FindFirstReadyWhisperModelKey() ?? TseModelManager.DefaultWhisperModelKey;
+
+void StartCanaryPreload()
+{
+    _ = Task.Run(async () =>
+    {
+        if (await canaryEngine.PreloadAsync(
+            modelManager.ParakeetPreprocessorPath,
+            modelManager.CanaryEncoderPath,
+            modelManager.CanaryDecoderPath,
+            modelManager.CanaryVocabPath,
+            app.Lifetime.ApplicationStopping))
+            logger.LogInformation("AudioTse Canary-1B-v2 preloaded into RAM (0 MiB VRAM).");
+    }, app.Lifetime.ApplicationStopping);
+}
+
+void StartParakeetPreload()
+{
+    _ = Task.Run(async () =>
+    {
+        if (await parakeetEngine.PreloadAsync(
+            modelManager.ParakeetPreprocessorPath,
+            modelManager.ParakeetEncoderPath,
+            modelManager.ParakeetDecoderJointPath,
+            modelManager.ParakeetVocabPath,
+            app.Lifetime.ApplicationStopping))
+            logger.LogInformation("AudioTse Parakeet-TDT-0.6B-v3 preloaded into RAM (0 MiB VRAM).");
+    }, app.Lifetime.ApplicationStopping);
+}
 
 // Best-effort parallel preload after Kestrel binds so /health responds immediately and
 // VoxLock 16 kHz, Smart Turn v3.2, and Whisper-CPU load concurrently on cold start.
@@ -89,9 +120,18 @@ app.Lifetime.ApplicationStarted.Register(() =>
         }
     }, ct);
 
-    var initialCpuWhisper = modelManager.ResolveCpuFallbackWhisper(activeWhisperModelKey);
-    if (initialCpuWhisper.Ready && initialCpuWhisper.Verified)
-        StartWhisperCpuPreload(initialCpuWhisper.Key, initialCpuWhisper.Path);
+    var initialParakeet = modelManager.InspectParakeet();
+    var initialCanary = modelManager.InspectCanary();
+    if (initialParakeet.Ready && initialParakeet.Verified)
+        StartParakeetPreload();
+    else if (initialCanary.Ready && initialCanary.Verified)
+        StartCanaryPreload();
+    else
+    {
+        var initialCpuWhisper = modelManager.ResolveCpuFallbackWhisper(activeWhisperModelKey);
+        if (initialCpuWhisper.Ready && initialCpuWhisper.Verified)
+            StartWhisperCpuPreload(initialCpuWhisper.Key, initialCpuWhisper.Path);
+    }
 });
 
 // Loopback + fixed-time Bearer auth required on every endpoint.
@@ -196,9 +236,20 @@ app.MapPost("/models/download", async (HttpContext ctx) =>
     if (all.Whisper.Ready && all.Whisper.Verified)
     {
         activeWhisperModelKey = all.Whisper.Key;
-        var cpuWhisper = modelManager.ResolveCpuFallbackWhisper(all.Whisper.Key);
-        if (cpuWhisper.Ready && cpuWhisper.Verified)
-            StartWhisperCpuPreload(cpuWhisper.Key, cpuWhisper.Path);
+        if (TseModelManager.IsParakeetModelKey(all.Whisper.Key))
+        {
+            StartParakeetPreload();
+        }
+        else if (TseModelManager.IsCanaryModelKey(all.Whisper.Key))
+        {
+            StartCanaryPreload();
+        }
+        else
+        {
+            var cpuWhisper = modelManager.ResolveCpuFallbackWhisper(all.Whisper.Key);
+            if (cpuWhisper.Ready && cpuWhisper.Verified)
+                StartWhisperCpuPreload(cpuWhisper.Key, cpuWhisper.Path);
+        }
     }
 
     return Results.Json(new
@@ -394,6 +445,60 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
 
     try
     {
+        if (TseModelManager.IsParakeetModelKey(whisperModel.Key))
+        {
+            if (preview) return Results.StatusCode(503);
+            var pkRes = await parakeetEngine.TranscribeAsync(
+                audio,
+                modelManager.ParakeetPreprocessorPath,
+                modelManager.ParakeetEncoderPath,
+                modelManager.ParakeetDecoderJointPath,
+                modelManager.ParakeetVocabPath,
+                ctx.RequestAborted);
+            if (ctx.RequestAborted.IsCancellationRequested)
+                return Results.StatusCode(499);
+            if (pkRes is null)
+                return Results.Json(new { error = "parakeet_transcription_failed" }, statusCode: 503);
+
+            logger.LogInformation("AudioTse /stt/finish completed: backend=desktop_parakeet_cpu model={Model} elapsedMs={ElapsedMs} samples={Samples} textLen={TextLen}",
+                whisperModel.Key, pkRes.ElapsedMs, audio.Length, pkRes.Text.Length);
+            return Results.Json(new
+            {
+                text = pkRes.Text,
+                backend = "desktop_parakeet_cpu",
+                elapsedMs = pkRes.ElapsedMs,
+                model = whisperModel.Key,
+                previewReason = (string?)null
+            });
+        }
+        if (TseModelManager.IsCanaryModelKey(whisperModel.Key))
+        {
+            if (preview) return Results.StatusCode(503);
+            var cRes = await canaryEngine.TranscribeAsync(
+                audio,
+                string.IsNullOrEmpty(language) ? null : language,
+                modelManager.ParakeetPreprocessorPath,
+                modelManager.CanaryEncoderPath,
+                modelManager.CanaryDecoderPath,
+                modelManager.CanaryVocabPath,
+                ctx.RequestAborted);
+            if (ctx.RequestAborted.IsCancellationRequested)
+                return Results.StatusCode(499);
+            if (cRes is null)
+                return Results.Json(new { error = "canary_transcription_failed" }, statusCode: 503);
+
+            logger.LogInformation("AudioTse /stt/finish completed: backend=desktop_canary_cpu model={Model} elapsedMs={ElapsedMs} samples={Samples} textLen={TextLen}",
+                whisperModel.Key, cRes.ElapsedMs, audio.Length, cRes.Text.Length);
+            return Results.Json(new
+            {
+                text = cRes.Text,
+                backend = "desktop_canary_cpu",
+                elapsedMs = cRes.ElapsedMs,
+                model = whisperModel.Key,
+                previewReason = (string?)null
+            });
+        }
+
         var entry = tagged && !preview && previewCache.TryTake(id, sessionId, out var cached) ? cached : null;
         var evalId = entry is not null && !string.IsNullOrEmpty(sessionId)
             && string.Equals(entry.Session, sessionId, StringComparison.Ordinal)
@@ -463,6 +568,22 @@ async Task<IResult> RecognizeAsync(HttpContext ctx, bool preview)
     }
 }
 
+app.MapPost("/stt/preload-gpu", async (HttpContext ctx) =>
+{
+    string requestedModel = ctx.Request.Headers["X-Whisper-Model"].ToString().Trim();
+    string modelKey = string.IsNullOrEmpty(requestedModel) ? activeWhisperModelKey : requestedModel;
+    var whisperModel = modelManager.InspectWhisper(modelKey);
+    if (!whisperModel.Ready || !whisperModel.Verified)
+    {
+        return Results.Json(new { preloaded = false, whisperGpuLoaded = whisperEngine.IsGpuLoaded, error = whisperModel.Error ?? "whisper_model_unavailable" }, statusCode: 503);
+    }
+    activeWhisperModelKey = whisperModel.Key;
+    bool loaded = await whisperEngine.PreloadGpuAsync(whisperModel.Path, ctx.RequestAborted);
+    logger.LogInformation("AudioTse /stt/preload-gpu completed: model={Model} preloaded={Preloaded} whisperGpuLoaded={GpuLoaded}",
+        whisperModel.Key, loaded, whisperEngine.IsGpuLoaded);
+    return Results.Json(new { preloaded = loaded, whisperGpuLoaded = whisperEngine.IsGpuLoaded, model = whisperModel.Key });
+});
+
 app.MapPost("/stt/unload-gpu", async (HttpContext ctx) =>
 {
     previewCache.Clear();
@@ -474,6 +595,8 @@ app.MapPost("/tse/unload", (IHostApplicationLifetime lifetime) =>
 {
     logger.LogInformation("AudioTse full unload requested; releasing all models and exiting.");
     previewCache.Clear();
+    parakeetEngine.Unload();
+    canaryEngine.Unload();
     whisperEngine.UnloadAll();
     smartTurnEngine.Unload();
     engine.Unload();

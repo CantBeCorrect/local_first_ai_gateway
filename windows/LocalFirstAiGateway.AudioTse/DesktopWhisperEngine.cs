@@ -372,6 +372,41 @@ public sealed class DesktopWhisperEngine : IDisposable
         }
     }
 
+    public async Task<bool> PreloadGpuAsync(string modelPath, CancellationToken ct = default)
+    {
+        if (disposed || selectedGpu is null || string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
+            return false;
+        if (Volatile.Read(ref gpuFactory) is not null &&
+            string.Equals(gpuModelPath, modelPath, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        await runLock.WaitAsync(ct);
+        try
+        {
+            if (disposed || selectedGpu is null || !File.Exists(modelPath)) return false;
+            if (gpuFactory is not null &&
+                string.Equals(gpuModelPath, modelPath, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            await Task.Run(() => EnsureGpuFactoryLocked(modelPath), ct);
+            return gpuFactory is not null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"AudioTse Whisper GPU preload failed ({ex.GetType().Name}): {ex.Message}");
+            DisposeGpuFactoryLocked();
+            return false;
+        }
+        finally
+        {
+            runLock.Release();
+        }
+    }
+
     public async Task<bool> PreloadCpuAsync(string modelPath, CancellationToken ct = default)
     {
         if (disposed || string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath)) return false;

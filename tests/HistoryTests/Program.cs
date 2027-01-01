@@ -446,6 +446,13 @@ try {
     var kvClockDetect=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Custom header 03:04:46 remaining"},{"role":"user","content":"Hallo"}]}""")!.AsObject();
     if(PromptCacheNormalizer.FindUnstabilizedTimeOffset(kvClockDetect) != 14)
         throw new Exception("FindUnstabilizedTimeOffset missed unstripped clock pattern");
+    var kvDynamicHints=JsonNode.Parse("""{"model":"gateway-voice:latest","messages":[{"role":"system","content":"Static instructions.\nCurrent time is 13:03:34.\n\nreference=last_selection (1): weather.home\nPresence area hint: living_room\npending_schedules: 1"},{"role":"user","content":"Schneit es?"}]}""")!.AsObject();
+    if(!PromptCacheNormalizer.StabilizeSystemTimestamp(kvDynamicHints) ||
+       kvDynamicHints["messages"]![0]!["content"]!.GetValue<string>() != "Static instructions." ||
+       !kvDynamicHints["messages"]![1]!["content"]!.GetValue<string>().Contains("reference=last_selection (1): weather.home") ||
+       !kvDynamicHints["messages"]![1]!["content"]!.GetValue<string>().Contains("Presence area hint: living_room") ||
+       !kvDynamicHints["messages"]![1]!["content"]!.GetValue<string>().Contains("pending_schedules: 1"))
+        throw new Exception("PromptCacheNormalizer failed to relocate volatile tail hints: " + kvDynamicHints.ToJsonString());
     // Cross-satellite TTS echo with 1-2 ASR glitches must be suppressed ONLY when correlated playback
     // is present, without falsely suppressing genuine user follow-up requests or interruptions.
     var echoDedup=new VoiceUtteranceDeduplicator();

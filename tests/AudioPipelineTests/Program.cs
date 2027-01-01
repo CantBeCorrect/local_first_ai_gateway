@@ -942,6 +942,28 @@ try
             $"Both attempts must share one deadline, got {timeout.SmartTurnMs}ms");
         Check(resFb.SmartTurnBackend == "proxmox_n100" && fallbackN100.Calls == 1,
             $"Timed out Desktop Smart Turn must fall back to proxmox_n100 (backend={resFb.SmartTurnBackend}, n100Calls={fallbackN100.Calls})");
+
+        // Verify Smart Turn cold-start timeout boost applies for the first N turns and then reverts.
+        var coldDesktop = new FakeDesktopAudioClient(smartTurnProb: 0.91f, smartTurnDelayMs: 95);
+        using var coordCold = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt("cold boost test"),
+            coldDesktop,
+            _ => new VoxLockEligibility(true, null, "http://10.0.20.12:11435", "tok", 6144),
+            NullLogger.Instance,
+            vadEngineFactory: () => new EnergyVadEngine(),
+            smartTurnEngineFactory: () => new SlowSmartTurnEngine(800),
+            speakerEngineFactory: () => new FrequencySpeakerEngine());
+        coordCold.ReportAgentTseStatus(
+            new AgentAudioTseReport(true, 11435, true, true, 6144, "VoxLock-CPU", "10.0.20.12", SmartTurnReady: true, WhisperReady: false),
+            "http://10.0.20.12:11435");
+        var coldCfg = cfg with { AudioSmartTurnTimeoutMs = 80, AudioSmartTurnColdBoostMs = 80, AudioSmartTurnColdBoostTurns = 2 };
+        var cold1 = await coordCold.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, "cold-1", null), coldCfg, CancellationToken.None);
+        var cold2 = await coordCold.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, "cold-2", null), coldCfg, CancellationToken.None);
+        var cold3 = await coordCold.ProcessAudioStreamAsync(new MemoryStream(pcm), new AudioStreamRequest("de", 16000, null, null, "cold-3", null), coldCfg, CancellationToken.None);
+        Check(cold1.EndpointReason == EndpointReasons.SmartTurn && cold1.SmartTurnBackend == "desktop_cpu", $"Cold turn 1 should succeed with boost, got {cold1.EndpointReason}/{cold1.SmartTurnBackend}");
+        Check(cold2.EndpointReason == EndpointReasons.SmartTurn && cold2.SmartTurnBackend == "desktop_cpu", $"Cold turn 2 should succeed with boost, got {cold2.EndpointReason}/{cold2.SmartTurnBackend}");
+        Check(cold3.Pauses is { DesktopMisses: 1 }, $"Warm turn 3 should revert to base timeout and miss desktop, got {cold3.Pauses}");
     }
 
     // 18. Parallel desktop-preferred Whisper STT race:

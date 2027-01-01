@@ -642,6 +642,75 @@ internal sealed class AudioTseManager : IDisposable
                     return;
                 }
 
+                if (req.Method == "POST" && req.Path == "/stt/preload-gpu")
+                {
+                    if (isDesktopProtected())
+                    {
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { preloaded = false, whisperGpuLoaded, error = "desktop_protected" }, ct);
+                        return;
+                    }
+                    int minVram = 1536;
+                    if (req.Headers.TryGetValue("x-tse-min-free-vram-mib", out var vramHdr) &&
+                        int.TryParse(vramHdr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedVram) &&
+                        parsedVram is >= 256 and <= 16384)
+                        minVram = parsedVram;
+
+                    await gpuGate.WaitAsync(ct);
+                    try
+                    {
+                        if (isDesktopProtected())
+                        {
+                            await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { preloaded = false, whisperGpuLoaded, error = "desktop_protected" }, ct);
+                            return;
+                        }
+                        if (Loading && !allowConcurrentWhisperDuringLoad)
+                        {
+                            await WriteJsonResponseAsync(stream, 409, "Conflict", new { preloaded = false, whisperGpuLoaded, error = "gpu_busy" }, ct);
+                            return;
+                        }
+                        long? beforeVram = vramProvider.GetFreeVramMiB();
+                        if (!whisperGpuLoaded && beforeVram is long avail && avail < minVram)
+                        {
+                            await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { preloaded = false, whisperGpuLoaded, error = "vram_insufficient" }, ct);
+                            return;
+                        }
+                        bool wasRunning = sidecar.IsRunning;
+                        if (!sidecar.TryEnsureStarted(bearerToken, out var startErr))
+                        {
+                            await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { preloaded = false, whisperGpuLoaded, error = startErr ?? "sidecar_unavailable" }, ct);
+                            return;
+                        }
+                        if (!wasRunning)
+                            await WaitForSidecarReadyAsync(TimeSpan.FromSeconds(5), ct);
+                        using var preloadTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        preloadTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+                        using var sidecarReq = new HttpRequestMessage(HttpMethod.Post, sidecar.EndpointUrl.TrimEnd('/') + "/stt/preload-gpu");
+                        sidecarReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+                        if (req.Headers.TryGetValue("x-whisper-model", out var wm) && !string.IsNullOrWhiteSpace(wm))
+                            sidecarReq.Headers.TryAddWithoutValidation("X-Whisper-Model", wm);
+                        using var sidecarResp = await sidecarHttp.SendAsync(sidecarReq, preloadTimeout.Token);
+                        var respBytes = await sidecarResp.Content.ReadAsByteArrayAsync(preloadTimeout.Token);
+                        if (sidecarResp.IsSuccessStatusCode)
+                        {
+                            using var doc = JsonDocument.Parse(respBytes);
+                            if (doc.RootElement.TryGetProperty("whisperGpuLoaded", out var wg) && wg.ValueKind == JsonValueKind.True)
+                            {
+                                whisperGpuLoaded = true;
+                                if (beforeVram is long b && vramProvider.GetFreeVramMiB() is long after && b > after)
+                                    whisperMiB = (int)Math.Clamp(b - after, 256, 8192);
+                            }
+                        }
+                        await WriteJsonResponseAsync(stream, (int)sidecarResp.StatusCode, sidecarResp.ReasonPhrase ?? "OK",
+                            new { preloaded = whisperGpuLoaded, whisperGpuLoaded, sidecarRunning = sidecar.IsRunning }, ct);
+                    }
+                    catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or IOException or JsonException)
+                    {
+                        await WriteJsonResponseAsync(stream, 503, "Service Unavailable", new { preloaded = false, whisperGpuLoaded, error = ex.GetType().Name }, ct);
+                    }
+                    finally { gpuGate.Release(); }
+                    return;
+                }
+
                 if (req.Method == "POST" && req.Path == "/stt/unload-gpu")
                 {
                     bool released=await UnloadWhisperGpuNowAsync("gateway_requested_gpu_unload", ct);
@@ -674,7 +743,7 @@ internal sealed class AudioTseManager : IDisposable
                     var effectiveTimeout = sidecarProxyTimeout;
                     if (req.Headers.TryGetValue("x-tse-timeout-ms", out var timeoutHdr) &&
                         int.TryParse(timeoutHdr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedTimeout) &&
-                        parsedTimeout is >= 30 and <= 1000)
+                        parsedTimeout is >= 30 and <= 2000)
                     {
                         effectiveTimeout = TimeSpan.FromMilliseconds(parsedTimeout);
                     }
@@ -720,8 +789,11 @@ internal sealed class AudioTseManager : IDisposable
                     string requestedMode = req.Headers.TryGetValue("x-stt-mode", out var modeHdr) && !string.IsNullOrWhiteSpace(modeHdr)
                         ? modeHdr.Trim().ToLowerInvariant()
                         : "gpu_then_cpu";
+                    bool isOnnxCpuModel = req.Headers.TryGetValue("x-stt-model", out var sttModelHdr) &&
+                        (string.Equals(sttModelHdr.Trim(), "parakeet-tdt-0.6b-v3", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(sttModelHdr.Trim(), "canary-1b-v2", StringComparison.OrdinalIgnoreCase));
 
-                    bool gpu = preview || requestedMode is "gpu_then_cpu" or "gpu";
+                    bool gpu = !isOnnxCpuModel && (preview || requestedMode is "gpu_then_cpu" or "gpu");
                     using var previewStop = preview ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
                     if (preview)
                     {
@@ -836,7 +908,7 @@ internal sealed class AudioTseManager : IDisposable
                     var effectiveTimeout = sidecarProxyTimeout;
                     if (req.Headers.TryGetValue("x-tse-timeout-ms", out var timeoutHdr) &&
                         int.TryParse(timeoutHdr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedTimeout) &&
-                        parsedTimeout is >= 30 and <= 1000)
+                        parsedTimeout is >= 30 and <= 2000)
                     {
                         effectiveTimeout = TimeSpan.FromMilliseconds(parsedTimeout);
                     }

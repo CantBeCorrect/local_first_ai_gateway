@@ -21,6 +21,69 @@ public sealed class AudioModelManager
     public const string SileroVadKey = "silero_vad";
     public const string SmartTurnKey = "smart_turn";
     public const string WeSpeakerKey = "wespeaker_ecapa";
+    public const string ParakeetPreprocessorKey = "parakeet_nemo128";
+    public const string ParakeetEncoderKey = "parakeet_encoder_int8";
+    public const string ParakeetDecoderJointKey = "parakeet_decoder_joint_int8";
+    public const string ParakeetVocabKey = "parakeet_vocab";
+    public const string CanaryEncoderKey = "canary_encoder_int8";
+    public const string CanaryDecoderKey = "canary_decoder_int8";
+    public const string CanaryVocabKey = "canary_vocab";
+
+    public static readonly AudioModelSpec[] CanarySpecs =
+    [
+        new(
+            ParakeetPreprocessorKey,
+            ParakeetTdtOnnxEngine.PreprocessorFileName,
+            ParakeetTdtOnnxEngine.HuggingFaceBaseUrl + ParakeetTdtOnnxEngine.PreprocessorRemoteFile,
+            ExpectedSha256: ParakeetTdtOnnxEngine.PreprocessorSha256,
+            MaxSizeBytes: 8 * 1024 * 1024),
+        new(
+            CanaryEncoderKey,
+            CanaryOnnxEngine.EncoderFileName,
+            CanaryOnnxEngine.HuggingFaceBaseUrl + CanaryOnnxEngine.EncoderRemoteFile,
+            ExpectedSha256: CanaryOnnxEngine.EncoderSha256,
+            MaxSizeBytes: 1200L * 1024 * 1024),
+        new(
+            CanaryDecoderKey,
+            CanaryOnnxEngine.DecoderFileName,
+            CanaryOnnxEngine.HuggingFaceBaseUrl + CanaryOnnxEngine.DecoderRemoteFile,
+            ExpectedSha256: CanaryOnnxEngine.DecoderSha256,
+            MaxSizeBytes: 384L * 1024 * 1024),
+        new(
+            CanaryVocabKey,
+            CanaryOnnxEngine.VocabFileName,
+            CanaryOnnxEngine.HuggingFaceBaseUrl + CanaryOnnxEngine.VocabRemoteFile,
+            ExpectedSha256: CanaryOnnxEngine.VocabSha256,
+            MaxSizeBytes: 4 * 1024 * 1024),
+    ];
+
+    public static readonly AudioModelSpec[] ParakeetSpecs =
+    [
+        new(
+            ParakeetPreprocessorKey,
+            ParakeetTdtOnnxEngine.PreprocessorFileName,
+            ParakeetTdtOnnxEngine.HuggingFaceBaseUrl + ParakeetTdtOnnxEngine.PreprocessorRemoteFile,
+            ExpectedSha256: ParakeetTdtOnnxEngine.PreprocessorSha256,
+            MaxSizeBytes: 8 * 1024 * 1024),
+        new(
+            ParakeetEncoderKey,
+            ParakeetTdtOnnxEngine.EncoderFileName,
+            ParakeetTdtOnnxEngine.HuggingFaceBaseUrl + ParakeetTdtOnnxEngine.EncoderRemoteFile,
+            ExpectedSha256: ParakeetTdtOnnxEngine.EncoderSha256,
+            MaxSizeBytes: 1024L * 1024 * 1024),
+        new(
+            ParakeetDecoderJointKey,
+            ParakeetTdtOnnxEngine.DecoderJointFileName,
+            ParakeetTdtOnnxEngine.HuggingFaceBaseUrl + ParakeetTdtOnnxEngine.DecoderJointRemoteFile,
+            ExpectedSha256: ParakeetTdtOnnxEngine.DecoderJointSha256,
+            MaxSizeBytes: 128 * 1024 * 1024),
+        new(
+            ParakeetVocabKey,
+            ParakeetTdtOnnxEngine.VocabFileName,
+            ParakeetTdtOnnxEngine.HuggingFaceBaseUrl + ParakeetTdtOnnxEngine.VocabRemoteFile,
+            ExpectedSha256: ParakeetTdtOnnxEngine.VocabSha256,
+            MaxSizeBytes: 4 * 1024 * 1024),
+    ];
 
     public static readonly AudioModelSpec[] DefaultSpecs =
     [
@@ -49,6 +112,7 @@ public sealed class AudioModelManager
     private readonly HttpClient http;
     private readonly ILogger log;
     private readonly Dictionary<string, AudioModelSpec> specs;
+    private readonly Dictionary<string, AudioModelSpec> optionalSpecs;
     private readonly Dictionary<string, AudioModelFileStatus> statuses = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim downloadLock = new(1, 1);
     private readonly object statusGate = new();
@@ -70,6 +134,9 @@ public sealed class AudioModelManager
         http = httpClient;
         this.log = log;
         specs = (customSpecs ?? DefaultSpecs).ToDictionary(s => s.Key, StringComparer.Ordinal);
+        optionalSpecs = ParakeetSpecs.Concat(CanarySpecs)
+            .GroupBy(s => s.Key, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
         RefreshStatusFromDisk();
     }
 
@@ -139,21 +206,91 @@ public sealed class AudioModelManager
         }
     }
 
+    public bool TryGetVerifiedParakeetPaths(
+        out string preprocessorPath,
+        out string encoderPath,
+        out string decoderJointPath,
+        out string vocabPath)
+    {
+        preprocessorPath = "";
+        encoderPath = "";
+        decoderJointPath = "";
+        vocabPath = "";
+        if (!TryGetVerifiedOptionalPath(ParakeetPreprocessorKey, out preprocessorPath)) return false;
+        if (!TryGetVerifiedOptionalPath(ParakeetEncoderKey, out encoderPath)) return false;
+        if (!TryGetVerifiedOptionalPath(ParakeetDecoderJointKey, out decoderJointPath)) return false;
+        if (!TryGetVerifiedOptionalPath(ParakeetVocabKey, out vocabPath)) return false;
+        return true;
+    }
+
+    public bool TryGetVerifiedCanaryPaths(
+        out string preprocessorPath,
+        out string encoderPath,
+        out string decoderPath,
+        out string vocabPath)
+    {
+        preprocessorPath = "";
+        encoderPath = "";
+        decoderPath = "";
+        vocabPath = "";
+        if (!TryGetVerifiedOptionalPath(ParakeetPreprocessorKey, out preprocessorPath)) return false;
+        if (!TryGetVerifiedOptionalPath(CanaryEncoderKey, out encoderPath)) return false;
+        if (!TryGetVerifiedOptionalPath(CanaryDecoderKey, out decoderPath)) return false;
+        if (!TryGetVerifiedOptionalPath(CanaryVocabKey, out vocabPath)) return false;
+        return true;
+    }
+
+    private bool TryGetVerifiedOptionalPath(string key, out string path)
+    {
+        path = "";
+        if (!optionalSpecs.TryGetValue(key, out var spec)) return false;
+        var candidate = Path.Combine(modelsDir, spec.FileName);
+        lock (statusGate)
+        {
+            if (statuses.TryGetValue(key, out var st) && st.State == "ready" && st.Verified && File.Exists(candidate))
+            {
+                path = candidate;
+                return true;
+            }
+            var refreshed = InspectFileLocked(spec, candidate);
+            statuses[key] = refreshed;
+            if (refreshed.State == "ready" && refreshed.Verified)
+            {
+                path = candidate;
+                return true;
+            }
+            return false;
+        }
+    }
+
     public AudioModelFileStatus[] GetStatuses()
     {
         lock (statusGate)
             return specs.Keys.Select(k => statuses.TryGetValue(k, out var s) ? s : new AudioModelFileStatus(k, specs[k].FileName, "missing", false, 0, null, null)).ToArray();
     }
 
-    public async Task<AudioModelFileStatus[]> EnsureModelsDownloadedAsync(CancellationToken ct, string? onlyModelKey = null)
+    public async Task<AudioModelFileStatus[]> EnsureModelsDownloadedAsync(CancellationToken ct, string? onlyModelKey = null, bool includeParakeet = false, bool includeCanary = false)
     {
         await downloadLock.WaitAsync(ct);
         try
         {
             Directory.CreateDirectory(modelsDir);
-            var targets = onlyModelKey is not null && specs.TryGetValue(onlyModelKey, out var single)
-                ? [single]
-                : specs.Values.ToArray();
+            AudioModelSpec[] targets;
+            if (string.Equals(onlyModelKey, "parakeet_tdt_v3", StringComparison.OrdinalIgnoreCase))
+                targets = ParakeetSpecs;
+            else if (string.Equals(onlyModelKey, "canary_1b_v2", StringComparison.OrdinalIgnoreCase))
+                targets = CanarySpecs;
+            else if (onlyModelKey is not null && specs.TryGetValue(onlyModelKey, out var single))
+                targets = [single];
+            else if (onlyModelKey is not null && optionalSpecs.TryGetValue(onlyModelKey, out var optSingle))
+                targets = [optSingle];
+            else
+            {
+                var list = new List<AudioModelSpec>(specs.Values);
+                if (includeParakeet) list.AddRange(ParakeetSpecs);
+                if (includeCanary) list.AddRange(CanarySpecs);
+                targets = list.GroupBy(s => s.Key, StringComparer.Ordinal).Select(g => g.First()).ToArray();
+            }
 
             foreach (var spec in targets)
             {

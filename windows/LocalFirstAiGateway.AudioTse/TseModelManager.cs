@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using LocalFirstAiGateway.Audio;
 
 namespace LocalFirstAiGateway.AudioTse;
 
@@ -55,7 +56,17 @@ public sealed class TseModelManager
 
     public const string DefaultWhisperModelKey = "large-v3-turbo-q5_0";
     public const string CpuFallbackWhisperModelKey = "small-q5_1";
+    public const string ParakeetModelKey = ParakeetTdtOnnxEngine.ModelKey;
+    public const string CanaryModelKey = CanaryOnnxEngine.ModelKey;
     private const string WhisperBaseUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/";
+
+    public string ParakeetPreprocessorPath => Path.Combine(modelsDir, ParakeetTdtOnnxEngine.PreprocessorFileName);
+    public string ParakeetEncoderPath => Path.Combine(modelsDir, ParakeetTdtOnnxEngine.EncoderFileName);
+    public string ParakeetDecoderJointPath => Path.Combine(modelsDir, ParakeetTdtOnnxEngine.DecoderJointFileName);
+    public string ParakeetVocabPath => Path.Combine(modelsDir, ParakeetTdtOnnxEngine.VocabFileName);
+    public string CanaryEncoderPath => Path.Combine(modelsDir, CanaryOnnxEngine.EncoderFileName);
+    public string CanaryDecoderPath => Path.Combine(modelsDir, CanaryOnnxEngine.DecoderFileName);
+    public string CanaryVocabPath => Path.Combine(modelsDir, CanaryOnnxEngine.VocabFileName);
 
     public static readonly IReadOnlyDictionary<string, WhisperModelSpec> WhisperModels =
         new Dictionary<string, WhisperModelSpec>(StringComparer.OrdinalIgnoreCase)
@@ -104,10 +115,21 @@ public sealed class TseModelManager
         { Timeout = TimeSpan.FromMinutes(10) };
     }
 
+    public static bool IsParakeetModelKey(string? modelKey) =>
+        string.Equals(modelKey?.Trim(), ParakeetModelKey, StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsCanaryModelKey(string? modelKey) =>
+        string.Equals(modelKey?.Trim(), CanaryModelKey, StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsOnnxCpuSttModelKey(string? modelKey) =>
+        IsParakeetModelKey(modelKey) || IsCanaryModelKey(modelKey);
+
     public static string NormalizeWhisperModelKey(string? modelKey)
     {
         if (string.IsNullOrWhiteSpace(modelKey)) return DefaultWhisperModelKey;
         var trimmed = modelKey.Trim();
+        if (IsParakeetModelKey(trimmed)) return ParakeetModelKey;
+        if (IsCanaryModelKey(trimmed)) return CanaryModelKey;
         return WhisperModels.TryGetValue(trimmed, out var spec) ? spec.Key : DefaultWhisperModelKey;
     }
 
@@ -136,8 +158,56 @@ public sealed class TseModelManager
         return new("smart_turn", SmartTurnFileName, SmartTurnPath, ok, ok, size, sha, err);
     }
 
+    public SingleAudioModelStatus InspectParakeet()
+    {
+        var files = new (string Label, string Path, string Sha)[]
+        {
+            ("prep", ParakeetPreprocessorPath, ParakeetTdtOnnxEngine.PreprocessorSha256),
+            ("encoder", ParakeetEncoderPath, ParakeetTdtOnnxEngine.EncoderSha256),
+            ("decoder", ParakeetDecoderJointPath, ParakeetTdtOnnxEngine.DecoderJointSha256),
+            ("vocab", ParakeetVocabPath, ParakeetTdtOnnxEngine.VocabSha256),
+        };
+        long totalSize = 0;
+        string? lastSha = null;
+        foreach (var (label, path, expectedSha) in files)
+        {
+            var (ok, size, sha, err) = InspectFile(path, expectedSha);
+            totalSize += size;
+            if (!ok)
+                return new(ParakeetModelKey, ParakeetTdtOnnxEngine.EncoderFileName, ParakeetEncoderPath, false, false, totalSize, sha, $"{label}_{err}");
+            if (label == "encoder") lastSha = sha;
+        }
+        return new(ParakeetModelKey, ParakeetTdtOnnxEngine.EncoderFileName, ParakeetEncoderPath, true, true, totalSize, lastSha, null);
+    }
+
+    public SingleAudioModelStatus InspectCanary()
+    {
+        var files = new (string Label, string Path, string Sha)[]
+        {
+            ("prep", ParakeetPreprocessorPath, ParakeetTdtOnnxEngine.PreprocessorSha256),
+            ("encoder", CanaryEncoderPath, CanaryOnnxEngine.EncoderSha256),
+            ("decoder", CanaryDecoderPath, CanaryOnnxEngine.DecoderSha256),
+            ("vocab", CanaryVocabPath, CanaryOnnxEngine.VocabSha256),
+        };
+        long totalSize = 0;
+        string? lastSha = null;
+        foreach (var (label, path, expectedSha) in files)
+        {
+            var (ok, size, sha, err) = InspectFile(path, expectedSha);
+            totalSize += size;
+            if (!ok)
+                return new(CanaryModelKey, CanaryOnnxEngine.EncoderFileName, CanaryEncoderPath, false, false, totalSize, sha, $"{label}_{err}");
+            if (label == "encoder") lastSha = sha;
+        }
+        return new(CanaryModelKey, CanaryOnnxEngine.EncoderFileName, CanaryEncoderPath, true, true, totalSize, lastSha, null);
+    }
+
     public SingleAudioModelStatus InspectWhisper(string? modelKey = null)
     {
+        if (IsParakeetModelKey(modelKey))
+            return InspectParakeet();
+        if (IsCanaryModelKey(modelKey))
+            return InspectCanary();
         if (!TryGetWhisperSpec(modelKey, out var spec))
             return new(modelKey ?? "", "", "", false, false, 0, null, "unknown_whisper_model");
 
@@ -148,7 +218,7 @@ public sealed class TseModelManager
 
     public string? FindFirstReadyWhisperModelKey()
     {
-        foreach (var key in new[] { "large-v3-turbo-q5_0", "medium-q5_0", "small-q5_1" })
+        foreach (var key in new[] { ParakeetModelKey, CanaryModelKey, "large-v3-turbo-q5_0", "medium-q5_0", "small-q5_1" })
         {
             if (InspectWhisper(key).Ready)
                 return key;
@@ -191,7 +261,15 @@ public sealed class TseModelManager
                 "smart_turn", SmartTurnFileName, SmartTurnPath, stRes.Ok, stRes.Ok, stRes.Size, stRes.Sha256, stRes.Error);
 
             SingleAudioModelStatus whisper;
-            if (!TryGetWhisperSpec(whisperModelKey, out var wSpec))
+            if (IsParakeetModelKey(whisperModelKey))
+            {
+                whisper = await EnsureParakeetLockedAsync(ct);
+            }
+            else if (IsCanaryModelKey(whisperModelKey))
+            {
+                whisper = await EnsureCanaryLockedAsync(ct);
+            }
+            else if (!TryGetWhisperSpec(whisperModelKey, out var wSpec))
             {
                 whisper = new(whisperModelKey ?? "", "", "", false, false, 0, null, "unknown_whisper_model");
             }
@@ -217,6 +295,58 @@ public sealed class TseModelManager
         {
             downloadLock.Release();
         }
+    }
+
+    private async Task<SingleAudioModelStatus> EnsureParakeetLockedAsync(CancellationToken ct)
+    {
+        var current = InspectParakeet();
+        if (current.Ready && current.Verified) return current;
+
+        Directory.CreateDirectory(modelsDir);
+        var files = new (string Label, string Path, string FileName, string Remote, string Sha)[]
+        {
+            ("prep", ParakeetPreprocessorPath, ParakeetTdtOnnxEngine.PreprocessorFileName, ParakeetTdtOnnxEngine.PreprocessorRemoteFile, ParakeetTdtOnnxEngine.PreprocessorSha256),
+            ("vocab", ParakeetVocabPath, ParakeetTdtOnnxEngine.VocabFileName, ParakeetTdtOnnxEngine.VocabRemoteFile, ParakeetTdtOnnxEngine.VocabSha256),
+            ("decoder", ParakeetDecoderJointPath, ParakeetTdtOnnxEngine.DecoderJointFileName, ParakeetTdtOnnxEngine.DecoderJointRemoteFile, ParakeetTdtOnnxEngine.DecoderJointSha256),
+            ("encoder", ParakeetEncoderPath, ParakeetTdtOnnxEngine.EncoderFileName, ParakeetTdtOnnxEngine.EncoderRemoteFile, ParakeetTdtOnnxEngine.EncoderSha256),
+        };
+        long totalSize = 0;
+        string? encSha = null;
+        foreach (var (label, path, fileName, remote, expectedSha) in files)
+        {
+            var res = await EnsureSingleFileAsync(path, fileName, ParakeetTdtOnnxEngine.HuggingFaceBaseUrl + remote, expectedSha, ct);
+            totalSize += res.Size;
+            if (!res.Ok)
+                return new(ParakeetModelKey, ParakeetTdtOnnxEngine.EncoderFileName, ParakeetEncoderPath, false, false, totalSize, res.Sha256, $"{label}_{res.Error}");
+            if (label == "encoder") encSha = res.Sha256;
+        }
+        return new(ParakeetModelKey, ParakeetTdtOnnxEngine.EncoderFileName, ParakeetEncoderPath, true, true, totalSize, encSha, null);
+    }
+
+    private async Task<SingleAudioModelStatus> EnsureCanaryLockedAsync(CancellationToken ct)
+    {
+        var current = InspectCanary();
+        if (current.Ready && current.Verified) return current;
+
+        Directory.CreateDirectory(modelsDir);
+        var files = new (string Label, string Path, string FileName, string Url, string Sha)[]
+        {
+            ("prep", ParakeetPreprocessorPath, ParakeetTdtOnnxEngine.PreprocessorFileName, ParakeetTdtOnnxEngine.HuggingFaceBaseUrl + ParakeetTdtOnnxEngine.PreprocessorRemoteFile, ParakeetTdtOnnxEngine.PreprocessorSha256),
+            ("vocab", CanaryVocabPath, CanaryOnnxEngine.VocabFileName, CanaryOnnxEngine.HuggingFaceBaseUrl + CanaryOnnxEngine.VocabRemoteFile, CanaryOnnxEngine.VocabSha256),
+            ("decoder", CanaryDecoderPath, CanaryOnnxEngine.DecoderFileName, CanaryOnnxEngine.HuggingFaceBaseUrl + CanaryOnnxEngine.DecoderRemoteFile, CanaryOnnxEngine.DecoderSha256),
+            ("encoder", CanaryEncoderPath, CanaryOnnxEngine.EncoderFileName, CanaryOnnxEngine.HuggingFaceBaseUrl + CanaryOnnxEngine.EncoderRemoteFile, CanaryOnnxEngine.EncoderSha256),
+        };
+        long totalSize = 0;
+        string? encSha = null;
+        foreach (var (label, path, fileName, url, expectedSha) in files)
+        {
+            var res = await EnsureSingleFileAsync(path, fileName, url, expectedSha, ct);
+            totalSize += res.Size;
+            if (!res.Ok)
+                return new(CanaryModelKey, CanaryOnnxEngine.EncoderFileName, CanaryEncoderPath, false, false, totalSize, res.Sha256, $"{label}_{res.Error}");
+            if (label == "encoder") encSha = res.Sha256;
+        }
+        return new(CanaryModelKey, CanaryOnnxEngine.EncoderFileName, CanaryEncoderPath, true, true, totalSize, encSha, null);
     }
 
     private async Task<TseModelStatus> EnsureVoxLockLockedAsync(CancellationToken ct)
