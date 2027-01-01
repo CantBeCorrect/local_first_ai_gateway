@@ -276,10 +276,6 @@
           "if": {"required": ["aggregation"], "properties": {"aggregation": {"const": "state_at"}}},
           "then": {"required": ["at"]},
           "else": {"not": {"required": ["at"]}}
-        },
-        {
-          "if": {"required": ["aggregation"], "properties": {"aggregation": {"const": "duration"}}},
-          "then": {"required": ["state"]}
         }
       ],
       "unevaluatedProperties": false

@@ -138,8 +138,8 @@ _TOOL_HELP_DOCS: dict[str, dict[str, Any]] = {
         "fields": {
             "anchor (required)": "At least one of entity_id, entity_ids, query, reference, area, floor, scope, domain, device_class, label.",
             "time window (pick at most one)": "period (today|yesterday|this_week|last_week|this_month|last_month) OR hours (rolling) OR start (+ optional end, ISO) OR at (ISO, ONLY with aggregation='state_at'). Never combine them.",
-            "aggregation": "summary (min/max/mean), delta (meters), transitions, count, duration (requires state), last_occurrence (optional state), state_at (requires at alone).",
-            "state / attribute / source": "state is required for duration and optional for count/transitions/last_occurrence. source: auto|recorder|statistics.",
+            "aggregation": "summary (min/max/mean), delta (meters), transitions, count, duration (optional state; omitting returns per-state durations for discrete states), last_occurrence (optional state), state_at (requires at alone).",
+            "state / attribute / source": "state is optional for duration, count, transitions, and last_occurrence. source: auto|recorder|statistics.",
             "comparison": "compare_to (named period or 'previous_period') OR both compare_start and compare_end (ISO). Never combine with at.",
         },
         "examples": [
@@ -239,34 +239,48 @@ def compact_specs() -> dict[str, dict[str, tuple[Any, bool, str]]]:
             "aggregation": (("count", "min", "max", "average", "sum", "overview"), True, "Aggregate type."),
             "area": (str, False, "Room filter."),
             "domain": (str, False, "Domain filter."),
+            "device_class": (str, False, "Device class, e.g. temperature, window."),
             "state": (str, False, "State filter."),
+            "group_by": (("area", "domain", "state"), False, "Grouping key."),
         },
         "get_history": {
             "entity_id": (str, False, "Exact entity ID."),
             "period": (("today", "yesterday", "this_week", "last_week", "this_month", "last_month"), False, "Named period."),
             "hours": (float, False, "Lookback hours."),
             "aggregation": (("summary", "delta", "transitions", "count", "duration", "last_occurrence", "state_at"), False, "History aggregation."),
+            "state": (str, False, "Optional state to time/count/match, e.g. on, off."),
+            "at": (str, False, "ISO timestamp (only with aggregation='state_at')."),
         },
         "control": {
             "entity_id": (str, False, "Exact entity ID."),
             "entity_ids": (list, False, "Exact entity IDs."),
             "area": (str, False, "Room name or ID."),
+            "scope": (("current_area", "home"), False, "Scope ('home' ONLY for whole-home requests)."),
+            "reference": (str, False, "Prior target, e.g. last_entity, last_controlled."),
             "domain": (str, False, "Domain, e.g. light."),
             "action": (str, False, "HA action, e.g. turn_on, turn_off, toggle."),
             "brightness_pct": (float, False, "Absolute brightness 0-100."),
             "relative_brightness_pct": (float, False, "Relative brightness +/-%."),
             "color_name": (str, False, "CSS or German color name."),
+            "transition": (float, False, "Fade duration in seconds."),
             "delay_seconds": (float, False, "Wait seconds before execution."),
             "off_after_seconds": (float, False, "Auto-off seconds after execution."),
+            "condition": (dict, False, "Conditional trigger (see get_tool_help(topic='control_advanced'))."),
+            "actions": (ArrayOf(dict), False, "Multi-action batch (see get_tool_help(topic='control_advanced'))."),
             "params": (dict, False, "Extra action fields, e.g. color_temp_kelvin, temperature, position."),
         },
         "manage_schedules": {
             "operation": (("list", "get", "cancel", "reschedule"), True, "Schedule operation."),
             "job_id": (str, False, "Schedule job ID."),
+            "delay_seconds": (float, False, "New delay in seconds (for reschedule)."),
+            "execute_at": (str, False, "New ISO timestamp with UTC offset (for reschedule)."),
         },
         "undo": {
             "operation": (("revert", "capture", "restore", "discard", "list"), True, "Undo/snapshot operation."),
             "steps": (int, False, "Actions to revert (1-5)."),
+            "snapshot_id": (str, False, "Snapshot ID (for restore/discard)."),
+            "name": (str, False, "Snapshot name (for capture)."),
+            "target": (dict, False, "Snapshot target selector (for capture)."),
         },
         "get_tool_help": {
             "topic": (TOOL_HELP_TOPICS, True, "Advanced feature topic."),
@@ -404,7 +418,7 @@ def contract():
             else:
                 hint = HINTS.get(key, ", ".join(options) or key.replace("_", " "))
             if key == "state" and name == "get_history":
-                hint = "Required for duration, optional for count, transitions or last_occurrence."
+                hint = "Optional for duration (omitting returns per-state durations), count, transitions or last_occurrence."
             if key == "query" and name == "control":
                 hint = "Exact entity name or alias; call find_entities first when unsure."
             if key == "operation":
@@ -470,8 +484,6 @@ def _diagnose_argument_error(name: str, args: dict) -> tuple[str | None, str | N
             return "start", "Use hours alone or start with optional end."
         if "end" in args and "start" not in args:
             return "end", "Provide start with end."
-        if args.get("aggregation") == "duration" and "state" not in args:
-            return "state", "Provide the state to time, e.g. state='on'."
         if args.keys() & {"compare_start", "compare_end"} and (
             "compare_to" in args or not {"compare_start", "compare_end"} <= args.keys()
         ):

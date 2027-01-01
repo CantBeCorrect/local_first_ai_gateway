@@ -86,6 +86,7 @@ def _calculate(
     changes = deque(maxlen=budget if agg == "transitions" else 1)
     entries = 0
     duration = 0.0
+    durations_by_state: dict[str, float] = {}
     observed_seconds = 0.0
     known_seconds = 0.0
     numeric = []
@@ -101,8 +102,11 @@ def _calculate(
                 result["coverage"] = "partial"
             continue
         observed_seconds += seconds
-        if sample.state == state:
-            duration += seconds
+        if state is not None:
+            if sample.state == state:
+                duration += seconds
+        elif agg == "duration":
+            durations_by_state[sample.state] = durations_by_state.get(sample.state, 0.0) + seconds
         # A baseline, an attribute-only update or a return from missing data
         # does not establish an entry into the requested state.
         if agg in ("count", "transitions", "last_occurrence") and i:
@@ -120,7 +124,21 @@ def _calculate(
     if not observed_seconds:
         return {"error": "no_usable_history", "coverage": "none"}
     if agg == "duration":
-        result.update(state=state, duration_seconds=duration)
+        if state is not None:
+            result.update(state=state, duration_seconds=duration)
+        elif len(durations_by_state) > 10:
+            return {
+                "error": "too_many_states_for_duration",
+                "distinct_states": len(durations_by_state),
+                "hint": "Specify state='...' to time a specific state, or use aggregation='summary' for numeric sensors.",
+            }
+        else:
+            ordered = sorted(durations_by_state.items(), key=lambda kv: (-kv[1], kv[0]))
+            result.update(
+                durations_by_state={k: round(v, 3) for k, v in ordered},
+                latest=latest.state,
+                latest_at=latest_at.isoformat(),
+            )
     elif agg == "count":
         result.update(state=state, count=entries)
     elif agg == "last_occurrence":
@@ -195,11 +213,17 @@ def _compare(current: dict, previous: dict) -> dict:
         return {"error": "comparison_unavailable", "previous": previous}
     if current.get("unit") != previous.get("unit"):
         return {"error": "incompatible_units"}
-    difference = {
+    difference: dict[str, Any] = {
         key: round(current[key] - previous[key], 4)
         for key in ("mean", "min", "max", "count", "duration_seconds", "delta")
         if key in current and key in previous
     }
+    if "durations_by_state" in current and "durations_by_state" in previous:
+        all_states = sorted(set(current["durations_by_state"]) | set(previous["durations_by_state"]))
+        difference["durations_by_state"] = {
+            s: round(current["durations_by_state"].get(s, 0.0) - previous["durations_by_state"].get(s, 0.0), 4)
+            for s in all_states
+        }
     if not difference:
         return {"error": "no_comparable_values", "previous": previous}
     return {"previous": previous, "difference": difference}
@@ -235,8 +259,6 @@ class BoundedHistoryService:
             return {"ok": False, "error": "unsupported_source", "allowed_sources": ["auto", "recorder", "statistics"]}
         if attribute is not None and attribute not in READABLE_ATTRIBUTES:
             return {"ok": False, "error": "unsupported_attribute"}
-        if agg == "duration" and not state:
-            return {"ok": False, "error": "missing_state"}
         if state is not None and agg not in ("duration", "count", "transitions", "last_occurrence"):
             return {"ok": False, "error": "unsupported_state_filter"}
         ids = tuple(dict.fromkeys(e.strip() for e in entity_ids if e.strip()))

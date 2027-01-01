@@ -1493,6 +1493,14 @@ class EntityAnalyticsTests(unittest.IsolatedAsyncioTestCase):
             res = await self.history(period="yesterday", state="on", aggregation=agg)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["entities"][0][field], expected)
+
+        # Omitting state for aggregation="duration" on a discrete entity returns per-state durations.
+        by_state = await self.history(period="yesterday", aggregation="duration")
+        self.assertTrue(by_state["ok"], by_state)
+        ent = by_state["entities"][0]
+        self.assertEqual(ent["durations_by_state"], {"off": 72000.0, "on": 14400.0})
+        self.assertEqual(ent["latest"], "off")
+
         last = await self.history(period="yesterday", state="on", aggregation="last_occurrence")
         self.assertEqual(last["entities"][0]["last_occurrence"]["at"], "2026-04-05T02:00:00+00:00")
         changes = await self.history(period="yesterday", aggregation="transitions")
@@ -1501,6 +1509,14 @@ class EntityAnalyticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(point["entities"][0]["state"], "on")
         today = await self.history(period="today", aggregation="count", state="on")
         self.assertEqual(today["entities"][0]["count"], 1)
+
+        # High-cardinality sensors (>10 distinct states) ask for an explicit state.
+        self.hp.data[self.eid] = [
+            hist_mod.HistorySample(f"2026-04-05T{h:02}:00:00+02:00", f"{18 + h}.0")
+            for h in range(12)
+        ]
+        too_many = await self.history(period="yesterday", aggregation="duration")
+        self.assertEqual(too_many["entities"][0]["error"], "too_many_states_for_duration")
 
     def test_calendar_boundaries_dst_week_month_and_absolute_times(self):
         from zoneinfo import ZoneInfo
@@ -1575,7 +1591,7 @@ class EntityAnalyticsTests(unittest.IsolatedAsyncioTestCase):
         for args in (
             {"hours": float("nan")}, {"period": "today", "hours": 3},
             {"period": "next_week"}, {"at": "2027-01-01", "aggregation": "state_at"},
-            {"aggregation": "duration"}, {"attribute": "access_token"},
+            {"attribute": "access_token"},
             {"compare_start": "2026-03-01"}, {"aggregation": "count", "period": "last_month"},
             {"aggregation": "duration", "source": "statistics", "state": "on"},
             {"entity_id": "light.priv_member", "period": "today"},

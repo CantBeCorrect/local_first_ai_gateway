@@ -134,6 +134,7 @@ class EntityAPI:
         self.lock = asyncio.Lock()
         self.pending = {}
         self.sessions = {}
+        self._recent_failures: dict[tuple[str, str], tuple[int, float]] = {}
         self.policy_generation = None
         self.turn = None
         self._active_calls_by_device: dict[str, int] = {}
@@ -196,6 +197,7 @@ class EntityAPI:
                 await self.journal.save()
             self.sessions.clear()
             self.pending.clear()
+            self._recent_failures.clear()
 
     def names(self, *, compact: bool | None = None):
         names = list(DESCRIPTIONS)
@@ -472,6 +474,44 @@ class EntityAPI:
                 self.suite.metrics.route_check_failures += 1
         return False
 
+    def _apply_repeated_failure_guard(self, caller, name: str, args: object, result: dict) -> None:
+        conv_key = caller.conversation_id or caller.device_id or caller.user_id or "_"
+        now = self.now()
+        if len(self._recent_failures) > 256:
+            cutoff = now - 60.0
+            self._recent_failures = {
+                k: v for k, v in self._recent_failures.items() if v[1] >= cutoff
+            }
+        if result.get("ok"):
+            if name != "get_tool_help":
+                for k in [k for k in self._recent_failures if k[0] == conv_key]:
+                    del self._recent_failures[k]
+            return
+        try:
+            fp = digest([name, args])
+        except TypeError:
+            fp = digest([name, repr(args)])
+        key = (conv_key, fp)
+        prev_count, prev_ts = self._recent_failures.get(key, (0, 0.0))
+        count = prev_count + 1 if (now - prev_ts) <= 30.0 else 1
+        self._recent_failures[key] = (count, now)
+        if count >= 2:
+            result["next_action"] = "do_not_retry"
+            result["repeated_failure"] = True
+            if count >= 3:
+                result["hint"] = (
+                    "Repeated identical failed call blocked. Stop retrying this tool call and "
+                    "either use a different tool (e.g. get_states) or answer the user now."
+                )
+            else:
+                orig_hint = result.get("hint")
+                prefix = (
+                    "You already tried this exact tool call and it failed. Do NOT repeat the same "
+                    "arguments—change the parameters, use a different tool (e.g. get_states), or "
+                    "answer the user directly."
+                )
+                result["hint"] = f"{prefix} ({orig_hint})" if orig_hint else prefix
+
     async def call(self, name, args, caller, invocation, *, turn=None, native=False):
         started = perf_counter()
         dev_key = caller.device_id
@@ -547,6 +587,7 @@ class EntityAPI:
                     result.setdefault("next_action", "do_not_retry")
                     if name in WRITES:
                         result.setdefault("status", "failed")
+                self._apply_repeated_failure_guard(caller, name, args, result)
                 if view and view.private:
                     result[TAINT_KEY] = TAINT_VALUE
                     self.suite.taint_tracker.mark_tainted(caller.conversation_id, self.cfg.policy_generation)

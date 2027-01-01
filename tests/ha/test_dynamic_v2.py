@@ -481,7 +481,6 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_history_error_fields_come_from_history_only(self):
         for args, field in [
-            (dict(aggregation="duration"), "state"),
             (dict(aggregation="state_at", period="today"), "at"),
             (dict(aggregation="transitions", end="2026-12-01T00:00:00Z"), "end"),
             (dict(aggregation="summary", compare_end="2026-12-01T00:00:00Z"), "compare_start"),
@@ -490,6 +489,36 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         ]:
             out = await self.call("get_history", entity_id="light.desk_lamp", **args)
             self.assertEqual(out["field"], field, out)
+
+    async def test_repeated_identical_failed_tool_call_guard(self):
+        bad = dict(entity_id="light.desk_lamp", aggregation="state_at", period="today")
+        first = await self.call("get_history", **bad)
+        self.assertFalse(first["ok"])
+        self.assertEqual(first["next_action"], "correct_parameters")
+        self.assertNotIn("repeated_failure", first)
+
+        # Intervening get_tool_help does not reset the failure counter.
+        help_res = await self.call("get_tool_help", topic="history")
+        self.assertTrue(help_res["ok"] or help_res.get("error") == "tool_unavailable")
+
+        second = await self.call("get_history", **bad)
+        self.assertFalse(second["ok"])
+        self.assertTrue(second.get("repeated_failure"))
+        self.assertEqual(second["next_action"], "do_not_retry")
+        self.assertIn("Do NOT repeat", second["hint"])
+
+        third = await self.call("get_history", **bad)
+        self.assertFalse(third["ok"])
+        self.assertTrue(third.get("repeated_failure"))
+        self.assertEqual(third["next_action"], "do_not_retry")
+        self.assertIn("Stop retrying", third["hint"])
+
+        # A successful non-help call clears the repeated-failure state for the conversation.
+        ok = await self.call("get_states", entity_id="light.desk_lamp")
+        self.assertTrue(ok["ok"])
+        after_ok = await self.call("get_history", **bad)
+        self.assertFalse(after_ok["ok"])
+        self.assertNotIn("repeated_failure", after_ok)
 
     async def test_explicit_occurrence_mismatch_never_schedules(self):
         for text, count in [
@@ -1457,6 +1486,11 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("get_tool_help", compact_engine.names())
         self.assertEqual(set(compact_engine.names()), set(compact_specs()))
         self.assertEqual(set(compact_engine.names()), set(COMPACT_DESCRIPTIONS))
+        self.assertTrue({"state", "at"} <= compact_specs()["get_history"].keys())
+        self.assertTrue({"device_class", "group_by"} <= compact_specs()["summarize_states"].keys())
+        self.assertTrue({"scope", "reference", "transition", "condition", "actions"} <= compact_specs()["control"].keys())
+        self.assertTrue({"delay_seconds", "execute_at"} <= compact_specs()["manage_schedules"].keys())
+        self.assertTrue({"snapshot_id", "name", "target"} <= compact_specs()["undo"].keys())
 
         # Verify compact specs are substantially smaller than full extended specs.
         full_specs = contract()[1]
