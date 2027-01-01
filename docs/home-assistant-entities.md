@@ -750,3 +750,11 @@ Each entity displays a count. Enter `+light.kitchen,light.hall` to add members o
 - `text.local_first_ai_gateway_electricity_base_price_entity`
 - `text.local_first_ai_gateway_electricity_price_entity`
 - `text.local_first_ai_gateway_electricity_house_daily_energy_entity`
+- `select.local_first_ai_gateway_background_dynamic_tool_schema`
+- `select.local_first_ai_gateway_balanced_dynamic_tool_schema`
+- `select.local_first_ai_gateway_eventually_dynamic_tool_schema`
+- `select.local_first_ai_gateway_instant_dynamic_tool_schema`
+- `select.local_first_ai_gateway_private_dynamic_tool_schema`
+- `select.local_first_ai_gateway_private_interactive_dynamic_tool_schema`
+- `select.local_first_ai_gateway_voice_dynamic_tool_schema`
+- `select.local_first_ai_gateway_voice_private_dynamic_tool_schema`
