@@ -108,9 +108,15 @@ def plan(view, args):
         view.explicit.clear()
         targets = view.resolve({**target, "action": action}, write=True)
         require(targets, "no_eligible_targets")
+        broad_or_multi = (
+            not target.keys() & {"entity_id", "entity_ids", "query", "reference"}
+            or len(targets) > 1
+        )
         filters = {k: target[k] for k in LIVE if k in target}
         if "relative_brightness_pct" in params and not target.keys() & {"entity_id", "entity_ids", "query"}:
             filters["state"] = "on"
+        item_commands = 0
+        capability_rejection = None
         for r in targets:
             eid = r.entity_id
             explicit = eid in view.explicit
@@ -130,7 +136,19 @@ def plan(view, args):
                 continue
             if not matches_live(r, view.reader.get_state, filters):
                 continue
-            cmd = command(view, r, action, params, [i], explicit, filters)
+            try:
+                cmd = command(view, r, action, params, [i], explicit, filters)
+            except Rejected as exc:
+                err = exc.result.get("error")
+                if broad_or_multi and err in ("unsupported_capability", "invalid_choice"):
+                    skipped.append(dict(entity_id=eid, status="skipped", error=err, item=i))
+                    if capability_rejection is None or (
+                        err == "invalid_choice"
+                        and capability_rejection.result.get("error") != "invalid_choice"
+                    ):
+                        capability_rejection = exc
+                    continue
+                raise
             if args.get("off_after_seconds"):
                 require(
                     (r.domain, action) in AUTO_OFF_ACTIONS or (r.domain == "light" and action == "turn_on"),
@@ -147,6 +165,9 @@ def plan(view, args):
                 previous["items"].append(i)
             else:
                 commands[eid] = cmd
+            item_commands += 1
+        if item_commands == 0 and capability_rejection is not None:
+            raise capability_rejection
     if not commands:
         unavail = [s["entity_id"] for s in skipped if s.get("error") == "target_unavailable"]
         if unavail:

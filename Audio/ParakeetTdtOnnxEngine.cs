@@ -52,10 +52,19 @@ public sealed class ParakeetTdtOnnxEngine : IDisposable
     private bool disposed;
 
     public bool IsLoaded => Volatile.Read(ref encoderSession) is not null;
+    public int IntraOpThreads => intraOpThreads;
+
+    public static int ResolveThreadCount(int? requestedThreads)
+    {
+        int requested = requestedThreads ?? 0;
+        return requested > 0
+            ? Math.Clamp(requested, 1, 64)
+            : Math.Clamp(Environment.ProcessorCount, 1, 64);
+    }
 
     public ParakeetTdtOnnxEngine(int? threads = null)
     {
-        intraOpThreads = threads ?? Math.Clamp(Environment.ProcessorCount / 2, 2, 8);
+        intraOpThreads = ResolveThreadCount(threads);
     }
 
     public async Task<bool> PreloadAsync(

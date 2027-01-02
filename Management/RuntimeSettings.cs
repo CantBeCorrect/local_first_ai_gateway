@@ -67,6 +67,7 @@ public sealed record RuntimeSettings
     public bool AudioDesktopSttGpuEnabled { get; init; } = true;
     public string AudioDesktopSttModel { get; init; } = "large-v3-turbo-q5_0";
     public string AudioLocalSttEngine { get; init; } = "wyoming";
+    public int AudioLocalParakeetThreads { get; init; } = 0;
     public int AudioDesktopSttGraceMs { get; init; } = 500;
     public int AudioDesktopSttTimeoutMs { get; init; } = 2000;
     public int AudioDesktopSttMinFreeVramMiB { get; init; } = 1536;
@@ -320,6 +321,7 @@ public sealed record RuntimeSettings
         Range(s.AudioDesktopSttMinFreeVramMiB,512,16384,nameof(s.AudioDesktopSttMinFreeVramMiB));
         if(s.AudioDesktopSttModel is not ("large-v3-turbo-q5_0" or "medium-q5_0" or "small-q5_1" or "parakeet-tdt-0.6b-v3" or "canary-1b-v2")) throw new SettingsException("Audio desktop STT model must be large-v3-turbo-q5_0, medium-q5_0, small-q5_1, parakeet-tdt-0.6b-v3 or canary-1b-v2.");
         if(s.AudioLocalSttEngine is not ("wyoming" or "parakeet_tdt_v3" or "canary_1b_v2")) throw new SettingsException("Audio local STT engine must be wyoming, parakeet_tdt_v3 or canary_1b_v2.");
+        Range(s.AudioLocalParakeetThreads,0,64,nameof(s.AudioLocalParakeetThreads));
         Range(s.AudioUpstreamSttTimeoutSeconds,2,30,nameof(s.AudioUpstreamSttTimeoutSeconds));
         Range(s.AudioClipRetentionDays,1,365,nameof(s.AudioClipRetentionDays));
         Range(s.AudioClipMaxCount,10,5000,nameof(s.AudioClipMaxCount));

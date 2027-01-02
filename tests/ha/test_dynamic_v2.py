@@ -1439,6 +1439,94 @@ class DynamicV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(confirmed["ok"], confirmed)
         self.assertGreater(len(self.calls), 1)
         self.assertIn("fan.air", {c[0] for c in self.calls})
+        self.calls.clear()
+
+        # 5. Follow-up approval inherits whole-home intent from recent user turns in the same conversation.
+        follow_up = await self.call(
+            action="turn_on",
+            scope="home",
+            domain="light",
+            turn=(
+                "t-follow-2",
+                "Du sollst nicht mehr nachfragen, du sollst bitte einfach machen.",
+                "t-follow-1",
+                ("Kannst du die Lichter im ganzen Haus spannender gestalten?",),
+            ),
+        )
+        self.assertTrue(follow_up["ok"], follow_up)
+        self.assertTrue(self.calls)
+        self.calls.clear()
+
+        # 6. Unrelated single-device utterance is still rejected even when an earlier turn mentioned the whole home.
+        unrelated = await self.call(
+            action="turn_off",
+            scope="home",
+            domain="light",
+            turn=(
+                "t-follow-3",
+                "Mach den Fernseher bitte aus.",
+                "t-follow-2",
+                ("Kannst du die Lichter im ganzen Haus spannender gestalten?",),
+            ),
+        )
+        self.assertFalse(unrelated["ok"], unrelated)
+        self.assertEqual(unrelated["error"], "broad_scope_mismatch")
+        self.assertFalse(self.calls)
+
+    async def test_invalid_choice_returns_allowed_values_and_broad_scope_skips_incapable_lights(self):
+        # Mix a color+effect light with a brightness-only light (like an Echo Spot screen).
+        self.set(
+            "light.desk_lamp",
+            "on",
+            supported_color_modes=["color_temp", "xy"],
+            effect_list=["blink", "breathe", "colorloop", "cosmos", "opal"],
+        )
+        self.set(
+            "light.living_1",
+            "on",
+            supported_color_modes=["brightness"],
+            effect_list=None,
+        )
+
+        # 1. Invalid effect on a single light returns allowed_values so the model doesn't guess blind.
+        bad_single = await self.call(
+            entity_id="light.desk_lamp",
+            action="turn_on",
+            params={"effect": "color_cycle"},
+        )
+        self.assertFalse(bad_single["ok"], bad_single)
+        self.assertEqual(bad_single["error"], "invalid_choice")
+        self.assertEqual(bad_single["field"], "effect")
+        self.assertIn("colorloop", bad_single.get("allowed_values", []))
+        self.assertIn("cosmos", bad_single.get("allowed_values", []))
+
+        # 2. Broad-scope whole-home invalid effect still surfaces invalid_choice + allowed_values (not just unsupported_capability).
+        bad_home = await self.call(
+            scope="home",
+            domain="light",
+            action="turn_on",
+            params={"effect": "color_cycle"},
+            turn=("t-eff-1", "Mach alle Lichter im ganzen Haus dynamisch", None),
+        )
+        self.assertFalse(bad_home["ok"], bad_home)
+        self.assertEqual(bad_home["error"], "invalid_choice")
+        self.assertIn("colorloop", bad_home.get("allowed_values", []))
+        self.assertFalse(self.calls)
+
+        # 3. Broad-scope whole-home color or effect skips brightness-only lights instead of aborting capable color lights.
+        home_color = await self.call(
+            scope="home",
+            domain="light",
+            action="turn_on",
+            params={"effect": "colorloop"},
+            turn=("t-eff-2", "Mach alle Lichter im ganzen Haus auf colorloop", None),
+        )
+        self.assertEqual(home_color["status"], "partial", home_color)
+        called_ids = {c[0] for c in self.calls}
+        self.assertIn("light.desk_lamp", called_ids)
+        self.assertNotIn("light.living_1", called_ids)
+        skipped_rows = [r for r in home_color["results"] if r.get("status") == "skipped"]
+        self.assertTrue(any(r["entity_id"] == "light.living_1" for r in skipped_rows), skipped_rows)
 
     async def test_extended_compact_schema_help_and_context(self):
         from local_first_ai_gateway.dynamic_entities.contract import (

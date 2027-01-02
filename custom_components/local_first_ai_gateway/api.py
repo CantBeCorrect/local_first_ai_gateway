@@ -221,6 +221,35 @@ class GatewayApi:
         except (aiohttp.ClientError, asyncio.TimeoutError):
             raise GatewayError("cannot_connect") from None
 
+    async def report_external_stt(
+        self,
+        *,
+        stt_backend: str,
+        endpoint_reason: str = "ha_cloud_fallback",
+        listen_ms: float = 0.0,
+        upstream_stt_ms: float = 0.0,
+        gpu_tse_skip_reason: str | None = "pc_asleep",
+        satellite_entity: str | None = None,
+        voice_run_id: str | None = None,
+        voice_session_id: str | None = None,
+    ):
+        payload = {
+            "sttBackend": stt_backend,
+            "endpointReason": endpoint_reason,
+            "listenMs": round(max(0.0, float(listen_ms)), 2),
+            "upstreamSttMs": round(max(0.0, float(upstream_stt_ms)), 2),
+            "gpuTseSkipReason": gpu_tse_skip_reason,
+            "satellite": satellite_entity,
+            "voiceRunId": voice_run_id,
+            "voiceSessionId": voice_session_id,
+        }
+        return await self.request(
+            "/gateway/manage/audio/external-stt",
+            method="POST",
+            data=payload,
+            timeout=3,
+        )
+
     async def queue_action(self, request_id, operation):
         try:
             request_id = str(uuid.UUID(request_id))

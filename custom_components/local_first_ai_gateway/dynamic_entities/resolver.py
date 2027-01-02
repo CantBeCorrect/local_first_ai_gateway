@@ -196,8 +196,21 @@ class View:
             ("fan_speed", "fan_speed_list"),
             ("sound_mode", "sound_mode_list"),
         ):
-            if key in clean and caps.get(options):
-                require(clean[key] in caps[options], "invalid_choice", field=key)
+            if key in clean:
+                if caps.get(options):
+                    choices = list(caps[options])
+                    require(
+                        clean[key] in choices,
+                        "invalid_choice",
+                        field=key,
+                        allowed_values=choices[:24],
+                    )
+                elif key == "effect" and rec.domain == "light":
+                    raise Rejected(
+                        "unsupported_capability",
+                        "correct_parameters",
+                        allowed_params=[p for p in allowed if p != "effect"],
+                    )
         for key, suffix in (
             ("temperature", "_temp"),
             ("target_temp_low", "_temp"),

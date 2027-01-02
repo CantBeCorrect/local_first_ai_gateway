@@ -159,7 +159,12 @@ function fmtBackendLabel(code) {
   switch (code) {
     case 'desktop_gpu': return 'Desktop GPU';
     case 'desktop_cpu': return 'Desktop CPU';
+    case 'desktop_parakeet_cpu': return 'Desktop Parakeet';
+    case 'desktop_canary_cpu': return 'Desktop Canary';
     case 'proxmox_n100': return 'N100';
+    case 'proxmox_parakeet_cpu': return 'N100 Parakeet';
+    case 'proxmox_canary_cpu': return 'N100 Canary';
+    case 'home_assistant_link': return 'Home Assistant Link';
     case 'desktop_gpu_fallback_n100': return 'N100 (GPU fallback)';
     case 'desktop_cpu_fallback_n100': return 'N100 (CPU fallback)';
     case 'disabled': return 'Disabled';
@@ -173,6 +178,7 @@ function fmtEndpointLabel(reason) {
     case 'smart_turn_max_wait': return 'Smart Turn max wait';
     case 'silero_silence': return 'Silero silence';
     case 'speaker_change': return 'Speaker change';
+    case 'ha_cloud_fallback': return 'HA Link fallback';
     case 'max_listen_timeout': return 'Max listen cap';
     case 'upstream_eof': return 'Stream EOF';
     case 'disabled_passthrough': return 'Passthrough';
@@ -359,13 +365,16 @@ function buildVoiceWaterfall(row) {
     }
   }
 
-  // Whisper STT finalization (right before processingStart)
+  // STT finalization (right before processingStart)
   if (sttLen !== null && sttLen > 0) {
     const finTags = [
       fmtBackendLabel(p.audioSttBackend),
       p.audioPreviewReused === true ? 'reused' : '',
     ].filter(Boolean);
-    addBar(previewStartOff !== null ? 'Whisper STT · finalize' : 'Whisper STT', sttStart, sttEnd, 'stt', {
+    const sttBarLabel = p.audioSttBackend === 'home_assistant_link'
+      ? 'Home Assistant Link STT'
+      : (previewStartOff !== null ? 'STT · finalize' : 'STT');
+    addBar(sttBarLabel, sttStart, sttEnd, p.audioSttBackend === 'home_assistant_link' ? 'cloud' : 'stt', {
       tag: finTags.length ? finTags.join(' · ') : undefined,
     });
   }
@@ -714,7 +723,8 @@ function voiceSummary(row) {
     else if (p.audioGpuTseSkipReason) parts.push('VoxLock skipped (' + p.audioGpuTseSkipReason + ')');
     if (p.audioUpstreamSttMs != null || p.audioSttBackend) {
       const sttLbl = fmtBackendLabel(p.audioSttBackend);
-      parts.push('Whisper' + (sttLbl ? ' ' + sttLbl : '') + (p.audioUpstreamSttMs != null ? ' ' + fmtSec(p.audioUpstreamSttMs/1000) : ''));
+      const sttPrefix = p.audioSttBackend === 'home_assistant_link' ? 'STT ' : 'STT' + (sttLbl ? ' ' : '');
+      parts.push((sttLbl ? sttPrefix + sttLbl : 'STT') + (p.audioUpstreamSttMs != null ? ' ' + fmtSec(p.audioUpstreamSttMs/1000) : ''));
     }
     if (p.speechEndToSttFinalMs != null) parts.push('STT tail ' + fmtSec(p.speechEndToSttFinalMs/1000));
     if (p.endToEndSpeechEndToAudioMs != null) parts.push('End→Audio ' + fmtSec(p.endToEndSpeechEndToAudioMs/1000));
@@ -816,8 +826,10 @@ function buildTurnSummary(row, costText) {
         const sttLbl = fmtBackendLabel(p.audioSttBackend);
         const sttDur = p.audioUpstreamSttMs != null ? ' · ' + fmtSec(p.audioUpstreamSttMs / 1000) : '';
         const sttReused = p.audioPreviewReused === true ? ' · reused' : '';
-        const sttCls = p.audioSttBackend === 'desktop_gpu' ? 'stt-gpu' : 'stt';
-        addPill('Whisper' + (sttLbl ? ' ' + sttLbl : '') + sttDur + sttReused, sttCls);
+        const sttCls = p.audioSttBackend === 'desktop_gpu'
+          ? 'stt-gpu'
+          : (p.audioSttBackend === 'home_assistant_link' ? 'cloud' : 'stt');
+        addPill('STT' + (sttLbl ? ' ' + sttLbl : '') + sttDur + sttReused, sttCls);
       }
       if (p.speechEndToSttFinalMs != null) {
         addPill('STT tail ' + fmtSec(p.speechEndToSttFinalMs / 1000), 'muted-chip');

@@ -1138,10 +1138,14 @@ if HA_AVAILABLE:
         users = [m for m in log.content if isinstance(m, ha_chat_log.UserContent)]
         if not users or users[-1] not in log.content[log.turn_start:]:
             return None, None
+        recent_speeches = tuple(
+            m.content for m in users[-4:-1] if isinstance(m.content, str) and m.content.strip()
+        )
         turn = (
             users[-1].created.isoformat(),
             users[-1].content,
             users[-2].created.isoformat() if len(users) > 1 else None,
+            recent_speeches,
         )
         return turn, log
 

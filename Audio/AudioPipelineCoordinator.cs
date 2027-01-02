@@ -1134,7 +1134,7 @@ public sealed class AudioPipelineCoordinator : IDisposable
                 var pcmBytes = desktopSttAccumulator.ToArray();
                 var pcmFloat = new float[pcmBytes.Length / 2];
                 AudioDsp.Pcm16ToFloat32(pcmBytes, pcmFloat);
-                var pkRes = await GetOrCreateParakeetEngine().TranscribeAsync(
+                var pkRes = await GetOrCreateParakeetEngine(cfg.AudioLocalParakeetThreads).TranscribeAsync(
                     pcmFloat, pkPrepPath, pkEncPath, pkDecPath, pkVocabPath, ct);
                 transcript = pkRes?.Text ?? "";
                 sttBackend = "proxmox_parakeet_cpu";
@@ -1444,11 +1444,74 @@ public sealed class AudioPipelineCoordinator : IDisposable
         }
     }
 
-    private ParakeetTdtOnnxEngine GetOrCreateParakeetEngine()
+    public async Task PreloadLocalSttAsync(RuntimeSettings cfg, CancellationToken ct = default)
     {
+        if (!cfg.AudioPipelineEnabled) return;
+        if (string.Equals(cfg.AudioLocalSttEngine, "parakeet_tdt_v3", StringComparison.OrdinalIgnoreCase)
+            && modelManager.TryGetVerifiedParakeetPaths(out var prep, out var enc, out var dec, out var vocab))
+        {
+            var engine = GetOrCreateParakeetEngine(cfg.AudioLocalParakeetThreads);
+            bool ok = await engine.PreloadAsync(prep, enc, dec, vocab, ct);
+            if (ok)
+                log.LogInformation("Preloaded local Parakeet STT engine (threads={Threads})", engine.IntraOpThreads);
+        }
+    }
+
+    public void RecordExternalSttTurn(
+        string sttBackend,
+        string endpointReason,
+        double listenMs,
+        double upstreamSttMs,
+        string? gpuTseSkipReason,
+        string? satelliteEntity,
+        string? voiceRunId,
+        string? voiceSessionId)
+    {
+        var nowUtc = clock.GetUtcNow();
+        lock (statusGate)
+        {
+            lastEndpointReason = endpointReason;
+            lastEndpointLatencyMs = 0;
+            lastTurnUtc = nowUtc;
+            lastSttBackend = sttBackend;
+        }
+
+        log.LogInformation(
+            "Audio STT turn completed (external): reason={Reason} listenMs={ListenMs} tseSkip={TseSkip} sttMs={SttMs} sttBackend={SttBackend}",
+            endpointReason, Math.Round(listenMs, 2), gpuTseSkipReason ?? "none", Math.Round(upstreamSttMs, 2), sttBackend);
+
+        telemetrySink?.Invoke(new AudioTelemetryRecord(
+            SatelliteEntity: satelliteEntity,
+            ConversationId: null,
+            VoiceRunId: voiceRunId,
+            EndpointReason: endpointReason,
+            ListenMs: Math.Max(0, listenMs),
+            EndpointLatencyMs: 0,
+            SmartTurnMs: null,
+            SpeakerGateMs: null,
+            GpuTseUsed: false,
+            GpuTseSkipReason: gpuTseSkipReason,
+            UpstreamSttMs: Math.Max(0, upstreamSttMs),
+            VoiceSessionId: voiceSessionId,
+            UnprocessedPcm: null,
+            ProcessedPcm: null,
+            SttBackend: sttBackend,
+            SmartTurnBackend: null,
+            SmartTurnProbability: null,
+            SmartTurnEvaluations: null));
+    }
+
+    private ParakeetTdtOnnxEngine GetOrCreateParakeetEngine(int configuredThreads = 0)
+    {
+        int targetThreads = ParakeetTdtOnnxEngine.ResolveThreadCount(configuredThreads);
         lock (sessionGate)
         {
-            cachedParakeetEngine ??= new ParakeetTdtOnnxEngine();
+            if (cachedParakeetEngine is not null && cachedParakeetEngine.IntraOpThreads != targetThreads)
+            {
+                cachedParakeetEngine.Dispose();
+                cachedParakeetEngine = null;
+            }
+            cachedParakeetEngine ??= new ParakeetTdtOnnxEngine(targetThreads);
             return cachedParakeetEngine;
         }
     }

@@ -40,6 +40,19 @@ _WHOLE_HOME_INTENT_RE = re.compile(
 )
 
 
+_FOLLOW_UP_APPROVAL_RE = re.compile(
+    r"\b("
+    r"ja|jawoll|genau|richtig|stimmt|ok|okay|klar|sicher|gerne|gern|los|"
+    r"start(?:e|en)?|umsetzen|ausführen|ausfuehren|"
+    r"nicht\s+mehr\s+(?:nach)?fragen|"
+    r"einfach\s+machen|mach(?:s|\s+(?:bitte\s+)?(?:einfach|weiter|das|es|schon))|"
+    r"tu(?:s|\s+(?:bitte\s+)?es)|"
+    r"yes|yep|yeah|sure|go\s+ahead|do\s+it|just\s+do|proceed|continue|confirm(?:ed)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
 def _is_unnamed_whole_home_target(target):
     return (
         isinstance(target, dict)
@@ -48,7 +61,7 @@ def _is_unnamed_whole_home_target(target):
     )
 
 
-def _check_whole_home_intent(args, speech):
+def _check_whole_home_intent(args, speech, recent_speeches=()):
     """Reject unnamed scope='home' writes when the user utterance did not request whole-home/all control."""
     if not isinstance(speech, str) or not speech.strip():
         return
@@ -58,6 +71,10 @@ def _check_whole_home_intent(args, speech):
     text = " ".join(speech.casefold().split())
     if _WHOLE_HOME_INTENT_RE.search(text):
         return
+    if recent_speeches and _FOLLOW_UP_APPROVAL_RE.search(text):
+        for prev in reversed(recent_speeches):
+            if isinstance(prev, str) and _WHOLE_HOME_INTENT_RE.search(" ".join(prev.casefold().split())):
+                return
     raise Rejected(
         "broad_scope_mismatch",
         "correct_parameters",
@@ -349,7 +366,7 @@ class EntityAPI:
         pending = self.pending.get(caller.conversation_id)
         if not pending:
             return False
-        turn_id, _speech, previous_turn = turn
+        turn_id, _speech, previous_turn = turn[:3]
         return pending[1] == previous_turn and pending[1] != turn_id and pending[2] > self.now()
 
     def confirm(self, view, args, commands, force=False):
@@ -359,7 +376,7 @@ class EntityAPI:
         key = c.conversation_id
         if not key or not (c.user_id or c.device_id) or not self.turn:
             raise Rejected("confirmation_unavailable")
-        turn_id, speech, previous_turn = self.turn
+        turn_id, speech, previous_turn = self.turn[:3]
         self.pending = {k: v for k, v in self.pending.items() if v[2] > self.now()}
         plan_fields = {
             k: args[k]
@@ -636,7 +653,8 @@ class EntityAPI:
             return dict(claim["result"], replayed=True)
         if name == "control":
             if self.turn and not self._has_pending_confirmation_for_turn(view.caller, self.turn):
-                _check_whole_home_intent(args, self.turn[1])
+                recent_speeches = self.turn[3] if len(self.turn) > 3 else ()
+                _check_whole_home_intent(args, self.turn[1], recent_speeches)
             if self.turn and args.get("condition"):
                 _check_occurrence(args["condition"], self.turn[1])
             commands, skipped = plan(view, args)

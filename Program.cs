@@ -251,6 +251,7 @@ audioPipeline = new AudioPipelineCoordinator(
     },
     enterGpuWork: gpuWork.Enter,
     agentBearerTokenProvider: () => agentToken, prefill: prefill);
+_ = Task.Run(() => audioPipeline.PreloadLocalSttAsync(CurrentSettings(), app.Lifetime.ApplicationStopping));
 var inference = new HashSet<string>(EndpointPolicy.InferencePaths,StringComparer.Ordinal);
 var discovery = new HashSet<string>(StringComparer.Ordinal) {
     "/api/tags", "/api/version", "/v1/models"
@@ -1404,6 +1405,29 @@ app.MapPost("/gateway/agent/audio-tse", (HttpContext ctx, AgentAudioTseReport re
     return Results.Json(new { received = true, endpointUrl });
 });
 app.MapGet("/gateway/manage/audio/status", () => Results.Json(audioPipeline.Status(CurrentSettings())));
+app.MapPost("/gateway/manage/audio/external-stt", async (HttpContext ctx) => {
+    var size = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
+    if (size is { IsReadOnly: false }) size.MaxRequestBodySize = 8192;
+    if (ctx.Request.ContentLength is > 8192) return Results.BadRequest(new { error = "Payload too large." });
+    JsonObject? body;
+    try {
+        body = await JsonSerializer.DeserializeAsync<JsonObject>(ctx.Request.Body, SettingsStore.Json, ctx.RequestAborted);
+    } catch (JsonException) { return Results.BadRequest(new { error = "Invalid JSON." }); }
+    var sttBackend = body?["sttBackend"]?.GetValue<string>()?.Trim();
+    if (string.IsNullOrEmpty(sttBackend) || sttBackend.Length > 64 || sttBackend.Any(c => !char.IsLetterOrDigit(c) && c != '_' && c != '-'))
+        return Results.BadRequest(new { error = "Invalid sttBackend." });
+    var endpointReason = body?["endpointReason"]?.GetValue<string>()?.Trim();
+    if (string.IsNullOrEmpty(endpointReason) || endpointReason.Length > 64) endpointReason = "external_stt";
+    double listenMs = body?["listenMs"] is JsonValue lv && lv.TryGetValue<double>(out var lm) && double.IsFinite(lm) && lm >= 0 ? Math.Min(lm, 300_000) : 0;
+    double sttMs = body?["upstreamSttMs"] is JsonValue sv && sv.TryGetValue<double>(out var sm) && double.IsFinite(sm) && sm >= 0 ? Math.Min(sm, 300_000) : 0;
+    var skipReason = body?["gpuTseSkipReason"]?.GetValue<string>()?.Trim();
+    if (skipReason is { Length: > 64 }) skipReason = skipReason[..64];
+    var sat = body?["satellite"]?.GetValue<string>()?.Trim();
+    var runId = body?["voiceRunId"]?.GetValue<string>()?.Trim();
+    var sessionId = body?["voiceSessionId"]?.GetValue<string>()?.Trim();
+    audioPipeline.RecordExternalSttTurn(sttBackend, endpointReason, listenMs, sttMs, skipReason, sat, runId, sessionId);
+    return Results.Json(new { ok = true });
+});
 app.MapPost("/gateway/manage/audio/models/download", async (CancellationToken ct) => {
     var cfg = CurrentSettings();
     var modelsResult = await audioModelManager.EnsureModelsDownloadedAsync(ct, includeParakeet: cfg.AudioLocalSttEngine == "parakeet_tdt_v3", includeCanary: cfg.AudioLocalSttEngine == "canary_1b_v2");

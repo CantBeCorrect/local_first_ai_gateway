@@ -1455,6 +1455,49 @@ try
             $"Short 'Ja' answer must still complete cleanly via Smart Turn (got reason={resYes.EndpointReason}, text='{resYes.Text}')");
     }
 
+    // 25. Parakeet thread resolution (0 = all available cores) & external STT turn telemetry (Home Assistant Link).
+    {
+        Check(ParakeetTdtOnnxEngine.ResolveThreadCount(0) == Math.Clamp(Environment.ProcessorCount, 1, 64),
+            "Parakeet thread count 0 must resolve to all available CPU cores");
+        Check(ParakeetTdtOnnxEngine.ResolveThreadCount(null) == Math.Clamp(Environment.ProcessorCount, 1, 64),
+            "Parakeet null thread count must resolve to all available CPU cores");
+        Check(ParakeetTdtOnnxEngine.ResolveThreadCount(3) == 3,
+            "Explicit positive Parakeet thread count must be respected");
+        Check(ParakeetTdtOnnxEngine.ResolveThreadCount(999) == 64,
+            "Excessive Parakeet thread count must clamp to 64");
+
+        var defaultSettings = DefaultAudioSettings();
+        Check(defaultSettings.AudioLocalParakeetThreads == 0, "AudioLocalParakeetThreads must default to 0 (all cores)");
+        RuntimeSettings.Validate(defaultSettings with { AudioLocalParakeetThreads = 4 });
+        bool rejectedNeg = false;
+        try { RuntimeSettings.Validate(defaultSettings with { AudioLocalParakeetThreads = -1 }); }
+        catch (SettingsException) { rejectedNeg = true; }
+        Check(rejectedNeg, "Negative AudioLocalParakeetThreads must be rejected");
+
+        AudioTelemetryRecord? capturedExternal = null;
+        using var extCoord = new AudioPipelineCoordinator(
+            modelMgr,
+            new FakeUpstreamStt(""),
+            new FakeDesktopAudioClient(),
+            _ => new VoxLockEligibility(false, "pc_asleep", null, null, null),
+            NullLogger.Instance,
+            telemetrySink: t => capturedExternal = t);
+        extCoord.RecordExternalSttTurn(
+            sttBackend: "home_assistant_link",
+            endpointReason: "ha_cloud_fallback",
+            listenMs: 1200,
+            upstreamSttMs: 310,
+            gpuTseSkipReason: "pc_asleep",
+            satelliteEntity: "sat-key-1",
+            voiceRunId: "run-cloud-1",
+            voiceSessionId: "sess-cloud-1");
+        Check(capturedExternal is { SttBackend: "home_assistant_link", EndpointReason: "ha_cloud_fallback", GpuTseSkipReason: "pc_asleep", UpstreamSttMs: 310, ListenMs: 1200 },
+            $"External STT telemetry must record home_assistant_link fallback (got {capturedExternal})");
+        var extStatus = extCoord.Status(defaultSettings);
+        Check(extStatus.LastSttBackend == "home_assistant_link" && extStatus.LastEndpointReason == "ha_cloud_fallback",
+            $"Status snapshot must reflect external STT backend (got {extStatus.LastSttBackend} / {extStatus.LastEndpointReason})");
+    }
+
     Console.WriteLine("All 4-stage audio pipeline + Addendum 1 live Wyoming streaming, rolling tail, parallel VoxLock TSE, Desktop Smart Turn, parallel Whisper race, SHA-256, telemetry, and settings tests passed.");
 }
 finally

@@ -171,13 +171,15 @@ def build_static_instructions(
         if config.v2 and config.tool_schema == "extended_compact":
             if german:
                 static_parts.append(
-                    "Licht via control (Sekunden): delay_seconds=„in/nach“, off_after_seconds=„für X anlassen“, "
-                    "relative_brightness_pct (±) vs brightness_pct; Farbtemperatur über params.color_temp_kelvin (2200–2700 warm, 4000 neutral, 5500–6500 kalt)."
+                    "Licht via control (s): delay_seconds=„in/nach“, off_after_seconds=„für X“, "
+                    "relative_brightness_pct (±) vs brightness_pct, params.color_temp_kelvin (2200–2700 warm, 4000 neutral, 5500–6500 kalt), "
+                    "dynamisch via action='rainbow' (cycle_seconds)/params.effect, je Raum via actions[]."
                 )
             else:
                 static_parts.append(
-                    "Lights via control (seconds): delay_seconds='in/after', off_after_seconds='for X', "
-                    "relative_brightness_pct (±) vs brightness_pct; white warmth via params.color_temp_kelvin (2200–2700 warm, 4000 neutral, 5500–6500 cool)."
+                    "Lights via control (s): delay_seconds='in/after', off_after_seconds='for X', "
+                    "relative_brightness_pct (±) vs brightness_pct, params.color_temp_kelvin (2200–2700 warm, 4000 neutral, 5500–6500 cool), "
+                    "dynamic via action='rainbow' (cycle_seconds)/params.effect, varied via actions[]."
                 )
         elif config.v2:
             if german:
@@ -218,7 +220,7 @@ def build_static_instructions(
                 "A little/etwas, normal, much/viel = ±10/25/50%. "
                 "Call get_tool_help(topic=...) first (can run in parallel with find_entities) for conditions ('when/wenn'), "
                 "multi-action batches (actions[]), exclusions, references, fades, history, summaries, schedules, or snapshots. "
-                "Confirm only ok=true calls. pending_confirmation: ask exact plan and wait. Mention observations after execution."
+                "Confirm only ok=true calls. Act directly with defaults; confirm only on pending_confirmation (ask exact plan and wait). Mention observations after execution."
             )
         else:
             v2_line = (
@@ -231,7 +233,7 @@ def build_static_instructions(
                 "Conditional ('when/wenn X, do Y'): resolve targets first, "
                 "call control with condition (window/door open='on', closed='off', trigger='on_crossing', occurrence: 1=next/nächstes Mal, 2=übernächstes Mal, 3=drittes Mal, after=ISO); confirm only ok=true calls—never claim an ok=false call succeeded. "
                 "Recurring needs HA automations. Correct entity_id once only if dispatched=false. "
-                "pending_confirmation: ask exact plan and wait. Mention observations after execution."
+                "Act directly with defaults; confirm only on pending_confirmation (ask exact plan and wait). Mention observations after execution."
             )
         static_parts.append(v2_line)
     else:

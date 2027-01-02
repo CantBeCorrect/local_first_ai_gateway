@@ -22,6 +22,7 @@ from homeassistant.components.stt import (
 
 from .api import GatewayError
 from .const import (
+    CONF_AUDIO_CLOUD_STT_WHEN_ASLEEP,
     CONF_ARBITRATION_AUDIO_ENABLED,
     CONF_ARBITRATION_AUDIO_LEVEL_WEIGHT_PERCENT,
     CONF_ARBITRATION_AUDIO_MIN_QUIET_MS,
@@ -30,6 +31,7 @@ from .const import (
     CONF_ARBITRATION_AUDIO_NOISE_FLOOR_DBFS,
     CONF_ARBITRATION_AUDIO_SNR_CAP_DB,
     CONF_ARBITRATION_AUDIO_SNR_WEIGHT_PERCENT,
+    DEFAULT_AUDIO_CLOUD_STT_WHEN_ASLEEP,
     DEFAULT_ARBITRATION_AUDIO_ENABLED,
     DEFAULT_ARBITRATION_AUDIO_LEVEL_WEIGHT_PERCENT,
     DEFAULT_ARBITRATION_AUDIO_MIN_QUIET_MS,
@@ -207,6 +209,49 @@ def _resolve_unique_stream_binding(hass, voice_bridge, claimed_runs: set[str], m
     if len(other_candidates) == 1:
         return other_candidates[0]
     return None, None, None, None, None
+
+
+def _get_ha_cloud_stt_entity(hass):
+    """Return the Home Assistant Cloud / Link STT entity if loaded and available."""
+    if hass is None:
+        return None
+    entity_id = "stt.home_assistant_cloud"
+    states = getattr(hass, "states", None)
+    if states is not None and hasattr(states, "get"):
+        st = states.get(entity_id)
+        if st is not None and getattr(st, "state", None) == "unavailable":
+            return None
+    try:
+        from homeassistant.components.stt import async_get_speech_to_text_entity
+        ent = async_get_speech_to_text_entity(hass, entity_id)
+        if ent is not None:
+            return ent
+    except Exception:
+        pass
+    data = getattr(hass, "data", None)
+    if isinstance(data, dict):
+        entity_components = data.get("entity_components")
+        comp = entity_components.get("stt") if isinstance(entity_components, dict) else data.get("stt")
+        get_entity = getattr(comp, "get_entity", None)
+        if callable(get_entity):
+            return get_entity(entity_id)
+    return None
+
+
+def _is_desktop_asleep(coordinator_data: dict | None) -> bool:
+    """Return True when gateway telemetry indicates the desktop PC is asleep."""
+    if not isinstance(coordinator_data, dict):
+        return False
+    status = coordinator_data.get("status")
+    if not isinstance(status, dict):
+        return False
+    power = status.get("power") if isinstance(status.get("power"), dict) else {}
+    audio = status.get("audio") if isinstance(status.get("audio"), dict) else {}
+    if power.get("agentConfigured") is True and power.get("agentOnline") is False:
+        return True
+    if audio.get("desktopSttReady") is False and status.get("ollamaReachable") is False:
+        return True
+    return False
 
 
 class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
@@ -524,22 +569,95 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
 
         outbound_stream = timed_stream() if timed_run is not None else source
 
-        try:
-            doc = await self.coordinator.api.stream_audio_stt(
-                outbound_stream,
-                language=language or None,
-                sample_rate=sample_rate,
-                satellite_entity=satellite,
-                voice_run_id=voice_run_id,
-                voice_session_id=voice_session_id,
-                upstream_stt_endpoint=upstream_stt,
-                timeout=total_timeout,
-            )
-        except GatewayError:
-            return SpeechResult(None, SpeechResultState.ERROR)
-        finally:
-            if claim_token is not None:
-                self._claimed_runs.discard(claim_token)
+        cloud_stt_when_asleep = bool(
+            entry_options.get(CONF_AUDIO_CLOUD_STT_WHEN_ASLEEP, DEFAULT_AUDIO_CLOUD_STT_WHEN_ASLEEP)
+        )
+        cloud_stt_entity = (
+            _get_ha_cloud_stt_entity(self.hass)
+            if cloud_stt_when_asleep and _is_desktop_asleep(self.coordinator.data)
+            else None
+        )
+
+        if cloud_stt_entity is not None:
+            timing_marks: dict[str, float | None] = {"first": None, "last": None}
+
+            async def _cloud_timed_stream():
+                async for chunk in outbound_stream:
+                    now_m = time.monotonic()
+                    if timing_marks["first"] is None:
+                        timing_marks["first"] = now_m
+                    timing_marks["last"] = now_m
+                    yield chunk
+
+            started_mono = time.monotonic()
+            try:
+                cloud_res = await cloud_stt_entity.async_process_audio_stream(metadata, _cloud_timed_stream())
+            except Exception:
+                return SpeechResult(None, SpeechResultState.ERROR)
+            finally:
+                if claim_token is not None:
+                    self._claimed_runs.discard(claim_token)
+            done_mono = time.monotonic()
+            first_m = timing_marks["first"] or started_mono
+            last_m = timing_marks["last"] or done_mono
+            listen_ms = round(max(0.0, (last_m - first_m) * 1000.0), 2)
+            stt_ms = round(max(0.0, (done_mono - last_m) * 1000.0), 2)
+            text = getattr(cloud_res, "text", None)
+            state_ok = getattr(cloud_res, "result", None) == SpeechResultState.SUCCESS
+            if not state_ok or not isinstance(text, str):
+                return SpeechResult(None, SpeechResultState.ERROR)
+
+            # Report external cloud STT turn to gateway telemetry so it appears clearly in History.
+            report_fn = getattr(self.coordinator.api, "report_external_stt", None)
+            if callable(report_fn):
+                async def _report():
+                    try:
+                        await report_fn(
+                            stt_backend="home_assistant_link",
+                            endpoint_reason="ha_cloud_fallback",
+                            listen_ms=listen_ms,
+                            upstream_stt_ms=stt_ms,
+                            gpu_tse_skip_reason="pc_asleep",
+                            satellite_entity=satellite,
+                            voice_run_id=voice_run_id,
+                            voice_session_id=voice_session_id,
+                        )
+                    except Exception:
+                        pass
+
+                create_task = getattr(self.hass, "async_create_task", None)
+                if callable(create_task):
+                    create_task(_report())
+                else:
+                    asyncio.create_task(_report())
+
+            doc = {
+                "text": text,
+                "endpointReason": "ha_cloud_fallback",
+                "listenMs": listen_ms,
+                "endpointLatencyMs": 0,
+                "gpuTseUsed": False,
+                "gpuTseSkipReason": "pc_asleep",
+                "upstreamSttMs": stt_ms,
+                "sttBackend": "home_assistant_link",
+            }
+        else:
+            try:
+                doc = await self.coordinator.api.stream_audio_stt(
+                    outbound_stream,
+                    language=language or None,
+                    sample_rate=sample_rate,
+                    satellite_entity=satellite,
+                    voice_run_id=voice_run_id,
+                    voice_session_id=voice_session_id,
+                    upstream_stt_endpoint=upstream_stt,
+                    timeout=total_timeout,
+                )
+            except GatewayError:
+                return SpeechResult(None, SpeechResultState.ERROR)
+            finally:
+                if claim_token is not None:
+                    self._claimed_runs.discard(claim_token)
 
         text = doc.get("text")
         if not isinstance(text, str):
@@ -612,6 +730,7 @@ class GatewaySmartSttEntity(GatewayEntity, SpeechToTextEntity):
             "voxlock_used": doc.get("gpuTseUsed"),
             "voxlock_skip_reason": doc.get("gpuTseSkipReason"),
             "upstream_stt_ms": doc.get("upstreamSttMs"),
+            "stt_backend": doc.get("sttBackend"),
             "audio_snr_score": audio_score_state["score"],
         }
         return SpeechResult(text, SpeechResultState.SUCCESS)
