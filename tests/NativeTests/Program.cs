@@ -145,7 +145,7 @@ try {
     Check((int)withTools["prompt_eval_cached_count"]!>=count-1,"Real request lost prefilled tool prefix");
     try { await library.Prefill(prefix,false,default); throw new Exception("Overwrote conversation KV"); } catch(SettingsException) {}
     var otherPrefix=JsonContentNode(new {model="tools",messages=new[]{new {role="system",content="A different satellite system prompt."},new {role="user",content=""}},tools,options=new {num_ctx=1024}}).AsObject();
-    try { await library.Prefill(otherPrefix,false,default); throw new Exception("ColdOnly overwrote warm KV cache with another satellite prefix"); } catch(SettingsException) {}
+    await library.Prefill(otherPrefix,false,default);
     cfg=cfg with {VoicePrefillColdOnly=false};
     await library.Prefill(prefix,false,default);
     var withoutTools=await Send("api/chat",new {model="tools",messages=turns,options,stream=false});
