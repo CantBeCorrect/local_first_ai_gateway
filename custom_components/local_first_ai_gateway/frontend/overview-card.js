@@ -196,7 +196,7 @@ const SHARED_STYLE = `
   .alert.info { border-color: color-mix(in srgb, var(--primary-color, #03a9f4) 50%, transparent); background: color-mix(in srgb, var(--primary-color, #03a9f4) 11%, transparent); }
   .flow {
     display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
-    align-items: stretch; gap: 10px; margin-bottom: 14px;
+    align-items: stretch; gap: 10px; margin-bottom: 12px;
   }
   .flow-arrow {
     display: flex; align-items: center; justify-content: center;
@@ -209,18 +209,43 @@ const SHARED_STYLE = `
   }
   .stage {
     border: 1px solid color-mix(in srgb, var(--divider-color) 85%, transparent); border-radius: 12px;
-    padding: 14px 16px; background: color-mix(in srgb, var(--secondary-background-color) 36%, var(--ha-card-background, var(--card-background-color, #fff)));
-    display: flex; flex-direction: column; gap: 10px; min-width: 0;
+    padding: 13px 15px; background: color-mix(in srgb, var(--secondary-background-color) 36%, var(--ha-card-background, var(--card-background-color, #fff)));
+    display: flex; flex-direction: column; gap: 8px; min-width: 0;
   }
   .stage.active { border-color: var(--primary-color); box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-color) 30%, transparent); }
   .stage.blocked { border-color: var(--warning-color, #fb8c00); }
   .stage-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .stage-label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--secondary-text-color); font-weight: 600; white-space: nowrap; }
-  .stage-main { font-size: 1.04rem; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .stage-main { font-size: 1.02rem; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .stage-main.truncate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .stage-meta {
-    display: flex; flex-wrap: wrap; gap: 5px 12px; font-size: 0.81rem;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px; font-size: 0.8rem;
     color: var(--secondary-text-color); margin-top: auto; font-variant-numeric: tabular-nums;
   }
+  .meta-item { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .mini-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--secondary-text-color); opacity: 0.55; }
+  .mini-dot.ok { background: var(--success-color, #43a047); opacity: 1; }
+  .mini-dot.warn { background: var(--warning-color, #fb8c00); opacity: 1; }
+  .resources-box {
+    border: 1px solid color-mix(in srgb, var(--divider-color) 85%, transparent); border-radius: 12px;
+    padding: 13px 15px; margin-bottom: 12px;
+    background: color-mix(in srgb, var(--secondary-background-color) 28%, var(--ha-card-background, var(--card-background-color, #fff)));
+    display: flex; flex-direction: column; gap: 10px; min-width: 0;
+  }
+  .res-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+    gap: 10px;
+  }
+  .res-card {
+    border: 1px solid color-mix(in srgb, var(--divider-color) 70%, transparent); border-radius: 10px;
+    padding: 10px 12px;
+    background: color-mix(in srgb, var(--ha-card-background, var(--card-background-color, #fff)) 65%, var(--secondary-background-color));
+    display: flex; flex-direction: column; gap: 7px; min-width: 0;
+  }
+  .res-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .res-title { font-size: 0.72rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--secondary-text-color); white-space: nowrap; }
+  .res-val { display: inline-flex; align-items: baseline; gap: 6px; font-size: 0.84rem; font-weight: 600; color: var(--primary-text-color); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .res-pct { font-size: 0.74rem; font-weight: 500; color: var(--secondary-text-color); }
   .meter { display: flex; flex-direction: column; gap: 5px; }
   .meter-lbl {
     display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
@@ -228,6 +253,7 @@ const SHARED_STYLE = `
   }
   .meter-lbl span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--primary-text-color); font-weight: 500; }
   .bar { height: 7px; border-radius: 999px; background: color-mix(in srgb, var(--divider-color) 85%, transparent); overflow: hidden; display: flex; }
+  .bar.res-bar { height: 8px; }
   .bar-seg { height: 100%; transition: width 0.25s ease; }
   .bar-seg.local { background: var(--success-color, #43a047); }
   .bar-seg.cloud { background: var(--primary-color, #03a9f4); }
@@ -240,7 +266,7 @@ const SHARED_STYLE = `
   .bar-seg.mem-agent { background: var(--success-color, #43a047); }
   .bar-seg.mem-other { background: color-mix(in srgb, var(--secondary-text-color, #78909c) 65%, transparent); }
   .mem-legend {
-    display: flex; flex-wrap: wrap; gap: 3px 10px; font-size: 0.72rem;
+    display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 0.73rem;
     color: var(--secondary-text-color); font-variant-numeric: tabular-nums;
   }
   .mem-legend-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
@@ -249,8 +275,11 @@ const SHARED_STYLE = `
   .mem-dot.mem-audio { background: #ab47bc; }
   .mem-dot.mem-agent { background: var(--success-color, #43a047); }
   .mem-dot.mem-other { background: color-mix(in srgb, var(--secondary-text-color, #78909c) 65%, transparent); }
+  .mem-dot.local { background: var(--success-color, #43a047); }
+  .mem-dot.ext { background: var(--warning-color, #fb8c00); }
+  .mem-dot.unid { background: var(--error-color, #e53935); }
   .controls-grid {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px;
   }
   @media (max-width: 820px) { .controls-grid { grid-template-columns: 1fr; } }
   .section-box {
@@ -265,6 +294,25 @@ const SHARED_STYLE = `
   .sub-lbl { font-size: 0.71rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--secondary-text-color); }
   .muted { color: var(--secondary-text-color); font-size: 0.8rem; }
   .chip-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .model-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr));
+    grid-auto-flow: dense; gap: 7px;
+  }
+  .btn.model-row {
+    width: 100%; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 7px 11px; text-align: left; min-width: 0;
+  }
+  .btn.model-row--wide { grid-column: 1 / -1; }
+  .model-name-wrap { display: inline-flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 auto; }
+  .model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.81rem; }
+  .model-tag {
+    flex: none; font-size: 0.71rem; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+    background: color-mix(in srgb, var(--divider-color) 55%, transparent); color: var(--secondary-text-color);
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .btn.model-row:hover:not(:disabled) .model-tag { color: var(--primary-color); background: color-mix(in srgb, var(--primary-color) 14%, transparent); }
+  .btn.model-loaded .model-tag { color: var(--success-color, #4caf50); background: color-mix(in srgb, var(--success-color, #43a047) 16%, transparent); }
+  .btn.model-loaded .dot { background: var(--success-color, #4caf50); }
   .btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     font: inherit; font-size: 0.82rem; font-weight: 500;
@@ -340,7 +388,7 @@ const SHARED_STYLE = `
   .q-id { font-family: var(--code-font-family, monospace); font-size: 0.72rem; color: var(--secondary-text-color); overflow-wrap: anywhere; }
   @media (max-width: 600px) {
     ha-card { padding: 14px; }
-    .stage, .section-box { padding: 12px; }
+    .stage, .section-box, .resources-box { padding: 12px; }
     .btn { min-height: 38px; }
     .btn.sm { min-height: 34px; }
     .q-item .actions-bar { width: 100%; }
@@ -939,10 +987,10 @@ class GatewayOverviewCard extends HTMLElement {
       frag.append(alertBox);
     }
 
-    // Visual 3-stage pipeline flow with connector arrows
+    // Compact 3-stage pipeline status strip (balanced height; resource telemetry lives in its own panel below)
     const flow = el('div', null, 'flow');
 
-    // Stage 1: Ingress / Queue / Voice
+    // Stage 1: Ingress & Voice
     const queueCount = numVal(hass, `sensor.${PFX}queue`) ?? 0;
     const active = isOn(hass, `binary_sensor.${PFX}active`);
     const s1 = el('div', null, `stage${active ? ' active' : ''}`);
@@ -961,30 +1009,30 @@ class GatewayOverviewCard extends HTMLElement {
     const lastEndpointLatency = numVal(hass, `sensor.${PFX}audio_last_endpoint_latency_ms`);
     const voxLockOn = isOn(hass, `binary_sensor.${PFX}audio_voxlock_active`);
     s1Meta.append(
-      el('span', `Voice sessions: ${voiceSessions}`),
-      el('span', voiceP50 !== null ? `Voice gateway p50: ${Math.round(voiceP50)} ms` : 'Voice gateway p50: —'),
+      el('span', `Voice: ${voiceSessions}`),
+      el('span', voiceP50 !== null ? `Gateway p50: ${Math.round(voiceP50)} ms` : 'Gateway p50: —'),
       el('span', `Deferred: ${deferredWaiting}`),
     );
     if (stObj(hass, `binary_sensor.${PFX}audio_voxlock_active`) || (lastEndpoint && lastEndpoint !== 'unknown' && lastEndpoint !== 'unavailable')) {
       const epTxt = lastEndpoint && lastEndpoint !== 'unknown' && lastEndpoint !== 'unavailable'
         ? `${lastEndpoint}${lastEndpointLatency !== null ? ` (${Math.round(lastEndpointLatency)} ms)` : ''}`
         : '—';
-      s1Meta.append(
-        el('span', `Smart STT: ${epTxt}`),
-        el('span', `VoxLock CPU · ${voxLockOn ? 'warm' : 'standby'}`),
-      );
+      const voxItem = el('span', null, 'meta-item');
+      voxItem.append(el('span', null, `mini-dot${voxLockOn ? ' ok' : ''}`), document.createTextNode(`VoxLock CPU · ${voxLockOn ? 'warm' : 'standby'}`));
+      s1Meta.append(el('span', `Smart STT: ${epTxt}`), voxItem);
     }
     s1.append(s1Meta);
     flow.append(s1, el('div', '›', 'flow-arrow'));
 
-    // Stage 2: Local GPU & Ollama
+    // Stage 2: Local Runner (Ollama / Native llama.cpp)
     const ollamaUp = isOn(hass, `binary_sensor.${PFX}ollama_reachable`);
     const modelReady = isOn(hass, `binary_sensor.${PFX}local_model_ready`);
+    const agentOnline = isOn(hass, `binary_sensor.${PFX}agent_online`);
     const protState = stVal(hass, `sensor.${PFX}desktop_protection_state`) || 'disabled';
     const protBlocked = ['external_busy', 'unidentified_busy', 'recovering'].includes(protState);
     const s2 = el('div', null, `stage${protBlocked ? ' blocked' : modelReady && active ? ' active' : ''}`);
     const s2Top = el('div', null, 'stage-top');
-    s2Top.append(el('span', '2 · Local GPU (Ollama)', 'stage-label'));
+    s2Top.append(el('span', '2 · Local Runner', 'stage-label'));
     const s2Status = protBlocked ? 'Protected' : modelReady ? 'Model Ready' : ollamaUp ? (stVal(hass, `sensor.${PFX}warmup_stage`) || 'Awake') : 'Offline / Sleeping';
     const s2Cls = protBlocked ? 'warn' : modelReady ? 'ok' : ollamaUp ? 'info' : '';
     s2Top.append(el('span', s2Status, `pill ${s2Cls}`));
@@ -992,112 +1040,33 @@ class GatewayOverviewCard extends HTMLElement {
 
     const loadedModels = stAttr(hass, `sensor.${PFX}loaded_local_models`, 'loaded_models') || [];
     const loadedNames = loadedModels.map((m) => m.id).join(', ');
-    s2.append(el('div', loadedNames || (ollamaUp ? 'No model loaded in VRAM' : 'Desktop idle / unreachable'), 'stage-main'));
-
-    // VRAM & RAM meters with per-component stack breakdown
-    const dpAttrs = stObj(hass, `sensor.${PFX}desktop_protection_state`)?.attributes || {};
-    const mb = dpAttrs.memoryBreakdown && typeof dpAttrs.memoryBreakdown === 'object' ? dpAttrs.memoryBreakdown : null;
-    const fmtMem = (b) => b >= 1073741824 ? `${(b / 1073741824).toFixed(2)} GiB` : `${Math.round(b / 1048576)} MiB`;
-    const appendMemMeter = (title, total, used, freeMib, fallbackCls, stackParts) => {
-      if (total && total > 0 && used !== null) {
-        const pct = Math.max(0, Math.min(100, (used / total) * 100));
-        const meter = el('div', null, 'meter');
-        const lbl = el('div', null, 'meter-lbl');
-        lbl.append(el('span', title), el('span', `${fmtGib(used)} / ${fmtGib(total)} (${Math.round(pct)}%)`));
-        const bar = el('div', null, 'bar');
-        if (mb && stackParts) {
-          const stackSum = stackParts.reduce((a, p) => a + Math.max(0, p.bytes || 0), 0);
-          const otherBytes = Math.max(0, used - stackSum);
-          const allParts = [...stackParts, { label: 'Other', bytes: otherBytes, cls: 'mem-other' }];
-          let remainPct = 100;
-          const legend = el('div', null, 'mem-legend');
-          for (const p of allParts) {
-            const b = Math.max(0, p.bytes || 0);
-            if (b < 1048576) continue;
-            const w = Math.min(remainPct, (b / total) * 100);
-            remainPct = Math.max(0, remainPct - w);
-            if (w > 0) {
-              const seg = el('div', null, `bar-seg ${p.cls}`);
-              seg.style.width = `${w.toFixed(2)}%`;
-              seg.title = `${p.label}: ${fmtMem(b)}`;
-              bar.append(seg);
-            }
-            const item = el('span', null, 'mem-legend-item');
-            item.append(el('span', null, `mem-dot ${p.cls}`), document.createTextNode(`${p.label} ${fmtMem(b)}`));
-            legend.append(item);
-          }
-          meter.append(lbl, bar);
-          if (legend.childElementCount) meter.append(legend);
-        } else {
-          const seg = el('div', null, `bar-seg ${fallbackCls}`);
-          seg.style.width = `${pct.toFixed(1)}%`;
-          bar.append(seg);
-          meter.append(lbl, bar);
-        }
-        s2.append(meter);
-      } else if (freeMib !== null) {
-        s2.append(el('div', `Free ${title}: ${(freeMib / 1024).toFixed(2)} GiB`, 'stage-meta'));
-      }
-    };
-
-    const vramTotal = typeof dpAttrs.vramTotalBytes === 'number' ? dpAttrs.vramTotalBytes : null;
-    const vramUsed = typeof dpAttrs.vramUsedBytes === 'number' ? dpAttrs.vramUsedBytes : null;
-    const vramFreeMib = numVal(hass, `sensor.${PFX}pool_vram_free_mib`);
-    appendMemMeter('VRAM', vramTotal, vramUsed, vramFreeMib, 'vram', mb ? [
-      { label: 'LLM', bytes: mb.llmVramBytes, cls: 'mem-llm' },
-      { label: 'Audio', bytes: mb.audioVramBytes, cls: 'mem-audio' },
-      { label: 'Agent', bytes: mb.agentVramBytes, cls: 'mem-agent' },
-    ] : null);
-
-    const ramTotal = typeof dpAttrs.ramTotalBytes === 'number' ? dpAttrs.ramTotalBytes : null;
-    const ramUsed = typeof dpAttrs.ramUsedBytes === 'number' ? dpAttrs.ramUsedBytes : null;
-    const ramFreeMib = numVal(hass, `sensor.${PFX}pool_ram_free_mib`);
-    appendMemMeter('RAM', ramTotal, ramUsed, ramFreeMib, 'ram', mb ? [
-      { label: 'LLM', bytes: mb.llmRamBytes, cls: 'mem-llm' },
-      { label: 'Audio', bytes: mb.audioRamBytes, cls: 'mem-audio' },
-      { label: 'Agent', bytes: mb.agentRamBytes, cls: 'mem-agent' },
-    ] : null);
-
-    // GPU utilization split bar
-    const managedGpu = numVal(hass, `sensor.${PFX}managed_ollama_gpu_utilization_percent`);
-    const extGpu = numVal(hass, `sensor.${PFX}external_gpu_utilization_percent`);
-    const unidGpu = numVal(hass, `sensor.${PFX}unidentified_gpu_utilization_percent`);
-    if (managedGpu !== null || extGpu !== null) {
-      const m = Math.max(0, Math.min(100, managedGpu ?? 0));
-      const e = Math.max(0, Math.min(100 - m, extGpu ?? 0));
-      const u = Math.max(0, Math.min(100 - m - e, unidGpu ?? 0));
-      const meter = el('div', null, 'meter');
-      const lbl = el('div', null, 'meter-lbl');
-      lbl.append(el('span', 'GPU Load'), el('span', `Ollama ${Math.round(m)}% · Ext ${Math.round(e)}%`));
-      const bar = el('div', null, 'bar');
-      const sLoc = el('div', null, 'bar-seg local'); sLoc.style.width = `${m}%`;
-      const sExt = el('div', null, 'bar-seg ext'); sExt.style.width = `${e}%`;
-      const sUn = el('div', null, 'bar-seg unid'); sUn.style.width = `${u}%`;
-      bar.append(sLoc, sExt, sUn);
-      meter.append(lbl, bar);
-      s2.append(meter);
-    }
+    const s2MainText = loadedNames || (ollamaUp ? 'No model loaded in VRAM' : 'Desktop idle / unreachable');
+    const s2Main = el('div', s2MainText, `stage-main${loadedNames ? ' truncate' : ''}`);
+    if (loadedNames) s2Main.title = loadedNames;
+    s2.append(s2Main);
 
     const loadedCtx = stVal(hass, `sensor.${PFX}runner_loaded_context`);
     const s2Meta = el('div', null, 'stage-meta');
+    const agentItem = el('span', null, 'meta-item');
+    agentItem.append(el('span', null, `mini-dot${agentOnline ? ' ok' : ''}`), document.createTextNode(`Agent: ${agentOnline ? 'online' : 'offline'}`));
     s2Meta.append(
       el('span', `Context: ${loadedCtx && loadedCtx !== 'unknown' && loadedCtx !== 'unavailable' ? loadedCtx : '—'}`),
-      el('span', `Agent: ${isOn(hass, `binary_sensor.${PFX}agent_online`) ? 'online' : 'offline'}`),
+      agentItem,
     );
     if (stVal(hass, `sensor.${PFX}electricity_status`) === 'configured') {
       const localCostEid = `sensor.${PFX}local_today_total_electricity_cost`;
       const localCur = stObj(hass, localCostEid)?.attributes?.unit_of_measurement || stAttr(hass, `sensor.${PFX}electricity_status`, 'currency') || (stVal(hass, `select.${PFX}currency`) === 'EUR' ? 'EUR' : 'USD');
-      s2Meta.append(el('span', `Local cost today: ${fmtCost(hass, localCostEid, localCur)}`));
+      s2Meta.append(el('span', `Local today: ${fmtCost(hass, localCostEid, localCur)}`));
     }
     s2.append(s2Meta);
     flow.append(s2, el('div', '›', 'flow-arrow'));
 
-    // Stage 3: Cloud Fallback & Today Split
+    // Stage 3: Cloud & Today's Split
     const cloudEnabled = isOn(hass, `switch.${PFX}cloud_enabled`);
     const cloudActive = numVal(hass, `sensor.${PFX}cloud_active`) ?? 0;
     const s3 = el('div', null, `stage${cloudActive > 0 ? ' active' : ''}`);
     const s3Top = el('div', null, 'stage-top');
-    s3Top.append(el('span', '3 · Cloud Fallback', 'stage-label'));
+    s3Top.append(el('span', '3 · Cloud & Today', 'stage-label'));
     s3Top.append(el('span', !cloudEnabled ? 'Disabled' : cloudActive > 0 ? `${cloudActive} active` : 'Standby', `pill ${!cloudEnabled ? '' : cloudActive > 0 ? 'info' : 'ok'}`));
     s3.append(s3Top);
 
@@ -1133,13 +1102,134 @@ class GatewayOverviewCard extends HTMLElement {
 
     frag.append(flow);
 
-    // Side-by-side 2-column control strip (VRAM Models | Desktop Power & Maintenance)
+    // Dedicated Desktop Resources telemetry panel (VRAM, System RAM, GPU Load)
+    const dpAttrs = stObj(hass, `sensor.${PFX}desktop_protection_state`)?.attributes || {};
+    const mb = dpAttrs.memoryBreakdown && typeof dpAttrs.memoryBreakdown === 'object' ? dpAttrs.memoryBreakdown : null;
+    const fmtMem = (b) => b >= 1073741824 ? `${(b / 1073741824).toFixed(2)} GiB` : `${Math.round(b / 1048576)} MiB`;
+    const resCards = [];
+
+    const buildMemCard = (title, total, used, freeMib, fallbackCls, stackParts) => {
+      if (total && total > 0 && used !== null) {
+        const pct = Math.max(0, Math.min(100, (used / total) * 100));
+        const card = el('div', null, 'res-card');
+        const top = el('div', null, 'res-top');
+        top.append(el('span', title, 'res-title'));
+        const val = el('span', null, 'res-val');
+        val.append(document.createTextNode(`${fmtGib(used)} / ${fmtGib(total)}`), el('span', `${Math.round(pct)}%`, 'res-pct'));
+        top.append(val);
+        const bar = el('div', null, 'bar res-bar');
+        card.append(top, bar);
+        if (mb && stackParts) {
+          const stackSum = stackParts.reduce((a, p) => a + Math.max(0, p.bytes || 0), 0);
+          const otherBytes = Math.max(0, used - stackSum);
+          const allParts = [...stackParts, { label: 'Other', bytes: otherBytes, cls: 'mem-other' }];
+          let remainPct = 100;
+          const legend = el('div', null, 'mem-legend');
+          for (const p of allParts) {
+            const b = Math.max(0, p.bytes || 0);
+            if (b < 1048576) continue;
+            const w = Math.min(remainPct, (b / total) * 100);
+            remainPct = Math.max(0, remainPct - w);
+            if (w > 0) {
+              const seg = el('div', null, `bar-seg ${p.cls}`);
+              seg.style.width = `${w.toFixed(2)}%`;
+              seg.title = `${p.label}: ${fmtMem(b)}`;
+              bar.append(seg);
+            }
+            const item = el('span', null, 'mem-legend-item');
+            item.append(el('span', null, `mem-dot ${p.cls}`), document.createTextNode(`${p.label} ${fmtMem(b)}`));
+            legend.append(item);
+          }
+          if (legend.childElementCount) card.append(legend);
+        } else {
+          const seg = el('div', null, `bar-seg ${fallbackCls}`);
+          seg.style.width = `${pct.toFixed(1)}%`;
+          bar.append(seg);
+        }
+        return card;
+      }
+      if (freeMib !== null) {
+        const card = el('div', null, 'res-card');
+        const top = el('div', null, 'res-top');
+        top.append(el('span', title, 'res-title'), el('span', `${(freeMib / 1024).toFixed(2)} GiB free`, 'res-val'));
+        card.append(top);
+        return card;
+      }
+      return null;
+    };
+
+    const vramTotal = typeof dpAttrs.vramTotalBytes === 'number' ? dpAttrs.vramTotalBytes : null;
+    const vramUsed = typeof dpAttrs.vramUsedBytes === 'number' ? dpAttrs.vramUsedBytes : null;
+    const vramFreeMib = numVal(hass, `sensor.${PFX}pool_vram_free_mib`);
+    const vramCard = buildMemCard('VRAM', vramTotal, vramUsed, vramFreeMib, 'vram', mb ? [
+      { label: 'LLM', bytes: mb.llmVramBytes, cls: 'mem-llm' },
+      { label: 'Audio', bytes: mb.audioVramBytes, cls: 'mem-audio' },
+      { label: 'Agent', bytes: mb.agentVramBytes, cls: 'mem-agent' },
+    ] : null);
+    if (vramCard) resCards.push(vramCard);
+
+    const ramTotal = typeof dpAttrs.ramTotalBytes === 'number' ? dpAttrs.ramTotalBytes : null;
+    const ramUsed = typeof dpAttrs.ramUsedBytes === 'number' ? dpAttrs.ramUsedBytes : null;
+    const ramFreeMib = numVal(hass, `sensor.${PFX}pool_ram_free_mib`);
+    const ramCard = buildMemCard('System RAM', ramTotal, ramUsed, ramFreeMib, 'ram', mb ? [
+      { label: 'LLM', bytes: mb.llmRamBytes, cls: 'mem-llm' },
+      { label: 'Audio', bytes: mb.audioRamBytes, cls: 'mem-audio' },
+      { label: 'Agent', bytes: mb.agentRamBytes, cls: 'mem-agent' },
+    ] : null);
+    if (ramCard) resCards.push(ramCard);
+
+    const managedGpu = numVal(hass, `sensor.${PFX}managed_ollama_gpu_utilization_percent`);
+    const extGpu = numVal(hass, `sensor.${PFX}external_gpu_utilization_percent`);
+    const unidGpu = numVal(hass, `sensor.${PFX}unidentified_gpu_utilization_percent`);
+    if (managedGpu !== null || extGpu !== null) {
+      const m = Math.max(0, Math.min(100, managedGpu ?? 0));
+      const e = Math.max(0, Math.min(100 - m, extGpu ?? 0));
+      const u = Math.max(0, Math.min(100 - m - e, unidGpu ?? 0));
+      const totalGpu = Math.round(Math.min(100, m + e + u));
+      const gpuCard = el('div', null, 'res-card');
+      const top = el('div', null, 'res-top');
+      top.append(el('span', 'GPU Load', 'res-title'), el('span', `${totalGpu}%`, 'res-val'));
+      const bar = el('div', null, 'bar res-bar');
+      const sLoc = el('div', null, 'bar-seg local'); sLoc.style.width = `${m}%`; sLoc.title = `Ollama: ${Math.round(m)}%`;
+      const sExt = el('div', null, 'bar-seg ext'); sExt.style.width = `${e}%`; sExt.title = `External: ${Math.round(e)}%`;
+      const sUn = el('div', null, 'bar-seg unid'); sUn.style.width = `${u}%`; sUn.title = `Unidentified: ${Math.round(u)}%`;
+      bar.append(sLoc, sExt, sUn);
+      const legend = el('div', null, 'mem-legend');
+      const addGpuLegend = (cls, text) => {
+        const item = el('span', null, 'mem-legend-item');
+        item.append(el('span', null, `mem-dot ${cls}`), document.createTextNode(text));
+        legend.append(item);
+      };
+      addGpuLegend('local', `Ollama ${Math.round(m)}%`);
+      addGpuLegend('ext', `Ext ${Math.round(e)}%`);
+      if (u >= 1) addGpuLegend('unid', `Unidentified ${Math.round(u)}%`);
+      gpuCard.append(top, bar, legend);
+      resCards.push(gpuCard);
+    }
+
+    if (resCards.length) {
+      const resBox = el('div', null, 'resources-box');
+      const rh = el('div', null, 'section-hdr');
+      rh.append(el('span', 'Desktop resources', 'section-title'));
+      if (protBlocked) {
+        rh.append(el('span', `GPU protection · ${protState.replace(/_/g, ' ')}`, 'pill warn'));
+      } else {
+        const statusTxt = agentOnline ? 'Desktop telemetry live' : 'Agent offline';
+        rh.append(el('span', statusTxt, 'muted'));
+      }
+      const resGrid = el('div', null, 'res-grid');
+      for (const c of resCards) resGrid.append(c);
+      resBox.append(rh, resGrid);
+      frag.append(resBox);
+    }
+
+    // Side-by-side 2-column control strip (Local Models | Desktop Power & Maintenance)
     const controlsGrid = el('div', null, 'controls-grid');
     const unloadedModels = stAttr(hass, `sensor.${PFX}loaded_local_models`, 'unloaded_models') || [];
 
     const vramBox = el('div', null, 'section-box');
     const vh = el('div', null, 'section-hdr');
-    vh.append(el('span', `VRAM models (${loadedModels.length} loaded · ${unloadedModels.length} available)`, 'section-title'));
+    vh.append(el('span', `Local models (${loadedModels.length} loaded · ${unloadedModels.length} available)`, 'section-title'));
     if (isAdmin && loadedModels.length > 1) {
       const unloadAll = el('button', 'Unload all', 'btn sm danger');
       unloadAll.type = 'button';
@@ -1148,29 +1238,37 @@ class GatewayOverviewCard extends HTMLElement {
       vh.append(unloadAll);
     }
     vramBox.append(vh);
-    const chips = el('div', null, 'chip-row');
+    const modelGrid = el('div', null, 'model-grid');
     for (const m of loadedModels) {
       const vramTxt = fmtGib(m.vramBytes);
       const label = vramTxt ? `${m.id} (${vramTxt}) · Unload` : `${m.id} · Unload`;
-      const b = el('button', label, 'btn model-loaded');
+      const isWide = String(m.id).length > 28;
+      const b = el('button', null, `btn model-row model-loaded${isWide ? ' model-row--wide' : ''}`);
       b.type = 'button';
       b.disabled = !isAdmin || this.busy;
+      b.setAttribute('aria-label', label);
       b.title = isAdmin ? `Unload ${m.id} from VRAM` : 'Administrator access required';
+      const nameWrap = el('span', null, 'model-name-wrap');
+      nameWrap.append(el('span', null, 'dot'), el('span', m.id, 'model-name'));
+      b.append(nameWrap, el('span', vramTxt ? `${vramTxt} · Unload` : 'Unload', 'model-tag'));
       b.addEventListener('click', () => this._runAction(`Unload ${m.id}`, () => this._callService(DOMAIN, 'unload_model', { model: m.id, confirm: true })));
-      chips.append(b);
+      modelGrid.append(b);
     }
     for (const m of unloadedModels) {
-      const b = el('button', `Load ${m}`, 'btn');
+      const isWide = String(m).length > 28;
+      const b = el('button', null, `btn model-row${isWide ? ' model-row--wide' : ''}`);
       b.type = 'button';
       b.disabled = !isAdmin || this.busy;
+      b.setAttribute('aria-label', `Load ${m}`);
       b.title = isAdmin ? `Load ${m} into VRAM` : 'Administrator access required';
+      b.append(el('span', m, 'model-name'), el('span', 'Load', 'model-tag'));
       b.addEventListener('click', () => this._runAction(`Load ${m}`, () => this._callService(DOMAIN, 'load_model', { model: m, confirm: true })));
-      chips.append(b);
+      modelGrid.append(b);
     }
     if (!loadedModels.length && !unloadedModels.length) {
-      chips.append(el('span', 'No local Ollama models reported.', 'muted'));
+      modelGrid.append(el('span', 'No local Ollama models reported.', 'muted'));
     }
-    vramBox.append(chips);
+    vramBox.append(modelGrid);
     controlsGrid.append(vramBox);
 
     const ctrlBox = el('div', null, 'section-box');
