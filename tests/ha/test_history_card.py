@@ -95,7 +95,7 @@ def main():
         timeline=page.locator('.timeline').first
         timeline.get_by_text('End-to-end voice turn timeline', exact=True).wait_for()
         timeline.get_by_text('Stage 4 · VoxLock TSE', exact=True).wait_for()
-        timeline.get_by_text('Whisper STT', exact=True).wait_for()
+        timeline.get_by_text('STT', exact=True).wait_for()
         timeline.get_by_text('Some work continued',exact=False).wait_for()
         assert timeline.locator('.gw-timeline .interval.cloud').evaluate('e=>[e.style.left,e.style.width]')==['40%','40%']
         timeline.get_by_text('Event times from request start').click()
