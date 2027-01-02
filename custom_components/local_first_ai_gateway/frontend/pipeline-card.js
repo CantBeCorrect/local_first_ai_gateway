@@ -511,6 +511,7 @@ const DEFAULTS = {
   "audio_early_stt_enabled": false,
   "audio_early_stt_reuse": false,
   "audio_legacy_sidecar_min_free_vram_mib": 1536,
+  "audio_local_parakeet_threads": 0,
   "audio_local_stt_engine": "wyoming",
   "audio_local_parakeet_threads": 0,
   "audio_cloud_stt_when_asleep": false,
