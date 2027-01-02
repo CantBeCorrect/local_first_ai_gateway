@@ -51,7 +51,7 @@ def main():
         assert 'Listen 3.4 s' in first_summary
         assert 'Smart Turn (Desktop CPU · 22 ms · 94% · ×2)' in first_summary
         assert 'VoxLock TSE' in first_summary
-        assert 'Whisper Desktop GPU' in first_summary
+        assert 'STT Desktop GPU' in first_summary
         assert 'STT tail 0.45 s' in first_summary
         assert 'End→Resp 1.3 s' in first_summary
         assert 'Playback 1.2 s' in first_summary
