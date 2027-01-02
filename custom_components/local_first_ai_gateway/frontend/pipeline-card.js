@@ -513,8 +513,6 @@ const DEFAULTS = {
   "audio_legacy_sidecar_min_free_vram_mib": 1536,
   "audio_local_parakeet_threads": 0,
   "audio_local_stt_engine": "wyoming",
-  "audio_local_parakeet_threads": 0,
-  "audio_cloud_stt_when_asleep": false,
   "audio_max_listen_seconds": 15,
   "audio_pipeline_enabled": true,
   "audio_silero_min_silence_ms": 350,

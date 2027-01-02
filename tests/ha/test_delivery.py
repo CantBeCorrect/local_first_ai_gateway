@@ -84,7 +84,7 @@ other_top_level: keep
         ids = set(inventory())
         self.assertEqual(len(ids), 497)
         options = option_specs()
-        self.assertEqual(len(options), 102)
+        self.assertEqual(len(options), 103)
         self.assertEqual(len({s.key for s in options}), len(options))
         self.assertEqual(len({(s.option_key, s.member) for s in options}), len(options))
         rows = re.findall(ENTITY_PATTERN, VIEW)
