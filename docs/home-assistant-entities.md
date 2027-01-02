@@ -478,6 +478,7 @@ Resident pools are comma-separated exact local tags. Leave empty to retain the l
 - `sensor.local_first_ai_gateway_unidentified_gpu_utilization_percent`
 - `sensor.local_first_ai_gateway_protected_gpu_utilization_percent`
 - `sensor.local_first_ai_gateway_pool_vram_free_mib`
+- `sensor.local_first_ai_gateway_pool_ram_free_mib`
 - `switch.local_first_ai_gateway_desktop_protection_enabled`
 - `text.local_first_ai_gateway_background_local_pool`
 - `text.local_first_ai_gateway_balanced_local_pool`

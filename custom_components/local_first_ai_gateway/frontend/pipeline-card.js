@@ -1826,6 +1826,7 @@ class GatewayPipelineCard extends HTMLElement {
       `sensor.${PFX}protected_gpu_utilization_percent`,
       `sensor.${PFX}gpu_attribution_age_seconds`,
       `sensor.${PFX}pool_vram_free_mib`,
+      `sensor.${PFX}pool_ram_free_mib`,
       `sensor.${PFX}gaming_eviction_state`,
       `sensor.${PFX}voice_session_count`,
       `sensor.${PFX}voice_hold_remaining_seconds`,
@@ -3063,12 +3064,39 @@ class GatewayPipelineCard extends HTMLElement {
       ['External GPU', `sensor.${PFX}external_gpu_utilization_percent`],
       ['Protected GPU', `sensor.${PFX}protected_gpu_utilization_percent`],
       ['Free VRAM', `sensor.${PFX}pool_vram_free_mib`],
+      ['Free RAM', `sensor.${PFX}pool_ram_free_mib`],
     ]) {
       const box = el('div', null, 'kpi');
       box.append(el('div', k, 'kpi-k'), el('div', fmtKpi(stObj(hass, eid)), 'kpi-v'));
       kpis.append(box);
     }
     wrap.append(kpis);
+
+    const dpAttrs = stObj(hass, `sensor.${PFX}desktop_protection_state`)?.attributes || {};
+    const mb = dpAttrs.memoryBreakdown;
+    if (mb && typeof mb === 'object') {
+      const fmtMem = (b) => b >= 1073741824 ? `${(b / 1073741824).toFixed(2)} GiB` : `${Math.round(b / 1048576)} MiB`;
+      const fmtLine = (label, used, llm, audio, agent) => {
+        const parts = [];
+        if (llm >= 1048576) parts.push(`LLM ${fmtMem(llm)}`);
+        if (audio >= 1048576) parts.push(`Audio ${fmtMem(audio)}`);
+        if (agent >= 1048576) parts.push(`Agent ${fmtMem(agent)}`);
+        if (typeof used === 'number') {
+          const other = Math.max(0, used - (llm + audio + agent));
+          if (other >= 1048576) parts.push(`Other ${fmtMem(other)}`);
+        }
+        return parts.length ? `${label}: ${parts.join(' · ')}` : null;
+      };
+      const lines = [
+        fmtLine('VRAM', dpAttrs.vramUsedBytes, mb.llmVramBytes || 0, mb.audioVramBytes || 0, mb.agentVramBytes || 0),
+        fmtLine('RAM', dpAttrs.ramUsedBytes, mb.llmRamBytes || 0, mb.audioRamBytes || 0, mb.agentRamBytes || 0),
+      ].filter(Boolean);
+      if (lines.length) {
+        const strip = el('div', lines.join('   |   '), 'muted');
+        strip.style.margin = '-4px 0 12px 2px';
+        wrap.append(strip);
+      }
+    }
 
     const grid = el('div', null, 'grid2');
     const protOn = this._enabled(`switch.${PFX}desktop_protection_enabled`);

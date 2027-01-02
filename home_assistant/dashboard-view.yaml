@@ -189,6 +189,14 @@ views:
         columns: 6
         rows: 1
     - type: tile
+      entity: sensor.local_first_ai_gateway_pool_ram_free_mib
+      name: Free RAM
+      icon: mdi:memory
+      color: cyan
+      grid_options:
+        columns: 6
+        rows: 1
+    - type: tile
       entity: sensor.local_first_ai_gateway_deferred_waiting
       name: Deferred waiting
       icon: mdi:clock-outline
@@ -619,6 +627,7 @@ views:
         - sensor.local_first_ai_gateway_protected_gpu_utilization_percent
         - sensor.local_first_ai_gateway_gpu_attribution_age_seconds
         - sensor.local_first_ai_gateway_pool_vram_free_mib
+        - sensor.local_first_ai_gateway_pool_ram_free_mib
         - sensor.local_first_ai_gateway_gaming_eviction_state
         - switch.local_first_ai_gateway_desktop_protection_enabled
         - number.local_first_ai_gateway_external_gpu_threshold_percent

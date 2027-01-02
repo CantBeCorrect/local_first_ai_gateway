@@ -91,6 +91,7 @@ static class HardwareReporter
                 }
                 if(SelectSingleGpuVram(gpus) is { } vram) sample=sample with {VramTotalBytes=vram.Total,VramUsedBytes=vram.Used};
                 if(SumGpuPowerMilliwatts(gpus) is int powerMw) sample=sample with {GpuPowerMilliwatts=powerMw};
+                if(TryQueryRam(out var ramTotal, out var ramAvailable)) sample=sample with {RamTotalBytes=ramTotal,RamUsedBytes=Math.Clamp(ramTotal-ramAvailable,0,ramTotal)};
                 sample=sample with {CollectionMilliseconds=(int)Math.Min(10001,Stopwatch.GetElapsedTime(observedAt).TotalMilliseconds)};
                 using var request=new HttpRequestMessage(HttpMethod.Post,cfg.GatewayUrl.TrimEnd('/')+"/gateway/agent/gpu-attribution") {Content=JsonContent.Create(sample)};
                 request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",cfg.Token);
@@ -136,10 +137,20 @@ static class HardwareReporter
         return gpus.ToArray();
     }
 
+    internal static bool TryQueryRam(out long totalBytes, out long availableBytes) {
+        var mem=new MemoryStatus {Length=(uint)Marshal.SizeOf<MemoryStatus>()};
+        if(GlobalMemoryStatusEx(ref mem) && mem.TotalPhysical>0 && mem.TotalPhysical<=(ulong)long.MaxValue && mem.AvailablePhysical<=mem.TotalPhysical) {
+            totalBytes=(long)mem.TotalPhysical;
+            availableBytes=(long)mem.AvailablePhysical;
+            return true;
+        }
+        totalBytes=0; availableBytes=0;
+        return false;
+    }
+
     private static async Task<Sample> Collect(NvmlGpuReader nvml,CancellationToken ct) {
         long? totalRam=null,freeRam=null,totalDisk=null,freeDisk=null;
-        var mem=new MemoryStatus {Length=(uint)Marshal.SizeOf<MemoryStatus>()};
-        if(GlobalMemoryStatusEx(ref mem)) {totalRam=(long)mem.TotalPhysical;freeRam=(long)mem.AvailablePhysical;}
+        if(TryQueryRam(out var ramTotal, out var ramFree)) {totalRam=ramTotal;freeRam=ramFree;}
         try {
             var config=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"LocalFirstAiGatewayOllama","ollama.json");
             using var doc=JsonDocument.Parse(File.ReadAllText(config));

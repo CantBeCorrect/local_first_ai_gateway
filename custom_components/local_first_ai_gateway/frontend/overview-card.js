@@ -234,6 +234,21 @@ const SHARED_STYLE = `
   .bar-seg.ext { background: var(--warning-color, #fb8c00); }
   .bar-seg.unid { background: var(--error-color, #e53935); }
   .bar-seg.vram { background: linear-gradient(90deg, var(--primary-color, #03a9f4), var(--accent-color, #ff9800)); }
+  .bar-seg.ram { background: linear-gradient(90deg, var(--info-color, #26a69a), var(--primary-color, #03a9f4)); }
+  .bar-seg.mem-llm { background: var(--primary-color, #03a9f4); }
+  .bar-seg.mem-audio { background: #ab47bc; }
+  .bar-seg.mem-agent { background: var(--success-color, #43a047); }
+  .bar-seg.mem-other { background: color-mix(in srgb, var(--secondary-text-color, #78909c) 65%, transparent); }
+  .mem-legend {
+    display: flex; flex-wrap: wrap; gap: 3px 10px; font-size: 0.72rem;
+    color: var(--secondary-text-color); font-variant-numeric: tabular-nums;
+  }
+  .mem-legend-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .mem-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .mem-dot.mem-llm { background: var(--primary-color, #03a9f4); }
+  .mem-dot.mem-audio { background: #ab47bc; }
+  .mem-dot.mem-agent { background: var(--success-color, #43a047); }
+  .mem-dot.mem-other { background: color-mix(in srgb, var(--secondary-text-color, #78909c) 65%, transparent); }
   .controls-grid {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px;
   }
@@ -625,6 +640,7 @@ class GatewayOverviewCard extends HTMLElement {
       `sensor.${PFX}managed_ollama_gpu_utilization_percent`,
       `sensor.${PFX}unidentified_gpu_utilization_percent`,
       `sensor.${PFX}pool_vram_free_mib`,
+      `sensor.${PFX}pool_ram_free_mib`,
       `sensor.${PFX}gaming_eviction_state`,
       `sensor.${PFX}local_month_successes`,
       `sensor.${PFX}cloud_month_successes`,
@@ -978,25 +994,69 @@ class GatewayOverviewCard extends HTMLElement {
     const loadedNames = loadedModels.map((m) => m.id).join(', ');
     s2.append(el('div', loadedNames || (ollamaUp ? 'No model loaded in VRAM' : 'Desktop idle / unreachable'), 'stage-main'));
 
-    // VRAM meter
+    // VRAM & RAM meters with per-component stack breakdown
     const dpAttrs = stObj(hass, `sensor.${PFX}desktop_protection_state`)?.attributes || {};
+    const mb = dpAttrs.memoryBreakdown && typeof dpAttrs.memoryBreakdown === 'object' ? dpAttrs.memoryBreakdown : null;
+    const fmtMem = (b) => b >= 1073741824 ? `${(b / 1073741824).toFixed(2)} GiB` : `${Math.round(b / 1048576)} MiB`;
+    const appendMemMeter = (title, total, used, freeMib, fallbackCls, stackParts) => {
+      if (total && total > 0 && used !== null) {
+        const pct = Math.max(0, Math.min(100, (used / total) * 100));
+        const meter = el('div', null, 'meter');
+        const lbl = el('div', null, 'meter-lbl');
+        lbl.append(el('span', title), el('span', `${fmtGib(used)} / ${fmtGib(total)} (${Math.round(pct)}%)`));
+        const bar = el('div', null, 'bar');
+        if (mb && stackParts) {
+          const stackSum = stackParts.reduce((a, p) => a + Math.max(0, p.bytes || 0), 0);
+          const otherBytes = Math.max(0, used - stackSum);
+          const allParts = [...stackParts, { label: 'Other', bytes: otherBytes, cls: 'mem-other' }];
+          let remainPct = 100;
+          const legend = el('div', null, 'mem-legend');
+          for (const p of allParts) {
+            const b = Math.max(0, p.bytes || 0);
+            if (b < 1048576) continue;
+            const w = Math.min(remainPct, (b / total) * 100);
+            remainPct = Math.max(0, remainPct - w);
+            if (w > 0) {
+              const seg = el('div', null, `bar-seg ${p.cls}`);
+              seg.style.width = `${w.toFixed(2)}%`;
+              seg.title = `${p.label}: ${fmtMem(b)}`;
+              bar.append(seg);
+            }
+            const item = el('span', null, 'mem-legend-item');
+            item.append(el('span', null, `mem-dot ${p.cls}`), document.createTextNode(`${p.label} ${fmtMem(b)}`));
+            legend.append(item);
+          }
+          meter.append(lbl, bar);
+          if (legend.childElementCount) meter.append(legend);
+        } else {
+          const seg = el('div', null, `bar-seg ${fallbackCls}`);
+          seg.style.width = `${pct.toFixed(1)}%`;
+          bar.append(seg);
+          meter.append(lbl, bar);
+        }
+        s2.append(meter);
+      } else if (freeMib !== null) {
+        s2.append(el('div', `Free ${title}: ${(freeMib / 1024).toFixed(2)} GiB`, 'stage-meta'));
+      }
+    };
+
     const vramTotal = typeof dpAttrs.vramTotalBytes === 'number' ? dpAttrs.vramTotalBytes : null;
     const vramUsed = typeof dpAttrs.vramUsedBytes === 'number' ? dpAttrs.vramUsedBytes : null;
     const vramFreeMib = numVal(hass, `sensor.${PFX}pool_vram_free_mib`);
-    if (vramTotal && vramTotal > 0 && vramUsed !== null) {
-      const pct = Math.max(0, Math.min(100, (vramUsed / vramTotal) * 100));
-      const meter = el('div', null, 'meter');
-      const lbl = el('div', null, 'meter-lbl');
-      lbl.append(el('span', 'VRAM'), el('span', `${fmtGib(vramUsed)} / ${fmtGib(vramTotal)} (${Math.round(pct)}%)`));
-      const bar = el('div', null, 'bar');
-      const seg = el('div', null, 'bar-seg vram');
-      seg.style.width = `${pct.toFixed(1)}%`;
-      bar.append(seg);
-      meter.append(lbl, bar);
-      s2.append(meter);
-    } else if (vramFreeMib !== null) {
-      s2.append(el('div', `Free VRAM: ${(vramFreeMib / 1024).toFixed(2)} GiB`, 'stage-meta'));
-    }
+    appendMemMeter('VRAM', vramTotal, vramUsed, vramFreeMib, 'vram', mb ? [
+      { label: 'LLM', bytes: mb.llmVramBytes, cls: 'mem-llm' },
+      { label: 'Audio', bytes: mb.audioVramBytes, cls: 'mem-audio' },
+      { label: 'Agent', bytes: mb.agentVramBytes, cls: 'mem-agent' },
+    ] : null);
+
+    const ramTotal = typeof dpAttrs.ramTotalBytes === 'number' ? dpAttrs.ramTotalBytes : null;
+    const ramUsed = typeof dpAttrs.ramUsedBytes === 'number' ? dpAttrs.ramUsedBytes : null;
+    const ramFreeMib = numVal(hass, `sensor.${PFX}pool_ram_free_mib`);
+    appendMemMeter('RAM', ramTotal, ramUsed, ramFreeMib, 'ram', mb ? [
+      { label: 'LLM', bytes: mb.llmRamBytes, cls: 'mem-llm' },
+      { label: 'Audio', bytes: mb.audioRamBytes, cls: 'mem-audio' },
+      { label: 'Agent', bytes: mb.agentRamBytes, cls: 'mem-agent' },
+    ] : null);
 
     // GPU utilization split bar
     const managedGpu = numVal(hass, `sensor.${PFX}managed_ollama_gpu_utilization_percent`);

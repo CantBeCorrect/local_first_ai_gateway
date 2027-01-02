@@ -2568,6 +2568,7 @@ async Task GamingEvictionLoop(CancellationToken ct) {
 }
 DesktopProtectionStatus ProtectionStatus() {
     var cfg=settings; var status=desktopProtection.Status(cfg.DesktopProtectionEnabled,cfg.ExternalGpuThresholdPercent,cfg.GpuAttributionMaxAgeSeconds,cfg.DesktopRecoverySeconds,gpuWork.Active);
+    if(status.RamTotalBytes is null && models.FreshRam() is { } ram) status=status with {RamTotalBytes=ram.Total,RamUsedBytes=ram.Used};
     return runnerCancellation.Pending?status with {State="runner_unverified",BlockLocal=true,Reason="cancelled_runner_not_observed_idle"}:status;
 }
 bool AllowWarmup() { var state=ProtectionStatus(); return !state.BlockLocal || state.State=="unknown"; }

@@ -265,6 +265,13 @@ public sealed partial class ModelLibrary(HttpClient client, Uri upstream, string
             jobFailed=jobs.FirstOrDefault()?.State is "failed" or "interrupted" or "installed_not_selected",inventoryFresh=fresh};
     } }
     public object Hardware() { lock(sync) return new {sample=hardware,receivedAt=hardwareAt,stale=hardwareAt is null || DateTimeOffset.UtcNow-hardwareAt.Value>TimeSpan.FromMinutes(3)}; }
+    public (long Total, long Used)? FreshRam() {
+        lock(sync) {
+            if(hardwareAt is null || DateTimeOffset.UtcNow-hardwareAt.Value>TimeSpan.FromMinutes(3)) return null;
+            if(hardware is {RamTotalBytes: long total and > 0, RamFreeBytes: long free and >= 0} && free <= total) return (total, total - free);
+            return null;
+        }
+    }
     public bool ReportHardware(AgentHardware sample) {
         static bool Bytes(long? v)=>v is null or (>=0 and <=2_000_000_000_000_000L);
         if(!Bytes(sample.RamTotalBytes)||!Bytes(sample.RamFreeBytes)||!Bytes(sample.DiskTotalBytes)||!Bytes(sample.DiskFreeBytes)||sample.Gpus is null||sample.Gpus.Length>8 || sample.Gpus.Any(g=>g is null || g.Name is not {Length:>0 and <=128} || g.Name.Any(char.IsControl) || !Bytes(g.VramTotalBytes)||!Bytes(g.VramUsedBytes)||g.TemperatureC is <0 or >150 || g.UtilizationPercent is <0 or >100)) return false;

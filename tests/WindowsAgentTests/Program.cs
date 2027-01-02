@@ -97,6 +97,44 @@ Check(
     == GpuEngineSampler.CounterParseOutcome.FatalInvalid,
     "Malformed instance name must fail closed");
 
+// 3b. PDH GPU Process Memory parsing & per-component stack memory aggregation.
+Check(
+    GpuEngineSampler.TryParseMemoryCounterItem(0, 1565163520d, "pid_2360_luid_0x00000000_0x000162c0_phys_0", out var memPid, out var memBytes)
+    && memPid == 2360 && memBytes == 1565163520L,
+    "Valid GPU Process Memory counter must parse");
+Check(
+    !GpuEngineSampler.TryParseMemoryCounterItem(0, 1.84467440737094E+19, "pid_24920_luid_0x00000000_0x000162c0_phys_0", out _, out _),
+    "WDDM 64-bit underflow value must be ignored");
+Check(
+    !GpuEngineSampler.TryParseMemoryCounterItem(0x800007D5, 1024d, "pid_2360_luid_0x0_phys_0", out _, out _),
+    "Transient PDH no-data status on memory counter must be ignored");
+var stackTree = new Dictionary<int, (string? Image, long RamBytes)>
+{
+    [100] = (@"C:\Program Files\LFAG\agent.exe", 90_000_000),
+    [200] = (@"C:\Program Files\LFAG\agent.exe", 60_000_000),
+    [201] = (@"C:\Program Files\LFAG\native\lfag-native.exe", 12_000_000_000),
+    [202] = (@"C:\Program Files\Ollama\ollama.exe", 100_000_000),
+    [101] = (@"C:\Program Files\LFAG\audio\LocalFirstAiGateway.AudioTse.exe", 2_200_000_000),
+    [999] = (@"C:\Windows\System32\notepad.exe", 50_000_000),
+};
+var stackVram = new Dictionary<int, long>
+{
+    [201] = 14_000_000_000,
+    [101] = 650_000_000,
+    [999] = 300_000_000,
+};
+var agg = GpuEngineSampler.AggregateStackMemory(
+    stackTree, stackVram,
+    servicePid: 200, agentServicePid: 100,
+    supervisorImage: @"C:\Program Files\LFAG\agent.exe",
+    ollamaImage: @"C:\Program Files\Ollama\ollama.exe",
+    runnerImage: @"C:\Program Files\Ollama\lib\ollama\llama-server.exe",
+    nativeImage: @"C:\Program Files\LFAG\native\lfag-native.exe",
+    audioTseImage: @"C:\Program Files\LFAG\audio\LocalFirstAiGateway.AudioTse.exe");
+Check(agg.LlmRamBytes == 12_100_000_000 && agg.LlmVramBytes == 14_000_000_000, "LLM RAM/VRAM aggregation mismatch");
+Check(agg.AudioRamBytes == 2_200_000_000 && agg.AudioVramBytes == 650_000_000, "Audio RAM/VRAM aggregation mismatch");
+Check(agg.AgentRamBytes == 150_000_000 && agg.AgentVramBytes == 0, "Agent RAM/VRAM aggregation mismatch");
+
 // 4. HardwareReporter CSV parsing & single-GPU VRAM selection.
 var parsedGpus = HardwareReporter.ParseNvidiaSmiCsv("NVIDIA GeForce RTX 4090, 24564, 8192, 48, 12\n");
 Check(parsedGpus.Length == 1 && parsedGpus[0].Name == "NVIDIA GeForce RTX 4090" && parsedGpus[0].VramTotalBytes == 24564L * 1048576L && parsedGpus[0].VramUsedBytes == 8192L * 1048576L && parsedGpus[0].TemperatureC == 48 && parsedGpus[0].UtilizationPercent == 12, "Single GPU CSV parsing failed");

@@ -1,10 +1,11 @@
 namespace LocalFirstAiGateway.Scheduling;
 
-public sealed record GpuAttribution(bool Reliable,double? ExternalPercent,double? ManagedOllamaPercent,long? VramTotalBytes=null,long? VramUsedBytes=null,int CollectionMilliseconds=0,int ObservationWindowMilliseconds=0,double? UnidentifiedPercent=null,double? ProtectedPercent=null,int AttributionVersion=1,double? ConfirmedExternalPercent=null,int? GpuPowerMilliwatts=null) {
+public sealed record StackMemoryBreakdown(long LlmRamBytes,long LlmVramBytes,long AudioRamBytes,long AudioVramBytes,long AgentRamBytes,long AgentVramBytes);
+public sealed record GpuAttribution(bool Reliable,double? ExternalPercent,double? ManagedOllamaPercent,long? VramTotalBytes=null,long? VramUsedBytes=null,int CollectionMilliseconds=0,int ObservationWindowMilliseconds=0,double? UnidentifiedPercent=null,double? ProtectedPercent=null,int AttributionVersion=1,double? ConfirmedExternalPercent=null,int? GpuPowerMilliwatts=null,long? RamTotalBytes=null,long? RamUsedBytes=null,StackMemoryBreakdown? MemoryBreakdown=null) {
     public double? EffectiveExternalPercent => ConfirmedExternalPercent??ExternalPercent;
     public double? EffectiveProtectedPercent => ProtectedPercent??ExternalPercent;
 }
-public sealed record DesktopProtectionStatus(string State,bool BlockLocal,double? ExternalPercent,double? ManagedOllamaPercent,double? AgeSeconds,string Reason,long? VramTotalBytes=null,long? VramUsedBytes=null,double? UnidentifiedPercent=null,double? ProtectedPercent=null,int? AttributionVersion=null);
+public sealed record DesktopProtectionStatus(string State,bool BlockLocal,double? ExternalPercent,double? ManagedOllamaPercent,double? AgeSeconds,string Reason,long? VramTotalBytes=null,long? VramUsedBytes=null,double? UnidentifiedPercent=null,double? ProtectedPercent=null,int? AttributionVersion=null,long? RamTotalBytes=null,long? RamUsedBytes=null,StackMemoryBreakdown? MemoryBreakdown=null);
 
 // Independent of the power heartbeat. Unknown data is explicit and fail-closed
 // when protection is enabled; no aggregate utilization heuristic is used.
@@ -22,6 +23,11 @@ public sealed class DesktopProtection(TimeProvider? timeProvider=null)
             (value.UnidentifiedPercent is null || value.ProtectedPercent is null || value.ConfirmedExternalPercent is null || value.ProtectedPercent!=value.ExternalPercent || value.ProtectedPercent<value.UnidentifiedPercent || value.ProtectedPercent<value.ConfirmedExternalPercent || value.ProtectedPercent>value.ConfirmedExternalPercent+value.UnidentifiedPercent+0.001)) return false;
         if(value.AttributionVersion==1 && (value.UnidentifiedPercent is not null || value.ProtectedPercent is not null || value.ConfirmedExternalPercent is not null)) return false;
         if((value.VramTotalBytes is null)!=(value.VramUsedBytes is null) || value.VramTotalBytes is <=0 || value.VramUsedBytes is <0 || value.VramUsedBytes>value.VramTotalBytes) return false;
+        if((value.RamTotalBytes is null)!=(value.RamUsedBytes is null) || value.RamTotalBytes is <=0 || value.RamUsedBytes is <0 || value.RamUsedBytes>value.RamTotalBytes) return false;
+        if(value.MemoryBreakdown is { } mb) {
+            static bool ValidBytes(long b)=>b is >=0 and <=2_000_000_000_000_000L;
+            if(!ValidBytes(mb.LlmRamBytes)||!ValidBytes(mb.LlmVramBytes)||!ValidBytes(mb.AudioRamBytes)||!ValidBytes(mb.AudioVramBytes)||!ValidBytes(mb.AgentRamBytes)||!ValidBytes(mb.AgentVramBytes)) return false;
+        }
         lock(gate) {
             bool interrupted=received is not long previous || clock.GetElapsedTime(previous).TotalSeconds+(sample?.CollectionMilliseconds??0)/1000d>maxAge || sample?.Reliable!=true;
             sample=value; received=clock.GetTimestamp(); managedAtSample=managedWorkActive;
@@ -53,7 +59,7 @@ public sealed class DesktopProtection(TimeProvider? timeProvider=null)
     public DesktopProtectionStatus Status(bool enabled,int threshold,int maxAge,int recovery,bool ownExecutionActive) {
         lock(gate) {
             var age=received is long t?clock.GetElapsedTime(t).TotalSeconds+(sample?.CollectionMilliseconds??0)/1000d:(double?)null;
-            DesktopProtectionStatus Result(string state,bool block,string reason)=>new(state,block,sample?.EffectiveExternalPercent,sample?.ManagedOllamaPercent,age,reason,age<=maxAge?sample?.VramTotalBytes:null,age<=maxAge?sample?.VramUsedBytes:null,sample?.UnidentifiedPercent,sample?.EffectiveProtectedPercent,sample?.AttributionVersion);
+            DesktopProtectionStatus Result(string state,bool block,string reason)=>new(state,block,sample?.EffectiveExternalPercent,sample?.ManagedOllamaPercent,age,reason,age<=maxAge?sample?.VramTotalBytes:null,age<=maxAge?sample?.VramUsedBytes:null,sample?.UnidentifiedPercent,sample?.EffectiveProtectedPercent,sample?.AttributionVersion,age<=maxAge?sample?.RamTotalBytes:null,age<=maxAge?sample?.RamUsedBytes:null,age<=maxAge?sample?.MemoryBreakdown:null);
             if(!enabled) { wasBusy=false;clearSince=null;return Result("disabled",false,"protection_disabled"); }
             if(age is null || age>maxAge || sample?.Reliable!=true) {clearSince=null;return Result("unknown",true,"attribution_missing_or_stale");}
             // Managed Ollama activity can be excluded only while an actual managed

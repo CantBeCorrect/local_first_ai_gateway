@@ -299,7 +299,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             "voiceTelemetry": {"percentiles": {"speechEndToSttFinalMs": {"count": 5, "p50": 0, "p95": 803, "secret": "hidden"}, "secret": {}},
                                "missingStageCounts": {"vadSpeechEnd": 2, "lastSpeech": 5, "secret": "hidden"}},
             "runnerContext": {"requestedContext": None, "effectiveContext": 16384, "contextSource": "learned", "contextVerified": True, "loadedContext": 16384, "sharedPreparationJoins": 2, "incompatiblePreparationWaits": 1, "lastPreparationDecision": "joined_compatible", "private": "hidden"},
-            "desktopProtection": {"state": "gateway_busy", "blockLocal": False, "externalPercent": 5, "managedOllamaPercent": 95, "unidentifiedPercent": 2, "protectedPercent": 7, "attributionVersion": 2, "ageSeconds": 1.5, "vramTotalBytes": 16000, "vramUsedBytes": 10000, "processNames": ["private.exe"]},
+            "desktopProtection": {"state": "gateway_busy", "blockLocal": False, "externalPercent": 5, "managedOllamaPercent": 95, "unidentifiedPercent": 2, "protectedPercent": 7, "attributionVersion": 2, "ageSeconds": 1.5, "vramTotalBytes": 16000, "vramUsedBytes": 10000, "ramTotalBytes": 68719476736, "ramUsedBytes": 34359738368, "memoryBreakdown": {"llmRamBytes": 12000000000, "llmVramBytes": 8000, "audioRamBytes": 2000000000, "audioVramBytes": 1000, "agentRamBytes": 150000000, "agentVramBytes": 0, "secretProcess": "private.exe"}, "processNames": ["private.exe"]},
             "deferred": {"waiting": 1, "healthy": True, "jobs": [{"id": "test", "state": "waiting", "prompt": "hidden", "result": "hidden"}]}})
 
     async def redirect_target(self, request):
@@ -416,6 +416,10 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(protection["managedOllamaPercent"], 95)
         self.assertEqual((protection["unidentifiedPercent"], protection["protectedPercent"], protection["attributionVersion"]), (2, 7, 2))
         self.assertEqual(protection["vramTotalBytes"] - protection["vramUsedBytes"], 6000)
+        self.assertEqual(protection["ramTotalBytes"] - protection["ramUsedBytes"], 34359738368)
+        self.assertEqual(protection["memoryBreakdown"]["llmRamBytes"], 12000000000)
+        self.assertEqual(protection["memoryBreakdown"]["audioVramBytes"], 1000)
+        self.assertNotIn("secretProcess", protection["memoryBreakdown"])
         self.assertFalse(protection["blockLocal"])
         self.assertNotIn("processNames", protection)
 

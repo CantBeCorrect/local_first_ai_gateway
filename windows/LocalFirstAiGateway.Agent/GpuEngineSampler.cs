@@ -7,14 +7,15 @@ using System.Text.RegularExpressions;
 // summed across physical engines. No process names/command lines leave Windows.
 internal sealed class GpuEngineSampler : IDisposable
 {
-    private IntPtr query, counter;
+    private IntPtr query, counter, memCounter;
     private bool primed;
     private long lastCollect;
     private long lastCollectFileTime;
     private DateTime cachedConfigWriteUtc;
     private string? cachedExecutable;
 
-    internal sealed record Attribution(bool Reliable, double? ExternalPercent, double? ManagedOllamaPercent,long? VramTotalBytes=null,long? VramUsedBytes=null,int CollectionMilliseconds=0,int ObservationWindowMilliseconds=0,double? UnidentifiedPercent=null,double? ProtectedPercent=null,int AttributionVersion=2,double? ConfirmedExternalPercent=null,int? GpuPowerMilliwatts=null);
+    internal sealed record StackMemoryBreakdown(long LlmRamBytes, long LlmVramBytes, long AudioRamBytes, long AudioVramBytes, long AgentRamBytes, long AgentVramBytes);
+    internal sealed record Attribution(bool Reliable, double? ExternalPercent, double? ManagedOllamaPercent,long? VramTotalBytes=null,long? VramUsedBytes=null,int CollectionMilliseconds=0,int ObservationWindowMilliseconds=0,double? UnidentifiedPercent=null,double? ProtectedPercent=null,int AttributionVersion=2,double? ConfirmedExternalPercent=null,int? GpuPowerMilliwatts=null,long? RamTotalBytes=null,long? RamUsedBytes=null,StackMemoryBreakdown? MemoryBreakdown=null);
     [StructLayout(LayoutKind.Sequential)] private struct CounterValue { public uint Status; public double Value; }
     [StructLayout(LayoutKind.Sequential)] private struct CounterItem { public IntPtr Name; public CounterValue Value; }
     [DllImport("pdh.dll", CharSet=CharSet.Unicode, ExactSpelling=true, EntryPoint="PdhOpenQueryW")] private static extern uint Open(string? source, IntPtr user, out IntPtr query);
@@ -23,6 +24,7 @@ internal sealed class GpuEngineSampler : IDisposable
     [DllImport("pdh.dll", EntryPoint="PdhGetFormattedCounterArrayW")] private static extern uint ArrayValues(IntPtr counter,uint format,ref uint bytes,out uint count,IntPtr buffer);
     [DllImport("pdh.dll", EntryPoint="PdhCloseQuery")] private static extern uint Close(IntPtr query);
     private static readonly Regex Instance=new(@"^pid_(\d+)_(luid_.*_engtype_.*)$",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant,TimeSpan.FromMilliseconds(50));
+    private static readonly Regex MemInstance=new(@"^pid_(\d+)_luid_",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant,TimeSpan.FromMilliseconds(50));
 
     // PDH per-instance status codes emitted when a process spawns or exits between Collect and Format.
     private const uint PdhCstatusValidData = 0x00000000;
@@ -59,6 +61,95 @@ internal sealed class GpuEngineSampler : IDisposable
         return CounterParseOutcome.Valid;
     }
 
+    internal static bool TryParseMemoryCounterItem(uint status, double value, string? instanceName, out int pid, out long bytes)
+    {
+        pid = 0;
+        bytes = 0;
+        // WDDM occasionally emits unsigned 64-bit underflow values (~1.84e19) when a process frees VRAM mid-sample.
+        if (status is not (PdhCstatusValidData or PdhCstatusNewData) || !double.IsFinite(value) || value <= 0 || value > 1_000_000_000_000d)
+            return false;
+        var match = MemInstance.Match(instanceName ?? "");
+        if (!match.Success || !int.TryParse(match.Groups[1].Value, out pid) || pid <= 0)
+            return false;
+        bytes = (long)value;
+        return true;
+    }
+
+    internal static StackMemoryBreakdown AggregateStackMemory(
+        IReadOnlyDictionary<int, (string? Image, long RamBytes)> treeProcesses,
+        IReadOnlyDictionary<int, long> pidVramBytes,
+        int servicePid, int agentServicePid,
+        string? supervisorImage, string? ollamaImage, string? runnerImage, string? nativeImage, string? audioTseImage)
+    {
+        static bool Same(string? a, string? b) => a is not null && b is not null && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        long llmRam = 0, llmVram = 0, audioRam = 0, audioVram = 0, agentRam = 0, agentVram = 0;
+        foreach (var (pid, (image, ram)) in treeProcesses)
+        {
+            long safeRam = Math.Max(0, ram);
+            long safeVram = Math.Max(0, pidVramBytes.GetValueOrDefault(pid));
+            if (Same(image, nativeImage) || Same(image, ollamaImage) || Same(image, runnerImage))
+            {
+                llmRam += safeRam;
+                llmVram += safeVram;
+            }
+            else if (Same(image, audioTseImage))
+            {
+                audioRam += safeRam;
+                audioVram += safeVram;
+            }
+            else if ((pid == servicePid || pid == agentServicePid) && Same(image, supervisorImage))
+            {
+                agentRam += safeRam;
+                agentVram += safeVram;
+            }
+        }
+        return new(llmRam, llmVram, audioRam, audioVram, agentRam, agentVram);
+    }
+
+    private Dictionary<int, long> SamplePerProcessVram()
+    {
+        var result = new Dictionary<int, long>();
+        if (memCounter == IntPtr.Zero) return result;
+        const uint moreData = 0x800007D2, formatDouble = 0x00000200;
+        uint bytes = 0;
+        uint probeRc = ArrayValues(memCounter, formatDouble, ref bytes, out _, IntPtr.Zero);
+        if (probeRc != moreData || bytes == 0 || bytes > 16 * 1024 * 1024) return result;
+        IntPtr buffer = IntPtr.Zero;
+        uint count = 0;
+        try
+        {
+            uint readRc = moreData;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (bytes == 0 || bytes > 16 * 1024 * 1024) return result;
+                uint allocBytes = (uint)Math.Min(16 * 1024 * 1024, (long)bytes + 4096);
+                buffer = Marshal.AllocHGlobal((int)allocBytes);
+                bytes = allocBytes;
+                readRc = ArrayValues(memCounter, formatDouble, ref bytes, out count, buffer);
+                if (readRc == 0)
+                {
+                    if (count == 0 || count > 100000 || (ulong)count * (uint)Marshal.SizeOf<CounterItem>() > allocBytes)
+                        return result;
+                    break;
+                }
+                Marshal.FreeHGlobal(buffer);
+                buffer = IntPtr.Zero;
+                if (readRc != moreData) return result;
+            }
+            if (readRc != 0 || buffer == IntPtr.Zero) return result;
+            for (int i = 0; i < count; i++)
+            {
+                var item = Marshal.PtrToStructure<CounterItem>(IntPtr.Add(buffer, i * Marshal.SizeOf<CounterItem>()));
+                var name = Marshal.PtrToStringUni(item.Name);
+                if (TryParseMemoryCounterItem(item.Value.Status, item.Value.Value, name, out var pid, out var vram))
+                    result[pid] = result.GetValueOrDefault(pid) + vram;
+            }
+        }
+        catch { }
+        finally { if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
+        return result;
+    }
+
     private string? ManagedExecutable() {
         try {
             var config=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"LocalFirstAiGatewayOllama","ollama.json");
@@ -83,6 +174,7 @@ internal sealed class GpuEngineSampler : IDisposable
                 if(openRc!=0) { Dispose(); return Fail($"pdh_open_0x{openRc:X8}"); }
                 uint addRc=Add(query,@"\GPU Engine(*)\Utilization Percentage",IntPtr.Zero,out counter);
                 if(addRc!=0) { Dispose(); return Fail($"pdh_add_0x{addRc:X8}"); }
+                if(Add(query,@"\GPU Process Memory(*)\Dedicated Usage",IntPtr.Zero,out memCounter)!=0) memCounter=IntPtr.Zero;
             }
             uint collectRc=Collect(query);
             if(collectRc!=0) { Dispose(); return Fail($"pdh_collect_0x{collectRc:X8}"); }
@@ -147,19 +239,28 @@ internal sealed class GpuEngineSampler : IDisposable
                 if(agentServicePid!=GpuProcessSnapshot.AgentServicePid()) agentServicePid=0;
                 var processes=new Dictionary<int,GpuProcessKind>();
                 static void AddValue(Dictionary<string,double> target,string engine,double value)=>target[engine]=Math.Min(100,target.GetValueOrDefault(engine)+value);
+                var nativeExe=Path.Combine(AppContext.BaseDirectory,"native","lfag-native.exe");
                 foreach(var item in items) {
                     if(!processes.TryGetValue(item.Pid,out var kind))
-                        processes[item.Pid]=kind=GpuProcessClassifier.Classify(item.Pid,servicePid,Environment.ProcessPath,executable,runner,identities,windowStart,agentServicePid,Environment.ProcessPath,audioTseExe,Path.Combine(AppContext.BaseDirectory,"native","lfag-native.exe"));
+                        processes[item.Pid]=kind=GpuProcessClassifier.Classify(item.Pid,servicePid,Environment.ProcessPath,executable,runner,identities,windowStart,agentServicePid,Environment.ProcessPath,audioTseExe,nativeExe);
                     AddValue(kind==GpuProcessKind.Managed?own:kind==GpuProcessKind.External?external:unidentified,item.Engine,item.Value);
                     if(kind!=GpuProcessKind.Managed) AddValue(protectedEngines,item.Engine,item.Value);
                 }
+                StackMemoryBreakdown? breakdown=null;
+                try {
+                    var treeProcesses=GpuProcessSnapshot.ReadServiceTrees(servicePid,agentServicePid);
+                    if(treeProcesses.Count>0) {
+                        var pidVram=SamplePerProcessVram();
+                        breakdown=AggregateStackMemory(treeProcesses,pidVram,servicePid,agentServicePid,Environment.ProcessPath,executable,runner,nativeExe,audioTseExe);
+                    }
+                } catch { }
                 // Retain the conservative v1 external field for older gateways during an update.
                 var protectedPercent=protectedEngines.Values.DefaultIfEmpty(0).Max();
                 return new(true,protectedPercent,own.Values.DefaultIfEmpty(0).Max(),ObservationWindowMilliseconds:window,
                     UnidentifiedPercent:unidentified.Values.DefaultIfEmpty(0).Max(),ProtectedPercent:protectedPercent,
-                    ConfirmedExternalPercent:external.Values.DefaultIfEmpty(0).Max());
+                    ConfirmedExternalPercent:external.Values.DefaultIfEmpty(0).Max(),MemoryBreakdown:breakdown);
             } finally { if(buffer!=IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
         } catch(Exception e) when(e is DllNotFoundException or EntryPointNotFoundException or InvalidOperationException or ArgumentException or RegexMatchTimeoutException) { Dispose(); return Fail($"pdh_exception_{e.GetType().Name}"); }
     }
-    public void Dispose() { if(query!=IntPtr.Zero) Close(query); query=counter=IntPtr.Zero; primed=false; }
+    public void Dispose() { if(query!=IntPtr.Zero) Close(query); query=counter=memCounter=IntPtr.Zero; primed=false; }
 }

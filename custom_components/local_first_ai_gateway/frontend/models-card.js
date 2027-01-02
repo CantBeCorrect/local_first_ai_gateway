@@ -503,6 +503,40 @@ class GatewayModelsCard extends HTMLElement {
         if (gpu.utilizationPercent != null) hwChips.push(`${gpu.utilizationPercent}% GPU`);
       }
       this.chips(box, hwChips);
+      const mb = this.doc.desktopProtection?.memoryBreakdown;
+      const fmtMem = (b) => b >= 1073741824 ? `${(b / 1073741824).toFixed(2)} GB` : `${Math.round(b / 1048576)} MB`;
+      if (s.ramTotalBytes > 0 && Number.isFinite(s.ramFreeBytes) && s.ramFreeBytes >= 0 && s.ramFreeBytes <= s.ramTotalBytes) {
+        const ramUsed = s.ramTotalBytes - s.ramFreeBytes;
+        const ramPct = Math.round((100 * ramUsed) / s.ramTotalBytes);
+        const ramBar = elem('div', undefined, 'vram');
+        let ramDetail = `RAM · ${gb(ramUsed)} used · ${gb(s.ramFreeBytes)} free of ${gb(s.ramTotalBytes)} (${ramPct}%)`;
+        if (mb && typeof mb === 'object') {
+          const stack = [
+            ['LLM', Math.max(0, mb.llmRamBytes || 0), 'var(--primary-color, #168acf)'],
+            ['Audio', Math.max(0, mb.audioRamBytes || 0), '#ab47bc'],
+            ['Agent', Math.max(0, mb.agentRamBytes || 0), 'var(--success-color, #43a047)'],
+          ];
+          const other = Math.max(0, ramUsed - stack.reduce((a, x) => a + x[1], 0));
+          const all = [...stack, ['Other', other, 'color-mix(in srgb, var(--secondary-text-color, #78909c) 65%, transparent)']];
+          const parts = [];
+          for (const [label, amount, color] of all) {
+            if (amount < 1048576) continue;
+            parts.push(`${label} ${fmtMem(amount)}`);
+            const seg = elem('span');
+            seg.style.width = (100 * amount / s.ramTotalBytes) + '%';
+            seg.style.background = color;
+            seg.title = `${label}: ${fmtMem(amount)}`;
+            ramBar.append(seg);
+          }
+          if (parts.length) ramDetail += ` · ${parts.join(' · ')}`;
+        } else {
+          const ramSeg = elem('span');
+          ramSeg.style.width = (100 * ramUsed / s.ramTotalBytes) + '%';
+          ramSeg.style.background = 'var(--info-color, #26a69a)';
+          ramBar.append(ramSeg);
+        }
+        box.append(elem('p', ramDetail, 'muted'), ramBar);
+      }
     }
 
     const known = gpus.length && gpus.every(g => g.vramTotalBytes > 0 && Number.isFinite(g.vramUsedBytes) &&
@@ -517,15 +551,43 @@ class GatewayModelsCard extends HTMLElement {
     const used = gpus.reduce((sum, g) => sum + g.vramUsedBytes, 0);
     const headroom = reserve * 1048576;
     const free = Math.max(0, total - used - headroom);
-    box.append(elem('p', `VRAM at ${new Date(this.inventoryTime).toLocaleTimeString()} · ${gb(used)} used · ${gb(headroom)} reserved · ${gb(free)} available of ${gb(total)}`, 'muted'));
+    const mb = this.doc.desktopProtection?.memoryBreakdown;
+    const fmtMem = (b) => b >= 1073741824 ? `${(b / 1073741824).toFixed(2)} GB` : `${Math.round(b / 1048576)} MB`;
+    let vramDetail = `VRAM at ${new Date(this.inventoryTime).toLocaleTimeString()} · ${gb(used)} used · ${gb(headroom)} reserved · ${gb(free)} available of ${gb(total)}`;
     const bar = elem('div', undefined, 'vram');
-    for (const [amount, color] of [[used, 'var(--primary-color, #168acf)'], [headroom, 'var(--warning-color, #e29727)']]) {
-      const segment = elem('span');
-      segment.style.width = (100 * amount / total) + '%';
-      segment.style.background = color;
-      bar.append(segment);
+    if (mb && typeof mb === 'object') {
+      const stack = [
+        ['LLM', Math.max(0, mb.llmVramBytes || 0), 'var(--primary-color, #168acf)'],
+        ['Audio', Math.max(0, mb.audioVramBytes || 0), '#ab47bc'],
+        ['Agent', Math.max(0, mb.agentVramBytes || 0), 'var(--success-color, #43a047)'],
+      ];
+      const other = Math.max(0, used - stack.reduce((a, x) => a + x[1], 0));
+      const all = [...stack, ['Other', other, 'color-mix(in srgb, var(--secondary-text-color, #78909c) 65%, transparent)']];
+      const parts = [];
+      for (const [label, amount, color] of all) {
+        if (amount < 1048576) continue;
+        parts.push(`${label} ${fmtMem(amount)}`);
+        const seg = elem('span');
+        seg.style.width = (100 * amount / total) + '%';
+        seg.style.background = color;
+        seg.title = `${label}: ${fmtMem(amount)}`;
+        bar.append(seg);
+      }
+      if (parts.length) vramDetail += ` · ${parts.join(' · ')}`;
+      const resSeg = elem('span');
+      resSeg.style.width = (100 * headroom / total) + '%';
+      resSeg.style.background = 'var(--warning-color, #e29727)';
+      resSeg.title = `Reserved headroom: ${fmtMem(headroom)}`;
+      bar.append(resSeg);
+    } else {
+      for (const [amount, color] of [[used, 'var(--primary-color, #168acf)'], [headroom, 'var(--warning-color, #e29727)']]) {
+        const segment = elem('span');
+        segment.style.width = (100 * amount / total) + '%';
+        segment.style.background = color;
+        bar.append(segment);
+      }
     }
-    box.append(bar);
+    box.append(elem('p', vramDetail, 'muted'), bar);
     if (gpus.length > 1) box.append(elem('p', 'Combined GPU capacity. Individual devices may have less room.', 'muted'));
     return free;
   }
